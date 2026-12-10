@@ -1,0 +1,212 @@
+use anyhow::{bail, Context, Result};
+use memmap2::Mmap;
+use rustc_hash::FxHashMap;
+use serde::Deserialize;
+use std::fs::File;
+use std::path::Path;
+
+use crate::cuda::{launch_quantize_bf16_to_fp8_rowwise, launch_quantize_bf16_to_nvfp4_group16, DeviceBuf};
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct TensorMeta {
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub data_offsets: [usize; 2],
+}
+
+#[derive(Debug, Deserialize)]
+struct SafetensorsIndex {
+    weight_map: FxHashMap<String, String>,
+}
+
+struct Shard {
+    mmap: Mmap,
+    data_start: usize,
+    tensors: FxHashMap<String, TensorMeta>,
+}
+
+/// Zero-copy multi-shard SafeTensors reader for Qwen4-35B-A3B-NVFP4 (11 shards).
+pub struct ShardedSafeTensors {
+    shards: Vec<Shard>,
+    tensor_to_shard: FxHashMap<String, usize>,
+}
+
+/// Per-row FP8 E4M3FN quantized dense weight on GPU (`[N, K]` u8 + `[N]` f32 scale).
+#[allow(dead_code)]
+pub struct Fp8Weight {
+    pub data: DeviceBuf,
+    pub scale: DeviceBuf,
+    pub n: i32,
+    pub k: i32,
+}
+
+/// Group-16 NVFP4 quantized dense weight on GPU (`[N, K/2]` u8 + `[N, K/16]` fp8 + `[N]` f32 row_scale).
+pub struct Nvfp4Weight {
+    pub data: DeviceBuf,
+    pub scale_fp8: DeviceBuf,
+    pub row_scale: DeviceBuf,
+    pub n: i32,
+    pub k: i32,
+}
+
+impl ShardedSafeTensors {
+    pub fn open(model_dir: &Path) -> Result<Self> {
+        let index_path = model_dir.join("model.safetensors.index.json");
+        let idx_str = std::fs::read_to_string(&index_path)
+            .with_context(|| format!("Failed to read {:?}", index_path))?;
+        let index: SafetensorsIndex = serde_json::from_str(&idx_str)?;
+
+        let mut shard_name_to_id: FxHashMap<String, usize> = FxHashMap::default();
+        let mut shard_names: Vec<String> = Vec::new();
+        for sf in index.weight_map.values() {
+            if !shard_name_to_id.contains_key(sf) {
+                let id = shard_names.len();
+                shard_name_to_id.insert(sf.clone(), id);
+                shard_names.push(sf.clone());
+            }
+        }
+        shard_names.sort();
+        shard_name_to_id.clear();
+        for (i, s) in shard_names.iter().enumerate() {
+            shard_name_to_id.insert(s.clone(), i);
+        }
+
+        let mut shards = Vec::with_capacity(shard_names.len());
+        for sf in &shard_names {
+            let path = model_dir.join(sf);
+            let file = File::open(&path).with_context(|| format!("Failed to open {:?}", path))?;
+            let mmap = unsafe { Mmap::map(&file)? };
+            if mmap.len() < 8 {
+                bail!("Shard {:?} too small", path);
+            }
+            let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
+            let data_start = 8 + header_len;
+            let header_val: serde_json::Value = serde_json::from_slice(&mmap[8..data_start])?;
+            let mut tensors = FxHashMap::default();
+            if let Some(obj) = header_val.as_object() {
+                for (k, v) in obj {
+                    if k == "__metadata__" {
+                        continue;
+                    }
+                    let meta: TensorMeta = serde_json::from_value(v.clone())?;
+                    tensors.insert(k.clone(), meta);
+                }
+            }
+            shards.push(Shard {
+                mmap,
+                data_start,
+                tensors,
+            });
+        }
+
+        let mut tensor_to_shard = FxHashMap::default();
+        for (k, sf) in index.weight_map {
+            let sid = shard_name_to_id[&sf];
+            tensor_to_shard.insert(k, sid);
+        }
+
+        Ok(Self {
+            shards,
+            tensor_to_shard,
+        })
+    }
+
+    pub fn get_bytes(&self, name: &str) -> Result<(&[u8], &TensorMeta)> {
+        let &sid = self
+            .tensor_to_shard
+            .get(name)
+            .with_context(|| format!("Tensor not found in index: {}", name))?;
+        let shard = &self.shards[sid];
+        let meta = shard
+            .tensors
+            .get(name)
+            .with_context(|| format!("Tensor metadata missing: {}", name))?;
+        let start = shard.data_start + meta.data_offsets[0];
+        let end = shard.data_start + meta.data_offsets[1];
+        Ok((&shard.mmap[start..end], meta))
+    }
+
+    pub fn upload_device(&self, name: &str) -> Result<DeviceBuf> {
+        let (bytes, _) = self.get_bytes(name)?;
+        DeviceBuf::from_bytes(bytes)
+    }
+
+    #[allow(dead_code)]
+    pub fn upload_device_fp8(&self, name: &str) -> Result<Fp8Weight> {
+        let (bytes, meta) = self.get_bytes(name)?;
+        if meta.dtype != "BF16" || meta.shape.len() != 2 {
+            bail!(
+                "upload_device_fp8 expects 2D BF16 tensor, got {} {:?} for {}",
+                meta.dtype,
+                meta.shape,
+                name
+            );
+        }
+        let n = meta.shape[0] as i32;
+        let k = meta.shape[1] as i32;
+        let tmp_bf16 = DeviceBuf::from_bytes(bytes)?;
+        let data = DeviceBuf::alloc((n as usize) * (k as usize))?;
+        let scale = DeviceBuf::alloc((n as usize) * 4)?;
+        unsafe {
+            launch_quantize_bf16_to_fp8_rowwise(
+                tmp_bf16.as_ptr(),
+                data.as_mut_u8_ptr(),
+                scale.as_mut_f32_ptr(),
+                n,
+                k,
+            );
+        }
+        crate::cuda::sync()?;
+        Ok(Fp8Weight { data, scale, n, k })
+    }
+
+    pub fn upload_device_nvfp4(&self, name: &str) -> Result<Nvfp4Weight> {
+        let (bytes, meta) = self.get_bytes(name)?;
+        if meta.dtype != "BF16" || meta.shape.len() != 2 || meta.shape[1] % 16 != 0 {
+            bail!(
+                "upload_device_nvfp4 expects 2D BF16 tensor with K%16==0, got {} {:?} for {}",
+                meta.dtype,
+                meta.shape,
+                name
+            );
+        }
+        let n = meta.shape[0] as i32;
+        let k = meta.shape[1] as i32;
+        let tmp_bf16 = DeviceBuf::from_bytes(bytes)?;
+        let data = DeviceBuf::alloc((n as usize) * (k as usize / 2))?;
+        let scale_fp8 = DeviceBuf::alloc((n as usize) * (k as usize / 16))?;
+        let row_scale = DeviceBuf::alloc((n as usize) * 4)?;
+        unsafe {
+            launch_quantize_bf16_to_nvfp4_group16(
+                tmp_bf16.as_ptr(),
+                data.as_mut_u8_ptr(),
+                scale_fp8.as_mut_u8_ptr(),
+                row_scale.as_mut_f32_ptr(),
+                n,
+                k,
+            );
+        }
+        crate::cuda::sync()?;
+        Ok(Nvfp4Weight { data, scale_fp8, row_scale, n, k })
+    }
+
+    pub fn read_f32_scalar(&self, name: &str) -> Result<f32> {
+        let (bytes, meta) = self.get_bytes(name)?;
+        if meta.dtype != "F32" || bytes.len() < 4 {
+            bail!("Expected F32 scalar for {}, got {} ({}B)", name, meta.dtype, bytes.len());
+        }
+        Ok(f32::from_le_bytes(bytes[0..4].try_into().unwrap()))
+    }
+
+    pub fn read_i64_vec(&self, name: &str) -> Result<Vec<i64>> {
+        let (bytes, meta) = self.get_bytes(name)?;
+        if meta.dtype != "I64" || bytes.len() % 8 != 0 {
+            bail!("Expected I64 vec for {}, got {}", name, meta.dtype);
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 8);
+        for chunk in bytes.chunks_exact(8) {
+            out.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        Ok(out)
+    }
+}

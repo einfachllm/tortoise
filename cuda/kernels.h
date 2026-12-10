@@ -1,0 +1,215 @@
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Device, Stream, Graph & cuBLAS
+int cuda_init_device(int device_id);
+void* cuda_alloc(size_t bytes);
+void cuda_free(void* ptr);
+int cuda_memcpy_h2d(void* dst, const void* src, size_t bytes);
+int cuda_memcpy_h2d_async(void* dst, const void* src, size_t bytes);
+int cuda_memcpy_d2h(void* dst, const void* src, size_t bytes);
+int cuda_memcpy_d2d(void* dst, const void* src, size_t bytes);
+int cuda_memset_zero(void* dst, size_t bytes);
+int cuda_sync(void);
+
+int cuda_graph_begin_capture(void);
+void* cuda_graph_end_capture(void);
+int cuda_graph_launch(void* graph_exec);
+void cuda_graph_destroy(void* graph_exec);
+
+void* cublas_create_handle(void);
+void cublas_destroy_handle(void* handle);
+int cublas_gemm_bf16_nt(
+    void* handle, int m, int n, int k,
+    const void* a, const void* b, void* c, int out_f32
+);
+
+// Row-wise FP8 E4M3FN dense weights
+void launch_quantize_bf16_to_fp8_rowwise(
+    const void* src_bf16, uint8_t* dst_fp8, float* dst_scale, int N, int K
+);
+void launch_dequant_fp8_to_bf16_rowwise(
+    const uint8_t* src_fp8, const float* src_scale, void* dst_bf16, int N, int K
+);
+void launch_fp8_gemv_nt(
+    const void* x_bf16, const uint8_t* W_fp8, const float* W_scale,
+    void* y, int N, int K, int out_f32
+);
+
+// On-the-fly Group-16 NVFP4 dense weights (2x faster than FP8 for lm_head + attention + HC!)
+void launch_quantize_bf16_to_nvfp4_group16(
+    const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_fp8, float* dst_row_scale, int N, int K
+);
+void launch_dequant_nvfp4_group16_to_bf16(
+    const uint8_t* src_fp4, const uint8_t* src_scale_fp8, const float* src_row_scale,
+    void* dst_bf16, int N, int K
+);
+void launch_nvfp4_gemv_nt(
+    const void* x_bf16, const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
+    void* y, int N, int K, int out_f32
+);
+void launch_nvfp4_gemm_small_m_nt(
+    const void* x_bf16, const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
+    void* y, int M, int N, int K, int out_f32
+);
+
+// Embeddings & Hyper-Connections
+void launch_embed_repeat4_bf16(
+    const int32_t* token_ids, const void* embed_weight, void* out_hyper, int T, int H
+);
+void launch_group_rmsnorm_1pw_bf16(
+    const void* x, const void* weight, void* out, int T, int total_dim, int group_size, float eps
+);
+void launch_hc_scale_silu_bf16(void* x, int n, float inv_hc);
+void launch_hc_mix_streams_bf16(
+    const void* mix_pre, const void* normed, void* out, int T, int H
+);
+void launch_hc_inject_bf16(
+    void* hyper, const void* block_out, const void* inj_pre, int T, int H
+);
+
+// PLE Layer (Layer 1)
+void launch_ple_gate_bf16(
+    const void* key_normed, const void* query_normed, const void* value,
+    void* out_gated, int T, int H
+);
+void launch_dilated_conv1d_silu_bf16(
+    const void* x, const void* weight, void* state, void* out,
+    int T, int C, int kernel_size, int dilation
+);
+void launch_add_bf16_inplace(void* dst, const void* src, int n);
+
+// Gated DeltaNet (Linear Attention, 30 layers)
+void launch_causal_conv1d_silu_bf16(
+    const void* x, const void* weight, void* state, void* out, int T, int C
+);
+void launch_gdn_recurrent_bf16(
+    const void* qkv, const void* a_in, const void* b_in,
+    const void* a_log, const void* dt_bias,
+    float* ssm_state, void* out, int T
+);
+void launch_rmsnorm_gated_sigmoid_bf16(
+    const void* x, const void* z, const void* weight, void* out,
+    int T, int num_heads, int head_dim, float eps
+);
+
+// Qwen Sparse Attention (Full Attention, 10 layers, GQA 16:2, head_dim=256, FP8 KV Cache)
+void launch_qsa_split_q_gate_bf16(
+    const void* q_gate_in, void* q_out, void* gate_out, int T, int num_q_heads, int head_dim
+);
+void launch_qsa_qk_norm_rope_cache_fp8(
+    void* q, const void* k_in, const void* v_in,
+    const void* q_norm_w, const void* k_norm_w,
+    uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
+    float* k_scale, float* v_scale,
+    int T, int start_pos, const int32_t* d_pos, float eps, float rope_theta
+);
+void launch_qsa_attention_fp8(
+    const void* q,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const float* k_scale, const float* v_scale,
+    void* out, int T, int start_pos, const int32_t* d_pos
+);
+void launch_sigmoid_gate_mul_bf16(void* x, const void* gate, int n);
+
+// MoE (256 NVFP4 experts top-8 + shared expert)
+void launch_moe_softmax_topk(
+    const float* logits, int32_t* topk_indices, float* topk_weights,
+    int T, int num_experts, int top_k
+);
+void launch_silu_mul_bf16(const void* gate, const void* up, void* out, int n);
+void launch_shared_expert_gate_add_bf16(
+    void* moe_out, const void* shared_out, const void* gate_logit, int T, int H
+);
+void launch_moe_nvfp4_gate_up_silu(
+    const void* x, const int32_t* topk_indices,
+    const uint8_t* w_gate, const uint8_t* s_gate, const float* s2_gate,
+    const uint8_t* w_up, const uint8_t* s_up, const float* s2_up,
+    void* out_inter, int T, int top_k, int H, int inter_dim
+);
+void launch_moe_nvfp4_down_reduce(
+    const void* inter, const int32_t* topk_indices, const float* topk_weights,
+    const uint8_t* w_down, const uint8_t* s_down, const float* s2_down,
+    void* out, int T, int top_k, int H, int inter_dim
+);
+
+// Expert-grouped Tensor-Core prefill MoE
+void launch_dequant_nvfp4_expert_to_bf16(
+    const uint8_t* w_u8, const uint8_t* scale_fp8, const float* s2_f32,
+    void* dst_bf16, int expert_idx, int rows, int cols
+);
+void launch_moe_gather_bf16(
+    const void* src_bf16, const int32_t* token_indices, void* dst_bf16, int count, int H
+);
+void launch_moe_scatter_add_f32(
+    const void* src_bf16, const int32_t* token_indices, const float* weights,
+    float* dst_f32, int count, int H
+);
+void launch_f32_to_bf16(const float* src, void* dst, int n);
+
+// Argmax
+void launch_argmax_f32(const float* logits, int32_t* out_idx, int n);
+void launch_argmax_batched_f32(const float* logits, int32_t* out_idx, int B, int n);
+
+// DFlash2 Speculative Drafter Kernels
+void launch_embed_lookup_bf16(const int32_t* token_ids, const void* embed_weight, void* out, int T, int H);
+void launch_rmsnorm_plain_bf16(const void* x, const void* weight, void* out, int T, int H, float eps);
+void launch_dflash_grouped_conv_bf16(
+    const void* x, const void* proj_coeffs, const void* base_kernel, void* out,
+    int block_size, int side
+);
+void launch_dflash_qk_norm_rope_bf16(
+    void* q, void* k, const void* q_norm_w, const void* k_norm_w,
+    int T, int start_pos, float eps, float rope_theta
+);
+void launch_dflash_kv_write_bf16(
+    const void* k_in, const void* v_in, void* k_cache, void* v_cache,
+    int T, int start_pos, int cache_cap
+);
+void launch_dflash_block_attn_bf16(
+    const void* q, const void* k_cache, const void* v_cache,
+    const void* block_k, const void* block_v, void* out,
+    int block_size, int ctx_len, int cache_cap
+);
+void launch_topk16_f32(
+    const float* logits, int32_t* out_ids, float* out_vals, int B, int vocab_size
+);
+void launch_copy_tap_bf16(
+    const void* hyper, void* dst_taps, int T, int H, int tap_idx, int num_taps
+);
+
+// Continuous Batching (B <= 8 parallel coding agents streaming simultaneously!)
+void launch_dilated_conv1d_silu_batched_slots_bf16(
+    const void* x, const void* weight, void* const* states, void* out,
+    int B, int C, int kernel_size, int dilation
+);
+void launch_causal_conv1d_silu_batched_slots_bf16(
+    const void* x, const void* weight, void* const* states, void* out, int B, int C
+);
+void launch_gdn_recurrent_batched_slots_bf16(
+    const void* qkv, const void* a_in, const void* b_in,
+    const void* a_log, const void* dt_bias,
+    float* const* ssm_states, void* out, int B
+);
+void launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
+    void* q, const void* k_in, const void* v_in,
+    const void* q_norm_w, const void* k_norm_w,
+    void* const* k_caches_fp8, void* const* v_caches_fp8,
+    float* const* k_scales, float* const* v_scales,
+    int B, const int32_t* d_positions, float eps, float rope_theta
+);
+void launch_qsa_attention_batched_slots_fp8(
+    const void* q,
+    void* const* k_caches_fp8, void* const* v_caches_fp8,
+    float* const* k_scales, float* const* v_scales,
+    void* out, int B, const int32_t* d_positions
+);
+
+#ifdef __cplusplus
+}
+#endif

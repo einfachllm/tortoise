@@ -1,0 +1,583 @@
+use anyhow::Result;
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
+use tokio::sync::mpsc;
+use tracing::{error, info};
+
+use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Workspace, DFLASH_BLOCK_SIZE};
+use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, PREFILL_CHUNK};
+use crate::responses_api::{ResponseObject, ResponseStore, StoredResponse};
+use crate::tokenizer::{ENDOFTEXT_ID, IM_END_ID};
+
+pub struct InferenceJob {
+    pub resp_id: String,
+    pub previous_response_id: Option<String>,
+    pub delta_tokens: Vec<i32>,
+    pub system_prefix_len: usize,
+    pub max_output_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub store: bool,
+    pub token_tx: mpsc::UnboundedSender<JobEvent>,
+    pub finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
+}
+
+pub enum JobEvent {
+    Token(i32),
+    Done {
+        hit_eos: bool,
+        prefill_ms: f64,
+        decode_tok_s: f64,
+        output_tokens: usize,
+    },
+    Error(String),
+}
+
+pub struct FinalizeHandle {
+    pub snapshot: Option<CacheSnapshot>,
+}
+
+struct ActiveJob {
+    slot_idx: usize,
+    resp_id: String,
+    next_tok: i32,
+    output_tokens: usize,
+    max_output_tokens: usize,
+    temperature: f32,
+    top_p: f32,
+    store: bool,
+    use_dflash: bool,
+    df_steps: usize,
+    df_acc_total: usize,
+    prefill_ms: f64,
+    decode_t0: Instant,
+    token_tx: mpsc::UnboundedSender<JobEvent>,
+    finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
+}
+
+struct GpuSlot {
+    cache: SessionCache,
+    df_cache: Option<DFlash2Cache>,
+    busy: bool,
+    resident_resp_id: Option<String>,
+    last_used: u64,
+}
+
+struct PrefixEntry {
+    tokens: Vec<i32>,
+    snapshot: CacheSnapshot,
+    last_used: u64,
+}
+
+const MAX_PREFIX_ENTRIES: usize = 6;
+
+fn insert_prefix_entry(
+    prefix_cache: &mut Vec<PrefixEntry>,
+    tokens: Vec<i32>,
+    snapshot: CacheSnapshot,
+    tick: u64,
+) {
+    if let Some(e) = prefix_cache.iter_mut().find(|e| e.tokens == tokens) {
+        e.last_used = tick;
+        return;
+    }
+    if prefix_cache.len() >= MAX_PREFIX_ENTRIES {
+        if let Some((lru, _)) = prefix_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            prefix_cache.remove(lru);
+        }
+    }
+    prefix_cache.push(PrefixEntry {
+        tokens,
+        snapshot,
+        last_used: tick,
+    });
+}
+
+pub struct BatchSchedulerHandle {
+    pub job_tx: mpsc::UnboundedSender<InferenceJob>,
+    pub store: Arc<StdMutex<ResponseStore>>,
+}
+
+pub fn spawn_scheduler(
+    model: Qwen4Model,
+    dflash: Option<DFlash2Model>,
+    max_context: usize,
+    max_slots: usize,
+    max_stored_responses: usize,
+) -> Result<BatchSchedulerHandle> {
+    let max_slots = max_slots.clamp(1, 8);
+    let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses)));
+    let store_bg = store.clone();
+    let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
+
+    let mut workspace = Workspace::new(PREFILL_CHUNK)?;
+    let df_ws = if dflash.is_some() {
+        Some(DFlash2Workspace::new(PREFILL_CHUNK)?)
+    } else {
+        None
+    };
+    let mut slots = Vec::with_capacity(max_slots);
+    for _ in 0..max_slots {
+        slots.push(GpuSlot {
+            cache: SessionCache::new(max_context)?,
+            df_cache: if dflash.is_some() { Some(DFlash2Cache::new()?) } else { None },
+            busy: false,
+            resident_resp_id: None,
+            last_used: 0,
+        });
+    }
+    info!(
+        "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots (max_context={})",
+        max_slots, max_context
+    );
+
+    std::thread::Builder::new()
+        .name("qwen4-gpu-scheduler".to_string())
+        .spawn(move || {
+            let _ = crate::cuda::init_device(0);
+            let mut pending: VecDeque<InferenceJob> = VecDeque::new();
+            let mut active: Vec<ActiveJob> = Vec::new();
+            let mut prefix_cache: Vec<PrefixEntry> = Vec::new();
+            let mut tick: u64 = 0;
+
+            loop {
+                // 1. Wait if idle, else drain all newly arrived concurrent requests
+                if active.is_empty() && pending.is_empty() {
+                    match job_rx.blocking_recv() {
+                        Some(j) => pending.push_back(j),
+                        None => break,
+                    }
+                }
+                while let Ok(j) = job_rx.try_recv() {
+                    pending.push_back(j);
+                }
+
+                // 2. Admit all pending jobs into free GPU slots
+                while !pending.is_empty() {
+                    if !slots.iter().any(|s| !s.busy) {
+                        break;
+                    }
+                    let job = pending.pop_front().unwrap();
+                    tick += 1;
+
+                    let chosen_slot = if let Some(ref prev_id) = job.previous_response_id {
+                        slots
+                            .iter()
+                            .enumerate()
+                            .find(|(_, s)| !s.busy && s.resident_resp_id.as_deref() == Some(prev_id.as_str()))
+                            .map(|(i, _)| i)
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| {
+                        slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| !s.busy)
+                            .min_by_key(|(_, s)| s.last_used)
+                            .map(|(i, _)| i)
+                            .unwrap()
+                    });
+
+                    let slot = &mut slots[chosen_slot];
+                    slot.busy = true;
+                    slot.last_used = tick;
+
+                    let mut use_dflash = dflash.is_some() && job.temperature <= 1e-5;
+                    let mut prefix_matched = 0usize;
+                    let cache_ready = if let Some(ref prev_id) = job.previous_response_id {
+                        if slot.resident_resp_id.as_deref() == Some(prev_id.as_str()) {
+                            Ok(())
+                        } else {
+                            use_dflash = false;
+                            let guard = store_bg.lock().unwrap();
+                            if let Some(stored) = guard.get(prev_id) {
+                                slot.cache.restore(&stored.snapshot)
+                            } else {
+                                Err(anyhow::anyhow!("previous_response_not_found: {}", prev_id))
+                            }
+                        }
+                    } else {
+                        let best = prefix_cache
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| {
+                                e.tokens.len() < job.delta_tokens.len()
+                                    && job.delta_tokens.starts_with(&e.tokens)
+                            })
+                            .max_by_key(|(_, e)| e.tokens.len())
+                            .map(|(i, _)| i);
+
+                        if let Some(idx) = best {
+                            use_dflash = false;
+                            let rt0 = Instant::now();
+                            prefix_cache[idx].last_used = tick;
+                            prefix_matched = prefix_cache[idx].tokens.len();
+                            let r = slot.cache.restore(&prefix_cache[idx].snapshot);
+                            info!(
+                                "prefix_cache_hit resp={} matched={}/{} ({:.1}% saved, restore={:.1}ms)",
+                                job.resp_id,
+                                prefix_matched,
+                                job.delta_tokens.len(),
+                                100.0 * prefix_matched as f64 / job.delta_tokens.len() as f64,
+                                rt0.elapsed().as_secs_f64() * 1000.0
+                            );
+                            r
+                        } else {
+                            if let Some(ref mut dc) = slot.df_cache {
+                                dc.reset();
+                            }
+                            slot.cache.reset()
+                        }
+                    };
+
+                    if let Err(e) = cache_ready {
+                        slot.busy = false;
+                        slot.resident_resp_id = None;
+                        let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
+                        continue;
+                    }
+
+                    // Prefill remaining delta tokens
+                    let t0 = Instant::now();
+                    let mut off = prefix_matched;
+                    let tokens_to_prefill = job.delta_tokens.len().saturating_sub(prefix_matched);
+                    let want_sys_snap = job.previous_response_id.is_none()
+                        && job.system_prefix_len >= 512
+                        && job.system_prefix_len < job.delta_tokens.len()
+                        && prefix_matched < job.system_prefix_len;
+
+                    let mut prefill_err = None;
+                    while off < job.delta_tokens.len() {
+                        let mut end = (off + PREFILL_CHUNK).min(job.delta_tokens.len());
+                        if want_sys_snap && off < job.system_prefix_len && end > job.system_prefix_len {
+                            end = job.system_prefix_len;
+                        }
+                        let is_last = end == job.delta_tokens.len();
+                        let chunk_start = slot.cache.seq_len;
+                        if let Err(e) = model.forward_chunk(
+                            &mut workspace,
+                            &mut slot.cache,
+                            chosen_slot,
+                            &job.delta_tokens[off..end],
+                            is_last,
+                            use_dflash,
+                        ) {
+                            prefill_err = Some(e);
+                            break;
+                        }
+                        if use_dflash {
+                            if let (Some(ref df), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
+                                let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, end - off, chunk_start);
+                            }
+                        }
+                        if want_sys_snap && end == job.system_prefix_len {
+                            if let Ok(snap) = slot.cache.snapshot() {
+                                info!("prefix_cache_save resp={} kind=system_tools tokens={}", job.resp_id, end);
+                                insert_prefix_entry(&mut prefix_cache, job.delta_tokens[..end].to_vec(), snap, tick);
+                            }
+                        }
+                        if tokens_to_prefill > PREFILL_CHUNK {
+                            info!(
+                                "prefill_progress resp={} {}/{} tokens ({:.1}s)",
+                                job.resp_id, end, job.delta_tokens.len(), t0.elapsed().as_secs_f64()
+                            );
+                        }
+                        off = end;
+                    }
+
+                    if let Some(e) = prefill_err {
+                        slot.busy = false;
+                        slot.resident_resp_id = None;
+                        let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
+                        continue;
+                    }
+
+                    if job.previous_response_id.is_none()
+                        && job.delta_tokens.len() >= 1024
+                        && job.delta_tokens.len() > job.system_prefix_len + 128
+                        && prefix_matched < job.delta_tokens.len()
+                    {
+                        if let Ok(snap) = slot.cache.snapshot() {
+                            insert_prefix_entry(&mut prefix_cache, job.delta_tokens.clone(), snap, tick);
+                        }
+                    }
+
+                    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    info!(
+                        "prefill_done resp={} slot={} total={} cached={} computed={} prefill={:.1}ms ({:.0} tok/s)",
+                        job.resp_id, chosen_slot, job.delta_tokens.len(), prefix_matched, tokens_to_prefill,
+                        prefill_ms,
+                        if prefill_ms > 0.0 { tokens_to_prefill as f64 / (prefill_ms / 1000.0) } else { 0.0 }
+                    );
+
+                    let first_tok = match model.sample_next_token(&mut workspace, job.temperature, job.top_p) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            slot.busy = false;
+                            let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
+                            continue;
+                        }
+                    };
+                    let _ = job.token_tx.send(JobEvent::Token(first_tok));
+                    let hit_eos = first_tok == IM_END_ID || first_tok == ENDOFTEXT_ID;
+
+                    if hit_eos || job.max_output_tokens <= 1 {
+                        if hit_eos && job.store {
+                            let _ = model.forward_chunk(&mut workspace, &mut slot.cache, chosen_slot, &[IM_END_ID], false, false);
+                        }
+                        finish_slot(slot, &job.resp_id, job.store, hit_eos, prefill_ms, 0.0, 1, &job.token_tx, job.finalize_tx);
+                    } else {
+                        slot.resident_resp_id = None;
+                        active.push(ActiveJob {
+                            slot_idx: chosen_slot,
+                            resp_id: job.resp_id,
+                            next_tok: first_tok,
+                            output_tokens: 1,
+                            max_output_tokens: job.max_output_tokens,
+                            temperature: job.temperature,
+                            top_p: job.top_p,
+                            store: job.store,
+                            use_dflash,
+                            df_steps: 0,
+                            df_acc_total: 0,
+                            prefill_ms,
+                            decode_t0: Instant::now(),
+                            token_tx: job.token_tx,
+                            finalize_tx: job.finalize_tx,
+                        });
+                    }
+                }
+
+                if active.is_empty() {
+                    continue;
+                }
+
+                // 3. Execute ONE decode step across ALL active parallel coding agents!
+                let b = active.len();
+
+                if b == 1 {
+                    let a = &mut active[0];
+                    let slot = &mut slots[a.slot_idx];
+                    if a.use_dflash && slot.cache.seq_len + DFLASH_BLOCK_SIZE <= slot.cache.max_ctx {
+                        let df = dflash.as_ref().unwrap();
+                        let dws = df_ws.as_ref().unwrap();
+                        let dc = slot.df_cache.as_mut().unwrap();
+                        let anchor_pos = slot.cache.seq_len;
+                        let draft_blk = match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos) {
+                            Ok(blk) => blk,
+                            Err(e) => {
+                                error!("DFlash2 draft error: {:?}", e);
+                                a.use_dflash = false;
+                                continue;
+                            }
+                        };
+                        let (verified, old_ple_prev) = match model.verify_block_8(&mut workspace, &mut slot.cache, &draft_blk) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                error!("DFlash2 verify error: {:?}", e);
+                                slot.busy = false;
+                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                active.clear();
+                                continue;
+                            }
+                        };
+                        let mut k = 0usize;
+                        while k < DFLASH_BLOCK_SIZE - 1 && verified[k] == draft_blk[k + 1] {
+                            k += 1;
+                        }
+                        let n_accept = k + 1;
+                        a.df_steps += 1;
+                        a.df_acc_total += n_accept;
+
+                        let _ = model.rollback_verify(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
+                        let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, n_accept, anchor_pos);
+
+                        let mut done = false;
+                        let mut hit_eos = false;
+                        for idx in 0..k {
+                            let tok = draft_blk[idx + 1];
+                            a.output_tokens += 1;
+                            let _ = a.token_tx.send(JobEvent::Token(tok));
+                            if tok == IM_END_ID || tok == ENDOFTEXT_ID || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = tok == IM_END_ID || tok == ENDOFTEXT_ID;
+                                done = true;
+                                break;
+                            }
+                        }
+                        if !done {
+                            let bonus = verified[k];
+                            a.output_tokens += 1;
+                            a.next_tok = bonus;
+                            let _ = a.token_tx.send(JobEvent::Token(bonus));
+                            if bonus == IM_END_ID || bonus == ENDOFTEXT_ID || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = bonus == IM_END_ID || bonus == ENDOFTEXT_ID;
+                                done = true;
+                            }
+                        }
+                        if done {
+                            let a = active.remove(0);
+                            if a.df_steps > 0 {
+                                info!("dflash2_stats resp={} steps={} avg_accept={:.2}/{}", a.resp_id, a.df_steps, a.df_acc_total as f64 / a.df_steps as f64, DFLASH_BLOCK_SIZE);
+                            }
+                            if hit_eos && a.store {
+                                let _ = model.forward_chunk(&mut workspace, &mut slot.cache, a.slot_idx, &[IM_END_ID], false, false);
+                            }
+                            let dec_s = a.decode_t0.elapsed().as_secs_f64();
+                            let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, &a.token_tx, a.finalize_tx);
+                        }
+                    } else {
+                        // Ultra-fast 60.3 tok/s CUDA-Graphed T=1 NVFP4 decode!
+                        if let Err(e) = model.forward_chunk(&mut workspace, &mut slot.cache, a.slot_idx, &[a.next_tok], true, false) {
+                            error!("Single decode error: {:?}", e);
+                            slot.busy = false;
+                            let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                            active.clear();
+                            continue;
+                        }
+                        let next_tok = match model.sample_next_token(&mut workspace, a.temperature, a.top_p) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                slot.busy = false;
+                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                active.clear();
+                                continue;
+                            }
+                        };
+                        a.output_tokens += 1;
+                        a.next_tok = next_tok;
+                        let _ = a.token_tx.send(JobEvent::Token(next_tok));
+                        let hit_eos = next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID;
+                        if hit_eos || a.output_tokens >= a.max_output_tokens {
+                            let a = active.remove(0);
+                            if hit_eos && a.store {
+                                let _ = model.forward_chunk(&mut workspace, &mut slot.cache, a.slot_idx, &[IM_END_ID], false, false);
+                            }
+                            let dec_s = a.decode_t0.elapsed().as_secs_f64();
+                            let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, &a.token_tx, a.finalize_tx);
+                        }
+                    }
+                } else {
+                    // TRUE CONTINUOUS BATCHING across all B active parallel coding agents!
+                    let batch_tokens: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
+                    let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
+                    let mut cache_ptrs: Vec<*mut SessionCache> = slot_indices
+                        .iter()
+                        .map(|&idx| &mut slots[idx].cache as *mut SessionCache)
+                        .collect();
+                    let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs
+                        .iter_mut()
+                        .map(|p| unsafe { &mut **p })
+                        .collect();
+
+                    if let Err(e) = model.decode_batch_slots(&workspace, &mut cache_refs, &batch_tokens) {
+                        error!("Batched decode error (B={}): {:?}", b, e);
+                        for a in active.drain(..) {
+                            slots[a.slot_idx].busy = false;
+                            let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                        }
+                        continue;
+                    }
+
+                    let all_greedy = active.iter().all(|a| a.temperature <= 1e-5);
+                    let sampled = if all_greedy {
+                        model.sample_batch_greedy(&workspace, b)
+                    } else {
+                        let mut v = Vec::with_capacity(b);
+                        let mut err = None;
+                        for (row, a) in active.iter().enumerate() {
+                            match model.sample_row_from_verify_logits(&mut workspace, row, a.temperature, a.top_p) {
+                                Ok(t) => v.push(t),
+                                Err(e) => { err = Some(e); break; }
+                            }
+                        }
+                        match err { Some(e) => Err(e), None => Ok(v) }
+                    };
+
+                    let sampled = match sampled {
+                        Ok(v) => v,
+                        Err(e) => {
+                            for a in active.drain(..) {
+                                slots[a.slot_idx].busy = false;
+                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                            }
+                            continue;
+                        }
+                    };
+
+                    let mut still_active = Vec::with_capacity(active.len());
+                    for (mut a, next_tok) in active.into_iter().zip(sampled.into_iter()) {
+                        a.output_tokens += 1;
+                        a.next_tok = next_tok;
+                        a.use_dflash = false; // df_cache not updated during batched steps
+                        let _ = a.token_tx.send(JobEvent::Token(next_tok));
+                        let hit_eos = next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID;
+                        if hit_eos || a.output_tokens >= a.max_output_tokens {
+                            let slot = &mut slots[a.slot_idx];
+                            if hit_eos && a.store {
+                                let mut c_ref = [&mut slot.cache];
+                                let _ = model.decode_batch_slots(&workspace, &mut c_ref, &[IM_END_ID]);
+                            }
+                            let dec_s = a.decode_t0.elapsed().as_secs_f64();
+                            let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, &a.token_tx, a.finalize_tx);
+                        } else {
+                            still_active.push(a);
+                        }
+                    }
+                    active = still_active;
+                }
+            }
+        })?;
+
+    Ok(BatchSchedulerHandle { job_tx, store })
+}
+
+fn finish_slot(
+    slot: &mut GpuSlot,
+    resp_id: &str,
+    store: bool,
+    hit_eos: bool,
+    prefill_ms: f64,
+    decode_tok_s: f64,
+    output_tokens: usize,
+    token_tx: &mpsc::UnboundedSender<JobEvent>,
+    finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
+) {
+    let snapshot = if store { slot.cache.snapshot().ok() } else { None };
+    slot.resident_resp_id = if store { Some(resp_id.to_string()) } else { None };
+    slot.busy = false;
+    if let Some(ftx) = finalize_tx {
+        let _ = ftx.send(FinalizeHandle { snapshot });
+    }
+    let _ = token_tx.send(JobEvent::Done {
+        hit_eos,
+        prefill_ms,
+        decode_tok_s,
+        output_tokens,
+    });
+}
+
+pub fn store_completed_response(
+    store: &Arc<StdMutex<ResponseStore>>,
+    resp_id: String,
+    response: ResponseObject,
+    handle: FinalizeHandle,
+    call_id_to_name: FxHashMap<String, String>,
+) {
+    if let Some(snapshot) = handle.snapshot {
+        let mut g = store.lock().unwrap();
+        g.insert(
+            resp_id,
+            StoredResponse {
+                response,
+                snapshot,
+                call_id_to_name,
+            },
+        );
+    }
+}

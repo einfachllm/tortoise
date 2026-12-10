@@ -1,0 +1,413 @@
+use anyhow::{bail, Result};
+use std::ffi::c_void;
+
+use crate::safetensors::{Fp8Weight, Nvfp4Weight};
+
+extern "C" {
+    fn cuda_init_device(device_id: i32) -> i32;
+    fn cuda_alloc(bytes: usize) -> *mut c_void;
+    fn cuda_free(ptr: *mut c_void);
+    fn cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn cuda_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn cuda_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    fn cuda_memset_zero(dst: *mut c_void, bytes: usize) -> i32;
+    fn cuda_sync() -> i32;
+
+    fn cuda_graph_begin_capture() -> i32;
+    fn cuda_graph_end_capture() -> *mut c_void;
+    fn cuda_graph_launch(graph_exec: *mut c_void) -> i32;
+    fn cuda_graph_destroy(graph_exec: *mut c_void);
+
+    fn cublas_create_handle() -> *mut c_void;
+    fn cublas_destroy_handle(handle: *mut c_void);
+    fn cublas_gemm_bf16_nt(
+        handle: *mut c_void, m: i32, n: i32, k: i32,
+        a: *const c_void, b: *const c_void, c: *mut c_void, out_f32: i32,
+    ) -> i32;
+
+    pub fn launch_quantize_bf16_to_fp8_rowwise(
+        src_bf16: *const c_void, dst_fp8: *mut u8, dst_scale: *mut f32, n: i32, k: i32,
+    );
+    pub fn launch_dequant_fp8_to_bf16_rowwise(
+        src_fp8: *const u8, src_scale: *const f32, dst_bf16: *mut c_void, n: i32, k: i32,
+    );
+    pub fn launch_fp8_gemv_nt(
+        x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
+        y: *mut c_void, n: i32, k: i32, out_f32: i32,
+    );
+    pub fn launch_quantize_bf16_to_nvfp4_group16(
+        src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_fp8: *mut u8, dst_row_scale: *mut f32, n: i32, k: i32,
+    );
+    pub fn launch_dequant_nvfp4_group16_to_bf16(
+        src_fp4: *const u8, src_scale_fp8: *const u8, src_row_scale: *const f32, dst_bf16: *mut c_void, n: i32, k: i32,
+    );
+    pub fn launch_nvfp4_gemv_nt(
+        x_bf16: *const c_void, w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
+        y: *mut c_void, n: i32, k: i32, out_f32: i32,
+    );
+    pub fn launch_nvfp4_gemm_small_m_nt(
+        x_bf16: *const c_void, w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
+        y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
+    );
+
+    pub fn launch_embed_repeat4_bf16(
+        token_ids: *const i32, embed_weight: *const c_void, out_hyper: *mut c_void, t: i32, h: i32,
+    );
+    pub fn launch_group_rmsnorm_1pw_bf16(
+        x: *const c_void, weight: *const c_void, out: *mut c_void,
+        t: i32, total_dim: i32, group_size: i32, eps: f32,
+    );
+    pub fn launch_hc_scale_silu_bf16(x: *mut c_void, n: i32, inv_hc: f32);
+    pub fn launch_hc_mix_streams_bf16(
+        mix_pre: *const c_void, normed: *const c_void, out: *mut c_void, t: i32, h: i32,
+    );
+    pub fn launch_hc_inject_bf16(
+        hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, t: i32, h: i32,
+    );
+
+    pub fn launch_ple_gate_bf16(
+        key_normed: *const c_void, query_normed: *const c_void, value: *const c_void,
+        out_gated: *mut c_void, t: i32, h: i32,
+    );
+    pub fn launch_dilated_conv1d_silu_bf16(
+        x: *const c_void, weight: *const c_void, state: *mut c_void, out: *mut c_void,
+        t: i32, c: i32, kernel_size: i32, dilation: i32,
+    );
+    pub fn launch_add_bf16_inplace(dst: *mut c_void, src: *const c_void, n: i32);
+
+    pub fn launch_causal_conv1d_silu_bf16(
+        x: *const c_void, weight: *const c_void, state: *mut c_void, out: *mut c_void, t: i32, c: i32,
+    );
+    pub fn launch_gdn_recurrent_bf16(
+        qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
+        a_log: *const c_void, dt_bias: *const c_void,
+        ssm_state: *mut f32, out: *mut c_void, t: i32,
+    );
+    pub fn launch_rmsnorm_gated_sigmoid_bf16(
+        x: *const c_void, z: *const c_void, weight: *const c_void, out: *mut c_void,
+        t: i32, num_heads: i32, head_dim: i32, eps: f32,
+    );
+
+    pub fn launch_qsa_split_q_gate_bf16(
+        q_gate_in: *const c_void, q_out: *mut c_void, gate_out: *mut c_void,
+        t: i32, num_q_heads: i32, head_dim: i32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_fp8(
+        q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_cache_fp8: *mut u8, v_cache_fp8: *mut u8,
+        k_scale: *mut f32, v_scale: *mut f32,
+        t: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_attention_fp8(
+        q: *const c_void, k_cache_fp8: *const u8, v_cache_fp8: *const u8,
+        k_scale: *const f32, v_scale: *const f32,
+        out: *mut c_void, t: i32, start_pos: i32, d_pos: *const i32,
+    );
+    pub fn launch_sigmoid_gate_mul_bf16(x: *mut c_void, gate: *const c_void, n: i32);
+
+    pub fn launch_moe_softmax_topk(
+        logits: *const f32, topk_indices: *mut i32, topk_weights: *mut f32,
+        t: i32, num_experts: i32, top_k: i32,
+    );
+    pub fn launch_silu_mul_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n: i32);
+    pub fn launch_shared_expert_gate_add_bf16(
+        moe_out: *mut c_void, shared_out: *const c_void, gate_logit: *const c_void, t: i32, h: i32,
+    );
+    pub fn launch_moe_nvfp4_gate_up_silu(
+        x: *const c_void, topk_indices: *const i32,
+        w_gate: *const u8, s_gate: *const u8, s2_gate: *const f32,
+        w_up: *const u8, s_up: *const u8, s2_up: *const f32,
+        out_inter: *mut c_void, t: i32, top_k: i32, h: i32, inter_dim: i32,
+    );
+    pub fn launch_moe_nvfp4_down_reduce(
+        inter: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
+        w_down: *const u8, s_down: *const u8, s2_down: *const f32,
+        out: *mut c_void, t: i32, top_k: i32, h: i32, inter_dim: i32,
+    );
+    pub fn launch_dequant_nvfp4_expert_to_bf16(
+        w_u8: *const u8, scale_fp8: *const u8, s2_f32: *const f32,
+        dst_bf16: *mut c_void, expert_idx: i32, rows: i32, cols: i32,
+    );
+    pub fn launch_moe_gather_bf16(
+        src_bf16: *const c_void, token_indices: *const i32, dst_bf16: *mut c_void, count: i32, h: i32,
+    );
+    pub fn launch_moe_scatter_add_f32(
+        src_bf16: *const c_void, token_indices: *const i32, weights: *const f32,
+        dst_f32: *mut f32, count: i32, h: i32,
+    );
+    pub fn launch_f32_to_bf16(src: *const f32, dst: *mut c_void, n: i32);
+    pub fn launch_argmax_f32(logits: *const f32, out_idx: *mut i32, n: i32);
+    pub fn launch_argmax_batched_f32(logits: *const f32, out_idx: *mut i32, b: i32, n: i32);
+
+    // DFlash2 Speculative Drafter Kernels
+    pub fn launch_embed_lookup_bf16(token_ids: *const i32, embed_weight: *const c_void, out: *mut c_void, t: i32, h: i32);
+    pub fn launch_rmsnorm_plain_bf16(x: *const c_void, weight: *const c_void, out: *mut c_void, t: i32, h: i32, eps: f32);
+    pub fn launch_dflash_grouped_conv_bf16(
+        x: *const c_void, proj_coeffs: *const c_void, base_kernel: *const c_void, out: *mut c_void,
+        block_size: i32, side: i32,
+    );
+    pub fn launch_dflash_qk_norm_rope_bf16(
+        q: *mut c_void, k: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
+        t: i32, start_pos: i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_dflash_kv_write_bf16(
+        k_in: *const c_void, v_in: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
+        t: i32, start_pos: i32, cache_cap: i32,
+    );
+    pub fn launch_dflash_block_attn_bf16(
+        q: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
+        block_k: *const c_void, block_v: *const c_void, out: *mut c_void,
+        block_size: i32, ctx_len: i32, cache_cap: i32,
+    );
+    pub fn launch_topk16_f32(logits: *const f32, out_ids: *mut i32, out_vals: *mut f32, b: i32, vocab_size: i32);
+    pub fn launch_copy_tap_bf16(hyper: *const c_void, dst_taps: *mut c_void, t: i32, h: i32, tap_idx: i32, num_taps: i32);
+
+    // Continuous Batching (B <= 8 parallel coding agents!)
+    pub fn launch_dilated_conv1d_silu_batched_slots_bf16(
+        x: *const c_void, weight: *const c_void, states: *const *mut c_void, out: *mut c_void,
+        b: i32, c: i32, kernel_size: i32, dilation: i32,
+    );
+    pub fn launch_causal_conv1d_silu_batched_slots_bf16(
+        x: *const c_void, weight: *const c_void, states: *const *mut c_void, out: *mut c_void, b: i32, c: i32,
+    );
+    pub fn launch_gdn_recurrent_batched_slots_bf16(
+        qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
+        a_log: *const c_void, dt_bias: *const c_void,
+        ssm_states: *const *mut f32, out: *mut c_void, b: i32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
+        q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_caches_fp8: *const *mut c_void, v_caches_fp8: *const *mut c_void,
+        k_scales: *const *mut f32, v_scales: *const *mut f32,
+        b: i32, d_positions: *const i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_attention_batched_slots_fp8(
+        q: *const c_void,
+        k_caches_fp8: *const *mut c_void, v_caches_fp8: *const *mut c_void,
+        k_scales: *const *mut f32, v_scales: *const *mut f32,
+        out: *mut c_void, b: i32, d_positions: *const i32,
+    );
+}
+
+pub fn init_device(device_id: i32) -> Result<()> {
+    let err = unsafe { cuda_init_device(device_id) };
+    if err != 0 {
+        bail!("cuda_init_device({}) failed: {}", device_id, err);
+    }
+    Ok(())
+}
+
+pub fn sync() -> Result<()> {
+    let err = unsafe { cuda_sync() };
+    if err != 0 {
+        bail!("cudaStreamSynchronize failed: {}", err);
+    }
+    Ok(())
+}
+
+pub struct CudaGraphExec {
+    ptr: *mut c_void,
+}
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl CudaGraphExec {
+    pub fn begin_capture() -> Result<()> {
+        let err = unsafe { cuda_graph_begin_capture() };
+        if err != 0 { bail!("cudaStreamBeginCapture failed: {}", err); }
+        Ok(())
+    }
+    pub fn end_capture() -> Result<Self> {
+        let ptr = unsafe { cuda_graph_end_capture() };
+        if ptr.is_null() { bail!("cudaStreamEndCapture failed"); }
+        Ok(Self { ptr })
+    }
+    pub fn launch(&self) -> Result<()> {
+        let err = unsafe { cuda_graph_launch(self.ptr) };
+        if err != 0 { bail!("cudaGraphLaunch failed: {}", err); }
+        Ok(())
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { cuda_graph_destroy(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+pub struct DeviceBuf {
+    ptr: *mut c_void,
+    bytes: usize,
+}
+unsafe impl Send for DeviceBuf {}
+unsafe impl Sync for DeviceBuf {}
+
+impl DeviceBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let ptr = unsafe { cuda_alloc(bytes) };
+        if ptr.is_null() {
+            bail!("cuda_alloc({}) failed (OOM)", bytes);
+        }
+        Ok(Self { ptr, bytes })
+    }
+    pub fn alloc_zeroed(bytes: usize) -> Result<Self> {
+        let b = Self::alloc(bytes)?;
+        b.zero()?;
+        Ok(b)
+    }
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        let b = Self::alloc(data.len())?;
+        b.copy_from_host(data)?;
+        Ok(b)
+    }
+    pub fn zero(&self) -> Result<()> {
+        let err = unsafe { cuda_memset_zero(self.ptr, self.bytes) };
+        if err != 0 { bail!("cudaMemset failed: {}", err); }
+        Ok(())
+    }
+    pub fn copy_from_host(&self, data: &[u8]) -> Result<()> {
+        assert!(data.len() <= self.bytes);
+        let err = unsafe { cuda_memcpy_h2d(self.ptr, data.as_ptr() as *const c_void, data.len()) };
+        if err != 0 { bail!("cudaMemcpy H2D failed: {}", err); }
+        Ok(())
+    }
+    pub fn copy_from_host_async(&self, data: &[u8]) -> Result<()> {
+        assert!(data.len() <= self.bytes);
+        let err = unsafe { cuda_memcpy_h2d_async(self.ptr, data.as_ptr() as *const c_void, data.len()) };
+        if err != 0 { bail!("cudaMemcpyAsync H2D failed: {}", err); }
+        Ok(())
+    }
+    pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<()> {
+        assert!(dst.len() <= self.bytes);
+        let err = unsafe { cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len()) };
+        if err != 0 { bail!("cudaMemcpy D2H failed: {}", err); }
+        Ok(())
+    }
+    pub fn copy_to_raw_device(&self, dst: *mut c_void, bytes: usize) -> Result<()> {
+        assert!(bytes <= self.bytes);
+        let err = unsafe { cuda_memcpy_d2d(dst, self.ptr, bytes) };
+        if err != 0 { bail!("cudaMemcpy D2D (to raw) failed: {}", err); }
+        Ok(())
+    }
+    pub fn copy_from_raw_device(&self, src: *const c_void, bytes: usize) -> Result<()> {
+        assert!(bytes <= self.bytes);
+        let err = unsafe { cuda_memcpy_d2d(self.ptr, src, bytes) };
+        if err != 0 { bail!("cudaMemcpy D2D (from raw) failed: {}", err); }
+        Ok(())
+    }
+    pub fn copy_from_host_offset(&self, offset: usize, data: &[u8]) -> Result<()> {
+        assert!(offset + data.len() <= self.bytes);
+        let dst = unsafe { (self.ptr as *mut u8).add(offset) as *mut c_void };
+        let err = unsafe { cuda_memcpy_h2d(dst, data.as_ptr() as *const c_void, data.len()) };
+        if err != 0 { bail!("cudaMemcpy H2D offset failed: {}", err); }
+        Ok(())
+    }
+    #[inline] pub fn as_ptr(&self) -> *const c_void { self.ptr }
+    #[inline] pub fn as_mut_ptr(&self) -> *mut c_void { self.ptr }
+    #[inline] pub fn as_u8_ptr(&self) -> *const u8 { self.ptr as *const u8 }
+    #[inline] pub fn as_mut_u8_ptr(&self) -> *mut u8 { self.ptr as *mut u8 }
+    #[inline] pub fn as_f32_ptr(&self) -> *const f32 { self.ptr as *const f32 }
+    #[inline] pub fn as_mut_f32_ptr(&self) -> *mut f32 { self.ptr as *mut f32 }
+    #[inline] pub fn as_i32_ptr(&self) -> *const i32 { self.ptr as *const i32 }
+    #[inline] pub fn as_mut_i32_ptr(&self) -> *mut i32 { self.ptr as *mut i32 }
+    #[inline] pub fn len_bytes(&self) -> usize { self.bytes }
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { cuda_free(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+pub struct CublasHandle {
+    ptr: *mut c_void,
+}
+unsafe impl Send for CublasHandle {}
+unsafe impl Sync for CublasHandle {}
+
+impl CublasHandle {
+    pub fn new() -> Result<Self> {
+        let ptr = unsafe { cublas_create_handle() };
+        if ptr.is_null() { bail!("cublasCreate failed"); }
+        Ok(Self { ptr })
+    }
+
+    pub fn linear_bf16_nt(
+        &self, m: i32, n: i32, k: i32,
+        a: *const c_void, b: *const c_void, c: *mut c_void, out_f32: bool,
+    ) -> Result<()> {
+        let err = unsafe { cublas_gemm_bf16_nt(self.ptr, m, n, k, a, b, c, if out_f32 { 1 } else { 0 }) };
+        if err != 0 { bail!("cublasGemmEx({}, {}, {}) failed: {}", m, n, k, err); }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn linear_fp8_nt(
+        &self, m: i32, w: &Fp8Weight,
+        a: *const c_void, c: *mut c_void, out_f32: bool, scratch_bf16: &DeviceBuf,
+    ) -> Result<()> {
+        if m == 1 {
+            unsafe {
+                launch_fp8_gemv_nt(a, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c, w.n, w.k, if out_f32 { 1 } else { 0 });
+            }
+            return Ok(());
+        }
+        let needed = (w.n as usize) * (w.k as usize) * 2;
+        assert!(needed <= scratch_bf16.len_bytes(), "dequant_scratch too small: {} > {}", needed, scratch_bf16.len_bytes());
+        unsafe {
+            launch_dequant_fp8_to_bf16_rowwise(w.data.as_u8_ptr(), w.scale.as_f32_ptr(), scratch_bf16.as_mut_ptr(), w.n, w.k);
+        }
+        self.linear_bf16_nt(m, w.n, w.k, a, scratch_bf16.as_ptr(), c, out_f32)
+    }
+
+    pub fn linear_nvfp4_nt(
+        &self, m: i32, w: &Nvfp4Weight,
+        a: *const c_void, c: *mut c_void, out_f32: bool, scratch_bf16: &DeviceBuf,
+    ) -> Result<()> {
+        if m == 1 {
+            unsafe {
+                launch_nvfp4_gemv_nt(
+                    a, w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                    c, w.n, w.k, if out_f32 { 1 } else { 0 },
+                );
+            }
+            return Ok(());
+        }
+        if m <= 8 {
+            unsafe {
+                launch_nvfp4_gemm_small_m_nt(
+                    a, w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                    c, m, w.n, w.k, if out_f32 { 1 } else { 0 },
+                );
+            }
+            return Ok(());
+        }
+        let needed = (w.n as usize) * (w.k as usize) * 2;
+        assert!(needed <= scratch_bf16.len_bytes(), "dequant_scratch too small: {} > {}", needed, scratch_bf16.len_bytes());
+        unsafe {
+            launch_dequant_nvfp4_group16_to_bf16(
+                w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                scratch_bf16.as_mut_ptr(), w.n, w.k,
+            );
+        }
+        self.linear_bf16_nt(m, w.n, w.k, a, scratch_bf16.as_ptr(), c, out_f32)
+    }
+}
+
+impl Drop for CublasHandle {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { cublas_destroy_handle(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}

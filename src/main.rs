@@ -1,0 +1,67 @@
+mod cuda;
+mod dflash2;
+mod model;
+mod responses_api;
+mod safetensors;
+mod scheduler;
+mod tokenizer;
+
+use anyhow::Result;
+use clap::Parser;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tracing::info;
+
+use crate::dflash2::DFlash2Model;
+use crate::model::Qwen4Model;
+use crate::responses_api::{build_router, AppState};
+use crate::scheduler::spawn_scheduler;
+use crate::tokenizer::Qwen4Tokenizer;
+
+#[derive(Parser, Debug)]
+#[command(name = "qwen4-engine", about = "Dedicated Rust+CUDA inference engine for Qwen4-35B-A3B-NVFP4 (OpenAI Responses API)")]
+struct Args {
+    #[arg(long, default_value = "/home/einfachllm/models/Qwen4-35B-A3B-NVFP4")]
+    model_dir: PathBuf,
+    #[arg(long)]
+    draft_dir: Option<PathBuf>,
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+    #[arg(long, default_value_t = 8089)]
+    port: u16,
+    #[arg(long, default_value_t = 262144)]
+    max_context: usize,
+    #[arg(long, default_value_t = 4)]
+    max_slots: usize,
+    #[arg(long, default_value_t = 32)]
+    max_stored_responses: usize,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let args = Args::parse();
+    info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
+    info!("Model directory: {:?}", args.model_dir);
+
+    let tokenizer = Arc::new(Qwen4Tokenizer::load(&args.model_dir)?);
+    let model = Qwen4Model::load(&args.model_dir)?;
+    let dflash = if let Some(ref ddir) = args.draft_dir {
+        Some(DFlash2Model::load(ddir)?)
+    } else {
+        None
+    };
+    let scheduler = spawn_scheduler(model, dflash, args.max_context, args.max_slots, args.max_stored_responses)?;
+
+    let state = Arc::new(AppState { scheduler, tokenizer });
+    let app = build_router(state);
+
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    info!("qwen4-engine listening on http://{} (OpenAI Responses API: POST /v1/responses)", addr);
+    axum::serve(listener, app).await?;
+    Ok(())
+}

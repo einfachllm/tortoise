@@ -1,0 +1,47 @@
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/kernels.h");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let obj_path = out_dir.join("kernels.o");
+    let lib_path = out_dir.join("libqwen4_kernels.a");
+
+    let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
+    let nvcc = format!("{}/bin/nvcc", cuda_home);
+
+    // Compile custom Blackwell sm_121 CUDA kernels
+    let status = Command::new(&nvcc)
+        .args([
+            "-O3",
+            "-arch=sm_121",
+            "--use_fast_math",
+            "-Xcompiler",
+            "-fPIC,-O3",
+            "-c",
+            "cuda/kernels.cu",
+            "-o",
+        ])
+        .arg(&obj_path)
+        .status()
+        .expect("failed to invoke nvcc");
+    assert!(status.success(), "nvcc compilation of cuda/kernels.cu failed");
+
+    let status = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .expect("failed to invoke ar");
+    assert!(status.success(), "ar failed to create libqwen4_kernels.a");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-search=native={}/lib64", cuda_home);
+    println!("cargo:rustc-link-lib=static=qwen4_kernels");
+    println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib=cublas");
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+}
