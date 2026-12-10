@@ -316,12 +316,13 @@ pub struct Qwen4OutputParser {
     started_thinking: bool,
     utf8: Utf8Stream,
     tool_buf: String,
+    tools: Vec<Value>,
     pub thinking_accum: String,
     pub text_accum: String,
 }
 
 impl Qwen4OutputParser {
-    pub fn new(thinking_open: bool) -> Self {
+    pub fn new(thinking_open: bool, tools: Option<&[Value]>) -> Self {
         Self {
             mode: if thinking_open {
                 ParserMode::Thinking
@@ -331,6 +332,7 @@ impl Qwen4OutputParser {
             started_thinking: false,
             utf8: Utf8Stream::default(),
             tool_buf: String::new(),
+            tools: tools.map(|t| t.to_vec()).unwrap_or_default(),
             thinking_accum: String::new(),
             text_accum: String::new(),
         }
@@ -381,7 +383,7 @@ impl Qwen4OutputParser {
         if token_id == TOOL_CALL_CLOSE_ID {
             let rem = self.utf8.flush();
             self.tool_buf.push_str(&rem);
-            if let Some((name, arguments)) = parse_qwen4_xml_tool_call(&self.tool_buf) {
+            if let Some((name, arguments)) = parse_qwen4_xml_tool_call(&self.tool_buf, &self.tools) {
                 events.push(ParseEvent::ToolCall { name, arguments });
             }
             self.tool_buf.clear();
@@ -417,9 +419,148 @@ impl Qwen4OutputParser {
     }
 }
 
-/// Parse Qwen4 XML tool call body:
+fn infer_schema_type(schema: Option<&Value>) -> Option<&'static str> {
+    let obj = schema?.as_object()?;
+    if let Some(t) = obj.get("type") {
+        if let Some(s) = t.as_str() {
+            return match s.to_ascii_lowercase().as_str() {
+                "string" => Some("string"),
+                "integer" => Some("integer"),
+                "number" => Some("number"),
+                "boolean" => Some("boolean"),
+                "object" => Some("object"),
+                "array" => Some("array"),
+                "null" => Some("null"),
+                _ => None,
+            };
+        }
+        if let Some(arr) = t.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.eq_ignore_ascii_case("null") {
+                        return infer_schema_type(Some(&serde_json::json!({ "type": s })));
+                    }
+                }
+            }
+            return Some("null");
+        }
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(choices) = obj.get(union_key).and_then(|v| v.as_array()) {
+            for choice in choices {
+                if let Some(k) = infer_schema_type(Some(choice)) {
+                    if k != "null" {
+                        return Some(k);
+                    }
+                }
+            }
+        }
+    }
+    if obj.contains_key("properties") {
+        return Some("object");
+    }
+    if obj.contains_key("items") {
+        return Some("array");
+    }
+    if let Some(arr) = obj.get("enum").and_then(|v| v.as_array()) {
+        let non_null: Vec<&Value> = arr.iter().filter(|v| !v.is_null()).collect();
+        if non_null.is_empty() {
+            return Some("null");
+        }
+        if non_null.iter().all(|v| v.is_string()) {
+            return Some("string");
+        }
+        if non_null.iter().all(|v| v.is_boolean()) {
+            return Some("boolean");
+        }
+        if non_null.iter().all(|v| v.is_i64() || v.is_u64()) {
+            return Some("integer");
+        }
+        if non_null.iter().all(|v| v.is_number()) {
+            return Some("number");
+        }
+    }
+    None
+}
+
+fn decode_param_value(raw: &str, schema: Option<&Value>) -> Value {
+    let kind = infer_schema_type(schema);
+    if kind == Some("string") {
+        return Value::String(raw.to_string());
+    }
+    let parsed = match serde_json::from_str::<Value>(raw) {
+        Ok(v) => v,
+        Err(_) => return Value::String(raw.to_string()),
+    };
+    match kind {
+        Some("integer") => {
+            if parsed.is_i64() || parsed.is_u64() {
+                parsed
+            } else if let Some(f) = parsed.as_f64() {
+                if f.fract() == 0.0 && f.is_finite() {
+                    serde_json::json!(f as i64)
+                } else {
+                    Value::String(raw.to_string())
+                }
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("number") => {
+            if parsed.is_number() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("boolean") => {
+            if parsed.is_boolean() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("object") => {
+            if parsed.is_object() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("array") => {
+            if parsed.is_array() {
+                parsed
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("null") => {
+            if parsed.is_null() {
+                Value::Null
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        _ => parsed,
+    }
+}
+
+fn find_tool_properties<'a>(function_name: &str, tools: &'a [Value]) -> Option<&'a serde_json::Map<String, Value>> {
+    for tool in tools {
+        let func = tool.get("function").unwrap_or(tool);
+        if func.get("name").and_then(|v| v.as_str()) == Some(function_name) {
+            return func
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|p| p.as_object());
+        }
+    }
+    None
+}
+
+/// Parse Qwen4 XML tool call body (schema-aware, matching official qwen4_detector.py):
 /// `<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>`
-pub fn parse_qwen4_xml_tool_call(body: &str) -> Option<(String, String)> {
+pub fn parse_qwen4_xml_tool_call(body: &str, tools: &[Value]) -> Option<(String, String)> {
     let body = body.replace("\r\n", "\n");
     let fn_start = body.find("<function=")?;
     let rest = &body[fn_start + "<function=".len()..];
@@ -431,6 +572,7 @@ pub fn parse_qwen4_xml_tool_call(body: &str) -> Option<(String, String)> {
     let after_name = &rest[fn_end + 1..];
     let fn_close = after_name.find("</function>").unwrap_or(after_name.len());
     let params_body = &after_name[..fn_close];
+    let prop_schemas = find_tool_properties(&name, tools);
 
     let mut args = serde_json::Map::new();
     let mut cursor = params_body;
@@ -447,9 +589,8 @@ pub fn parse_qwen4_xml_tool_call(body: &str) -> Option<(String, String)> {
         if let Some(stripped) = raw_val.strip_suffix('\n') {
             raw_val = stripped;
         }
-        // Try JSON decode for numbers/booleans/arrays/objects, fallback to string
-        let val = serde_json::from_str::<Value>(raw_val)
-            .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+        let schema = prop_schemas.and_then(|m| m.get(&key));
+        let val = decode_param_value(raw_val, schema);
         args.insert(key, val);
         cursor = &val_start[p_close + "</parameter>".len()..];
     }

@@ -192,6 +192,10 @@ fn render_tools_block(tok: &Qwen4Tokenizer, tools: &[Value], out: &mut Vec<i32>)
     for t in tools {
         let normalized = if t.get("type").and_then(|v| v.as_str()) == Some("function") && t.get("function").is_some() {
             t.clone()
+        } else if let Some(obj) = t.as_object() {
+            let mut inner = obj.clone();
+            inner.remove("type");
+            json!({ "type": "function", "function": Value::Object(inner) })
         } else {
             json!({ "type": "function", "function": t })
         };
@@ -278,11 +282,31 @@ fn prepare_delta_tokens(
         }
         ResponseInput::Items(items) => {
             let mut seen_non_system = false;
+            let mut pending_reasoning = String::new();
             for item in items {
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("message");
                 match item_type {
+                    "reasoning" => {
+                        seen_non_system = true;
+                        let mut r = String::new();
+                        if let Some(c) = item.get("content") {
+                            r = extract_text_content(c);
+                        }
+                        if r.is_empty() {
+                            if let Some(s) = item.get("summary") {
+                                r = extract_text_content(s);
+                            }
+                        }
+                        if !r.is_empty() {
+                            if !pending_reasoning.is_empty() {
+                                pending_reasoning.push('\n');
+                            }
+                            pending_reasoning.push_str(&r);
+                        }
+                    }
                     "function_call_output" => {
                         seen_non_system = true;
+                        pending_reasoning.clear();
                         let output_str = item
                             .get("output")
                             .map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()))
@@ -303,7 +327,12 @@ fn prepare_delta_tokens(
                             Some(v) => v.clone(),
                             None => json!({}),
                         };
-                        ids.extend(tok.encode_segment("<|im_start|>assistant\n<think></think><tool_call>\n", true));
+                        ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>", true));
+                        if !pending_reasoning.is_empty() {
+                            ids.extend(tok.encode_segment(&pending_reasoning, false));
+                            pending_reasoning.clear();
+                        }
+                        ids.extend(tok.encode_segment("</think><tool_call>\n", true));
                         let mut body = format!("<function={}>\n", name);
                         if let Some(obj) = args_val.as_object() {
                             for (k, v) in obj {
@@ -329,18 +358,25 @@ fn prepare_delta_tokens(
                             }
                             "assistant" => {
                                 seen_non_system = true;
-                                ids.extend(tok.encode_segment("<|im_start|>assistant\n<think></think>", true));
+                                ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>", true));
+                                if !pending_reasoning.is_empty() {
+                                    ids.extend(tok.encode_segment(&pending_reasoning, false));
+                                    pending_reasoning.clear();
+                                }
+                                ids.extend(tok.encode_segment("</think>", true));
                                 ids.extend(tok.encode_segment(text.trim(), false));
                                 ids.extend(tok.encode_segment("<|im_end|>\n", true));
                             }
                             "tool" => {
                                 seen_non_system = true;
+                                pending_reasoning.clear();
                                 ids.extend(tok.encode_segment("<|im_start|>tool\n", true));
                                 ids.extend(tok.encode_segment(&text, false));
                                 ids.extend(tok.encode_segment("\n<|im_end|>\n", true));
                             }
                             _ => {
                                 seen_non_system = true;
+                                pending_reasoning.clear();
                                 ids.extend(tok.encode_segment("<|im_start|>user\n", true));
                                 ids.extend(tok.encode_segment(&text, false));
                                 ids.extend(tok.encode_segment("<|im_end|>\n", true));
@@ -446,7 +482,7 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         finalize_tx: Some(fin_tx),
     }).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": {"message": "scheduler closed"}})))?;
 
-    let mut parser = Qwen4OutputParser::new(thinking_open);
+    let mut parser = Qwen4OutputParser::new(thinking_open, req.tools.as_deref());
     let mut output_items = Vec::new();
     let mut output_tokens = 0usize;
     let mut reasoning_tokens = 0usize;
@@ -542,7 +578,14 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
     let resp_id = gen_id("resp");
     let created_at = unix_now();
     let mut seq = 0usize;
-    info!("stream_req resp={} prev={:?} delta={} sys_prefix={} tools={}", resp_id, req.previous_response_id, delta_len, system_prefix_len, req.tools.as_ref().map(|t| t.len()).unwrap_or(0));
+    let last_input_summary = match &req.input {
+        ResponseInput::Text(s) => format!("text({})", s.len()),
+        ResponseInput::Items(items) => {
+            let last_t = items.last().and_then(|v| v.get("type").or_else(|| v.get("role")).and_then(|x| x.as_str())).unwrap_or("?");
+            format!("items(n={},last={})", items.len(), last_t)
+        }
+    };
+    info!("stream_req resp={} prev={:?} delta={} sys_prefix={} tools={} temp={:.2} in={}", resp_id, req.previous_response_id, delta_len, system_prefix_len, req.tools.as_ref().map(|t| t.len()).unwrap_or(0), req.temperature, last_input_summary);
 
     let send_sse = |tx: &mpsc::Sender<Result<Event, Infallible>>, seq: &mut usize, ev: &str, mut p: Value| {
         p["type"] = Value::String(ev.to_string());
@@ -573,7 +616,7 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         finalize_tx: Some(fin_tx),
     })?;
 
-    let mut parser = Qwen4OutputParser::new(thinking_open);
+    let mut parser = Qwen4OutputParser::new(thinking_open, req.tools.as_deref());
     let mut output_items: Vec<Value> = Vec::new();
     let mut output_tokens = 0usize;
     let mut reasoning_tokens = 0usize;
@@ -632,7 +675,11 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
                             let idx = output_items.len();
                             let item = json!({"id": fc_id, "type": "function_call", "status": "completed", "call_id": call_id, "name": name, "arguments": arguments});
                             output_items.push(item.clone());
-                            send_sse(&tx, &mut seq, "response.output_item.added", json!({"output_index": idx, "item": item}));
+                            send_sse(&tx, &mut seq, "response.output_item.added", json!({
+                                "output_index": idx,
+                                "item": {"id": fc_id, "type": "function_call", "status": "in_progress", "call_id": call_id, "name": name, "arguments": ""}
+                            }));
+                            send_sse(&tx, &mut seq, "response.function_call_arguments.delta", json!({"item_id": fc_id, "output_index": idx, "delta": arguments}));
                             send_sse(&tx, &mut seq, "response.function_call_arguments.done", json!({"item_id": fc_id, "output_index": idx, "arguments": arguments}));
                             send_sse(&tx, &mut seq, "response.output_item.done", json!({"output_index": idx, "item": item}));
                         }
@@ -642,7 +689,15 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
             }
             JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n } => {
                 hit_eos = eos;
-                info!("stream_done resp={} delta={} prefill={:.1}ms out={} decode={:.1} tok/s", resp_id, delta_len, prefill_ms, out_n, decode_tok_s);
+                let tool_names: Vec<&str> = output_items.iter()
+                    .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("function_call"))
+                    .filter_map(|it| it.get("name").and_then(|v| v.as_str()))
+                    .collect();
+                info!(
+                    "stream_done resp={} delta={} prefill={:.1}ms out={} decode={:.1} tok/s think={}c text={}c tools={:?}",
+                    resp_id, delta_len, prefill_ms, out_n, decode_tok_s,
+                    parser.thinking_accum.len(), parser.text_accum.len(), tool_names
+                );
                 break;
             }
             JobEvent::Error(m) => {
