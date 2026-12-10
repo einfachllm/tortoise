@@ -21,7 +21,7 @@ use crate::tokenizer::Qwen4Tokenizer;
 #[derive(Parser, Debug)]
 #[command(name = "qwen4-engine", about = "Dedicated Rust+CUDA inference engine for Qwen4-35B-A3B-NVFP4 (OpenAI Responses API)")]
 struct Args {
-    #[arg(long, default_value = "/home/einfachllm/models/Qwen4-35B-A3B-NVFP4")]
+    #[arg(long, default_value = "./Qwen4-35B-A3B-NVFP4")]
     model_dir: PathBuf,
     #[arg(long)]
     draft_dir: Option<PathBuf>,
