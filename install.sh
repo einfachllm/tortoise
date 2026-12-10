@@ -43,6 +43,12 @@ try_download_release() {
 
     echo "Checking for prebuilt release: $url"
     if curl -fsSL "$url" -o "$tmpdir/$asset" 2>/dev/null; then
+        local sums_url="https://github.com/${REPO}/releases/latest/download/SHA256SUMS.txt"
+        if curl -fsSL "$sums_url" -o "$tmpdir/SHA256SUMS.txt" 2>/dev/null; then
+            if command -v sha256sum >/dev/null 2>&1; then
+                (cd "$tmpdir" && grep "  ${asset}\$" SHA256SUMS.txt | sha256sum -c -)
+            fi
+        fi
         tar -xzf "$tmpdir/$asset" -C "$tmpdir"
         local bin=""
         if [ -f "$tmpdir/qwen4-engine" ]; then

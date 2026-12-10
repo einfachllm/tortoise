@@ -13,11 +13,27 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
-  build-linux-aarch64:
-    name: Build Linux aarch64 (DGX Spark / GB10 sm_121)
-    runs-on: ubuntu-24.04-arm
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            label: Linux aarch64 (DGX Spark / GB10 sm_121)
+            runner: ubuntu-24.04-arm
+            cuda_repo: ubuntu2404/sbsa
+            cuda_arch: sm_121
+          - arch: x86_64
+            label: Linux x86_64 (Blackwell sm_120)
+            runner: ubuntu-24.04
+            cuda_repo: ubuntu2404/x86_64
+            cuda_arch: sm_120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,11 +41,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install NVIDIA CUDA Toolkit 13.0 (nvcc + cublas for sm_121)
+      - name: Install NVIDIA CUDA Toolkit 13.0 (nvcc + cublas)
         run: |
           sudo apt-get update
           sudo apt-get install -y wget gnupg2
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          wget -q "https://developer.download.nvidia.com/compute/cuda/repos/${{ matrix.cuda_repo }}/cuda-keyring_1.1-1_all.deb"
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
           sudo apt-get install -y cuda-nvcc-13-0 cuda-cudart-dev-13-0 libcublas-dev-13-0
@@ -39,6 +55,7 @@ jobs:
       - name: Build release binary
         env:
           RUSTFLAGS: ""
+          TORTOISE_CUDA_ARCH: ${{ matrix.cuda_arch }}
         run: |
           cargo build --release
 
@@ -48,20 +65,17 @@ jobs:
           cp target/release/qwen4-engine dist/tortoise
           cp target/release/qwen4-engine dist/qwen4-engine
           cp README.md install.sh dist/
-          tar -czf tortoise-linux-aarch64.tar.gz -C dist tortoise qwen4-engine README.md install.sh
-          sha256sum tortoise-linux-aarch64.tar.gz > SHA256SUMS.txt
+          tar -czf "tortoise-linux-${{ matrix.arch }}.tar.gz" -C dist tortoise qwen4-engine README.md install.sh
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tortoise-linux-aarch64
-          path: |
-            tortoise-linux-aarch64.tar.gz
-            SHA256SUMS.txt
+          name: tortoise-linux-${{ matrix.arch }}
+          path: tortoise-linux-${{ matrix.arch }}.tar.gz
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [build-linux-aarch64]
+    name: Sign checksums & Publish GitHub Release
+    needs: [build]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -71,6 +85,29 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: |
+          sha256sum tortoise-linux-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS.txt with Sigstore Cosign (keyless OIDC)
+        working-directory: artifacts
+        run: |
+          cosign sign-blob --yes \
+            --bundle SHA256SUMS.txt.sigstore.json \
+            SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/tortoise-linux-*.tar.gz
+            artifacts/SHA256SUMS.txt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -78,4 +115,6 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts/tortoise-linux-aarch64.tar.gz
+            artifacts/tortoise-linux-x86_64.tar.gz
             artifacts/SHA256SUMS.txt
+            artifacts/SHA256SUMS.txt.sigstore.json

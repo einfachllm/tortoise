@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
     println!("cargo:rerun-if-changed=cuda/kernels.h");
+    println!("cargo:rerun-if-env-changed=TORTOISE_CUDA_ARCH");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let obj_path = out_dir.join("kernels.o");
@@ -12,12 +13,18 @@ fn main() {
 
     let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
     let nvcc = format!("{}/bin/nvcc", cuda_home);
+    let default_arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "sm_120",
+        _ => "sm_121",
+    };
+    let cuda_arch = env::var("TORTOISE_CUDA_ARCH").unwrap_or_else(|_| default_arch.to_string());
+    let arch_flag = format!("-arch={}", cuda_arch);
 
-    // Compile custom Blackwell sm_121 CUDA kernels
+    // Compile custom Blackwell CUDA kernels (sm_121 on GB10/aarch64, sm_120 on x86_64)
     let status = Command::new(&nvcc)
         .args([
             "-O3",
-            "-arch=sm_121",
+            &arch_flag,
             "--use_fast_math",
             "-Xcompiler",
             "-fPIC,-O3",
