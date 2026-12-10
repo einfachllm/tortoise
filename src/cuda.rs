@@ -140,6 +140,7 @@ extern "C" {
     pub fn launch_f32_to_bf16(src: *const f32, dst: *mut c_void, n: i32);
     pub fn launch_argmax_f32(logits: *const f32, out_idx: *mut i32, n: i32);
     pub fn launch_argmax_batched_f32(logits: *const f32, out_idx: *mut i32, b: i32, n: i32);
+    pub fn launch_topk20_f32(logits: *const f32, out_ids: *mut i32, out_vals: *mut f32, n: i32);
 
     // DFlash2 Speculative Drafter Kernels
     pub fn launch_embed_lookup_bf16(token_ids: *const i32, embed_weight: *const c_void, out: *mut c_void, t: i32, h: i32);
