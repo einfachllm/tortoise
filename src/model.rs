@@ -1130,10 +1130,16 @@ impl Qwen4Model {
             }
         }
         probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Qwen4 official top_k=20 + top_p nucleus truncation
+        let top_k = 20usize;
+        if probs.len() > top_k {
+            probs.truncate(top_k);
+        }
+        let k_sum: f32 = probs.iter().map(|x| x.1).sum();
         let mut cum = 0.0f32;
         let mut cut = probs.len();
         for (idx, &(_, p)) in probs.iter().enumerate() {
-            cum += p / sum;
+            cum += p / k_sum;
             if cum >= top_p {
                 cut = idx + 1;
                 break;

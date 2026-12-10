@@ -83,10 +83,10 @@ pub struct CreateResponseRequest {
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default = "default_top_p")]
-    pub top_p: f32,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default = "default_store")]
@@ -96,9 +96,24 @@ pub struct CreateResponseRequest {
 }
 
 fn default_model() -> String { "qwen4-35b-a3b-nvfp4".to_string() }
-fn default_temperature() -> f32 { 0.0 }
-fn default_top_p() -> f32 { 0.95 }
 fn default_store() -> bool { true }
+const DEFAULT_TEMPERATURE: f32 = 0.7;
+const DEFAULT_TOP_P: f32 = 0.95;
+
+fn preview_one_line(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars.min(s.len()) + 3);
+    for ch in s.chars().take(max_chars) {
+        if ch == '\n' || ch == '\r' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ReasoningConfig {
@@ -475,8 +490,8 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         delta_tokens,
         system_prefix_len,
         max_output_tokens: max_new,
-        temperature: req.temperature,
-        top_p: req.top_p,
+        temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
+        top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         store: req.store,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),
@@ -578,14 +593,25 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
     let resp_id = gen_id("resp");
     let created_at = unix_now();
     let mut seq = 0usize;
+    let temp = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
     let last_input_summary = match &req.input {
-        ResponseInput::Text(s) => format!("text({})", s.len()),
+        ResponseInput::Text(s) => format!("text({})={:?}", s.len(), preview_one_line(s, 180)),
         ResponseInput::Items(items) => {
-            let last_t = items.last().and_then(|v| v.get("type").or_else(|| v.get("role")).and_then(|x| x.as_str())).unwrap_or("?");
-            format!("items(n={},last={})", items.len(), last_t)
+            let last = items.last();
+            let last_t = last.and_then(|v| v.get("type").or_else(|| v.get("role")).and_then(|x| x.as_str())).unwrap_or("?");
+            let last_body = last.map(|v| {
+                if let Some(o) = v.get("output") {
+                    o.as_str().map(|s| s.to_string()).unwrap_or_else(|| o.to_string())
+                } else if let Some(c) = v.get("content") {
+                    extract_text_content(c)
+                } else {
+                    v.to_string()
+                }
+            }).unwrap_or_default();
+            format!("items(n={},last={})={:?}", items.len(), last_t, preview_one_line(&last_body, 180))
         }
     };
-    info!("stream_req resp={} prev={:?} delta={} sys_prefix={} tools={} temp={:.2} in={}", resp_id, req.previous_response_id, delta_len, system_prefix_len, req.tools.as_ref().map(|t| t.len()).unwrap_or(0), req.temperature, last_input_summary);
+    info!("stream_req resp={} prev={:?} delta={} sys_prefix={} tools={} temp={:.2} in={}", resp_id, req.previous_response_id, delta_len, system_prefix_len, req.tools.as_ref().map(|t| t.len()).unwrap_or(0), temp, last_input_summary);
 
     let send_sse = |tx: &mpsc::Sender<Result<Event, Infallible>>, seq: &mut usize, ev: &str, mut p: Value| {
         p["type"] = Value::String(ev.to_string());
@@ -609,8 +635,8 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         delta_tokens,
         system_prefix_len,
         max_output_tokens: max_new,
-        temperature: req.temperature,
-        top_p: req.top_p,
+        temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
+        top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         store: req.store,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),
@@ -689,14 +715,18 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
             }
             JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n } => {
                 hit_eos = eos;
-                let tool_names: Vec<&str> = output_items.iter()
+                let tool_summaries: Vec<String> = output_items.iter()
                     .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("function_call"))
-                    .filter_map(|it| it.get("name").and_then(|v| v.as_str()))
+                    .map(|it| {
+                        let n = it.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                        let a = it.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
+                        format!("{}({})", n, preview_one_line(a, 180))
+                    })
                     .collect();
                 info!(
                     "stream_done resp={} delta={} prefill={:.1}ms out={} decode={:.1} tok/s think={}c text={}c tools={:?}",
                     resp_id, delta_len, prefill_ms, out_n, decode_tok_s,
-                    parser.thinking_accum.len(), parser.text_accum.len(), tool_names
+                    parser.thinking_accum.len(), parser.text_accum.len(), tool_summaries
                 );
                 break;
             }
