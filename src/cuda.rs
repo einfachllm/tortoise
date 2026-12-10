@@ -25,6 +25,9 @@ extern "C" {
         handle: *mut c_void, m: i32, n: i32, k: i32,
         a: *const c_void, b: *const c_void, c: *mut c_void, out_f32: i32,
     ) -> i32;
+    pub fn launch_bf16_gemv_nt(
+        x_bf16: *const c_void, w_bf16: *const c_void, y: *mut c_void, n: i32, k: i32, out_f32: i32,
+    );
 
     pub fn launch_quantize_bf16_to_fp8_rowwise(
         src_bf16: *const c_void, dst_fp8: *mut u8, dst_scale: *mut f32, n: i32, k: i32,
@@ -49,6 +52,32 @@ extern "C" {
     pub fn launch_nvfp4_gemm_small_m_nt(
         x_bf16: *const c_void, w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
         y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
+    );
+    pub fn launch_swizzle_fp8_scales(
+        src_linear: *const u8, dst_swizzled: *mut u8, rows: i32, k_blks: i32,
+    );
+    pub fn launch_quantize_bf16_act_to_nvfp4_swizzled(
+        src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_swizzled: *mut u8,
+        dst_act_s2: *mut f32, m: i32, k: i32,
+    );
+    pub fn cublaslt_gemm_nvfp4_nt(
+        m: i32, n: i32, k: i32,
+        a_fp4: *const u8, a_scale_swz: *const u8,
+        b_fp4: *const u8, b_scale_swz: *const u8,
+        c_bf16: *mut c_void,
+    ) -> i32;
+    pub fn launch_scale_rows_bf16(
+        data_bf16: *mut c_void, col_scale: *const f32, scalar_scale_dev: *const f32, m: i32, n: i32,
+    );
+    pub fn launch_silu_mul_scaled_bf16(
+        gate: *const c_void, up: *const c_void, out: *mut c_void,
+        s2_gate_dev: *const f32, s2_up_dev: *const f32, act_s2_dev: *const f32,
+        expert_idx: i32, n: i32,
+    );
+    pub fn launch_moe_scatter_add_f32_scaled(
+        src_bf16: *const c_void, token_indices: *const i32, weights: *const f32,
+        s2_down_dev: *const f32, act_s2_dev: *const f32, expert_idx: i32,
+        dst_f32: *mut f32, count: i32, h: i32,
     );
 
     pub fn launch_embed_repeat4_bf16(
@@ -82,7 +111,7 @@ extern "C" {
     pub fn launch_gdn_recurrent_bf16(
         qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
         a_log: *const c_void, dt_bias: *const c_void,
-        ssm_state: *mut f32, out: *mut c_void, t: i32,
+        ssm_state_fp16: *mut c_void, out: *mut c_void, t: i32,
     );
     pub fn launch_rmsnorm_gated_sigmoid_bf16(
         x: *const c_void, z: *const c_void, weight: *const c_void, out: *mut c_void,
@@ -141,6 +170,7 @@ extern "C" {
     pub fn launch_argmax_f32(logits: *const f32, out_idx: *mut i32, n: i32);
     pub fn launch_argmax_batched_f32(logits: *const f32, out_idx: *mut i32, b: i32, n: i32);
     pub fn launch_topk20_f32(logits: *const f32, out_ids: *mut i32, out_vals: *mut f32, n: i32);
+    pub fn launch_topk20_batched_f32(logits: *const f32, out_ids: *mut i32, out_vals: *mut f32, b: i32, n: i32);
 
     // DFlash2 Speculative Drafter Kernels
     pub fn launch_embed_lookup_bf16(token_ids: *const i32, embed_weight: *const c_void, out: *mut c_void, t: i32, h: i32);
@@ -176,7 +206,7 @@ extern "C" {
     pub fn launch_gdn_recurrent_batched_slots_bf16(
         qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
         a_log: *const c_void, dt_bias: *const c_void,
-        ssm_states: *const *mut f32, out: *mut c_void, b: i32,
+        ssm_states_fp16: *const *mut c_void, out: *mut c_void, b: i32,
     );
     pub fn launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
         q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
@@ -346,6 +376,12 @@ impl CublasHandle {
         &self, m: i32, n: i32, k: i32,
         a: *const c_void, b: *const c_void, c: *mut c_void, out_f32: bool,
     ) -> Result<()> {
+        if m == 1 && (k & 7) == 0 {
+            unsafe {
+                launch_bf16_gemv_nt(a, b, c, n, k, if out_f32 { 1 } else { 0 });
+            }
+            return Ok(());
+        }
         let err = unsafe { cublas_gemm_bf16_nt(self.ptr, m, n, k, a, b, c, if out_f32 { 1 } else { 0 }) };
         if err != 0 { bail!("cublasGemmEx({}, {}, {}) failed: {}", m, n, k, err); }
         Ok(())
@@ -391,6 +427,35 @@ impl CublasHandle {
                 );
             }
             return Ok(());
+        }
+        // Native Blackwell sm_121 FP4 Tensor Cores (289.5 TFLOPS, zero BF16 weight dequant!)
+        if !out_f32 && (w.k & 63) == 0 && (w.n & 15) == 0 {
+            let act_fp4_bytes = ((m as usize) * (w.k as usize / 2) + 255) & !255;
+            let act_sc_bytes = ((m as usize + 127) / 128) * ((w.k as usize / 16 + 3) / 4) * 512;
+            let act_sc_aligned = (act_sc_bytes + 255) & !255;
+            if act_fp4_bytes + act_sc_aligned + 16 <= scratch_bf16.len_bytes() {
+                let base = scratch_bf16.as_mut_u8_ptr();
+                let act_fp4 = base;
+                let act_sc = unsafe { base.add(act_fp4_bytes) };
+                let act_s2 = unsafe { base.add(act_fp4_bytes + act_sc_aligned) as *mut f32 };
+                unsafe {
+                    launch_quantize_bf16_act_to_nvfp4_swizzled(a, act_fp4, act_sc, act_s2, m, w.k);
+                }
+                let err = unsafe {
+                    cublaslt_gemm_nvfp4_nt(
+                        m, w.n, w.k,
+                        act_fp4, act_sc,
+                        w.data.as_u8_ptr(), w.scale_fp8_swz.as_u8_ptr(),
+                        c,
+                    )
+                };
+                if err == 0 {
+                    unsafe {
+                        launch_scale_rows_bf16(c, w.row_scale.as_f32_ptr(), act_s2, m, w.n);
+                    }
+                    return Ok(());
+                }
+            }
         }
         let needed = (w.n as usize) * (w.k as usize) * 2;
         assert!(needed <= scratch_bf16.len_bytes(), "dequant_scratch too small: {} > {}", needed, scratch_bf16.len_bytes());

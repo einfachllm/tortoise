@@ -5,7 +5,10 @@ use serde::Deserialize;
 use std::fs::File;
 use std::path::Path;
 
-use crate::cuda::{launch_quantize_bf16_to_fp8_rowwise, launch_quantize_bf16_to_nvfp4_group16, DeviceBuf};
+use crate::cuda::{
+    launch_quantize_bf16_to_fp8_rowwise, launch_quantize_bf16_to_nvfp4_group16,
+    launch_swizzle_fp8_scales, DeviceBuf,
+};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct TensorMeta {
@@ -40,13 +43,21 @@ pub struct Fp8Weight {
     pub k: i32,
 }
 
-/// Group-16 NVFP4 quantized dense weight on GPU (`[N, K/2]` u8 + `[N, K/16]` fp8 + `[N]` f32 row_scale).
+/// Group-16 NVFP4 quantized dense weight on GPU (`[N, K/2]` u8 + `[N, K/16]` fp8 + swizzled UE4M3 + `[N]` f32 row_scale).
 pub struct Nvfp4Weight {
     pub data: DeviceBuf,
     pub scale_fp8: DeviceBuf,
+    pub scale_fp8_swz: DeviceBuf,
     pub row_scale: DeviceBuf,
     pub n: i32,
     pub k: i32,
+}
+
+#[inline]
+pub fn swizzled_scale_bytes(rows: usize, k_blks: usize) -> usize {
+    let r_tiles = (rows + 127) / 128;
+    let k_tiles = (k_blks + 3) / 4;
+    r_tiles * k_tiles * 512
 }
 
 impl ShardedSafeTensors {
@@ -126,6 +137,24 @@ impl ShardedSafeTensors {
         Ok((&shard.mmap[start..end], meta))
     }
 
+    pub fn get_tensor_loc(&self, name: &str) -> Result<(usize, usize, usize)> {
+        let &sid = self
+            .tensor_to_shard
+            .get(name)
+            .with_context(|| format!("Tensor not found in index: {}", name))?;
+        let shard = &self.shards[sid];
+        let meta = shard
+            .tensors
+            .get(name)
+            .with_context(|| format!("Tensor metadata missing: {}", name))?;
+        Ok((sid, shard.data_start + meta.data_offsets[0], shard.data_start + meta.data_offsets[1]))
+    }
+
+    #[inline]
+    pub fn get_slice_by_loc(&self, loc: (usize, usize, usize)) -> &[u8] {
+        &self.shards[loc.0].mmap[loc.1..loc.2]
+    }
+
     pub fn upload_device(&self, name: &str) -> Result<DeviceBuf> {
         let (bytes, _) = self.get_bytes(name)?;
         DeviceBuf::from_bytes(bytes)
@@ -175,6 +204,7 @@ impl ShardedSafeTensors {
         let tmp_bf16 = DeviceBuf::from_bytes(bytes)?;
         let data = DeviceBuf::alloc((n as usize) * (k as usize / 2))?;
         let scale_fp8 = DeviceBuf::alloc((n as usize) * (k as usize / 16))?;
+        let scale_fp8_swz = DeviceBuf::alloc(swizzled_scale_bytes(n as usize, k as usize / 16))?;
         let row_scale = DeviceBuf::alloc((n as usize) * 4)?;
         unsafe {
             launch_quantize_bf16_to_nvfp4_group16(
@@ -185,9 +215,10 @@ impl ShardedSafeTensors {
                 n,
                 k,
             );
+            launch_swizzle_fp8_scales(scale_fp8.as_u8_ptr(), scale_fp8_swz.as_mut_u8_ptr(), n, k / 16);
         }
         crate::cuda::sync()?;
-        Ok(Nvfp4Weight { data, scale_fp8, row_scale, n, k })
+        Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, n, k })
     }
 
     pub fn read_f32_scalar(&self, name: &str) -> Result<f32> {

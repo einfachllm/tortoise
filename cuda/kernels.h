@@ -28,6 +28,9 @@ int cublas_gemm_bf16_nt(
     void* handle, int m, int n, int k,
     const void* a, const void* b, void* c, int out_f32
 );
+void launch_bf16_gemv_nt(
+    const void* x_bf16, const void* w_bf16, void* y, int N, int K, int out_f32
+);
 
 // Row-wise FP8 E4M3FN dense weights
 void launch_quantize_bf16_to_fp8_rowwise(
@@ -56,6 +59,34 @@ void launch_nvfp4_gemv_nt(
 void launch_nvfp4_gemm_small_m_nt(
     const void* x_bf16, const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
     void* y, int M, int N, int K, int out_f32
+);
+
+// Native Blackwell sm_121 FP4 Tensor Core (cuBLASLt E2M1 + UE4M3 swizzled scales)
+void launch_swizzle_fp8_scales(
+    const uint8_t* src_linear, uint8_t* dst_swizzled, int rows, int k_blks
+);
+void launch_quantize_bf16_act_to_nvfp4_swizzled(
+    const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_swizzled,
+    float* dst_act_s2, int M, int K
+);
+int cublaslt_gemm_nvfp4_nt(
+    int m, int n, int k,
+    const uint8_t* a_fp4, const uint8_t* a_scale_swz,
+    const uint8_t* b_fp4, const uint8_t* b_scale_swz,
+    void* c_bf16
+);
+void launch_scale_rows_bf16(
+    void* data_bf16, const float* col_scale, const float* scalar_scale_dev, int M, int N
+);
+void launch_silu_mul_scaled_bf16(
+    const void* gate, const void* up, void* out,
+    const float* s2_gate_dev, const float* s2_up_dev, const float* act_s2_dev,
+    int expert_idx, int n
+);
+void launch_moe_scatter_add_f32_scaled(
+    const void* src_bf16, const int32_t* token_indices, const float* weights,
+    const float* s2_down_dev, const float* act_s2_dev, int expert_idx,
+    float* dst_f32, int count, int H
 );
 
 // Embeddings & Hyper-Connections
@@ -91,7 +122,7 @@ void launch_causal_conv1d_silu_bf16(
 void launch_gdn_recurrent_bf16(
     const void* qkv, const void* a_in, const void* b_in,
     const void* a_log, const void* dt_bias,
-    float* ssm_state, void* out, int T
+    void* ssm_state_fp16, void* out, int T
 );
 void launch_rmsnorm_gated_sigmoid_bf16(
     const void* x, const void* z, const void* weight, void* out,
@@ -156,6 +187,7 @@ void launch_f32_to_bf16(const float* src, void* dst, int n);
 void launch_argmax_f32(const float* logits, int32_t* out_idx, int n);
 void launch_argmax_batched_f32(const float* logits, int32_t* out_idx, int B, int n);
 void launch_topk20_f32(const float* logits, int32_t* out_ids, float* out_vals, int n);
+void launch_topk20_batched_f32(const float* logits, int32_t* out_ids, float* out_vals, int B, int n);
 
 // DFlash2 Speculative Drafter Kernels
 void launch_embed_lookup_bf16(const int32_t* token_ids, const void* embed_weight, void* out, int T, int H);
@@ -195,7 +227,7 @@ void launch_causal_conv1d_silu_batched_slots_bf16(
 void launch_gdn_recurrent_batched_slots_bf16(
     const void* qkv, const void* a_in, const void* b_in,
     const void* a_log, const void* dt_bias,
-    float* const* ssm_states, void* out, int B
+    void* const* ssm_states_fp16, void* out, int B
 );
 void launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
     void* q, const void* k_in, const void* v_in,

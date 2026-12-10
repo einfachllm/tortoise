@@ -31,6 +31,7 @@ pub enum JobEvent {
         prefill_ms: f64,
         decode_tok_s: f64,
         output_tokens: usize,
+        prefix_cached: usize,
     },
     Error(String),
 }
@@ -51,6 +52,7 @@ struct ActiveJob {
     use_dflash: bool,
     df_steps: usize,
     df_acc_total: usize,
+    prefix_cached: usize,
     prefill_ms: f64,
     decode_t0: Instant,
     token_tx: mpsc::UnboundedSender<JobEvent>,
@@ -185,7 +187,7 @@ pub fn spawn_scheduler(
                     slot.busy = true;
                     slot.last_used = tick;
 
-                    let mut use_dflash = dflash.is_some() && job.temperature <= 1e-5;
+                    let mut use_dflash = dflash.is_some();
                     let mut prefix_matched = 0usize;
                     let cache_ready = if let Some(ref prev_id) = job.previous_response_id {
                         if slot.resident_resp_id.as_deref() == Some(prev_id.as_str()) {
@@ -328,7 +330,7 @@ pub fn spawn_scheduler(
                         if hit_eos && job.store {
                             let _ = model.forward_chunk(&mut workspace, &mut slot.cache, chosen_slot, &[IM_END_ID], false, false);
                         }
-                        finish_slot(slot, &job.resp_id, job.store, hit_eos, prefill_ms, 0.0, 1, &job.token_tx, job.finalize_tx);
+                        finish_slot(slot, &job.resp_id, job.store, hit_eos, prefill_ms, 0.0, 1, prefix_matched, &job.token_tx, job.finalize_tx);
                     } else {
                         slot.resident_resp_id = None;
                         active.push(ActiveJob {
@@ -343,6 +345,7 @@ pub fn spawn_scheduler(
                             use_dflash,
                             df_steps: 0,
                             df_acc_total: 0,
+                            prefix_cached: prefix_matched,
                             prefill_ms,
                             decode_t0: Instant::now(),
                             token_tx: job.token_tx,
@@ -374,20 +377,34 @@ pub fn spawn_scheduler(
                                 continue;
                             }
                         };
-                        let (verified, old_ple_prev) = match model.verify_block_8(&mut workspace, &mut slot.cache, &draft_blk) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                error!("DFlash2 verify error: {:?}", e);
-                                slot.busy = false;
-                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
-                                active.clear();
-                                continue;
+                        let (k, bonus, old_ple_prev) = if a.temperature <= 1e-5 {
+                            let (verified, old_ple_prev) = match model.verify_block_8(&mut workspace, &mut slot.cache, &draft_blk) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    error!("DFlash2 verify error: {:?}", e);
+                                    slot.busy = false;
+                                    let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                    active.clear();
+                                    continue;
+                                }
+                            };
+                            let mut k = 0usize;
+                            while k < DFLASH_BLOCK_SIZE - 1 && verified[k] == draft_blk[k + 1] {
+                                k += 1;
+                            }
+                            (k, verified[k], old_ple_prev)
+                        } else {
+                            match model.verify_block_8_stochastic(&mut workspace, &mut slot.cache, &draft_blk, a.temperature, a.top_p) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    error!("DFlash2 stochastic verify error: {:?}", e);
+                                    slot.busy = false;
+                                    let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                    active.clear();
+                                    continue;
+                                }
                             }
                         };
-                        let mut k = 0usize;
-                        while k < DFLASH_BLOCK_SIZE - 1 && verified[k] == draft_blk[k + 1] {
-                            k += 1;
-                        }
                         let n_accept = k + 1;
                         a.df_steps += 1;
                         a.df_acc_total += n_accept;
@@ -408,7 +425,6 @@ pub fn spawn_scheduler(
                             }
                         }
                         if !done {
-                            let bonus = verified[k];
                             a.output_tokens += 1;
                             a.next_tok = bonus;
                             let _ = a.token_tx.send(JobEvent::Token(bonus));
@@ -427,7 +443,7 @@ pub fn spawn_scheduler(
                             }
                             let dec_s = a.decode_t0.elapsed().as_secs_f64();
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
-                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, &a.token_tx, a.finalize_tx);
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
                     } else {
                         // Ultra-fast 60.3 tok/s CUDA-Graphed T=1 NVFP4 decode!
@@ -458,7 +474,7 @@ pub fn spawn_scheduler(
                             }
                             let dec_s = a.decode_t0.elapsed().as_secs_f64();
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
-                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, &a.token_tx, a.finalize_tx);
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
                     }
                 } else {
@@ -474,7 +490,7 @@ pub fn spawn_scheduler(
                         .map(|p| unsafe { &mut **p })
                         .collect();
 
-                    if let Err(e) = model.decode_batch_slots(&workspace, &mut cache_refs, &batch_tokens) {
+                    if let Err(e) = model.decode_batch_slots(&mut workspace, &mut cache_refs, &batch_tokens) {
                         error!("Batched decode error (B={}): {:?}", b, e);
                         for a in active.drain(..) {
                             slots[a.slot_idx].busy = false;
@@ -487,15 +503,9 @@ pub fn spawn_scheduler(
                     let sampled = if all_greedy {
                         model.sample_batch_greedy(&workspace, b)
                     } else {
-                        let mut v = Vec::with_capacity(b);
-                        let mut err = None;
-                        for (row, a) in active.iter().enumerate() {
-                            match model.sample_row_from_verify_logits(&mut workspace, row, a.temperature, a.top_p) {
-                                Ok(t) => v.push(t),
-                                Err(e) => { err = Some(e); break; }
-                            }
-                        }
-                        match err { Some(e) => Err(e), None => Ok(v) }
+                        let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
+                        let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
+                        model.sample_batch_topk20(&workspace, &temps, &top_ps)
                     };
 
                     let sampled = match sampled {
@@ -520,11 +530,11 @@ pub fn spawn_scheduler(
                             let slot = &mut slots[a.slot_idx];
                             if hit_eos && a.store {
                                 let mut c_ref = [&mut slot.cache];
-                                let _ = model.decode_batch_slots(&workspace, &mut c_ref, &[IM_END_ID]);
+                                let _ = model.decode_batch_slots(&mut workspace, &mut c_ref, &[IM_END_ID]);
                             }
                             let dec_s = a.decode_t0.elapsed().as_secs_f64();
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
-                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, &a.token_tx, a.finalize_tx);
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         } else {
                             still_active.push(a);
                         }
@@ -545,6 +555,7 @@ fn finish_slot(
     prefill_ms: f64,
     decode_tok_s: f64,
     output_tokens: usize,
+    prefix_cached: usize,
     token_tx: &mpsc::UnboundedSender<JobEvent>,
     finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
 ) {
@@ -559,6 +570,7 @@ fn finish_slot(
         prefill_ms,
         decode_tok_s,
         output_tokens,
+        prefix_cached,
     });
 }
 
