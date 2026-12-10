@@ -504,6 +504,7 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
     let mut in_reasoning = thinking_open;
     let mut hit_eos = false;
 
+    let mut prefix_cached_tokens = 0usize;
     while let Some(ev) = tok_rx.recv().await {
         match ev {
             JobEvent::Token(tok) => {
@@ -529,9 +530,10 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
                 }
                 if in_reasoning { reasoning_tokens += 1; }
             }
-            JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n } => {
+            JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n, prefix_cached } => {
                 hit_eos = eos;
-                info!("resp={} cached={} delta={} prefill={:.1}ms out={} decode={:.1} tok/s", resp_id, cached_tokens, delta_len, prefill_ms, out_n, decode_tok_s);
+                prefix_cached_tokens = prefix_cached;
+                info!("resp={} cached={} delta={} prefill={:.1}ms out={} decode={:.1} tok/s", resp_id, cached_tokens + prefix_cached, delta_len, prefill_ms, out_n, decode_tok_s);
                 break;
             }
             JobEvent::Error(m) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({"error": {"message": m}}))),
@@ -555,6 +557,7 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
     final_output.extend(output_items);
 
     let total_input = cached_tokens + delta_len;
+    let reported_cached = cached_tokens + prefix_cached_tokens;
     let response = ResponseObject {
         id: resp_id.clone(),
         object: "response",
@@ -566,7 +569,7 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         output_text: parser.text_accum,
         usage: UsageObject {
             input_tokens: total_input,
-            input_tokens_details: InputTokensDetails { cached_tokens },
+            input_tokens_details: InputTokensDetails { cached_tokens: reported_cached },
             output_tokens,
             output_tokens_details: OutputTokensDetails { reasoning_tokens },
             total_tokens: total_input + output_tokens,
@@ -653,6 +656,7 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
     let mut rs_id: Option<String> = None;
     let mut rs_idx = 0usize;
 
+    let mut prefix_cached_tokens = 0usize;
     while let Some(ev) = tok_rx.recv().await {
         match ev {
             JobEvent::Token(tok) => {
@@ -713,8 +717,9 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
                 }
                 if in_reasoning { reasoning_tokens += 1; }
             }
-            JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n } => {
+            JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n, prefix_cached } => {
                 hit_eos = eos;
+                prefix_cached_tokens = prefix_cached;
                 let tool_summaries: Vec<String> = output_items.iter()
                     .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("function_call"))
                     .map(|it| {
@@ -747,6 +752,7 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
     }
 
     let total_input = cached_tokens + delta_len;
+    let reported_cached = cached_tokens + prefix_cached_tokens;
     let final_resp = ResponseObject {
         id: resp_id.clone(),
         object: "response",
@@ -758,7 +764,7 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         output_text: parser.text_accum,
         usage: UsageObject {
             input_tokens: total_input,
-            input_tokens_details: InputTokensDetails { cached_tokens },
+            input_tokens_details: InputTokensDetails { cached_tokens: reported_cached },
             output_tokens,
             output_tokens_details: OutputTokensDetails { reasoning_tokens },
             total_tokens: total_input + output_tokens,

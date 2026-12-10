@@ -1,43 +1,41 @@
-# Tortoise (`qwen4-engine`) --- vibe coded
+# Tortoise (`qwen4-engine`)
 
-Dedicated, from-scratch **Rust + custom Blackwell (`sm_121`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`** on **NVIDIA DGX Spark (GB10)**, exposing the **OpenAI Responses API** (`POST /v1/responses`) for local coding agents (such as Kilo Code).
+From-scratch **Rust + Blackwell (`sm_121`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`** on **NVIDIA DGX Spark (GB10)**. Exposes the **OpenAI Responses API** (`POST /v1/responses`) with sub-millisecond prefix caching and CUDA-graphed continuous batching for local coding agents (e.g., Kilo Code) — no vLLM, SGLang, llama.cpp, PyTorch, or Candle.
 
-No external inference engines or ML frameworks (no vLLM, SGLang, llama.cpp, PyTorch, or Candle).
+## Benchmarks (NVIDIA DGX Spark / GB10)
 
-## Measured Performance (NVIDIA DGX Spark / GB10)
-- **Solo `T=1` decode (short context)**: **60.3 tok/s**
-- **Live Kilo Code at 47.6K context**: **47.7 tok/s** decode, **0.8 ms** prefix restore, **0.9s** TTFT (99.6% cached)
-- **4 parallel coding agents (continuous batching)**: **76.6 aggregate tok/s** (~19.2 tok/s each simultaneously)
+```mermaid
+xychart-beta
+    title "Decode Throughput (tok/s)"
+    x-axis ["Solo 56K ctx", "Solo short ctx", "4x Parallel (agg)"]
+    y-axis "Tokens / sec" 0 --> 150
+    bar [51.4, 69.6, 136.1]
+```
 
-## Quick Install
+```mermaid
+xychart-beta
+    title "Prefill Throughput (tok/s) — Blackwell FP4 TC + GQA-8 FlashAttn"
+    x-axis ["40K ctx chunk", "0-40K avg", "0-20K avg"]
+    y-axis "Tokens / sec" 0 --> 2000
+    bar [1353, 1587, 1770]
+```
+
+## Quick Start
 
 ```bash
+# Install
 curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
+
+# Run
+qwen4-engine \
+  --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
+  --port 8089 \
+  --max-context 262144 \
+  --max-slots 4
 ```
 
-To force building from source with `-C target-cpu=native`:
-```bash
-curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash -s -- --from-source
-```
-
-## Build & Run
-
+Build from source:
 ```bash
 cargo build --release
-
-./target/release/qwen4-engine \
-  --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
-  --port 8089 \
-  --max-context 262144 \
-  --max-slots 4
-```
-
-Optional DFlash2 speculative decoding:
-```bash
-./target/release/qwen4-engine \
-  --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
-  --draft-dir /home/einfachllm/models/Qwen4-35B-A3B-Dflash2 \
-  --port 8089 \
-  --max-context 262144 \
-  --max-slots 4
+./target/release/qwen4-engine --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --port 8089
 ```
