@@ -657,7 +657,18 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
     let mut rs_idx = 0usize;
 
     let mut prefix_cached_tokens = 0usize;
-    while let Some(ev) = tok_rx.recv().await {
+    loop {
+        let ev = tokio::select! {
+            biased;
+            _ = tx.closed() => {
+                info!("stream_client_disconnected resp={} out={}", resp_id, output_tokens);
+                return Ok(());
+            }
+            ev = tok_rx.recv() => match ev {
+                Some(e) => e,
+                None => break,
+            },
+        };
         match ev {
             JobEvent::Token(tok) => {
                 output_tokens += 1;

@@ -212,6 +212,10 @@ pub fn spawn_scheduler(
                         break;
                     }
                     let job = pending.pop_front().unwrap();
+                    if job.token_tx.is_closed() {
+                        info!("job_cancelled_queued resp={}", job.resp_id);
+                        continue;
+                    }
                     tick += 1;
 
                     let chosen_slot = if let Some(ref prev_id) = job.previous_response_id {
@@ -323,7 +327,12 @@ pub fn spawn_scheduler(
                         && prefix_matched < job.system_prefix_len;
 
                     let mut prefill_err = None;
+                    let mut prefill_cancelled = false;
                     while off < job.delta_tokens.len() {
+                        if job.token_tx.is_closed() {
+                            prefill_cancelled = true;
+                            break;
+                        }
                         let mut end = (off + PREFILL_CHUNK).min(job.delta_tokens.len());
                         if want_sys_snap && off < job.system_prefix_len && end > job.system_prefix_len {
                             end = job.system_prefix_len;
@@ -361,6 +370,12 @@ pub fn spawn_scheduler(
                         off = end;
                     }
 
+                    if prefill_cancelled {
+                        info!("job_cancelled_prefill resp={} slot={} at={}/{}", job.resp_id, chosen_slot, off, job.delta_tokens.len());
+                        slot.busy = false;
+                        slot.resident_resp_id = None;
+                        continue;
+                    }
                     if let Some(e) = prefill_err {
                         slot.busy = false;
                         slot.resident_resp_id = None;
@@ -424,6 +439,18 @@ pub fn spawn_scheduler(
                         });
                     }
                 }
+
+                // Drop any active jobs whose SSE client disconnected (frees GPU slots immediately!)
+                active.retain(|a| {
+                    if a.token_tx.is_closed() {
+                        info!("job_cancelled_decode resp={} slot={} out={}", a.resp_id, a.slot_idx, a.output_tokens);
+                        slots[a.slot_idx].busy = false;
+                        slots[a.slot_idx].resident_resp_id = None;
+                        false
+                    } else {
+                        true
+                    }
+                });
 
                 if active.is_empty() {
                     continue;
