@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh
 
 # Run
 qwen4-engine \
-  --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
+  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
   --port 8089 \
   --max-context 262144 \
   --max-slots 4
