@@ -25,6 +25,17 @@ No external inference engines or ML frameworks (no vLLM, SGLang, llama.cpp, PyTo
 - **Live Kilo Code at 47.6K context**: **47.7 tok/s** decode, **0.8 ms** prefix restore, **0.9s** TTFT (99.6% cached)
 - **4 parallel coding agents (continuous batching)**: **76.6 aggregate tok/s** (~19.2 tok/s each simultaneously)
 
+## Quick Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
+```
+
+To force building from source with `-C target-cpu=native`:
+```bash
+curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash -s -- --from-source
+```
+
 ## Build & Run
 
 ```bash
