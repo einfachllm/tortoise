@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="einfachllm/tortoise"
+INSTALL_DIR="${TORTOISE_INSTALL_DIR:-$HOME/.local/bin}"
+FROM_SOURCE=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --from-source) FROM_SOURCE=1 ;;
+        --help|-h)
+            echo "Usage: install.sh [--from-source]"
+            echo "  Installs Tortoise (qwen4-engine) to \$TORTOISE_INSTALL_DIR (default: ~/.local/bin)"
+            exit 0
+            ;;
+    esac
+done
+
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+case "$ARCH" in
+    aarch64|arm64) ARCH="aarch64" ;;
+    x86_64|amd64)  ARCH="x86_64" ;;
+    *)
+        echo "Unsupported architecture: $ARCH" >&2
+        exit 1
+        ;;
+esac
+
+if [ "$OS" != "linux" ]; then
+    echo "Tortoise requires Linux with NVIDIA CUDA (sm_121 / Blackwell)." >&2
+    exit 1
+fi
+
+mkdir -p "$INSTALL_DIR"
+
+try_download_release() {
+    local asset="tortoise-linux-${ARCH}.tar.gz"
+    local url="https://github.com/${REPO}/releases/latest/download/${asset}"
+    local tmpdir
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "$tmpdir"' RETURN
+
+    echo "Checking for prebuilt release: $url"
+    if curl -fsSL "$url" -o "$tmpdir/$asset" 2>/dev/null; then
+        tar -xzf "$tmpdir/$asset" -C "$tmpdir"
+        local bin=""
+        if [ -f "$tmpdir/qwen4-engine" ]; then
+            bin="$tmpdir/qwen4-engine"
+        elif [ -f "$tmpdir/tortoise" ]; then
+            bin="$tmpdir/tortoise"
+        fi
+        if [ -n "$bin" ]; then
+            install -m 755 "$bin" "$INSTALL_DIR/tortoise"
+            ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"
+            echo "Installed prebuilt Tortoise binary to $INSTALL_DIR/tortoise"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+build_from_source() {
+    echo "Building Tortoise from source for $ARCH..."
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Error: Rust/cargo not found. Install via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
+        exit 1
+    fi
+    local cuda_home="${CUDA_HOME:-/usr/local/cuda}"
+    if [ ! -x "$cuda_home/bin/nvcc" ] && ! command -v nvcc >/dev/null 2>&1; then
+        echo "Error: nvcc not found (checked \$CUDA_HOME/bin/nvcc and PATH). Please install CUDA Toolkit 13+." >&2
+        exit 1
+    fi
+
+    local tmpdir
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "$tmpdir"' RETURN
+
+    git clone --depth 1 "https://github.com/${REPO}.git" "$tmpdir/tortoise"
+    (cd "$tmpdir/tortoise" && cargo build --release)
+    install -m 755 "$tmpdir/tortoise/target/release/qwen4-engine" "$INSTALL_DIR/tortoise"
+    ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"
+    echo "Built and installed Tortoise to $INSTALL_DIR/tortoise"
+}
+
+if [ "$FROM_SOURCE" -eq 0 ] && try_download_release; then
+    :
+else
+    if [ "$FROM_SOURCE" -eq 0 ]; then
+        echo "No prebuilt release binary found for linux-${ARCH}; falling back to building from source..."
+    fi
+    build_from_source
+fi
+
+if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
+    echo ""
+    echo "Add $INSTALL_DIR to your PATH:"
+    echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+fi
+
+echo ""
+echo "Run Tortoise:"
+echo "  tortoise --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --port 8089 --max-context 262144 --max-slots 4"
