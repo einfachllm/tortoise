@@ -421,34 +421,56 @@ __global__ void nvfp4_gemv_nt_kernel(
     if (row >= N) return;
 
     int num_blks = K >> 4;
-    const uint2* w_blks = reinterpret_cast<const uint2*>(W_fp4 + (size_t)row * (K >> 1));
-    const uint8_t* s_blks = W_scale_fp8 + (size_t)row * num_blks;
+    int num_pairs = num_blks >> 1; // 32 FP4 weights = 16 bytes (uint4) + 2 FP8 scales (uint16_t)
+    const uint4* w_pairs = reinterpret_cast<const uint4*>(W_fp4 + (size_t)row * (K >> 1));
+    const uint16_t* s_pairs = reinterpret_cast<const uint16_t*>(W_scale_fp8 + (size_t)row * num_blks);
     const uint4* x_vec = reinterpret_cast<const uint4*>(x);
 
     float acc = 0.0f;
-    for (int b = lane; b < num_blks; b += 32) {
-        uint2 wv = w_blks[b];
-        float sc = fp8_e4m3_to_f32(s_blks[b]);
+    for (int p = lane; p < num_pairs; p += 32) {
+        uint4 wv = w_pairs[p];
+        uint16_t sp = s_pairs[p];
+        float sc0 = fp8_e4m3_to_f32((uint8_t)(sp & 0xFF));
+        float sc1 = fp8_e4m3_to_f32((uint8_t)(sp >> 8));
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&wv);
-        uint4 xv0 = x_vec[b * 2 + 0];
-        uint4 xv1 = x_vec[b * 2 + 1];
+
+        uint4 xv0 = x_vec[p * 4 + 0];
+        uint4 xv1 = x_vec[p * 4 + 1];
         const __nv_bfloat162* x2_0 = reinterpret_cast<const __nv_bfloat162*>(&xv0);
         const __nv_bfloat162* x2_1 = reinterpret_cast<const __nv_bfloat162*>(&xv1);
-
-        float dot = 0.0f;
+        float dot0 = 0.0f;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 xf = __bfloat1622float2(x2_0[j]);
             float2 wf = fp4x2_to_float2(bytes[j]);
-            dot = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot));
+            dot0 = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot0));
         }
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 xf = __bfloat1622float2(x2_1[j]);
             float2 wf = fp4x2_to_float2(bytes[j + 4]);
-            dot = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot));
+            dot0 = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot0));
         }
-        acc = fmaf(dot, sc, acc);
+        acc = fmaf(dot0, sc0, acc);
+
+        uint4 xv2 = x_vec[p * 4 + 2];
+        uint4 xv3 = x_vec[p * 4 + 3];
+        const __nv_bfloat162* x2_2 = reinterpret_cast<const __nv_bfloat162*>(&xv2);
+        const __nv_bfloat162* x2_3 = reinterpret_cast<const __nv_bfloat162*>(&xv3);
+        float dot1 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(x2_2[j]);
+            float2 wf = fp4x2_to_float2(bytes[j + 8]);
+            dot1 = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot1));
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(x2_3[j]);
+            float2 wf = fp4x2_to_float2(bytes[j + 12]);
+            dot1 = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot1));
+        }
+        acc = fmaf(dot1, sc1, acc);
     }
 
     acc = warp_reduce_sum(acc) * W_row_scale[row];
@@ -1530,7 +1552,7 @@ __global__ void moe_nvfp4_down_reduce_kernel(
     int num_blks = inter_dim >> 4; // 32 blocks of 16 elements
     size_t row_bytes = (size_t)(inter_dim >> 1); // 256 bytes
 
-    float total_acc = 0.0f;
+    float lane_acc = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         int expert = topk_indices[(size_t)t * top_k + k];
         float rw = topk_weights[(size_t)t * top_k + k] * s2_down[expert];
@@ -1553,9 +1575,9 @@ __global__ void moe_nvfp4_down_reduce_kernel(
             float2 vd = fp4x2_to_float2(bd[j]);
             dot = fmaf(vd.x, xv.x, fmaf(vd.y, xv.y, dot));
         }
-        float val = warp_reduce_sum(dot * sd);
-        total_acc = fmaf(val, rw, total_acc);
+        lane_acc = fmaf(dot * sd, rw, lane_acc);
     }
+    float total_acc = warp_reduce_sum(lane_acc);
 
     if (lane == 0) {
         out[(size_t)t * H + row] = __float2bfloat16(total_acc);
@@ -1654,6 +1676,115 @@ __global__ void argmax_stage2_kernel(int32_t* out_idx, int num_blocks) {
         __syncthreads();
     }
     if (tid == 0) *out_idx = si[0];
+}
+
+// Fast 2-Stage Parallel Exact GPU Top-20 for 248,320-vocab sampling (copies 160 bytes instead of 1 MB!)
+constexpr int TOPK20_BLOCKS = 64;
+__device__ float g_topk20_vals[TOPK20_BLOCKS * 20];
+__device__ int32_t g_topk20_idxs[TOPK20_BLOCKS * 20];
+
+__global__ void topk20_stage1_kernel(const float* __restrict__ logits, int n) {
+    __shared__ float sv[256];
+    __shared__ int32_t si[256];
+    __shared__ int32_t picked[20];
+    int tid = threadIdx.x;
+    int chunk = (n + TOPK20_BLOCKS - 1) / TOPK20_BLOCKS;
+    int start = blockIdx.x * chunk;
+    int end = min(start + chunk, n);
+
+    float best_v = -FLT_MAX;
+    int32_t best_i = -1;
+    for (int i = start + tid; i < end; i += 256) {
+        float v = logits[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+
+    for (int k = 0; k < 20; ++k) {
+        sv[tid] = best_v;
+        si[tid] = best_i;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s && sv[tid + s] > sv[tid]) {
+                sv[tid] = sv[tid + s];
+                si[tid] = si[tid + s];
+            }
+            __syncthreads();
+        }
+        int32_t win_i = si[0];
+        if (tid == 0) {
+            picked[k] = win_i;
+            g_topk20_vals[blockIdx.x * 20 + k] = sv[0];
+            g_topk20_idxs[blockIdx.x * 20 + k] = win_i;
+        }
+        __syncthreads();
+        // Only the winning thread re-scans its ~15 elements in L1/L2 cache!
+        if (best_i == win_i && win_i >= 0) {
+            best_v = -FLT_MAX;
+            best_i = -1;
+            for (int i = start + tid; i < end; i += 256) {
+                bool used = false;
+                for (int p = 0; p <= k; ++p) {
+                    if (picked[p] == i) { used = true; break; }
+                }
+                if (!used) {
+                    float v = logits[i];
+                    if (v > best_v) { best_v = v; best_i = i; }
+                }
+            }
+        }
+    }
+}
+
+__global__ void topk20_stage2_kernel(int32_t* __restrict__ out_ids, float* __restrict__ out_vals) {
+    __shared__ float sv[256];
+    __shared__ int32_t si[256];
+    __shared__ int32_t picked[20];
+    int tid = threadIdx.x;
+    constexpr int TOTAL = TOPK20_BLOCKS * 20; // 1280 candidates
+
+    float best_v = -FLT_MAX;
+    int32_t best_i = -1;
+    for (int i = tid; i < TOTAL; i += 256) {
+        float v = g_topk20_vals[i];
+        int32_t id = g_topk20_idxs[i];
+        if (id >= 0 && v > best_v) { best_v = v; best_i = id; }
+    }
+
+    for (int k = 0; k < 20; ++k) {
+        sv[tid] = best_v;
+        si[tid] = best_i;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s && sv[tid + s] > sv[tid]) {
+                sv[tid] = sv[tid + s];
+                si[tid] = si[tid + s];
+            }
+            __syncthreads();
+        }
+        int32_t win_i = si[0];
+        if (tid == 0) {
+            picked[k] = win_i;
+            out_ids[k] = win_i;
+            out_vals[k] = sv[0];
+        }
+        __syncthreads();
+        if (best_i == win_i && win_i >= 0) {
+            best_v = -FLT_MAX;
+            best_i = -1;
+            for (int i = tid; i < TOTAL; i += 256) {
+                int32_t id = g_topk20_idxs[i];
+                if (id < 0) continue;
+                bool used = false;
+                for (int p = 0; p <= k; ++p) {
+                    if (picked[p] == id) { used = true; break; }
+                }
+                if (!used) {
+                    float v = g_topk20_vals[i];
+                    if (v > best_v) { best_v = v; best_i = id; }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1898,6 +2029,11 @@ void launch_argmax_f32(const float* logits, int32_t* out_idx, int n) {
     int num_blocks = 128;
     argmax_stage1_kernel<<<num_blocks, 256, 0, g_stream>>>(logits, n);
     argmax_stage2_kernel<<<1, 256, 0, g_stream>>>(out_idx, num_blocks);
+}
+
+void launch_topk20_f32(const float* logits, int32_t* out_ids, float* out_vals, int n) {
+    topk20_stage1_kernel<<<TOPK20_BLOCKS, 256, 0, g_stream>>>(logits, n);
+    topk20_stage2_kernel<<<1, 256, 0, g_stream>>>(out_ids, out_vals);
 }
 
 } // extern "C"

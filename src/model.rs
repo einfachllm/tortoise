@@ -555,8 +555,7 @@ pub struct Workspace {
     pub d_pos: DeviceBuf,
     pub d_batch_pos: DeviceBuf,      // [8] i32
     pub batch_ptrs_dev: DeviceBuf,   // [(1 + NUM_LAYERS * 4) * 8] u64
-    pub decode_graph: Option<CudaGraphExec>,
-    pub decode_graph_slot: Option<usize>,
+    pub decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per slot (max 8)
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
     pub hyper_norm: DeviceBuf,     // [max_t, 8192] bf16
@@ -609,7 +608,8 @@ pub struct Workspace {
     pub dequant_scratch: DeviceBuf,
     pub logits: DeviceBuf,         // [VOCAB_SIZE] f32
     pub argmax_dev: DeviceBuf,     // [1] i32
-    pub logits_host: Vec<f32>,
+    pub topk20_ids_dev: DeviceBuf, // [20] i32
+    pub topk20_vals_dev: DeviceBuf,// [20] f32
 
     // DFlash2 taps & lossless 8-token verify + sub-ms GDN/PLE rollback buffers
     pub dflash_taps: DeviceBuf,    // [max_t, 5 * H] bf16
@@ -633,8 +633,7 @@ impl Workspace {
             d_pos: DeviceBuf::alloc(4)?,
             d_batch_pos: DeviceBuf::alloc(8 * 4)?,
             batch_ptrs_dev: DeviceBuf::alloc((1 + NUM_LAYERS * 4) * 8 * 8)?,
-            decode_graph: None,
-            decode_graph_slot: None,
+            decode_graphs: (0..8).map(|_| None).collect(),
 
             hyper: DeviceBuf::alloc(max_t * HC_DIM * 2)?,
             hyper_norm: DeviceBuf::alloc(max_t * HC_DIM * 2)?,
@@ -676,13 +675,14 @@ impl Workspace {
             moe_eu: DeviceBuf::alloc(max_t * MOE_INTER * 2)?,
             moe_ed: DeviceBuf::alloc(max_t * H * 2)?,
             moe_acc_f32: DeviceBuf::alloc(max_t * H * 4)?,
-            moe_tok_idx: DeviceBuf::alloc(max_t * 4)?,
-            moe_tok_w: DeviceBuf::alloc(max_t * 4)?,
+            moe_tok_idx: DeviceBuf::alloc(max_t * TOP_K * 4)?,
+            moe_tok_w: DeviceBuf::alloc(max_t * TOP_K * 4)?,
 
             dequant_scratch: DeviceBuf::alloc(HC_DIM * H * 2)?, // 32 MB
             logits: DeviceBuf::alloc(VOCAB_SIZE * 4)?,
             argmax_dev: DeviceBuf::alloc(4)?,
-            logits_host: vec![0.0f32; VOCAB_SIZE],
+            topk20_ids_dev: DeviceBuf::alloc(20 * 4)?,
+            topk20_vals_dev: DeviceBuf::alloc(20 * 4)?,
 
             dflash_taps: DeviceBuf::alloc(max_t * 5 * H * 2)?,
             verify_logits: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * VOCAB_SIZE * 4)?,
@@ -735,7 +735,7 @@ impl Qwen4Model {
         }
 
         // 2. Routed NVFP4 Experts
-        if t < 16 {
+        if t <= 256 {
             unsafe {
                 launch_moe_nvfp4_gate_up_silu(
                     ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(),
@@ -750,7 +750,7 @@ impl Qwen4Model {
                 );
             }
         } else {
-            // Expert-Grouped Blackwell Tensor-Core Prefill MoE!
+            // Expert-Grouped Blackwell Tensor-Core Prefill MoE (single packed H2D upload!)
             let mut idx_host = vec![0i32; t * TOP_K];
             let mut w_host = vec![0.0f32; t * TOP_K];
             let idx_b = unsafe { std::slice::from_raw_parts_mut(idx_host.as_mut_ptr() as *mut u8, t * TOP_K * 4) };
@@ -758,26 +758,41 @@ impl Qwen4Model {
             ws.topk_idx.copy_to_host(idx_b)?;
             ws.topk_w.copy_to_host(w_b)?;
 
-            let mut buckets: Vec<(Vec<i32>, Vec<f32>)> = (0..NUM_EXPERTS).map(|_| (Vec::new(), Vec::new())).collect();
+            let mut counts = [0usize; NUM_EXPERTS];
+            for &e in &idx_host {
+                counts[e as usize] += 1;
+            }
+            let mut offsets = [0usize; NUM_EXPERTS + 1];
+            for e in 0..NUM_EXPERTS {
+                offsets[e + 1] = offsets[e] + counts[e];
+            }
+            let mut cursors = offsets;
+            let mut packed_tok = vec![0i32; t * TOP_K];
+            let mut packed_w = vec![0.0f32; t * TOP_K];
             for tok in 0..t {
                 for k in 0..TOP_K {
                     let e = idx_host[tok * TOP_K + k] as usize;
-                    buckets[e].0.push(tok as i32);
-                    buckets[e].1.push(w_host[tok * TOP_K + k]);
+                    let pos = cursors[e];
+                    cursors[e] += 1;
+                    packed_tok[pos] = tok as i32;
+                    packed_w[pos] = w_host[tok * TOP_K + k];
                 }
             }
+            let pt_b = unsafe { std::slice::from_raw_parts(packed_tok.as_ptr() as *const u8, packed_tok.len() * 4) };
+            let pw_b = unsafe { std::slice::from_raw_parts(packed_w.as_ptr() as *const u8, packed_w.len() * 4) };
+            ws.moe_tok_idx.copy_from_host_async(pt_b)?;
+            ws.moe_tok_w.copy_from_host_async(pw_b)?;
             ws.moe_acc_f32.zero()?;
 
             for e in 0..NUM_EXPERTS {
-                let count = buckets[e].0.len();
+                let count = counts[e];
                 if count == 0 { continue; }
                 let ci = count as i32;
-                let tb = unsafe { std::slice::from_raw_parts(buckets[e].0.as_ptr() as *const u8, count * 4) };
-                let wb = unsafe { std::slice::from_raw_parts(buckets[e].1.as_ptr() as *const u8, count * 4) };
-                ws.moe_tok_idx.copy_from_host_async(tb)?;
-                ws.moe_tok_w.copy_from_host_async(wb)?;
+                let off = offsets[e];
+                let tok_ptr = unsafe { ws.moe_tok_idx.as_i32_ptr().add(off) };
+                let w_ptr = unsafe { ws.moe_tok_w.as_f32_ptr().add(off) };
                 unsafe {
-                    launch_moe_gather_bf16(ws.block_in.as_ptr(), ws.moe_tok_idx.as_i32_ptr(), ws.moe_gather.as_mut_ptr(), ci, H as i32);
+                    launch_moe_gather_bf16(ws.block_in.as_ptr(), tok_ptr, ws.moe_gather.as_mut_ptr(), ci, H as i32);
                     launch_dequant_nvfp4_expert_to_bf16(
                         layer.experts.w_gate.as_u8_ptr(), layer.experts.s_gate.as_u8_ptr(), layer.experts.s2_gate.as_f32_ptr(),
                         ws.moe_deq_w1.as_mut_ptr(), e as i32, MOE_INTER as i32, H as i32,
@@ -800,7 +815,7 @@ impl Qwen4Model {
                 }
                 self.cublas.linear_bf16_nt(ci, H as i32, MOE_INTER as i32, ws.moe_eg.as_ptr(), ws.moe_deq_w2.as_ptr(), ws.moe_ed.as_mut_ptr(), false)?;
                 unsafe {
-                    launch_moe_scatter_add_f32(ws.moe_ed.as_ptr(), ws.moe_tok_idx.as_i32_ptr(), ws.moe_tok_w.as_f32_ptr(), ws.moe_acc_f32.as_mut_f32_ptr(), ci, H as i32);
+                    launch_moe_scatter_add_f32(ws.moe_ed.as_ptr(), tok_ptr, w_ptr, ws.moe_acc_f32.as_mut_f32_ptr(), ci, H as i32);
                 }
             }
             unsafe {
@@ -984,18 +999,16 @@ impl Qwen4Model {
         if t == 1 && compute_logits && !record_taps {
             let pos_i32 = start_pos as i32;
             ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
-            if ws.decode_graph.is_none() || ws.decode_graph_slot != Some(slot_idx) {
-                ws.decode_graph = None;
+            if ws.decode_graphs[slot_idx].is_none() {
                 sync()?;
                 CudaGraphExec::begin_capture()?;
                 let res = self.execute_forward_ops(ws, cache, 1, 0, ws.d_pos.as_i32_ptr(), true, false, false);
                 let graph = CudaGraphExec::end_capture()?;
                 res?;
-                ws.decode_graph = Some(graph);
-                ws.decode_graph_slot = Some(slot_idx);
-                info!("Captured 40-layer Qwen4-35B-A3B-NVFP4 decode CUDA Graph (slot={})!", slot_idx);
+                ws.decode_graphs[slot_idx] = Some(graph);
+                info!("Captured persistent 40-layer Qwen4-35B-A3B-NVFP4 decode CUDA Graph (slot={})!", slot_idx);
             }
-            ws.decode_graph.as_ref().unwrap().launch()?;
+            ws.decode_graphs[slot_idx].as_ref().unwrap().launch()?;
         } else {
             self.execute_forward_ops(ws, cache, t, start_pos, std::ptr::null(), compute_logits, record_taps, false)?;
         }
@@ -1110,49 +1123,50 @@ impl Qwen4Model {
             return Ok(i32::from_le_bytes(buf));
         }
 
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(ws.logits_host.as_mut_ptr() as *mut u8, VOCAB_SIZE * 4)
-        };
-        ws.logits.copy_to_host(bytes)?;
+        // 2-Stage Parallel GPU Top-20: copies only 160 bytes instead of 993 KB + eliminates 248K CPU exp()!
+        unsafe {
+            launch_topk20_f32(
+                ws.logits.as_f32_ptr(),
+                ws.topk20_ids_dev.as_mut_i32_ptr(),
+                ws.topk20_vals_dev.as_mut_f32_ptr(),
+                VOCAB_SIZE as i32,
+            );
+        }
+        let mut ids = [0i32; 20];
+        let mut vals = [0.0f32; 20];
+        let ids_b = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, 20 * 4) };
+        let vals_b = unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, 20 * 4) };
+        ws.topk20_ids_dev.copy_to_host(ids_b)?;
+        ws.topk20_vals_dev.copy_to_host(vals_b)?;
 
         let inv_t = 1.0 / temperature;
-        let mut max_l = f32::NEG_INFINITY;
-        for &v in &ws.logits_host {
-            if v > max_l { max_l = v; }
-        }
-        let mut probs: Vec<(usize, f32)> = Vec::with_capacity(1024);
+        let max_l = vals[0];
+        let mut probs = [0.0f32; 20];
         let mut sum = 0.0f32;
-        for (i, &v) in ws.logits_host.iter().enumerate() {
-            let p = ((v - max_l) * inv_t).exp();
-            if p > 1e-7 {
-                probs.push((i, p));
-                sum += p;
-            }
+        for i in 0..20 {
+            let p = ((vals[i] - max_l) * inv_t).exp();
+            probs[i] = p;
+            sum += p;
         }
-        probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        // Qwen4 official top_k=20 + top_p nucleus truncation
-        let top_k = 20usize;
-        if probs.len() > top_k {
-            probs.truncate(top_k);
-        }
-        let k_sum: f32 = probs.iter().map(|x| x.1).sum();
         let mut cum = 0.0f32;
-        let mut cut = probs.len();
-        for (idx, &(_, p)) in probs.iter().enumerate() {
-            cum += p / k_sum;
+        let mut cut = 20usize;
+        for i in 0..20 {
+            cum += probs[i] / sum;
             if cum >= top_p {
-                cut = idx + 1;
+                cut = i + 1;
                 break;
             }
         }
-        let top_sum: f32 = probs[..cut].iter().map(|x| x.1).sum();
+        let top_sum: f32 = probs[..cut].iter().sum();
         let mut rng = rand::thread_rng();
         let mut r: f32 = rng.gen::<f32>() * top_sum;
-        for &(tok, p) in &probs[..cut] {
-            r -= p;
-            if r <= 0.0 { return Ok(tok as i32); }
+        for i in 0..cut {
+            r -= probs[i];
+            if r <= 0.0 {
+                return Ok(ids[i]);
+            }
         }
-        Ok(probs[0].0 as i32)
+        Ok(ids[0])
     }
 
     /// True Continuous Batching decode step for `B` parallel coding agents (`1 <= B <= 8`).

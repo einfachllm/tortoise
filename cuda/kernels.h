@@ -152,9 +152,10 @@ void launch_moe_scatter_add_f32(
 );
 void launch_f32_to_bf16(const float* src, void* dst, int n);
 
-// Argmax
+// Argmax & Fast 2-Stage GPU Top-20
 void launch_argmax_f32(const float* logits, int32_t* out_idx, int n);
 void launch_argmax_batched_f32(const float* logits, int32_t* out_idx, int B, int n);
+void launch_topk20_f32(const float* logits, int32_t* out_ids, float* out_vals, int n);
 
 // DFlash2 Speculative Drafter Kernels
 void launch_embed_lookup_bf16(const int32_t* token_ids, const void* embed_weight, void* out, int T, int H);
