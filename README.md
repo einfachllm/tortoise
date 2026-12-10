@@ -1,4 +1,4 @@
-# Tortoise (`qwen4-engine`) --- JUST FAST TESTS
+# Tortoise (`qwen4-engine`) --- vibe coded
 
 Dedicated, from-scratch **Rust + custom Blackwell (`sm_121`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`** on **NVIDIA DGX Spark (GB10)**, exposing the **OpenAI Responses API** (`POST /v1/responses`) for local coding agents (such as Kilo Code).
 
