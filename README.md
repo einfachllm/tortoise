@@ -1,24 +1,8 @@
-# Tortoise (`qwen4-engine`)
+# Tortoise (`qwen4-engine`) --- JUST FAST TESTS
 
 Dedicated, from-scratch **Rust + custom Blackwell (`sm_121`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`** on **NVIDIA DGX Spark (GB10)**, exposing the **OpenAI Responses API** (`POST /v1/responses`) for local coding agents (such as Kilo Code).
 
 No external inference engines or ML frameworks (no vLLM, SGLang, llama.cpp, PyTorch, or Candle).
-
-## Key Features
-- **Full `Qwen4-35B-A3B-NVFP4` Architecture**:
-  - 40 layers: 30 register-resident **Gated DeltaNet** (`linear_attention`) + 10 **Qwen Sparse Attention** (`full_attention`, GQA 16:2, `head_dim=256`, partial RoPE)
-  - 4-stream **Hyper-Connections** (`hc_count=4`, low-rank 256)
-  - Zero-copy `mmap` **PLE N-gram Embeddings** (128 FP8 shards, 10M bigrams/trigrams at layer 1 — saves ~20.5 GB RAM & ~15s startup)
-  - 256-expert top-8 **NVFP4 MoE** + shared expert using Blackwell native hardware FP4x2 (`__nv_cvt_fp4x2_to_halfraw2`) + Expert-Grouped Tensor-Core prefill
-- **Blackwell `sm_121` Optimizations**:
-  - On-the-fly **Group-16 NVFP4** quantization of dense layers & `lm_head` (`launch_nvfp4_gemv_nt`, `launch_nvfp4_gemm_small_m_nt`)
-  - **FP8 E4M3FN KV Cache** + Split-K GQA-4 FlashDecoding & Tiled FlashAttention on all 10 full-attention layers
-  - **40-layer single-launch CUDA Graph** for `T=1` decode
-- **Agent-Ready Serving**:
-  - **OpenAI Responses API** (`POST /v1/responses`, `GET/DELETE /v1/responses/{id}`, `GET /v1/models`, `GET /health`) with SSE streaming, `previous_response_id`, reasoning (`<think>`), and Qwen4 XML tool calling (`<tool_call>`)
-  - **True Iteration-Level Continuous Batching** across up to 8 concurrent coding agents (`decode_batch_slots`)
-  - **GPU-to-GPU Automatic Prefix Caching** (`~0.8 ms` restore for 47K+ token coding-agent system prompts even when `previous_response_id` is not passed)
-  - Optional **`Qwen4-35B-A3B-Dflash2`** lossless 8-token speculative drafter (`--draft-dir`)
 
 ## Measured Performance (NVIDIA DGX Spark / GB10)
 - **Solo `T=1` decode (short context)**: **60.3 tok/s**
