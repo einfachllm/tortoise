@@ -73,28 +73,77 @@ struct PrefixEntry {
     last_used: u64,
 }
 
-const MAX_PREFIX_ENTRIES: usize = 6;
+const MAX_SYSTEM_PREFIXES: usize = 8;
+const MAX_TURN_PREFIXES: usize = 24;
+const MAX_TURN_PREFIX_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap (safe for 16+ agents on 128 GB GB10)
 
-fn insert_prefix_entry(
-    prefix_cache: &mut Vec<PrefixEntry>,
+fn insert_system_prefix(
+    sys_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snapshot: CacheSnapshot,
     tick: u64,
 ) {
-    if let Some(e) = prefix_cache.iter_mut().find(|e| e.tokens == tokens) {
+    if let Some(e) = sys_cache.iter_mut().find(|e| e.tokens == tokens) {
         e.last_used = tick;
         return;
     }
-    if prefix_cache.len() >= MAX_PREFIX_ENTRIES {
-        if let Some((lru, _)) = prefix_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
-            prefix_cache.remove(lru);
+    if sys_cache.len() >= MAX_SYSTEM_PREFIXES {
+        if let Some((lru, _)) = sys_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            sys_cache.remove(lru);
         }
     }
-    prefix_cache.push(PrefixEntry {
+    sys_cache.push(PrefixEntry {
         tokens,
         snapshot,
         last_used: tick,
     });
+}
+
+fn insert_turn_prefix(
+    turn_cache: &mut Vec<PrefixEntry>,
+    tokens: Vec<i32>,
+    snapshot: CacheSnapshot,
+    tick: u64,
+) {
+    if let Some(e) = turn_cache.iter_mut().find(|e| e.tokens == tokens) {
+        e.last_used = tick;
+        return;
+    }
+    // Supersede-in-place: if an existing turn entry is a strict prefix of this new turn
+    // (same agent advancing to its next turn), replace the longest matching ancestor in place
+    // so 16+ parallel agents each keep their latest turn without evicting each other!
+    let ancestor = turn_cache
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.tokens.len() < tokens.len() && tokens.starts_with(&e.tokens))
+        .max_by_key(|(_, e)| e.tokens.len())
+        .map(|(i, _)| i);
+    if let Some(idx) = ancestor {
+        turn_cache[idx] = PrefixEntry {
+            tokens,
+            snapshot,
+            last_used: tick,
+        };
+    } else {
+        turn_cache.push(PrefixEntry {
+            tokens,
+            snapshot,
+            last_used: tick,
+        });
+    }
+
+    // Enforce count & memory budget (LRU eviction)
+    loop {
+        let total_bytes: usize = turn_cache.iter().map(|e| e.snapshot.data.len_bytes()).sum();
+        if turn_cache.len() <= MAX_TURN_PREFIXES && (total_bytes <= MAX_TURN_PREFIX_BYTES || turn_cache.len() <= 1) {
+            break;
+        }
+        if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            turn_cache.remove(lru);
+        } else {
+            break;
+        }
+    }
 }
 
 pub struct BatchSchedulerHandle {
@@ -141,7 +190,8 @@ pub fn spawn_scheduler(
             let _ = crate::cuda::init_device(0);
             let mut pending: VecDeque<InferenceJob> = VecDeque::new();
             let mut active: Vec<ActiveJob> = Vec::new();
-            let mut prefix_cache: Vec<PrefixEntry> = Vec::new();
+            let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
+            let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
             let mut tick: u64 = 0;
 
             loop {
@@ -202,7 +252,8 @@ pub fn spawn_scheduler(
                             }
                         }
                     } else {
-                        let best = prefix_cache
+                        // Search BOTH pinned system_tools cache and per-agent turn cache for longest prefix match
+                        let best_turn = turn_prefix_cache
                             .iter()
                             .enumerate()
                             .filter(|(_, e)| {
@@ -210,17 +261,37 @@ pub fn spawn_scheduler(
                                     && job.delta_tokens.starts_with(&e.tokens)
                             })
                             .max_by_key(|(_, e)| e.tokens.len())
-                            .map(|(i, _)| i);
+                            .map(|(i, e)| (i, e.tokens.len()));
+                        let best_sys = sys_prefix_cache
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| {
+                                e.tokens.len() < job.delta_tokens.len()
+                                    && job.delta_tokens.starts_with(&e.tokens)
+                            })
+                            .max_by_key(|(_, e)| e.tokens.len())
+                            .map(|(i, e)| (i, e.tokens.len()));
 
-                        if let Some(idx) = best {
+                        let chosen = match (best_turn, best_sys) {
+                            (Some((ti, tl)), Some((si, sl))) => {
+                                if tl >= sl { Some((false, ti)) } else { Some((true, si)) }
+                            }
+                            (Some((ti, _)), None) => Some((false, ti)),
+                            (None, Some((si, _))) => Some((true, si)),
+                            (None, None) => None,
+                        };
+
+                        if let Some((is_sys, idx)) = chosen {
                             use_dflash = false;
                             let rt0 = Instant::now();
-                            prefix_cache[idx].last_used = tick;
-                            prefix_matched = prefix_cache[idx].tokens.len();
-                            let r = slot.cache.restore(&prefix_cache[idx].snapshot);
+                            let entry = if is_sys { &mut sys_prefix_cache[idx] } else { &mut turn_prefix_cache[idx] };
+                            entry.last_used = tick;
+                            prefix_matched = entry.tokens.len();
+                            let r = slot.cache.restore(&entry.snapshot);
                             info!(
-                                "prefix_cache_hit resp={} matched={}/{} ({:.1}% saved, restore={:.1}ms)",
+                                "prefix_cache_hit resp={} kind={} matched={}/{} ({:.1}% saved, restore={:.1}ms)",
                                 job.resp_id,
+                                if is_sys { "system_tools" } else { "turn" },
                                 prefix_matched,
                                 job.delta_tokens.len(),
                                 100.0 * prefix_matched as f64 / job.delta_tokens.len() as f64,
@@ -277,8 +348,8 @@ pub fn spawn_scheduler(
                         }
                         if want_sys_snap && end == job.system_prefix_len {
                             if let Ok(snap) = slot.cache.snapshot() {
-                                info!("prefix_cache_save resp={} kind=system_tools tokens={}", job.resp_id, end);
-                                insert_prefix_entry(&mut prefix_cache, job.delta_tokens[..end].to_vec(), snap, tick);
+                                info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", job.resp_id, end);
+                                insert_system_prefix(&mut sys_prefix_cache, job.delta_tokens[..end].to_vec(), snap, tick);
                             }
                         }
                         if tokens_to_prefill > PREFILL_CHUNK {
@@ -303,7 +374,7 @@ pub fn spawn_scheduler(
                         && prefix_matched < job.delta_tokens.len()
                     {
                         if let Ok(snap) = slot.cache.snapshot() {
-                            insert_prefix_entry(&mut prefix_cache, job.delta_tokens.clone(), snap, tick);
+                            insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), snap, tick);
                         }
                     }
 
