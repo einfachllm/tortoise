@@ -5,6 +5,7 @@ mod model;
 mod responses_api;
 mod safetensors;
 mod scheduler;
+mod selftest;
 mod tokenizer;
 
 use anyhow::Result;
@@ -36,13 +37,20 @@ struct Args {
     max_slots: usize,
     #[arg(long, default_value_t = 32)]
     max_stored_responses: usize,
-    /// Max prefill chunk (tokens) while other agents are decoding (16..=1024).
+    /// Max prefill tokens per step while other agents are decoding.
     /// Smaller = smoother decode, larger = faster prefill.
     #[arg(long, default_value_t = 256)]
     prefill_chunk_busy: usize,
     /// Share of GPU time given to prefill while other agents are decoding (0.05..=1.0).
     #[arg(long, default_value_t = 0.5)]
     prefill_share: f64,
+    /// Max tokens packed into one prefill pass across requests when nobody is decoding
+    /// (1024..=4096). Larger = bigger expert GEMMs, more workspace memory.
+    #[arg(long, default_value_t = 2048)]
+    prefill_batch_tokens: usize,
+    /// Check batched prefill against sequential prefill on the loaded model, then exit.
+    #[arg(long)]
+    selftest_prefill: bool,
 }
 
 #[tokio::main]
@@ -57,6 +65,9 @@ async fn main() -> Result<()> {
 
     let tokenizer = Arc::new(Qwen4Tokenizer::load(&args.model_dir)?);
     let model = Qwen4Model::load(&args.model_dir)?;
+    if args.selftest_prefill {
+        return selftest::run(&model);
+    }
     let dflash = if let Some(ref ddir) = args.draft_dir {
         Some(DFlash2Model::load(ddir)?)
     } else {
@@ -68,7 +79,11 @@ async fn main() -> Result<()> {
         args.max_context,
         args.max_slots,
         args.max_stored_responses,
-        SchedulerConfig { prefill_chunk_busy: args.prefill_chunk_busy, prefill_share: args.prefill_share },
+        SchedulerConfig {
+            prefill_chunk_busy: args.prefill_chunk_busy,
+            prefill_share: args.prefill_share,
+            prefill_batch_tokens: args.prefill_batch_tokens,
+        },
     )?;
 
     let state = Arc::new(AppState { scheduler, tokenizer });
