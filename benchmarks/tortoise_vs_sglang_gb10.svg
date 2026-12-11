@@ -78,7 +78,7 @@
 <text x="253.2" y="146.3" text-anchor="start" class="pt-label" fill="#ea580c">B=8 (23.7/190)</text>
 <text x="253.2" y="157.3" text-anchor="start" class="pt-sub">TTFT 2.03s</text>
 <text x="668.0" y="104" class="panel-title">B. Coding-Agent Cached Prefix (32K + 1K / 256)</text>
-<text x="1208.0" y="104" text-anchor="end" class="panel-sub">depth=32768, --enable-prefix-caching</text>
+<text x="1208.0" y="104" text-anchor="end" class="panel-sub">depth=32768 (SGLang: radix miss)</text>
 <rect x="668.0" y="122" width="540.0" height="406" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>
 <line x1="668.0" y1="122" x2="668.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
 <text x="668.0" y="546" text-anchor="middle" class="tick">0</text>
@@ -143,5 +143,5 @@
 <text x="764.8" y="441.6" text-anchor="start" class="pt-label" fill="#ea580c">B=8 (9.9/32)</text>
 <text x="764.8" y="452.6" text-anchor="start" class="pt-sub">TTFT 38.59s</text>
 <text x="20" y="325.0" text-anchor="middle" class="axis-label" transform="rotate(-90 20 325.0)">Total Decode Throughput (tok/s)</text>
-<text x="72" y="598" class="note">B=1 cold: Tortoise v0.1.1 1.97× faster (69.4 vs 35.2 tok/s). 32K coding-agent sweep: Tortoise leads at all B=1..8 (1.63×–2.93× aggregate tok/s, 7.3×–9.0× faster TTFT via hybrid GDN/KV prefix cache). Cold startup: Tortoise ~30s vs SGLang ~8m.</text>
+<text x="72" y="598" class="note">B=1 decode: Tortoise 1.97× faster at 1K (69.4 vs 35.2), 1.63× at 32K (55.4 vs 34.0). SGLang 32K sweep missed cache; live UnifiedRadixCache hits 33.6K in 0.30s (B=1). Boot: ~30s vs ~8m.</text>
 </svg>
