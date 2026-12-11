@@ -1,6 +1,6 @@
 # Tortoise (`qwen4-engine`)
 
-From-scratch **Rust + Blackwell (`sm_121` / `sm_120`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`** on **NVIDIA DGX Spark (GB10)** and Blackwell Linux workstations. Exposes the **OpenAI Responses API** (`POST /v1/responses`) with sub-millisecond prefix caching and CUDA-graphed continuous batching for local coding agents (e.g., Kilo Code) — no vLLM, SGLang, llama.cpp, PyTorch, or Candle.
+From-scratch **Rust + Blackwell (`sm_121` / `sm_120`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`** on **NVIDIA DGX Spark (GB10)** and Blackwell Linux workstations. Exposes the **OpenAI Responses API** (`POST /v1/responses`) and **Chat Completions API** (`POST /v1/chat/completions`) with sub-millisecond prefix caching, chunked & packed varlen batched prefill, and CUDA-graphed continuous batching for local coding agents (e.g., Kilo Code) — no vLLM, SGLang, llama.cpp, PyTorch, or Candle.
 
 ## Benchmarks (NVIDIA DGX Spark / GB10)
 
@@ -15,12 +15,12 @@ Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG
 
 ### llama-benchy (`1K in / 256 out`, cold, no prefix cache)
 
-| Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Avg TTFT |
-| ---: | ---: | ---: | ---: | ---: |
-| `B=1` | **67.4 tok/s** | 67.4 tok/s | 68.0 tok/s | 1.05 s |
-| `B=2` | 44.8 tok/s | 82.0 tok/s | 90.7 tok/s | 1.44 s |
-| `B=4` | 30.5 tok/s | **104.7 tok/s** | 124.0 tok/s | 2.12 s |
-| `B=8` | 17.9 tok/s | **118.2 tok/s** | 148.0 tok/s | 3.58 s |
+| Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Prefill Total | Avg TTFT |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `B=1` | **69.8 tok/s** | 69.8 tok/s | 70.0 tok/s | 1,412 tok/s | 0.74 s |
+| `B=2` | 49.4 tok/s | 98.8 tok/s | 100.0 tok/s | 1,980 tok/s | 1.06 s |
+| `B=4` | 33.0 tok/s | **118.2 tok/s** | 133.5 tok/s | 1,796 tok/s | 1.71 s |
+| `B=8` | 19.8 tok/s | **132.1 tok/s** | **163.0 tok/s** | 1,803 tok/s | 3.12 s |
 
 ### llama-benchy (`32K cached prefix + 1K delta / 256 out`, coding-agent pattern)
 
@@ -32,10 +32,12 @@ Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG
 
 ![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
 
-> **Known limitation:** prefill currently runs one request at a time and blocks decoding while it runs. That's why the llama-benchy averages at `B≥4` are well below the pure-decode numbers, and why cold TTFT grows linearly with concurrency. Batched/chunked prefill is the next optimization.
+> **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 4096 --prefill-chunk-busy 2048 --prefill-share 1.0`). Tune `--prefill-chunk-busy 512 --prefill-share 0.5` to prioritize decode smoothness, or `--prefill-chunk-busy 4096` for maximum burst prefill throughput.
 
 
 ## Quick Start
+
+> **Requirements:** Linux (`aarch64` / `x86_64`), Blackwell GPU (`sm_121` / `sm_120`), and **CUDA 13.0+** runtime libraries (`libcudart`, `libcublas`, `libcublasLt`).
 
 ```bash
 # Install (verifies SHA256SUMS.txt automatically for prebuilt releases)
@@ -69,3 +71,7 @@ cosign verify-blob \
 
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

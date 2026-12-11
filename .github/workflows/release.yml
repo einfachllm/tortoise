@@ -64,8 +64,8 @@ jobs:
           mkdir -p dist
           cp target/release/qwen4-engine dist/tortoise
           cp target/release/qwen4-engine dist/qwen4-engine
-          cp README.md install.sh dist/
-          tar -czf "tortoise-linux-${{ matrix.arch }}.tar.gz" -C dist tortoise qwen4-engine README.md install.sh
+          cp README.md LICENSE install.sh dist/
+          tar -czf "tortoise-linux-${{ matrix.arch }}.tar.gz" -C dist tortoise qwen4-engine README.md LICENSE install.sh
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
