@@ -78,7 +78,7 @@
 <text x="253.2" y="146.3" text-anchor="start" class="pt-label" fill="#ea580c">B=8 (23.7/190)</text>
 <text x="253.2" y="157.3" text-anchor="start" class="pt-sub">TTFT 2.03s</text>
 <text x="668.0" y="104" class="panel-title">B. Coding-Agent Cached Prefix (32K + 1K / 256)</text>
-<text x="1208.0" y="104" text-anchor="end" class="panel-sub">depth=32768 (SGLang: radix miss)</text>
+<text x="1208.0" y="104" text-anchor="end" class="panel-sub">depth=32768, --enable-prefix-caching</text>
 <rect x="668.0" y="122" width="540.0" height="406" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>
 <line x1="668.0" y1="122" x2="668.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
 <text x="668.0" y="546" text-anchor="middle" class="tick">0</text>
@@ -112,9 +112,9 @@
 <line x1="668.0" y1="122" x2="668.0" y2="528" stroke="#4c566a" stroke-width="1.2"/>
 <text x="938.0" y="576" text-anchor="middle" class="axis-label">Per-Agent Decode Speed (tok/s/user) →</text>
 <polyline fill="none" stroke="#93c5fd" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="1172.0,353.1 1004.0,294.8 937.0,248.0 896.0,211.5 821.0,209.4 801.5,157.4"/>
-<polyline fill="none" stroke="#fdba74" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="977.0,420.8 915.5,356.2 849.0,339.6 824.0,311.5 777.5,300.0 762.1,267.8"/>
+<polyline fill="none" stroke="#fdba74" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="974.0,421.8 915.5,356.2 848.0,340.6 822.5,313.5 777.5,300.0 761.0,270.9"/>
 <polyline fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="1166.7,355.0 999.3,316.1 932.3,292.2 890.4,264.5 816.4,270.5 797.1,233.4"/>
-<polyline fill="none" stroke="#ea580c" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="973.6,422.0 912.0,398.3 843.7,417.5 820.5,419.4 772.1,427.9 756.8,427.6"/>
+<polyline fill="none" stroke="#ea580c" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="970.7,423.0 910.3,399.2 843.3,417.8 819.1,420.0 774.1,427.3 755.6,428.4"/>
 <circle cx="1166.7" cy="355.0" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
 <text x="1166.7" y="337.0" text-anchor="middle" class="pt-label" fill="#2563eb">B=1 (55.4/55)</text>
 <text x="1166.7" y="348.0" text-anchor="middle" class="pt-sub">TTFT 0.96s</text>
@@ -129,19 +129,19 @@
 <circle cx="797.1" cy="233.4" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
 <text x="791.1" y="251.4" text-anchor="end" class="pt-label" fill="#2563eb">B=8 (14.3/94)</text>
 <text x="791.1" y="262.4" text-anchor="end" class="pt-sub">TTFT 4.59s</text>
-<circle cx="973.6" cy="422.0" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
-<text x="979.6" y="438.0" text-anchor="start" class="pt-label" fill="#ea580c">B=1 (34.0/34)</text>
-<text x="979.6" y="449.0" text-anchor="start" class="pt-sub">TTFT 7.99s</text>
-<circle cx="912.0" cy="398.3" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
-<text x="920.0" y="412.3" text-anchor="start" class="pt-label" fill="#ea580c">B=2 (27.1/42)</text>
-<circle cx="843.7" cy="417.5" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
-<circle cx="820.5" cy="419.4" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
-<text x="828.5" y="433.4" text-anchor="start" class="pt-label" fill="#ea580c">B=4 (16.9/35)</text>
-<text x="828.5" y="444.4" text-anchor="start" class="pt-sub">TTFT 22.18s</text>
-<circle cx="772.1" cy="427.9" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
-<circle cx="756.8" cy="427.6" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
-<text x="764.8" y="441.6" text-anchor="start" class="pt-label" fill="#ea580c">B=8 (9.9/32)</text>
-<text x="764.8" y="452.6" text-anchor="start" class="pt-sub">TTFT 38.59s</text>
+<circle cx="970.7" cy="423.0" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="976.7" y="439.0" text-anchor="start" class="pt-label" fill="#ea580c">B=1 (33.6/34)</text>
+<text x="976.7" y="450.0" text-anchor="start" class="pt-sub">TTFT 8.07s</text>
+<circle cx="910.3" cy="399.2" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="918.3" y="413.2" text-anchor="start" class="pt-label" fill="#ea580c">B=2 (26.9/41)</text>
+<circle cx="843.3" cy="417.8" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="819.1" cy="420.0" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="827.1" y="434.0" text-anchor="start" class="pt-label" fill="#ea580c">B=4 (16.8/35)</text>
+<text x="827.1" y="445.0" text-anchor="start" class="pt-sub">TTFT 22.22s</text>
+<circle cx="774.1" cy="427.3" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="755.6" cy="428.4" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="763.6" y="442.4" text-anchor="start" class="pt-label" fill="#ea580c">B=8 (9.7/32)</text>
+<text x="763.6" y="453.4" text-anchor="start" class="pt-sub">TTFT 38.81s</text>
 <text x="20" y="325.0" text-anchor="middle" class="axis-label" transform="rotate(-90 20 325.0)">Total Decode Throughput (tok/s)</text>
-<text x="72" y="598" class="note">B=1 decode: Tortoise 1.97× faster at 1K (69.4 vs 35.2), 1.63× at 32K (55.4 vs 34.0). SGLang 32K sweep missed cache; live UnifiedRadixCache hits 33.6K in 0.30s (B=1). Boot: ~30s vs ~8m.</text>
+<text x="72" y="598" class="note">B=1 decode: Tortoise 1.97× faster at 1K (69.4 vs 35.2), 1.63× at 32K (55.4 vs 33.6). On llama-benchy 32K, SGLang UnifiedRadixCache got 0 cached tokens after tg=256 (hits 33.6K in 0.30s when tg=3). Boot: ~30s vs ~8m.</text>
 </svg>

@@ -8,7 +8,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **69.4 tok/s** | **161.0 tok/s** (133.0 avg) | **55.4 tok/s** | **118.7 tok/s** (94.3 avg) | **0.96 s** (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
-| 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 34.0 tok/s | 83.3 tok/s (32.2 avg*) | **0.30 s** *(live UnifiedRadixCache; 7.99 s on sweep miss)* |
+| 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
 
 ---
 
@@ -86,16 +86,16 @@ Same NVIDIA GB10 GPU, same `Qwen4-35B-A3B-NVFP4` weights (both without DFlash2 s
 
 ### Coding-Agent Cached `32K prefix + 1K delta / 256` (`depth=32768`, `--enable-prefix-caching`)
 
-> **Important caveat on SGLang 32K numbers:** In the `llama-benchy` 32K sweep below, SGLang missed its radix cache (`7.99 s`–`38.59 s` TTFT, matching its cold 32K TTFT), which also depressed its multi-batch `B=2..8` aggregate decode. A subsequent live verification of `lmsysorg/sglang:qwen4` (`a574b8c4d271`) with the DGX Spark NVFP4 cookbook flags confirmed that SGLang's **`UnifiedRadixCache` (`FULL` + `MAMBA`, `page_size=64`) does work** on `Qwen4-35B-A3B-NVFP4`: at `B=1` (`33,632` prompt tokens), SGLang cached **`33,600` tokens** and dropped TTFT from **7,615.5 ms** (cold) to **304.5 ms** (25.0× speedup; **521.5 ms** on multi-turn append) — faster than Tortoise's **959 ms** due to SGLang's ~3× faster 1K delta prefill.
+> **Verified SGLang `UnifiedRadixCache` behavior:** We reran the full `llama-benchy` 32K sweep on `lmsysorg/sglang:qwen4` (`a574b8c4d271`) with DGX Spark cookbook flags and confirmed in server logs that `UnifiedRadixCache` (`FULL` + `MAMBA`, `page_size=64`, 10.58 GB Mamba pool) was active. On a short probe (`tg=3` tokens generated), SGLang hit **`33,600` cached tokens** and dropped `B=1` TTFT from **7,615.5 ms → 304.5 ms** (25.0× speedup). However, on the full `llama-benchy` sweep where Phase 1 generates **`tg=256` tokens** before branching at the system prompt, SGLang logged **`#cached-token: 0`** on every inference request (`7.75 s` cold → `8.07 s` cached at `B=1`; `37.66 s` → `38.81 s` at `B=8`), whereas Tortoise's dedicated `sys_prefix_cache` snapshots explicitly at `system_prefix_len` and hits 100% of the time.
 
-| `B` | Tortoise `v0.1.1` Per-Agent | SGLang Per-Agent | Tortoise Total (Avg / Peak) | SGLang Total (Avg / Peak) | Tortoise TTFT | SGLang Sweep TTFT *(radix miss)* |
+| `B` | Tortoise `v0.1.1` Per-Agent | SGLang Per-Agent | Tortoise Total (Avg / Peak) | SGLang Total (Avg / Peak) | Tortoise TTFT | SGLang Sweep TTFT *(`#cached-token: 0`)* |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | **55.41** (**1.63×**) | 33.95 | **55.4 / 56.0** | 34.0 / 34.3 | **959 ms** | 7,993 ms *(305 ms live hit)* |
-| 2 | **36.81** (**1.36×**) | 27.11 | **67.9 / 74.7** | 41.5 / 55.0 | **1,520 ms** | 13,696 ms |
-| 3 | **29.37** (**1.50×**) | 19.52 | **75.5 / 89.7** | 35.4 / 60.3 | **2,301 ms** | 18,086 ms |
-| 4 | **24.71** (**1.46×**) | 16.94 | **84.4 / 101.3** | 34.8 / 69.3 | **2,623 ms** | 22,180 ms |
-| 6 | **16.49** (**1.43×**) | 11.57 | **82.4 / 102.0** | 32.1 / 73.0 | **4,144 ms** | 30,438 ms |
-| 8 | **14.35** (**1.45×**) | 9.87 | **94.3 / 118.7** | 32.2 / 83.3 | **4,589 ms** | 38,588 ms |
+| 1 | **55.41** (**1.65×**) | 33.63 | **55.4 / 56.0** | 33.6 / 34.0 | **959 ms** | 8,074 ms *(305 ms on `tg=3` check)* |
+| 2 | **36.81** (**1.37×**) | 26.92 | **67.9 / 74.7** | 41.3 / 55.0 | **1,520 ms** | 13,703 ms |
+| 3 | **29.37** (**1.51×**) | 19.48 | **75.5 / 89.7** | 35.3 / 60.0 | **2,301 ms** | 18,383 ms |
+| 4 | **24.71** (**1.47×**) | 16.79 | **84.4 / 101.3** | 34.6 / 68.7 | **2,623 ms** | 22,218 ms |
+| 6 | **16.49** (**1.40×**) | 11.79 | **82.4 / 102.0** | 32.3 / 73.0 | **4,144 ms** | 30,457 ms |
+| 8 | **14.35** (**1.47×**) | 9.73 | **94.3 / 118.7** | 31.9 / 82.3 | **4,589 ms** | 38,805 ms |
 
 ### Takeaways & Next Optimization Targets
 - **Interactive single & low-batch decode (`B=1..4`):** Tortoise `v0.1.1` wins decisively on per-agent decode speed — **1.97× faster solo decode at 1K** (69.4 vs 35.2 tok/s), **1.63× faster solo decode at 32K** (55.4 vs 34.0 tok/s), and **~30s cold startup** vs SGLang's **~8m10s** cold start (157s weight load + CUDA graph / FlashInfer / TileLang JIT).
