@@ -279,6 +279,13 @@ pub struct DeviceBuf {
 unsafe impl Send for DeviceBuf {}
 unsafe impl Sync for DeviceBuf {}
 
+/// Async device-to-device copy on the engine stream between raw pointers (e.g. row offsets).
+pub fn memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> Result<()> {
+    let err = unsafe { cuda_memcpy_d2d(dst, src, bytes) };
+    if err != 0 { bail!("cudaMemcpy D2D (raw) failed: {}", err); }
+    Ok(())
+}
+
 impl DeviceBuf {
     pub fn alloc(bytes: usize) -> Result<Self> {
         let ptr = unsafe { cuda_alloc(bytes) };

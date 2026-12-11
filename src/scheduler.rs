@@ -86,18 +86,20 @@ impl PrefillJob {
 /// Chunked-prefill policy.
 #[derive(Clone, Copy, Debug)]
 pub struct SchedulerConfig {
-    /// Max prefill chunk (tokens) while other agents are decoding. Smaller = less decode
-    /// jitter, larger = more efficient prefill. When no agent is decoding, the full
-    /// `PREFILL_CHUNK` is used.
+    /// Max prefill tokens per step (across sequences) while other agents are decoding.
+    /// Smaller = less decode jitter, larger = more efficient prefill.
     pub prefill_chunk_busy: usize,
     /// Target share of GPU time spent on prefill while agents are decoding (0.05..=1.0).
     /// 1.0 = prefill always runs when pending (one chunk per decode step).
     pub prefill_share: f64,
+    /// Max tokens packed into one prefill forward pass (across sequences) when no agent is
+    /// decoding. Also sizes the activation workspace (PREFILL_CHUNK..=4096).
+    pub prefill_batch_tokens: usize,
 }
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        Self { prefill_chunk_busy: 256, prefill_share: 0.5 }
+        Self { prefill_chunk_busy: 256, prefill_share: 0.5, prefill_batch_tokens: 2048 }
     }
 }
 
@@ -116,6 +118,10 @@ struct PrefixEntry {
 }
 
 const MAX_SYSTEM_PREFIXES: usize = 8;
+/// Sequences per packed prefill pass (bounded by the 8 logits rows of `verify_logits`).
+const MAX_PREFILL_SEQS: usize = 8;
+/// Upper bound for the packed prefill workspace (MoE activation scratch is sized for this).
+const MAX_PREFILL_BATCH_TOKENS: usize = 4096;
 const MAX_TURN_PREFIXES: usize = 24;
 const MAX_TURN_PREFIX_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap (safe for 16+ agents on 128 GB GB10)
 
@@ -202,7 +208,8 @@ pub fn spawn_scheduler(
     config: SchedulerConfig,
 ) -> Result<BatchSchedulerHandle> {
     let max_slots = max_slots.clamp(1, 8);
-    let prefill_chunk_busy = config.prefill_chunk_busy.clamp(16, PREFILL_CHUNK);
+    let prefill_batch_tokens = config.prefill_batch_tokens.clamp(PREFILL_CHUNK, MAX_PREFILL_BATCH_TOKENS);
+    let prefill_chunk_busy = config.prefill_chunk_busy.clamp(16, prefill_batch_tokens);
     let prefill_share = config.prefill_share.clamp(0.05, 1.0);
     // Decode time earns prefill credit at this rate (share 0.5 -> 1 ms decode buys 1 ms prefill).
     let credit_rate = if prefill_share >= 1.0 { f64::INFINITY } else { prefill_share / (1.0 - prefill_share) };
@@ -210,7 +217,7 @@ pub fn spawn_scheduler(
     let store_bg = store.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
 
-    let mut workspace = Workspace::new(PREFILL_CHUNK)?;
+    let mut workspace = Workspace::new(prefill_batch_tokens)?;
     let df_ws = if dflash.is_some() {
         Some(DFlash2Workspace::new(PREFILL_CHUNK)?)
     } else {
@@ -227,8 +234,8 @@ pub fn spawn_scheduler(
         });
     }
     info!(
-        "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots (max_context={}, chunked prefill: busy_chunk={}, share={:.2})",
-        max_slots, max_context, prefill_chunk_busy, prefill_share
+        "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots (max_context={}, chunked+batched prefill: batch_tokens={}, busy_tokens={}, share={:.2})",
+        max_slots, max_context, prefill_batch_tokens, prefill_chunk_busy, prefill_share
     );
 
     std::thread::Builder::new()
@@ -416,82 +423,136 @@ pub fn spawn_scheduler(
                     prefill_credit_ms = 0.0;
                 }
 
-                // 2b. Run ONE prefill chunk, interleaved with decode steps.
-                //     - No agent decoding: full PREFILL_CHUNK, no throttling.
-                //     - Agents decoding: smaller chunk, and only while prefill credit >= 0
+                // 2b. Run ONE prefill step, interleaved with decode steps.
+                //     The step packs chunks from SEVERAL prefilling jobs into one forward pass
+                //     (shortest-remaining-first), up to a token budget:
+                //     - No agent decoding: `prefill_batch_tokens`, no throttling.
+                //     - Agents decoding: `prefill_chunk_busy`, and only while prefill credit >= 0
                 //       (decode time earns credit at `credit_rate`, prefill time spends it).
-                //     - Shortest-remaining-first, ties by admission order, so short requests
-                //       aren't stuck behind a long prompt.
+                //     DFlash jobs are prefilled alone (their draft cache ingests per-sequence taps).
                 let decoders_waiting = !active.is_empty();
                 if !prefilling.is_empty() && (!decoders_waiting || prefill_credit_ms >= 0.0) {
-                    let pi = prefilling
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, p)| (p.remaining(), p.admit_seq))
-                        .map(|(i, _)| i)
-                        .unwrap();
-                    let chunk_cap = if decoders_waiting { prefill_chunk_busy } else { PREFILL_CHUNK };
+                    let mut order: Vec<usize> = (0..prefilling.len()).collect();
+                    order.sort_by_key(|&i| (prefilling[i].remaining(), prefilling[i].admit_seq));
 
-                    let p = &mut prefilling[pi];
-                    let slot = &mut slots[p.slot_idx];
-                    let total = p.job.delta_tokens.len();
-                    let off = p.off;
-                    let mut end = (off + chunk_cap).min(total);
-                    if p.want_sys_snap && off < p.job.system_prefix_len && end > p.job.system_prefix_len {
-                        end = p.job.system_prefix_len;
-                    }
-                    let is_last = end == total;
-                    let chunk_start = slot.cache.seq_len;
-
-                    let ct0 = Instant::now();
-                    let mut res = model.forward_chunk(
-                        &mut workspace,
-                        &mut slot.cache,
-                        p.slot_idx,
-                        &p.job.delta_tokens[off..end],
-                        is_last,
-                        p.use_dflash,
-                    );
-                    if res.is_ok() && p.use_dflash {
-                        if let (Some(ref df), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
-                            let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, end - off, chunk_start);
+                    // plan entries: (index into `prefilling`, chunk start, chunk end)
+                    let mut plan: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut budget = if decoders_waiting { prefill_chunk_busy } else { prefill_batch_tokens };
+                    for &i in &order {
+                        if budget == 0 || plan.len() >= MAX_PREFILL_SEQS {
+                            break;
+                        }
+                        let p = &prefilling[i];
+                        if p.use_dflash && !plan.is_empty() {
+                            continue;
+                        }
+                        let cap = if p.use_dflash { budget.min(PREFILL_CHUNK) } else { budget };
+                        let total = p.job.delta_tokens.len();
+                        let mut end = (p.off + cap).min(total);
+                        if p.want_sys_snap && p.off < p.job.system_prefix_len && end > p.job.system_prefix_len {
+                            end = p.job.system_prefix_len;
+                        }
+                        plan.push((i, p.off, end));
+                        budget -= end - p.off;
+                        if p.use_dflash {
+                            break;
                         }
                     }
+                    let step_tokens: usize = plan.iter().map(|&(_, off, end)| end - off).sum();
+                    let batched = plan.len() > 1;
+
+                    let ct0 = Instant::now();
+                    let mut res = if !batched {
+                        let (pi, off, end) = plan[0];
+                        let p = &prefilling[pi];
+                        let slot = &mut slots[p.slot_idx];
+                        let is_last = end == p.job.delta_tokens.len();
+                        let chunk_start = slot.cache.seq_len;
+                        let r = model.forward_chunk(
+                            &mut workspace,
+                            &mut slot.cache,
+                            p.slot_idx,
+                            &p.job.delta_tokens[off..end],
+                            is_last,
+                            p.use_dflash,
+                        );
+                        if r.is_ok() && p.use_dflash {
+                            if let (Some(ref df), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
+                                let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, end - off, chunk_start);
+                            }
+                        }
+                        r
+                    } else {
+                        // Every job owns a distinct slot, so these mutable cache borrows never alias.
+                        let mut cache_ptrs: Vec<*mut SessionCache> = plan
+                            .iter()
+                            .map(|&(pi, _, _)| &mut slots[prefilling[pi].slot_idx].cache as *mut SessionCache)
+                            .collect();
+                        let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+                        let chunks: Vec<&[i32]> = plan.iter().map(|&(pi, off, end)| &prefilling[pi].job.delta_tokens[off..end]).collect();
+                        let need_logits: Vec<bool> = plan.iter().map(|&(pi, _, end)| end == prefilling[pi].job.delta_tokens.len()).collect();
+                        model.forward_prefill_batch(&mut workspace, &mut cache_refs, &chunks, &need_logits)
+                    };
                     // Synchronize so the fair-share accounting sees real GPU time.
                     if res.is_ok() {
                         res = crate::cuda::sync();
                     }
-                    let chunk_ms = ct0.elapsed().as_secs_f64() * 1000.0;
-                    p.compute_ms += chunk_ms;
+                    let step_ms = ct0.elapsed().as_secs_f64() * 1000.0;
                     if decoders_waiting {
-                        prefill_credit_ms -= chunk_ms;
+                        prefill_credit_ms -= step_ms;
+                    }
+                    if batched {
+                        info!(
+                            "prefill_batch seqs={} tokens={} time={:.1}ms ({:.0} tok/s)",
+                            plan.len(), step_tokens, step_ms,
+                            if step_ms > 0.0 { step_tokens as f64 / (step_ms / 1000.0) } else { 0.0 }
+                        );
                     }
 
                     if let Err(e) = res {
-                        let p = prefilling.swap_remove(pi);
-                        slots[p.slot_idx].busy = false;
-                        slots[p.slot_idx].resident_resp_id = None;
-                        let _ = p.job.token_tx.send(JobEvent::Error(e.to_string()));
+                        let mut idx: Vec<usize> = plan.iter().map(|&(pi, _, _)| pi).collect();
+                        idx.sort_unstable_by(|a, b| b.cmp(a));
+                        for pi in idx {
+                            let p = prefilling.swap_remove(pi);
+                            slots[p.slot_idx].busy = false;
+                            slots[p.slot_idx].resident_resp_id = None;
+                            let _ = p.job.token_tx.send(JobEvent::Error(e.to_string()));
+                        }
                     } else {
-                        if p.want_sys_snap && end == p.job.system_prefix_len {
-                            if let Ok(snap) = slot.cache.snapshot() {
-                                info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
-                                insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), snap, tick);
+                        // (index into `prefilling`, logits row in verify_logits if batched)
+                        let mut finished: Vec<(usize, Option<usize>)> = Vec::new();
+                        let mut logits_row = 0usize;
+                        for &(pi, off, end) in &plan {
+                            let p = &mut prefilling[pi];
+                            let slot = &mut slots[p.slot_idx];
+                            let total = p.job.delta_tokens.len();
+                            p.compute_ms += step_ms * (end - off) as f64 / step_tokens.max(1) as f64;
+                            if p.want_sys_snap && end == p.job.system_prefix_len {
+                                if let Ok(snap) = slot.cache.snapshot() {
+                                    info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
+                                    insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), snap, tick);
+                                }
+                            }
+                            p.off = end;
+                            if end == total {
+                                finished.push((pi, if batched { Some(logits_row) } else { None }));
+                                logits_row += 1;
+                            } else if total - p.prefix_matched > PREFILL_CHUNK {
+                                info!(
+                                    "prefill_progress resp={} {}/{} tokens ({:.1}s)",
+                                    p.job.resp_id, end, total, p.admitted_at.elapsed().as_secs_f64()
+                                );
                             }
                         }
-                        p.off = end;
-                        let tokens_to_prefill = total - p.prefix_matched;
-                        if tokens_to_prefill > PREFILL_CHUNK && !is_last {
-                            info!(
-                                "prefill_progress resp={} {}/{} tokens ({:.1}s)",
-                                p.job.resp_id, end, total, p.admitted_at.elapsed().as_secs_f64()
-                            );
-                        }
 
-                        if is_last {
+                        // Remove highest index first so swap_remove never moves a pending index.
+                        finished.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                        for (pi, row) in finished {
                             let p = prefilling.swap_remove(pi);
                             let PrefillJob { job, slot_idx, prefix_matched, use_dflash, admitted_at, compute_ms, .. } = p;
                             let slot = &mut slots[slot_idx];
+                            let total = job.delta_tokens.len();
+                            let tokens_to_prefill = total - prefix_matched;
 
                             if job.cache_prompt
                                 && job.previous_response_id.is_none()
@@ -513,8 +574,12 @@ pub fn spawn_scheduler(
                                 if compute_ms > 0.0 { tokens_to_prefill as f64 / (compute_ms / 1000.0) } else { 0.0 }
                             );
 
-                            // Logits of the last chunk are still in the workspace: nothing ran since.
-                            match model.sample_next_token(&mut workspace, job.temperature, job.top_p) {
+                            // Logits are still in the workspace: no other forward ran since this step.
+                            let sampled = match row {
+                                None => model.sample_next_token(&mut workspace, job.temperature, job.top_p),
+                                Some(r) => model.sample_logits_row(&mut workspace, r, job.temperature, job.top_p),
+                            };
+                            match sampled {
                                 Err(e) => {
                                     slot.busy = false;
                                     let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
