@@ -20,6 +20,8 @@ pub struct InferenceJob {
     pub temperature: f32,
     pub top_p: f32,
     pub store: bool,
+    pub ignore_eos: bool,
+    pub cache_prompt: bool,
     pub token_tx: mpsc::UnboundedSender<JobEvent>,
     pub finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
 }
@@ -49,6 +51,7 @@ struct ActiveJob {
     temperature: f32,
     top_p: f32,
     store: bool,
+    ignore_eos: bool,
     use_dflash: bool,
     df_steps: usize,
     df_acc_total: usize,
@@ -255,6 +258,11 @@ pub fn spawn_scheduler(
                                 Err(anyhow::anyhow!("previous_response_not_found: {}", prev_id))
                             }
                         }
+                    } else if !job.cache_prompt {
+                        if let Some(ref mut dc) = slot.df_cache {
+                            dc.reset();
+                        }
+                        slot.cache.reset()
                     } else {
                         // Search BOTH pinned system_tools cache and per-agent turn cache for longest prefix match
                         let best_turn = turn_prefix_cache
@@ -321,7 +329,8 @@ pub fn spawn_scheduler(
                     let t0 = Instant::now();
                     let mut off = prefix_matched;
                     let tokens_to_prefill = job.delta_tokens.len().saturating_sub(prefix_matched);
-                    let want_sys_snap = job.previous_response_id.is_none()
+                    let want_sys_snap = job.cache_prompt
+                        && job.previous_response_id.is_none()
                         && job.system_prefix_len >= 512
                         && job.system_prefix_len < job.delta_tokens.len()
                         && prefix_matched < job.system_prefix_len;
@@ -383,7 +392,8 @@ pub fn spawn_scheduler(
                         continue;
                     }
 
-                    if job.previous_response_id.is_none()
+                    if job.cache_prompt
+                        && job.previous_response_id.is_none()
                         && job.delta_tokens.len() >= 1024
                         && job.delta_tokens.len() > job.system_prefix_len + 128
                         && prefix_matched < job.delta_tokens.len()
@@ -410,7 +420,7 @@ pub fn spawn_scheduler(
                         }
                     };
                     let _ = job.token_tx.send(JobEvent::Token(first_tok));
-                    let hit_eos = first_tok == IM_END_ID || first_tok == ENDOFTEXT_ID;
+                    let hit_eos = !job.ignore_eos && (first_tok == IM_END_ID || first_tok == ENDOFTEXT_ID);
 
                     if hit_eos || job.max_output_tokens <= 1 {
                         if hit_eos && job.store {
@@ -428,6 +438,7 @@ pub fn spawn_scheduler(
                             temperature: job.temperature,
                             top_p: job.top_p,
                             store: job.store,
+                            ignore_eos: job.ignore_eos,
                             use_dflash,
                             df_steps: 0,
                             df_acc_total: 0,
@@ -516,8 +527,9 @@ pub fn spawn_scheduler(
                             let tok = draft_blk[idx + 1];
                             a.output_tokens += 1;
                             let _ = a.token_tx.send(JobEvent::Token(tok));
-                            if tok == IM_END_ID || tok == ENDOFTEXT_ID || a.output_tokens >= a.max_output_tokens {
-                                hit_eos = tok == IM_END_ID || tok == ENDOFTEXT_ID;
+                            let is_eos = !a.ignore_eos && (tok == IM_END_ID || tok == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
                                 done = true;
                                 break;
                             }
@@ -526,8 +538,9 @@ pub fn spawn_scheduler(
                             a.output_tokens += 1;
                             a.next_tok = bonus;
                             let _ = a.token_tx.send(JobEvent::Token(bonus));
-                            if bonus == IM_END_ID || bonus == ENDOFTEXT_ID || a.output_tokens >= a.max_output_tokens {
-                                hit_eos = bonus == IM_END_ID || bonus == ENDOFTEXT_ID;
+                            let is_eos = !a.ignore_eos && (bonus == IM_END_ID || bonus == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
                                 done = true;
                             }
                         }
@@ -564,7 +577,7 @@ pub fn spawn_scheduler(
                         a.output_tokens += 1;
                         a.next_tok = next_tok;
                         let _ = a.token_tx.send(JobEvent::Token(next_tok));
-                        let hit_eos = next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID;
+                        let hit_eos = !a.ignore_eos && (next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID);
                         if hit_eos || a.output_tokens >= a.max_output_tokens {
                             let a = active.remove(0);
                             if hit_eos && a.store {
@@ -623,7 +636,7 @@ pub fn spawn_scheduler(
                         a.next_tok = next_tok;
                         a.use_dflash = false; // df_cache not updated during batched steps
                         let _ = a.token_tx.send(JobEvent::Token(next_tok));
-                        let hit_eos = next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID;
+                        let hit_eos = !a.ignore_eos && (next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID);
                         if hit_eos || a.output_tokens >= a.max_output_tokens {
                             let slot = &mut slots[a.slot_idx];
                             if hit_eos && a.store {
