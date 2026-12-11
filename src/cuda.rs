@@ -447,7 +447,7 @@ impl CublasHandle {
             }
             return Ok(());
         }
-        if m <= 8 {
+        if m <= 5 {
             unsafe {
                 launch_nvfp4_gemm_small_m_nt(
                     a, w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
@@ -484,6 +484,15 @@ impl CublasHandle {
                     return Ok(());
                 }
             }
+        }
+        if m <= 8 {
+            unsafe {
+                launch_nvfp4_gemm_small_m_nt(
+                    a, w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                    c, m, w.n, w.k, if out_f32 { 1 } else { 0 },
+                );
+            }
+            return Ok(());
         }
         let needed = (w.n as usize) * (w.k as usize) * 2;
         assert!(needed <= scratch_bf16.len_bytes(), "dequant_scratch too small: {} > {}", needed, scratch_bf16.len_bytes());
