@@ -34,33 +34,6 @@ Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG
 
 > **Known limitation:** prefill currently runs one request at a time and blocks decoding while it runs. That's why the llama-benchy averages at `B≥4` are well below the pure-decode numbers, and why cold TTFT grows linearly with concurrency. Batched/chunked prefill is the next optimization.
 
-### Pure decode (engine-internal timers)
-
-```mermaid
-xychart-beta
-    title "Pure Decode Throughput (tok/s, engine-internal) — NVIDIA GB10"
-    x-axis ["Solo 56K ctx", "Solo 22K ctx", "Solo short ctx", "4x Parallel (agg)", "8x Parallel (agg)"]
-    y-axis "Tokens / sec" 0 --> 200
-    bar [47.1, 57.0, 69.6, 139.5, 175.8]
-```
-
-```mermaid
-xychart-beta
-    title "Prefill Throughput (tok/s) — Blackwell FP4 TC + GQA-8 FlashAttn"
-    x-axis ["0-56K avg", "0-22K avg"]
-    y-axis "Tokens / sec" 0 --> 2000
-    bar [1474, 1739]
-```
-
-| Workload | Context | Pure Decode | Per-Agent | End-to-End |
-| :--- | ---: | ---: | ---: | ---: |
-| Solo (`B=1`) | short | **69.6 tok/s** | 69.6 tok/s | 65.0 tok/s |
-| Solo (`B=1`) | 22,135 tok | **57.0 tok/s** | 57.0 tok/s | — |
-| Solo (`B=1`) | 55,935 tok | **47.1 tok/s** | 47.1 tok/s | — |
-| 4× Parallel (`B=4`) | short | **139.5 tok/s** | 34.9 tok/s | 134.7 tok/s |
-| 8× Parallel (`B=8`) | short | **175.8 tok/s** | 22.0 tok/s | 168.4 tok/s |
-
-The `B=4` / `B=8` rows require `--max-slots 4` / `--max-slots 8` (the Quick Start below uses 4).
 
 ## Quick Start
 
