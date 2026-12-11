@@ -62,6 +62,45 @@ struct ActiveJob {
     finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
 }
 
+/// A job that owns a GPU slot and is still prefilling its prompt.
+/// Prefill runs in chunks interleaved with decode steps (see `SchedulerConfig`),
+/// so decoding agents are never frozen for a whole prompt.
+struct PrefillJob {
+    job: InferenceJob,
+    slot_idx: usize,
+    off: usize,
+    prefix_matched: usize,
+    use_dflash: bool,
+    want_sys_snap: bool,
+    admitted_at: Instant,
+    compute_ms: f64,
+    admit_seq: u64,
+}
+
+impl PrefillJob {
+    fn remaining(&self) -> usize {
+        self.job.delta_tokens.len().saturating_sub(self.off)
+    }
+}
+
+/// Chunked-prefill policy.
+#[derive(Clone, Copy, Debug)]
+pub struct SchedulerConfig {
+    /// Max prefill chunk (tokens) while other agents are decoding. Smaller = less decode
+    /// jitter, larger = more efficient prefill. When no agent is decoding, the full
+    /// `PREFILL_CHUNK` is used.
+    pub prefill_chunk_busy: usize,
+    /// Target share of GPU time spent on prefill while agents are decoding (0.05..=1.0).
+    /// 1.0 = prefill always runs when pending (one chunk per decode step).
+    pub prefill_share: f64,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self { prefill_chunk_busy: 256, prefill_share: 0.5 }
+    }
+}
+
 struct GpuSlot {
     cache: SessionCache,
     df_cache: Option<DFlash2Cache>,
@@ -160,8 +199,13 @@ pub fn spawn_scheduler(
     max_context: usize,
     max_slots: usize,
     max_stored_responses: usize,
+    config: SchedulerConfig,
 ) -> Result<BatchSchedulerHandle> {
     let max_slots = max_slots.clamp(1, 8);
+    let prefill_chunk_busy = config.prefill_chunk_busy.clamp(16, PREFILL_CHUNK);
+    let prefill_share = config.prefill_share.clamp(0.05, 1.0);
+    // Decode time earns prefill credit at this rate (share 0.5 -> 1 ms decode buys 1 ms prefill).
+    let credit_rate = if prefill_share >= 1.0 { f64::INFINITY } else { prefill_share / (1.0 - prefill_share) };
     let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses)));
     let store_bg = store.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
@@ -183,8 +227,8 @@ pub fn spawn_scheduler(
         });
     }
     info!(
-        "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots (max_context={})",
-        max_slots, max_context
+        "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots (max_context={}, chunked prefill: busy_chunk={}, share={:.2})",
+        max_slots, max_context, prefill_chunk_busy, prefill_share
     );
 
     std::thread::Builder::new()
@@ -193,13 +237,16 @@ pub fn spawn_scheduler(
             let _ = crate::cuda::init_device(0);
             let mut pending: VecDeque<InferenceJob> = VecDeque::new();
             let mut active: Vec<ActiveJob> = Vec::new();
+            let mut prefilling: Vec<PrefillJob> = Vec::new();
             let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
             let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
             let mut tick: u64 = 0;
+            // Prefill credit in ms: decode steps earn it, prefill chunks spend it (only while agents decode).
+            let mut prefill_credit_ms: f64 = 0.0;
 
             loop {
                 // 1. Wait if idle, else drain all newly arrived concurrent requests
-                if active.is_empty() && pending.is_empty() {
+                if active.is_empty() && pending.is_empty() && prefilling.is_empty() {
                     match job_rx.blocking_recv() {
                         Some(j) => pending.push_back(j),
                         None => break,
@@ -325,129 +372,185 @@ pub fn spawn_scheduler(
                         continue;
                     }
 
-                    // Prefill remaining delta tokens
-                    let t0 = Instant::now();
-                    let mut off = prefix_matched;
-                    let tokens_to_prefill = job.delta_tokens.len().saturating_sub(prefix_matched);
+                    // Queue for chunked prefill (no forward pass here, so decoding agents keep running).
+                    // The slot's cache no longer matches any stored response once prefill starts.
+                    slot.resident_resp_id = None;
+                    if job.delta_tokens.len() <= prefix_matched {
+                        slot.busy = false;
+                        let _ = job.token_tx.send(JobEvent::Error("empty_prompt: nothing to prefill".to_string()));
+                        continue;
+                    }
                     let want_sys_snap = job.cache_prompt
                         && job.previous_response_id.is_none()
                         && job.system_prefix_len >= 512
                         && job.system_prefix_len < job.delta_tokens.len()
                         && prefix_matched < job.system_prefix_len;
+                    prefilling.push(PrefillJob {
+                        job,
+                        slot_idx: chosen_slot,
+                        off: prefix_matched,
+                        prefix_matched,
+                        use_dflash,
+                        want_sys_snap,
+                        admitted_at: Instant::now(),
+                        compute_ms: 0.0,
+                        admit_seq: tick,
+                    });
+                }
 
-                    let mut prefill_err = None;
-                    let mut prefill_cancelled = false;
-                    while off < job.delta_tokens.len() {
-                        if job.token_tx.is_closed() {
-                            prefill_cancelled = true;
-                            break;
+                // Drop prefilling jobs whose client disconnected
+                prefilling.retain(|p| {
+                    if p.job.token_tx.is_closed() {
+                        info!(
+                            "job_cancelled_prefill resp={} slot={} at={}/{}",
+                            p.job.resp_id, p.slot_idx, p.off, p.job.delta_tokens.len()
+                        );
+                        slots[p.slot_idx].busy = false;
+                        slots[p.slot_idx].resident_resp_id = None;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if prefilling.is_empty() {
+                    prefill_credit_ms = 0.0;
+                }
+
+                // 2b. Run ONE prefill chunk, interleaved with decode steps.
+                //     - No agent decoding: full PREFILL_CHUNK, no throttling.
+                //     - Agents decoding: smaller chunk, and only while prefill credit >= 0
+                //       (decode time earns credit at `credit_rate`, prefill time spends it).
+                //     - Shortest-remaining-first, ties by admission order, so short requests
+                //       aren't stuck behind a long prompt.
+                let decoders_waiting = !active.is_empty();
+                if !prefilling.is_empty() && (!decoders_waiting || prefill_credit_ms >= 0.0) {
+                    let pi = prefilling
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, p)| (p.remaining(), p.admit_seq))
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    let chunk_cap = if decoders_waiting { prefill_chunk_busy } else { PREFILL_CHUNK };
+
+                    let p = &mut prefilling[pi];
+                    let slot = &mut slots[p.slot_idx];
+                    let total = p.job.delta_tokens.len();
+                    let off = p.off;
+                    let mut end = (off + chunk_cap).min(total);
+                    if p.want_sys_snap && off < p.job.system_prefix_len && end > p.job.system_prefix_len {
+                        end = p.job.system_prefix_len;
+                    }
+                    let is_last = end == total;
+                    let chunk_start = slot.cache.seq_len;
+
+                    let ct0 = Instant::now();
+                    let mut res = model.forward_chunk(
+                        &mut workspace,
+                        &mut slot.cache,
+                        p.slot_idx,
+                        &p.job.delta_tokens[off..end],
+                        is_last,
+                        p.use_dflash,
+                    );
+                    if res.is_ok() && p.use_dflash {
+                        if let (Some(ref df), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
+                            let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, end - off, chunk_start);
                         }
-                        let mut end = (off + PREFILL_CHUNK).min(job.delta_tokens.len());
-                        if want_sys_snap && off < job.system_prefix_len && end > job.system_prefix_len {
-                            end = job.system_prefix_len;
-                        }
-                        let is_last = end == job.delta_tokens.len();
-                        let chunk_start = slot.cache.seq_len;
-                        if let Err(e) = model.forward_chunk(
-                            &mut workspace,
-                            &mut slot.cache,
-                            chosen_slot,
-                            &job.delta_tokens[off..end],
-                            is_last,
-                            use_dflash,
-                        ) {
-                            prefill_err = Some(e);
-                            break;
-                        }
-                        if use_dflash {
-                            if let (Some(ref df), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
-                                let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, end - off, chunk_start);
-                            }
-                        }
-                        if want_sys_snap && end == job.system_prefix_len {
+                    }
+                    // Synchronize so the fair-share accounting sees real GPU time.
+                    if res.is_ok() {
+                        res = crate::cuda::sync();
+                    }
+                    let chunk_ms = ct0.elapsed().as_secs_f64() * 1000.0;
+                    p.compute_ms += chunk_ms;
+                    if decoders_waiting {
+                        prefill_credit_ms -= chunk_ms;
+                    }
+
+                    if let Err(e) = res {
+                        let p = prefilling.swap_remove(pi);
+                        slots[p.slot_idx].busy = false;
+                        slots[p.slot_idx].resident_resp_id = None;
+                        let _ = p.job.token_tx.send(JobEvent::Error(e.to_string()));
+                    } else {
+                        if p.want_sys_snap && end == p.job.system_prefix_len {
                             if let Ok(snap) = slot.cache.snapshot() {
-                                info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", job.resp_id, end);
-                                insert_system_prefix(&mut sys_prefix_cache, job.delta_tokens[..end].to_vec(), snap, tick);
+                                info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
+                                insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), snap, tick);
                             }
                         }
-                        if tokens_to_prefill > PREFILL_CHUNK {
+                        p.off = end;
+                        let tokens_to_prefill = total - p.prefix_matched;
+                        if tokens_to_prefill > PREFILL_CHUNK && !is_last {
                             info!(
                                 "prefill_progress resp={} {}/{} tokens ({:.1}s)",
-                                job.resp_id, end, job.delta_tokens.len(), t0.elapsed().as_secs_f64()
+                                p.job.resp_id, end, total, p.admitted_at.elapsed().as_secs_f64()
                             );
                         }
-                        off = end;
-                    }
 
-                    if prefill_cancelled {
-                        info!("job_cancelled_prefill resp={} slot={} at={}/{}", job.resp_id, chosen_slot, off, job.delta_tokens.len());
-                        slot.busy = false;
-                        slot.resident_resp_id = None;
-                        continue;
-                    }
-                    if let Some(e) = prefill_err {
-                        slot.busy = false;
-                        slot.resident_resp_id = None;
-                        let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
-                        continue;
-                    }
+                        if is_last {
+                            let p = prefilling.swap_remove(pi);
+                            let PrefillJob { job, slot_idx, prefix_matched, use_dflash, admitted_at, compute_ms, .. } = p;
+                            let slot = &mut slots[slot_idx];
 
-                    if job.cache_prompt
-                        && job.previous_response_id.is_none()
-                        && job.delta_tokens.len() >= 1024
-                        && job.delta_tokens.len() > job.system_prefix_len + 128
-                        && prefix_matched < job.delta_tokens.len()
-                    {
-                        if let Ok(snap) = slot.cache.snapshot() {
-                            insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), snap, tick);
+                            if job.cache_prompt
+                                && job.previous_response_id.is_none()
+                                && job.delta_tokens.len() >= 1024
+                                && job.delta_tokens.len() > job.system_prefix_len + 128
+                                && prefix_matched < job.delta_tokens.len()
+                            {
+                                if let Ok(snap) = slot.cache.snapshot() {
+                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), snap, tick);
+                                }
+                            }
+
+                            // prefill_ms = admission -> first token (includes time interleaved with decode)
+                            let prefill_ms = admitted_at.elapsed().as_secs_f64() * 1000.0;
+                            info!(
+                                "prefill_done resp={} slot={} total={} cached={} computed={} prefill={:.1}ms compute={:.1}ms ({:.0} tok/s compute)",
+                                job.resp_id, slot_idx, total, prefix_matched, tokens_to_prefill,
+                                prefill_ms, compute_ms,
+                                if compute_ms > 0.0 { tokens_to_prefill as f64 / (compute_ms / 1000.0) } else { 0.0 }
+                            );
+
+                            // Logits of the last chunk are still in the workspace: nothing ran since.
+                            match model.sample_next_token(&mut workspace, job.temperature, job.top_p) {
+                                Err(e) => {
+                                    slot.busy = false;
+                                    let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
+                                }
+                                Ok(first_tok) => {
+                                    let _ = job.token_tx.send(JobEvent::Token(first_tok));
+                                    let hit_eos = !job.ignore_eos && (first_tok == IM_END_ID || first_tok == ENDOFTEXT_ID);
+                                    if hit_eos || job.max_output_tokens <= 1 {
+                                        if hit_eos && job.store {
+                                            let _ = model.forward_chunk(&mut workspace, &mut slot.cache, slot_idx, &[IM_END_ID], false, false);
+                                        }
+                                        finish_slot(slot, &job.resp_id, job.store, hit_eos, prefill_ms, 0.0, 1, prefix_matched, &job.token_tx, job.finalize_tx);
+                                    } else {
+                                        active.push(ActiveJob {
+                                            slot_idx,
+                                            resp_id: job.resp_id,
+                                            next_tok: first_tok,
+                                            output_tokens: 1,
+                                            max_output_tokens: job.max_output_tokens,
+                                            temperature: job.temperature,
+                                            top_p: job.top_p,
+                                            store: job.store,
+                                            ignore_eos: job.ignore_eos,
+                                            use_dflash,
+                                            df_steps: 0,
+                                            df_acc_total: 0,
+                                            prefix_cached: prefix_matched,
+                                            prefill_ms,
+                                            decode_t0: Instant::now(),
+                                            token_tx: job.token_tx,
+                                            finalize_tx: job.finalize_tx,
+                                        });
+                                    }
+                                }
+                            }
                         }
-                    }
-
-                    let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    info!(
-                        "prefill_done resp={} slot={} total={} cached={} computed={} prefill={:.1}ms ({:.0} tok/s)",
-                        job.resp_id, chosen_slot, job.delta_tokens.len(), prefix_matched, tokens_to_prefill,
-                        prefill_ms,
-                        if prefill_ms > 0.0 { tokens_to_prefill as f64 / (prefill_ms / 1000.0) } else { 0.0 }
-                    );
-
-                    let first_tok = match model.sample_next_token(&mut workspace, job.temperature, job.top_p) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            slot.busy = false;
-                            let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
-                            continue;
-                        }
-                    };
-                    let _ = job.token_tx.send(JobEvent::Token(first_tok));
-                    let hit_eos = !job.ignore_eos && (first_tok == IM_END_ID || first_tok == ENDOFTEXT_ID);
-
-                    if hit_eos || job.max_output_tokens <= 1 {
-                        if hit_eos && job.store {
-                            let _ = model.forward_chunk(&mut workspace, &mut slot.cache, chosen_slot, &[IM_END_ID], false, false);
-                        }
-                        finish_slot(slot, &job.resp_id, job.store, hit_eos, prefill_ms, 0.0, 1, prefix_matched, &job.token_tx, job.finalize_tx);
-                    } else {
-                        slot.resident_resp_id = None;
-                        active.push(ActiveJob {
-                            slot_idx: chosen_slot,
-                            resp_id: job.resp_id,
-                            next_tok: first_tok,
-                            output_tokens: 1,
-                            max_output_tokens: job.max_output_tokens,
-                            temperature: job.temperature,
-                            top_p: job.top_p,
-                            store: job.store,
-                            ignore_eos: job.ignore_eos,
-                            use_dflash,
-                            df_steps: 0,
-                            df_acc_total: 0,
-                            prefix_cached: prefix_matched,
-                            prefill_ms,
-                            decode_t0: Instant::now(),
-                            token_tx: job.token_tx,
-                            finalize_tx: job.finalize_tx,
-                        });
                     }
                 }
 
@@ -469,6 +572,7 @@ pub fn spawn_scheduler(
 
                 // 3. Execute ONE decode step across ALL active parallel coding agents!
                 let b = active.len();
+                let step_t0 = Instant::now();
 
                 if b == 1 {
                     let a = &mut active[0];
@@ -651,6 +755,17 @@ pub fn spawn_scheduler(
                         }
                     }
                     active = still_active;
+                }
+
+                // Decode time earns prefill credit (only matters while jobs are prefilling).
+                if !prefilling.is_empty() {
+                    if credit_rate.is_infinite() {
+                        prefill_credit_ms = 0.0;
+                    } else {
+                        // Cap at one step's earnings so credit can't be banked into a long burst.
+                        let earned = step_t0.elapsed().as_secs_f64() * 1000.0 * credit_rate;
+                        prefill_credit_ms = (prefill_credit_ms + earned).min(earned);
+                    }
                 }
             }
         })?;
