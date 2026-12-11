@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::model::CacheSnapshot;
@@ -537,6 +537,13 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
             JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n, prefix_cached } => {
                 hit_eos = eos;
                 prefix_cached_tokens = prefix_cached;
+                let (_, truncated_tool_bytes) = parser.finish();
+                if truncated_tool_bytes > 0 {
+                    warn!(
+                        "resp={} truncated inside unclosed <tool_call> ({} bytes dropped at out={} tokens)",
+                        resp_id, truncated_tool_bytes, out_n
+                    );
+                }
                 info!("resp={} cached={} delta={} prefill={:.1}ms out={} decode={:.1} tok/s", resp_id, cached_tokens + prefix_cached, delta_len, prefill_ms, out_n, decode_tok_s);
                 break;
             }
@@ -737,6 +744,39 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
             JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens: out_n, prefix_cached } => {
                 hit_eos = eos;
                 prefix_cached_tokens = prefix_cached;
+                let (finish_events, truncated_tool_bytes) = parser.finish();
+                for pev in finish_events {
+                    match pev {
+                        ParseEvent::ThinkingEnd => {
+                            if let Some(ref id) = rs_id {
+                                let item = json!({"id": id, "type": "reasoning", "summary": [{"type": "summary_text", "text": parser.thinking_accum}], "content": [{"type": "reasoning_text", "text": parser.thinking_accum}]});
+                                output_items[rs_idx] = item.clone();
+                                send_sse(&tx, &mut seq, "response.output_item.done", json!({"output_index": rs_idx, "item": item}));
+                            }
+                        }
+                        ParseEvent::TextDelta(d) => {
+                            if msg_id.is_none() {
+                                let id = gen_id("msg");
+                                msg_idx = output_items.len();
+                                let item = json!({"id": id, "type": "message", "status": "in_progress", "role": "assistant", "content": []});
+                                output_items.push(item.clone());
+                                send_sse(&tx, &mut seq, "response.output_item.added", json!({"output_index": msg_idx, "item": item}));
+                                send_sse(&tx, &mut seq, "response.content_part.added", json!({"item_id": id, "output_index": msg_idx, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}));
+                                msg_id = Some(id);
+                            }
+                            if let Some(ref id) = msg_id {
+                                send_sse(&tx, &mut seq, "response.output_text.delta", json!({"item_id": id, "output_index": msg_idx, "content_index": 0, "delta": d}));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if truncated_tool_bytes > 0 {
+                    warn!(
+                        "stream_done resp={} truncated inside unclosed <tool_call> ({} bytes dropped at out={} tokens)",
+                        resp_id, truncated_tool_bytes, out_n
+                    );
+                }
                 let tool_summaries: Vec<String> = output_items.iter()
                     .filter(|it| it.get("type").and_then(|v| v.as_str()) == Some("function_call"))
                     .map(|it| {

@@ -398,6 +398,34 @@ impl Qwen4OutputParser {
         events
     }
 
+    /// Flush pending parser state when generation stops (e.g. `max_output_tokens` before EOS).
+    /// Returns `(events, truncated_tool_bytes)` where `truncated_tool_bytes > 0` means an
+    /// unclosed `<tool_call>` was cut off by the token limit.
+    pub fn finish(&mut self) -> (Vec<ParseEvent>, usize) {
+        let mut events = Vec::new();
+        let rem = self.utf8.flush();
+        if !rem.is_empty() {
+            self.emit_text(rem, &mut events);
+        }
+        if self.mode == ParserMode::Thinking && self.started_thinking {
+            events.push(ParseEvent::ThinkingEnd);
+            self.mode = ParserMode::Text;
+        }
+        let mut truncated_tool_bytes = 0usize;
+        if self.mode == ParserMode::ToolCall && !self.tool_buf.is_empty() {
+            truncated_tool_bytes = self.tool_buf.len();
+            let notice = format!(
+                "\n[Truncated: tool call ({} bytes) exceeded max_output_tokens before closing </tool_call>. Try splitting the output into smaller chunks.]",
+                truncated_tool_bytes
+            );
+            self.tool_buf.clear();
+            self.mode = ParserMode::Text;
+            self.text_accum.push_str(&notice);
+            events.push(ParseEvent::TextDelta(notice));
+        }
+        (events, truncated_tool_bytes)
+    }
+
     fn emit_text(&mut self, s: String, events: &mut Vec<ParseEvent>) {
         match self.mode {
             ParserMode::Thinking => {
