@@ -6,13 +6,99 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **69.4 tok/s** | **161.0 tok/s** (133.0 avg) | **55.4 tok/s** | **118.7 tok/s** (94.3 avg) | **0.96 s** (16.8× vs cold) |
+| 2026-12-12 | `perf/decode-hc-smallm-moe` (Tortoise) | `30776b3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | **171.3 tok/s** (144.2 avg) | **61.1 tok/s** | **132.3 tok/s** (107.7 avg) | **0.89 s** (15.6× vs cold) |
+| 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
 
 ---
 
-## `2026-12-11` — `v0.1.1` (commit `399166d`, chunked & packed batched prefill)
+## `2026-12-12` — `perf/decode-hc-smallm-moe` (commit `30776b3`, fused HC + small-M GEMM + grouped MoE + m>=6 FP4 Tensor Cores)
+
+### Environment & Configuration
+- **Hardware:** NVIDIA DGX Spark — single NVIDIA GB10 (`sm_121`, 273 GB/s LPDDR5X)
+- **Model:** `Qwen4-35B-A3B-NVFP4`
+- **Engine command:**
+  ```bash
+  qwen4-engine \
+    --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
+    --host 0.0.0.0 --port 8089 --max-context 262144 --max-slots 8
+  ```
+- **Benchmark harness:** `llama-benchy 0.4.1.dev1+ge9be34457` (`/v1/chat/completions`, `temperature=0`, `reasoning_effort="off"`, `--exact-tg`, `--runs 3 --warmup-runs 1`, latency mode `api`)
+- **Coherence check:** `PASSED`
+
+### Throughput–Interactivity Curve (`30776b3`)
+
+![Tortoise Throughput-Interactivity Curve (NVIDIA GB10)](throughput_interactivity_gb10.png)
+
+*(Vector source: [throughput_interactivity_gb10.svg](throughput_interactivity_gb10.svg), generator: [plot_ti_curve.py](plot_ti_curve.py))*
+
+### 1. Cold Baseline (`1K in / 256 out`, `depth=0`, `--no-cache`)
+
+Raw output: [ti_curve_cold_1k_256.md](ti_curve_cold_1k_256.md)
+
+| Concurrency (`B`) | Per-Agent Decode (tok/s) | Aggregate Avg Decode (tok/s) | Peak Decode (tok/s) | Prefill Total (tok/s) | Avg TTFT (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 75.65 ± 0.14 | 75.65 ± 0.14 | 76.00 | 1255.29 | 744 |
+| 2 | 48.25 ± 3.23 | 89.87 ± 0.64 | 97.33 | 1320.45 | 1,086 |
+| 3 | 40.16 ± 2.65 | 110.64 ± 3.08 | 122.67 | 1656.45 | 1,321 |
+| 4 | 33.43 ± 2.46 | 120.59 ± 5.18 | 135.67 | 1700.08 | 1,560 |
+| 6 | 25.32 ± 1.99 | 134.86 ± 4.93 | 155.33 | 1759.14 | 2,075 |
+| 8 | 20.97 ± 1.93 | 144.23 ± 3.66 | 171.33 | 1786.22 | 2,649 |
+
+### 2. Coding-Agent Cached Prefix (`32K prefix + 1K delta / 256 out`, `depth=32768`, `--enable-prefix-caching`)
+
+Raw output: [ti_curve_cached_32k_1k_256.md](ti_curve_cached_32k_1k_256.md)
+
+| Concurrency (`B`) | Per-Agent Decode (tok/s) | Aggregate Avg Decode (tok/s) | Peak Decode (tok/s) | Cached TTFT (ms) | Cold 32K TTFT (ms) | TTFT Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 61.11 ± 0.08 | 61.11 ± 0.08 | 62.00 | 887 | 13,840 | **15.6×** |
+| 2 | 40.39 ± 2.80 | 75.00 ± 0.25 | 82.00 | 1,339 | 23,047 | **17.2×** |
+| 3 | 31.93 ± 2.62 | 86.41 ± 5.27 | 97.67 | 1,886 | 31,643 | **16.8×** |
+| 4 | 26.18 ± 2.07 | 93.09 ± 2.86 | 106.67 | 2,228 | 40,139 | **18.0×** |
+| 6 | 20.06 ± 1.85 | 103.67 ± 3.22 | 123.67 | 2,989 | 57,046 | **19.1×** |
+| 8 | 16.11 ± 1.63 | 107.65 ± 0.33 | 132.33 | 3,804 | 74,525 | **19.6×** |
+
+### Key Gains vs. `v0.1.1` (`399166d`)
+- **Fused Hyper-Connections (`t <= 8`):** Fused `mix_down + scale + silu + block_inject` and 100%-occupied `mix_up + stream_mix` (fixing 24/32 idle lanes on `K=256`), lifting solo `B=1` decode **+9.0%** at 1K (`69.4 → 75.7 tok/s`) and **+10.3%** at 32K (`55.4 → 61.1 tok/s`).
+- **Small-M NVFP4 GEMM + `m >= 6` Blackwell FP4 Tensor Cores + GPU-only small-batch grouped MoE (`2 <= t <= 8`):** Lifted `B=8` cold 1K decode **+8.5% avg / +6.4% peak** (`133.0 / 161.0 → 144.2 / 171.3 tok/s`), `B=6` 32K cached decode **+25.8% avg** (`82.4 → 103.7 tok/s`), and `B=8` 32K cached decode **+14.1% avg / +11.5% peak** (`94.3 / 118.7 → 107.7 / 132.3 tok/s`).
+
+---
+
+## `2026-12-12` — Head-to-Head (`30776b3`) vs. `lmsysorg/sglang:qwen4` (`a574b8c4d271`)
+
+Same NVIDIA GB10 GPU, same `Qwen4-35B-A3B-NVFP4` weights (both without DFlash2 speculative decoding), same `llama-benchy` sweeps (`B = 1, 2, 3, 4, 6, 8`, `temp=0`, `enable_thinking=false`, `exact-tg=256`, `runs=3`, `warmup=1`).
+
+![Tortoise vs SGLang Throughput-Interactivity Curve](tortoise_vs_sglang_gb10.png)
+
+*(Vector source: [tortoise_vs_sglang_gb10.svg](tortoise_vs_sglang_gb10.svg); raw SGLang tables: [sglang_ti_curve_cold_1k_256.md](sglang_ti_curve_cold_1k_256.md), [sglang_ti_curve_cached_32k_1k_256.md](sglang_ti_curve_cached_32k_1k_256.md))*
+
+### Cold `1K / 256` (`depth=0`, `--no-cache`)
+| `B` | Tortoise Per-Agent | SGLang Per-Agent | Tortoise Total (Avg / Peak) | SGLang Total (Avg / Peak) | Tortoise TTFT | SGLang TTFT |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **75.65** (**2.15×**) | 35.20 | **75.7 / 76.0** | 35.2 / 36.0 | 744 ms | **309 ms** |
+| 2 | **48.25** (**1.41×**) | 34.31 | **89.9 / 97.3** | 68.6 / 70.0 | 1,086 ms | **610 ms** |
+| 3 | **40.16** (**1.37×**) | 29.32 | **110.6 / 122.7** | 87.9 / 90.0 | 1,321 ms | **819 ms** |
+| 4 | **33.43** (**1.11×**) | 30.03 | **120.6 / 135.7** | 120.1 / 121.3 | 1,560 ms | **1,033 ms** |
+| 6 | **25.32** | 24.36 | 134.9 / **155.3** | **146.1** / 148.0 | 2,075 ms | **1,526 ms** |
+| 8 | 20.97 | **23.73** | 144.2 / 171.3 | **189.7 / 192.0** | 2,649 ms | **2,035 ms** |
+
+### Coding-Agent Cached `32K prefix + 1K delta / 256` (`depth=32768`, `--enable-prefix-caching`)
+
+> **Verified SGLang `UnifiedRadixCache` behavior:** We reran the full `llama-benchy` 32K sweep on `lmsysorg/sglang:qwen4` (`a574b8c4d271`) with DGX Spark cookbook flags and confirmed in server logs that `UnifiedRadixCache` (`FULL` + `MAMBA`, `page_size=64`, 10.58 GB Mamba pool) was active. On a short probe (`tg=3` tokens generated), SGLang hit **`33,600` cached tokens** and dropped `B=1` TTFT from **7,615.5 ms → 304.5 ms** (25.0× speedup). However, on the full `llama-benchy` sweep where Phase 1 generates **`tg=256` tokens** before branching at the system prompt, SGLang logged **`#cached-token: 0`** on every inference request (`7.75 s` cold → `8.07 s` cached at `B=1`; `37.66 s` → `38.81 s` at `B=8`), whereas Tortoise's dedicated `sys_prefix_cache` snapshots explicitly at `system_prefix_len` and hits 100% of the time.
+
+| `B` | Tortoise Per-Agent | SGLang Per-Agent | Tortoise Total (Avg / Peak) | SGLang Total (Avg / Peak) | Tortoise TTFT | SGLang Sweep TTFT *(`#cached-token: 0`)* |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **61.11** (**1.82×**) | 33.63 | **61.1 / 62.0** | 33.6 / 34.0 | **887 ms** | 8,074 ms *(305 ms on `tg=3` check)* |
+| 2 | **40.39** (**1.50×**) | 26.92 | **75.0 / 82.0** | 41.3 / 55.0 | **1,339 ms** | 13,703 ms |
+| 3 | **31.93** (**1.64×**) | 19.48 | **86.4 / 97.7** | 35.3 / 60.0 | **1,886 ms** | 18,383 ms |
+| 4 | **26.18** (**1.56×**) | 16.79 | **93.1 / 106.7** | 34.6 / 68.7 | **2,228 ms** | 22,218 ms |
+| 6 | **20.06** (**1.70×**) | 11.79 | **103.7 / 123.7** | 32.3 / 73.0 | **2,989 ms** | 30,457 ms |
+| 8 | **16.11** (**1.66×**) | 9.73 | **107.7 / 132.3** | 31.9 / 82.3 | **3,804 ms** | 38,805 ms |
+
+---
+
+## `2026-12-11` — Historical Baseline: `v0.1.1` (commit `399166d`, chunked & packed batched prefill)
 
 ### Environment & Configuration
 - **Hardware:** NVIDIA DGX Spark — single NVIDIA GB10 (`sm_121`, 273 GB/s LPDDR5X)

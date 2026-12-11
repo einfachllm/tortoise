@@ -19,18 +19,18 @@ Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG
 
 | Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Prefill Total | Avg TTFT |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| `B=1` | **69.4 tok/s** | 69.4 tok/s | 70.0 tok/s | 1,359 tok/s | 0.77 s |
-| `B=2` | 46.5 tok/s | 86.5 tok/s | 94.0 tok/s | 1,388 tok/s | 1.12 s |
-| `B=4` | 33.1 tok/s | **114.1 tok/s** | 134.0 tok/s | 1,655 tok/s | 1.89 s |
-| `B=8` | 19.7 tok/s | **133.0 tok/s** | **161.0 tok/s** | 1,813 tok/s | 3.06 s |
+| `B=1` | **75.7 tok/s** | 75.7 tok/s | 76.0 tok/s | 1,255 tok/s | 0.74 s |
+| `B=2` | 48.3 tok/s | 89.9 tok/s | 97.3 tok/s | 1,320 tok/s | 1.09 s |
+| `B=4` | 33.4 tok/s | **120.6 tok/s** | 135.7 tok/s | 1,700 tok/s | 1.56 s |
+| `B=8` | 21.0 tok/s | **144.2 tok/s** | **171.3 tok/s** | 1,786 tok/s | 2.65 s |
 
 ### llama-benchy (`32K cached prefix + 1K delta / 256 out`, coding-agent pattern)
 
 | Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Cached TTFT | Cold 32K TTFT |
 | ---: | ---: | ---: | ---: | ---: |
-| `B=1` | **55.4 tok/s** | 55.4 tok/s | **0.96 s** | 16.1 s |
-| `B=4` | 24.7 tok/s | 84.4 tok/s | 2.62 s | 46.2 s |
-| `B=8` | 14.4 tok/s | **94.3 tok/s** | 4.59 s | 86.6 s |
+| `B=1` | **61.1 tok/s** | 61.1 tok/s | **0.89 s** | 13.8 s |
+| `B=4` | 26.2 tok/s | 93.1 tok/s | 2.23 s | 40.1 s |
+| `B=8` | 16.1 tok/s | **107.7 tok/s** | 3.80 s | 74.5 s |
 
 ![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
 
