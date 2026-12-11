@@ -16,7 +16,7 @@ use tracing::info;
 use crate::dflash2::DFlash2Model;
 use crate::model::Qwen4Model;
 use crate::responses_api::{build_router, AppState};
-use crate::scheduler::spawn_scheduler;
+use crate::scheduler::{spawn_scheduler, SchedulerConfig};
 use crate::tokenizer::Qwen4Tokenizer;
 
 #[derive(Parser, Debug)]
@@ -36,6 +36,13 @@ struct Args {
     max_slots: usize,
     #[arg(long, default_value_t = 32)]
     max_stored_responses: usize,
+    /// Max prefill chunk (tokens) while other agents are decoding (16..=1024).
+    /// Smaller = smoother decode, larger = faster prefill.
+    #[arg(long, default_value_t = 256)]
+    prefill_chunk_busy: usize,
+    /// Share of GPU time given to prefill while other agents are decoding (0.05..=1.0).
+    #[arg(long, default_value_t = 0.5)]
+    prefill_share: f64,
 }
 
 #[tokio::main]
@@ -55,7 +62,14 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let scheduler = spawn_scheduler(model, dflash, args.max_context, args.max_slots, args.max_stored_responses)?;
+    let scheduler = spawn_scheduler(
+        model,
+        dflash,
+        args.max_context,
+        args.max_slots,
+        args.max_stored_responses,
+        SchedulerConfig { prefill_chunk_busy: args.prefill_chunk_busy, prefill_share: args.prefill_share },
+    )?;
 
     let state = Arc::new(AppState { scheduler, tokenizer });
     let app = build_router(state);
