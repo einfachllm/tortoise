@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="606" viewBox="0 0 1240 606">
+<style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }.title { font-size: 20px; font-weight: 700; fill: #111827; }.subtitle { font-size: 12.2px; fill: #4b5563; }.panel-title { font-size: 14px; font-weight: 700; fill: #111827; }.panel-sub { font-size: 11px; fill: #6b7280; }.axis-label { font-size: 12.2px; font-weight: 600; fill: #1f2937; }.tick { font-size: 11px; fill: #4b5563; }.pt-label { font-size: 10.2px; font-weight: 700; paint-order: stroke; stroke: #fafbfc; stroke-width: 3.8px; stroke-linejoin: round; }.pt-sub { font-size: 9.2px; fill: #4b5563; paint-order: stroke; stroke: #fafbfc; stroke-width: 3.2px; stroke-linejoin: round; }.legend { font-size: 11.5px; font-weight: 600; fill: #1f2937; }.note { font-size: 10.5px; fill: #6b7280; }</style>
+<rect x="0" y="0" width="1240" height="606" fill="#ffffff"/>
+<text x="72" y="32" class="title">Tortoise (qwen4-engine) vs. SGLang (lmsysorg/sglang:qwen4) — NVIDIA GB10</text>
+<text x="72" y="52" class="subtitle">Same GPU (DGX Spark GB10, 273 GB/s) · Same weights (Qwen4-35B-A3B-NVFP4, no DFlash) · Same llama-benchy sweep (B = 1, 2, 3, 4, 6, 8 · temp=0 · exact-tg=256)</text>
+<line x1="72" y1="72" x2="98" y2="72" stroke="#2563eb" stroke-width="3.0"/>
+<circle cx="85" cy="72" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.2"/>
+<text x="105" y="76" class="legend">Tortoise (avg decode)</text>
+<line x1="250" y1="72" x2="276" y2="72" stroke="#93c5fd" stroke-width="2.0" stroke-dasharray="5,3"/>
+<text x="283" y="76" class="legend">Tortoise (peak)</text>
+<line x1="396" y1="72" x2="422" y2="72" stroke="#ea580c" stroke-width="3.0"/>
+<circle cx="409" cy="72" r="4" fill="#ea580c" stroke="#ffffff" stroke-width="1.2"/>
+<text x="429" y="76" class="legend">SGLang (avg decode)</text>
+<line x1="570" y1="72" x2="596" y2="72" stroke="#fdba74" stroke-width="2.0" stroke-dasharray="5,3"/>
+<text x="603" y="76" class="legend">SGLang (peak)</text>
+<text x="72" y="104" class="panel-title">A. Cold Short Context (1K in / 256 out)</text>
+<text x="612.0" y="104" text-anchor="end" class="panel-sub">depth=0, --no-cache</text>
+<rect x="72" y="122" width="540.0" height="406" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>
+<line x1="72.0" y1="122" x2="72.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="72.0" y="546" text-anchor="middle" class="tick">0</text>
+<line x1="145.0" y1="122" x2="145.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="145.0" y="546" text-anchor="middle" class="tick">10</text>
+<line x1="217.9" y1="122" x2="217.9" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="217.9" y="546" text-anchor="middle" class="tick">20</text>
+<line x1="290.9" y1="122" x2="290.9" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="290.9" y="546" text-anchor="middle" class="tick">30</text>
+<line x1="363.9" y1="122" x2="363.9" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="363.9" y="546" text-anchor="middle" class="tick">40</text>
+<line x1="436.9" y1="122" x2="436.9" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="436.9" y="546" text-anchor="middle" class="tick">50</text>
+<line x1="509.8" y1="122" x2="509.8" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="509.8" y="546" text-anchor="middle" class="tick">60</text>
+<line x1="582.8" y1="122" x2="582.8" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="582.8" y="546" text-anchor="middle" class="tick">70</text>
+<line x1="72" y1="528.0" x2="612.0" y2="528.0" stroke="#e5e9f0" stroke-width="1"/>
+<text x="64" y="532.0" text-anchor="end" class="tick">0</text>
+<line x1="72" y1="448.8" x2="612.0" y2="448.8" stroke="#e5e9f0" stroke-width="1"/>
+<text x="64" y="452.8" text-anchor="end" class="tick">40</text>
+<line x1="72" y1="369.6" x2="612.0" y2="369.6" stroke="#e5e9f0" stroke-width="1"/>
+<text x="64" y="373.6" text-anchor="end" class="tick">80</text>
+<line x1="72" y1="290.3" x2="612.0" y2="290.3" stroke="#e5e9f0" stroke-width="1"/>
+<text x="64" y="294.3" text-anchor="end" class="tick">120</text>
+<line x1="72" y1="211.1" x2="612.0" y2="211.1" stroke="#e5e9f0" stroke-width="1"/>
+<text x="64" y="215.1" text-anchor="end" class="tick">160</text>
+<line x1="72" y1="131.9" x2="612.0" y2="131.9" stroke="#e5e9f0" stroke-width="1"/>
+<text x="64" y="135.9" text-anchor="end" class="tick">200</text>
+<line x1="72" y1="528" x2="612.0" y2="528" stroke="#4c566a" stroke-width="1.2"/>
+<line x1="72" y1="122" x2="72" y2="528" stroke="#4c566a" stroke-width="1.2"/>
+<text x="342.0" y="576" text-anchor="middle" class="axis-label">Per-Agent Decode Speed (tok/s/user) →</text>
+<polyline fill="none" stroke="#93c5fd" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="568.2,393.3 402.8,348.4 334.7,314.1 298.2,282.4 240.3,254.7 207.0,234.9"/>
+<polyline fill="none" stroke="#fdba74" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="334.7,456.7 327.4,389.4 290.9,349.8 293.3,287.7 252.0,234.9 247.1,147.7"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="563.6,394.6 398.7,365.6 330.9,342.2 294.4,320.6 236.6,303.7 202.9,293.8"/>
+<polyline fill="none" stroke="#ea580c" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="328.9,458.3 322.4,392.1 286.0,353.8 291.1,290.2 249.8,238.6 245.2,152.3"/>
+<circle cx="563.6" cy="394.6" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="563.6" y="376.6" text-anchor="end" class="pt-label" fill="#2563eb">B=1 (67.4/67)</text>
+<text x="563.6" y="387.6" text-anchor="end" class="pt-sub">TTFT 1.05s</text>
+<circle cx="398.7" cy="365.6" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="404.7" y="353.6" text-anchor="start" class="pt-label" fill="#2563eb">B=2 (44.8/82)</text>
+<circle cx="330.9" cy="342.2" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="294.4" cy="320.6" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="284.4" y="338.6" text-anchor="end" class="pt-label" fill="#2563eb">B=4 (30.5/105)</text>
+<text x="284.4" y="349.6" text-anchor="end" class="pt-sub">TTFT 2.12s</text>
+<circle cx="236.6" cy="303.7" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="202.9" cy="293.8" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="194.9" y="287.8" text-anchor="end" class="pt-label" fill="#2563eb">B=8 (17.9/118)</text>
+<text x="194.9" y="298.8" text-anchor="end" class="pt-sub">TTFT 3.58s</text>
+<circle cx="328.9" cy="458.3" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="336.9" y="470.3" text-anchor="start" class="pt-label" fill="#ea580c">B=1 (35.2/35)</text>
+<text x="336.9" y="481.3" text-anchor="start" class="pt-sub">TTFT 0.31s</text>
+<circle cx="322.4" cy="392.1" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="330.4" y="406.1" text-anchor="start" class="pt-label" fill="#ea580c">B=2 (34.3/69)</text>
+<circle cx="286.0" cy="353.8" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="291.1" cy="290.2" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="299.1" y="280.2" text-anchor="start" class="pt-label" fill="#ea580c">B=4 (30.0/120)</text>
+<text x="299.1" y="291.2" text-anchor="start" class="pt-sub">TTFT 1.03s</text>
+<circle cx="249.8" cy="238.6" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="245.2" cy="152.3" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="253.2" y="146.3" text-anchor="start" class="pt-label" fill="#ea580c">B=8 (23.7/190)</text>
+<text x="253.2" y="157.3" text-anchor="start" class="pt-sub">TTFT 2.03s</text>
+<text x="668.0" y="104" class="panel-title">B. Coding-Agent Cached Prefix (32K + 1K / 256)</text>
+<text x="1208.0" y="104" text-anchor="end" class="panel-sub">depth=32768, --enable-prefix-caching</text>
+<rect x="668.0" y="122" width="540.0" height="406" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>
+<line x1="668.0" y1="122" x2="668.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="668.0" y="546" text-anchor="middle" class="tick">0</text>
+<line x1="758.0" y1="122" x2="758.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="758.0" y="546" text-anchor="middle" class="tick">10</text>
+<line x1="848.0" y1="122" x2="848.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="848.0" y="546" text-anchor="middle" class="tick">20</text>
+<line x1="938.0" y1="122" x2="938.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="938.0" y="546" text-anchor="middle" class="tick">30</text>
+<line x1="1028.0" y1="122" x2="1028.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="1028.0" y="546" text-anchor="middle" class="tick">40</text>
+<line x1="1118.0" y1="122" x2="1118.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="1118.0" y="546" text-anchor="middle" class="tick">50</text>
+<line x1="1208.0" y1="122" x2="1208.0" y2="528" stroke="#e5e9f0" stroke-width="1"/>
+<text x="1208.0" y="546" text-anchor="middle" class="tick">60</text>
+<line x1="668.0" y1="528.0" x2="1208.0" y2="528.0" stroke="#e5e9f0" stroke-width="1"/>
+<text x="660.0" y="532.0" text-anchor="end" class="tick">0</text>
+<line x1="668.0" y1="460.3" x2="1208.0" y2="460.3" stroke="#e5e9f0" stroke-width="1"/>
+<text x="660.0" y="464.3" text-anchor="end" class="tick">20</text>
+<line x1="668.0" y1="392.7" x2="1208.0" y2="392.7" stroke="#e5e9f0" stroke-width="1"/>
+<text x="660.0" y="396.7" text-anchor="end" class="tick">40</text>
+<line x1="668.0" y1="325.0" x2="1208.0" y2="325.0" stroke="#e5e9f0" stroke-width="1"/>
+<text x="660.0" y="329.0" text-anchor="end" class="tick">60</text>
+<line x1="668.0" y1="257.3" x2="1208.0" y2="257.3" stroke="#e5e9f0" stroke-width="1"/>
+<text x="660.0" y="261.3" text-anchor="end" class="tick">80</text>
+<line x1="668.0" y1="189.7" x2="1208.0" y2="189.7" stroke="#e5e9f0" stroke-width="1"/>
+<text x="660.0" y="193.7" text-anchor="end" class="tick">100</text>
+<line x1="668.0" y1="122.0" x2="1208.0" y2="122.0" stroke="#e5e9f0" stroke-width="1"/>
+<text x="660.0" y="126.0" text-anchor="end" class="tick">120</text>
+<line x1="668.0" y1="528" x2="1208.0" y2="528" stroke="#4c566a" stroke-width="1.2"/>
+<line x1="668.0" y1="122" x2="668.0" y2="528" stroke="#4c566a" stroke-width="1.2"/>
+<text x="938.0" y="576" text-anchor="middle" class="axis-label">Per-Agent Decode Speed (tok/s/user) →</text>
+<polyline fill="none" stroke="#93c5fd" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="1148.0,347.6 1004.0,275.4 933.0,229.2 881.0,207.7 829.5,163.7 789.9,162.6"/>
+<polyline fill="none" stroke="#fdba74" stroke-width="1.8" stroke-dasharray="5,3" stroke-linejoin="round" stroke-linecap="round" points="977.0,411.9 915.5,341.9 849.0,323.9 824.0,293.4 777.5,281.0 762.1,246.1"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="1142.8,349.5 998.8,301.8 928.1,271.1 876.5,258.6 825.5,232.4 784.8,239.5"/>
+<polyline fill="none" stroke="#ea580c" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" points="973.6,413.1 912.0,387.5 843.7,408.3 820.5,410.4 772.1,419.6 756.8,419.2"/>
+<circle cx="1142.8" cy="349.5" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="1142.8" y="331.5" text-anchor="middle" class="pt-label" fill="#2563eb">B=1 (52.8/53)</text>
+<text x="1142.8" y="342.5" text-anchor="middle" class="pt-sub">TTFT 1.37s</text>
+<circle cx="998.8" cy="301.8" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="1006.8" y="291.8" text-anchor="start" class="pt-label" fill="#2563eb">B=2 (36.8/67)</text>
+<circle cx="928.1" cy="271.1" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="876.5" cy="258.6" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="884.5" y="248.6" text-anchor="start" class="pt-label" fill="#2563eb">B=4 (23.2/80)</text>
+<text x="884.5" y="259.6" text-anchor="start" class="pt-sub">TTFT 2.77s</text>
+<circle cx="825.5" cy="232.4" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="833.5" y="220.4" text-anchor="start" class="pt-label" fill="#2563eb">B=6 (17.5/87)</text>
+<circle cx="784.8" cy="239.5" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6"/>
+<text x="778.8" y="257.5" text-anchor="end" class="pt-label" fill="#2563eb">B=8 (13.0/85)</text>
+<text x="778.8" y="268.5" text-anchor="end" class="pt-sub">TTFT 5.21s</text>
+<circle cx="973.6" cy="413.1" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="979.6" y="429.1" text-anchor="start" class="pt-label" fill="#ea580c">B=1 (34.0/34)</text>
+<text x="979.6" y="440.1" text-anchor="start" class="pt-sub">TTFT 7.99s</text>
+<circle cx="912.0" cy="387.5" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="920.0" y="401.5" text-anchor="start" class="pt-label" fill="#ea580c">B=2 (27.1/42)</text>
+<circle cx="843.7" cy="408.3" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="820.5" cy="410.4" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="828.5" y="424.4" text-anchor="start" class="pt-label" fill="#ea580c">B=4 (16.9/35)</text>
+<text x="828.5" y="435.4" text-anchor="start" class="pt-sub">TTFT 22.18s</text>
+<circle cx="772.1" cy="419.6" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<circle cx="756.8" cy="419.2" r="5" fill="#ea580c" stroke="#ffffff" stroke-width="1.6"/>
+<text x="764.8" y="433.2" text-anchor="start" class="pt-label" fill="#ea580c">B=8 (9.9/32)</text>
+<text x="764.8" y="444.2" text-anchor="start" class="pt-sub">TTFT 38.59s</text>
+<text x="20" y="325.0" text-anchor="middle" class="axis-label" transform="rotate(-90 20 325.0)">Total Decode Throughput (tok/s)</text>
+<text x="72" y="598" class="note">B=1 cold: Tortoise 1.91× faster (67.4 vs 35.2 tok/s). 32K coding-agent sweep: Tortoise leads at all B=1..8 (1.55×–2.73× aggregate tok/s, 5.8×–8.0× faster TTFT via hybrid GDN/KV prefix cache). Cold startup: Tortoise ~28s vs SGLang ~8m.</text>
+</svg>
