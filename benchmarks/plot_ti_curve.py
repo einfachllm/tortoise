@@ -331,7 +331,7 @@ def build_comparison_svg(t_cold, s_cold, t_cached, s_cached) -> str:
     draw_panel(
         ml + pw + gap,
         "B. Coding-Agent Cached Prefix (32K + 1K / 256)",
-        "depth=32768, --enable-prefix-caching",
+        "depth=32768 (SGLang: radix miss)",
         t_cached,
         s_cached,
         x_max=60.0,
@@ -347,9 +347,8 @@ def build_comparison_svg(t_cold, s_cold, t_cached, s_cached) -> str:
     )
     lines.append(
         f'<text x="{ml}" y="{H - 8}" class="note">'
-        "B=1 cold: Tortoise v0.1.1 1.97× faster (69.4 vs 35.2 tok/s). "
-        "32K coding-agent sweep: Tortoise leads at all B=1..8 (1.63×–2.93× aggregate tok/s, 7.3×–9.0× faster TTFT via hybrid GDN/KV prefix cache). "
-        "Cold startup: Tortoise ~30s vs SGLang ~8m."
+        "B=1 decode: Tortoise 1.97× faster at 1K (69.4 vs 35.2), 1.63× at 32K (55.4 vs 34.0). "
+        "SGLang 32K sweep missed cache; live UnifiedRadixCache hits 33.6K in 0.30s (B=1). Boot: ~30s vs ~8m."
         "</text>"
     )
     lines.append("</svg>")
