@@ -89,8 +89,8 @@ def build_tortoise_svg(cold_pts, cached_pts) -> str:
     pw = W - ml - mr
     ph = H - mt - mb
 
-    x_min, x_max = 0.0, 75.0
-    y_min, y_max = 0.0, 165.0
+    x_min, x_max = 0.0, 76.0
+    y_min, y_max = 0.0, 180.0
 
     def sx(x):
         return ml + (x - x_min) / (x_max - x_min) * pw
@@ -121,7 +121,7 @@ def build_tortoise_svg(cold_pts, cached_pts) -> str:
         f'<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>',
         f'<text x="{ml}" y="34" class="title">Tortoise (qwen4-engine) — Throughput–Interactivity Curve</text>',
         f'<text x="{ml}" y="54" class="subtitle">'
-        "NVIDIA DGX Spark (GB10, 273 GB/s LPDDR5X) · Qwen4-35B-A3B-NVFP4 · llama-benchy (B = 1, 2, 3, 4, 6, 8 · temp=0 · exact-tg=256)"
+        "v0.1.1 · NVIDIA DGX Spark (GB10, 273 GB/s LPDDR5X) · Qwen4-35B-A3B-NVFP4 · llama-benchy (B = 1, 2, 3, 4, 6, 8 · temp=0 · exact-tg=256)"
         "</text>",
     ]
 
@@ -130,7 +130,7 @@ def build_tortoise_svg(cold_pts, cached_pts) -> str:
         lines.append(f'<line x1="{px:.1f}" y1="{mt}" x2="{px:.1f}" y2="{mt + ph}" stroke="#e5e9f0" stroke-width="1"/>')
         lines.append(f'<text x="{px:.1f}" y="{mt + ph + 20}" text-anchor="middle" class="tick">{x}</text>')
 
-    for y in range(0, 161, 20):
+    for y in range(0, 181, 20):
         py = sy(y)
         lines.append(f'<line x1="{ml}" y1="{py:.1f}" x2="{ml + pw}" y2="{py:.1f}" stroke="#e5e9f0" stroke-width="1"/>')
         lines.append(f'<text x="{ml - 10}" y="{py + 4:.1f}" text-anchor="end" class="tick">{y}</text>')
@@ -162,7 +162,7 @@ def build_tortoise_svg(cold_pts, cached_pts) -> str:
         lines.append(f'<circle cx="{sx(p["peak_req_tps"]):.1f}" cy="{sy(p["peak_tps"]):.1f}" r="3.5" fill="#ffffff" stroke="{c_cached}" stroke-width="1.5"/>')
 
     cold_offsets = {1: (-2, -26, "end"), 2: (0, -24, "start"), 3: (-6, 18, "end"), 4: (-8, 18, "end"), 6: (6, -24, "start"), 8: (-10, -10, "end")}
-    cached_offsets = {1: (0, 22, "middle"), 2: (0, 22, "middle"), 3: (0, 24, "start"), 4: (-4, 24, "middle"), 6: (-4, -22, "middle"), 8: (-6, 22, "middle")}
+    cached_offsets = {1: (0, 22, "middle"), 2: (10, 22, "start"), 3: (2, 24, "middle"), 4: (-4, 22, "middle"), 6: (-4, 22, "middle"), 8: (-10, -6, "end")}
 
     for p in cold_pts:
         px, py = sx(p["req_tps"]), sy(p["total_tps"])
@@ -201,7 +201,7 @@ def build_tortoise_svg(cold_pts, cached_pts) -> str:
     lines.append(
         f'<text x="{ml}" y="{H - 8}" class="note">'
         "Point labels: B=concurrency (per-agent tok/s / aggregate tok/s), average TTFT. "
-        "32K prefix cache reduces TTFT 18.9× at B=1 (26.0s → 1.37s) and 22.9× at B=8 (119.5s → 5.21s).</text>"
+        "32K prefix cache reduces TTFT 16.8× at B=1 (16.1s → 0.96s) and 18.9× at B=8 (86.6s → 4.59s).</text>"
     )
     lines.append("</svg>")
     return "\n".join(lines)
@@ -235,7 +235,7 @@ def build_comparison_svg(t_cold, s_cold, t_cached, s_cached) -> str:
         ".note { font-size: 10.5px; fill: #6b7280; }"
         "</style>",
         f'<rect x="0" y="0" width="{W}" height="{H}" fill="#ffffff"/>',
-        f'<text x="{ml}" y="32" class="title">Tortoise (qwen4-engine) vs. SGLang (lmsysorg/sglang:qwen4) — NVIDIA GB10</text>',
+        f'<text x="{ml}" y="32" class="title">Tortoise v0.1.1 (qwen4-engine) vs. SGLang (lmsysorg/sglang:qwen4) — NVIDIA GB10</text>',
         f'<text x="{ml}" y="52" class="subtitle">'
         "Same GPU (DGX Spark GB10, 273 GB/s) · Same weights (Qwen4-35B-A3B-NVFP4, no DFlash) · Same llama-benchy sweep (B = 1, 2, 3, 4, 6, 8 · temp=0 · exact-tg=256)"
         "</text>",
@@ -335,7 +335,7 @@ def build_comparison_svg(t_cold, s_cold, t_cached, s_cached) -> str:
         t_cached,
         s_cached,
         x_max=60.0,
-        y_max=120.0,
+        y_max=130.0,
         y_step=20,
         t_off={1: (0, -18, "middle"), 2: (8, -10, "start"), 4: (8, -10, "start"), 6: (8, -12, "start"), 8: (-6, 18, "end")},
         s_off={1: (6, 16, "start"), 2: (8, 14, "start"), 4: (8, 14, "start"), 8: (8, 14, "start")},
@@ -347,9 +347,9 @@ def build_comparison_svg(t_cold, s_cold, t_cached, s_cached) -> str:
     )
     lines.append(
         f'<text x="{ml}" y="{H - 8}" class="note">'
-        "B=1 cold: Tortoise 1.91× faster (67.4 vs 35.2 tok/s). "
-        "32K coding-agent sweep: Tortoise leads at all B=1..8 (1.55×–2.73× aggregate tok/s, 5.8×–8.0× faster TTFT via hybrid GDN/KV prefix cache). "
-        "Cold startup: Tortoise ~28s vs SGLang ~8m."
+        "B=1 cold: Tortoise v0.1.1 1.97× faster (69.4 vs 35.2 tok/s). "
+        "32K coding-agent sweep: Tortoise leads at all B=1..8 (1.63×–2.93× aggregate tok/s, 7.3×–9.0× faster TTFT via hybrid GDN/KV prefix cache). "
+        "Cold startup: Tortoise ~30s vs SGLang ~8m."
         "</text>"
     )
     lines.append("</svg>")
