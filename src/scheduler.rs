@@ -99,7 +99,7 @@ pub struct SchedulerConfig {
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        Self { prefill_chunk_busy: 256, prefill_share: 0.5, prefill_batch_tokens: 2048 }
+        Self { prefill_chunk_busy: 2048, prefill_share: 1.0, prefill_batch_tokens: 4096 }
     }
 }
 

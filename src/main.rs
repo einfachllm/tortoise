@@ -39,14 +39,14 @@ struct Args {
     max_stored_responses: usize,
     /// Max prefill tokens per step while other agents are decoding.
     /// Smaller = smoother decode, larger = faster prefill.
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 2048)]
     prefill_chunk_busy: usize,
     /// Share of GPU time given to prefill while other agents are decoding (0.05..=1.0).
-    #[arg(long, default_value_t = 0.5)]
+    #[arg(long, default_value_t = 1.0)]
     prefill_share: f64,
     /// Max tokens packed into one prefill pass across requests when nobody is decoding
     /// (1024..=4096). Larger = bigger expert GEMMs, more workspace memory.
-    #[arg(long, default_value_t = 2048)]
+    #[arg(long, default_value_t = 4096)]
     prefill_batch_tokens: usize,
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
     #[arg(long)]
@@ -66,7 +66,7 @@ async fn main() -> Result<()> {
     let tokenizer = Arc::new(Qwen4Tokenizer::load(&args.model_dir)?);
     let model = Qwen4Model::load(&args.model_dir)?;
     if args.selftest_prefill {
-        return selftest::run(&model);
+        return selftest::run(&model, &tokenizer);
     }
     let dflash = if let Some(ref ddir) = args.draft_dir {
         Some(DFlash2Model::load(ddir)?)
