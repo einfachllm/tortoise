@@ -13,7 +13,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::responses_api::{
     default_model, extract_text_content, gen_id, map_effort, render_tools_block, unix_now,
@@ -288,6 +288,13 @@ async fn run_chat_non_streaming(
             } => {
                 hit_eos = eos;
                 prefix_cached_tokens = prefix_cached;
+                let (_, truncated_tool_bytes) = parser.finish();
+                if truncated_tool_bytes > 0 {
+                    warn!(
+                        "chat_done id={} truncated inside unclosed <tool_call> ({} bytes dropped at out={} tokens)",
+                        id, truncated_tool_bytes, output_tokens
+                    );
+                }
                 info!(
                     "chat_done id={} prompt={} cached={} prefill={:.1}ms out={} decode={:.1} tok/s",
                     id, prompt_tokens, prefix_cached, prefill_ms, output_tokens, decode_tok_s
@@ -516,6 +523,32 @@ async fn run_chat_streaming(
             } => {
                 hit_eos = eos;
                 prefix_cached_tokens = prefix_cached;
+                let (finish_events, truncated_tool_bytes) = parser.finish();
+                for pev in finish_events {
+                    if let ParseEvent::TextDelta(s) = pev {
+                        let _ = send_chunk(
+                            &tx,
+                            json!({
+                                "id": id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": s},
+                                    "finish_reason": Value::Null
+                                }]
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                if truncated_tool_bytes > 0 {
+                    warn!(
+                        "chat_stream_done id={} truncated inside unclosed <tool_call> ({} bytes dropped at out={} tokens)",
+                        id, truncated_tool_bytes, output_tokens
+                    );
+                }
                 info!(
                     "chat_stream_done id={} prompt={} cached={} prefill={:.1}ms out={} decode={:.1} tok/s",
                     id, prompt_tokens, prefix_cached, prefill_ms, output_tokens, decode_tok_s
