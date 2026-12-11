@@ -777,6 +777,31 @@ impl Qwen4Model {
                 ti, HC_DIM as i32, H as i32, RMS_EPS,
             );
         }
+        if t <= 8 {
+            let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+            unsafe {
+                launch_hc_mix_down_silu_inject_nvfp4(
+                    ws.hyper_norm.as_ptr(),
+                    hc.mix_down.data.as_u8_ptr(),
+                    hc.mix_down.scale_fp8.as_u8_ptr(),
+                    hc.mix_down.row_scale.as_f32_ptr(),
+                    inj_ptr,
+                    ws.hc_mid.as_mut_ptr(),
+                    ws.hc_inj_pre.as_mut_ptr(),
+                    ti,
+                );
+                launch_hc_mix_up_streams_nvfp4(
+                    ws.hc_mid.as_ptr(),
+                    ws.hyper_norm.as_ptr(),
+                    hc.mix_up.data.as_u8_ptr(),
+                    hc.mix_up.scale_fp8.as_u8_ptr(),
+                    hc.mix_up.row_scale.as_f32_ptr(),
+                    ws.block_in.as_mut_ptr(),
+                    ti,
+                );
+            }
+            return Ok(());
+        }
         self.cublas.linear_nvfp4_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
         unsafe {
             launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (t * HC_LOWRANK) as i32, 0.25);
