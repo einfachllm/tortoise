@@ -95,10 +95,10 @@ pub struct CreateResponseRequest {
     pub reasoning: Option<ReasoningConfig>,
 }
 
-fn default_model() -> String { "qwen4-35b-a3b-nvfp4".to_string() }
+pub(crate) fn default_model() -> String { "qwen4-35b-a3b-nvfp4".to_string() }
 fn default_store() -> bool { true }
-const DEFAULT_TEMPERATURE: f32 = 0.7;
-const DEFAULT_TOP_P: f32 = 0.95;
+pub(crate) const DEFAULT_TEMPERATURE: f32 = 0.7;
+pub(crate) const DEFAULT_TOP_P: f32 = 0.95;
 
 fn preview_one_line(s: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(max_chars.min(s.len()) + 3);
@@ -161,15 +161,15 @@ pub struct OutputTokensDetails {
     pub reasoning_tokens: usize,
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn gen_id(prefix: &str) -> String {
+pub(crate) fn gen_id(prefix: &str) -> String {
     format!("{}_{}", prefix, Uuid::new_v4().simple())
 }
 
-fn map_effort(effort: Option<&str>) -> &'static str {
+pub(crate) fn map_effort(effort: Option<&str>) -> &'static str {
     match effort {
         Some("none") | Some("off") => "off",
         Some("low") => "low",
@@ -178,7 +178,7 @@ fn map_effort(effort: Option<&str>) -> &'static str {
     }
 }
 
-fn extract_text_content(val: &Value) -> String {
+pub(crate) fn extract_text_content(val: &Value) -> String {
     match val {
         Value::String(s) => s.clone(),
         Value::Array(arr) => {
@@ -196,7 +196,7 @@ fn extract_text_content(val: &Value) -> String {
     }
 }
 
-fn render_tools_block(tok: &Qwen4Tokenizer, tools: &[Value], out: &mut Vec<i32>) {
+pub(crate) fn render_tools_block(tok: &Qwen4Tokenizer, tools: &[Value], out: &mut Vec<i32>) {
     out.extend(tok.encode_segment(
         "# Tools\n\n\
          You may call one or more functions to assist with the user query.\n\n\
@@ -418,6 +418,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/responses", post(create_response))
         .route("/v1/responses/{response_id}", get(get_response).delete(delete_response))
         .route("/responses/{response_id}", get(get_response).delete(delete_response))
+        .route("/v1/chat/completions", post(crate::chat_completions::create_chat_completion))
+        .route("/chat/completions", post(crate::chat_completions::create_chat_completion))
         .route("/v1/models", get(list_models))
         .route("/models", get(list_models))
         .route("/health", get(health))
@@ -493,6 +495,8 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         store: req.store,
+        ignore_eos: false,
+        cache_prompt: true,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),
     }).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": {"message": "scheduler closed"}})))?;
@@ -641,6 +645,8 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
         store: req.store,
+        ignore_eos: false,
+        cache_prompt: true,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),
     })?;

@@ -1,3 +1,4 @@
+mod chat_completions;
 mod cuda;
 mod dflash2;
 mod model;
@@ -61,7 +62,7 @@ async fn main() -> Result<()> {
 
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("qwen4-engine listening on http://{} (OpenAI Responses API: POST /v1/responses)", addr);
+    info!("qwen4-engine listening on http://{} (OpenAI Responses API: POST /v1/responses, Chat Completions: POST /v1/chat/completions)", addr);
     axum::serve(listener, app).await?;
     Ok(())
 }
