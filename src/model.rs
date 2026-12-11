@@ -664,6 +664,7 @@ pub struct Workspace {
     pub moe_eu: DeviceBuf,         // [max_t, 512] bf16
     pub moe_ed: DeviceBuf,         // [max_t, 2048] bf16
     pub moe_acc_f32: DeviceBuf,    // [max_t, 2048] f32
+    pub moe_group_buf: DeviceBuf,  // [1 + 64 + 64 + 512] i32 for small-T GPU expert grouping
     pub moe_tok_idx: DeviceBuf,    // [max_t] i32
     pub moe_tok_w: DeviceBuf,      // [max_t] f32
 
@@ -740,6 +741,7 @@ impl Workspace {
             moe_eu: DeviceBuf::alloc(max_t * MOE_INTER * 2)?,
             moe_ed: DeviceBuf::alloc(max_t * H * 2)?,
             moe_acc_f32: DeviceBuf::alloc(max_t * H * 4)?,
+            moe_group_buf: DeviceBuf::alloc(4096)?,
             moe_tok_idx: DeviceBuf::alloc(max_t * TOP_K * 4)?,
             moe_tok_w: DeviceBuf::alloc(max_t * TOP_K * 4)?,
 
@@ -825,7 +827,19 @@ impl Qwen4Model {
         }
 
         // 2. Routed NVFP4 Experts
-        if t <= 64 {
+        if (2..=8).contains(&t) {
+            unsafe {
+                launch_moe_nvfp4_grouped_small_t(
+                    ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                    layer.experts.w_gate.as_u8_ptr(), layer.experts.s_gate.as_u8_ptr(), layer.experts.s2_gate.as_f32_ptr(),
+                    layer.experts.w_up.as_u8_ptr(), layer.experts.s_up.as_u8_ptr(), layer.experts.s2_up.as_f32_ptr(),
+                    layer.experts.w_down.as_u8_ptr(), layer.experts.s_down.as_u8_ptr(), layer.experts.s2_down.as_f32_ptr(),
+                    ws.moe_group_buf.as_mut_i32_ptr(), ws.moe_inter.as_mut_ptr(),
+                    ws.moe_acc_f32.as_mut_f32_ptr(), ws.block_out.as_mut_ptr(),
+                    ti, TOP_K as i32, H as i32, MOE_INTER as i32,
+                );
+            }
+        } else if t <= 64 {
             unsafe {
                 launch_moe_nvfp4_gate_up_silu(
                     ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(),

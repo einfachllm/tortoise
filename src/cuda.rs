@@ -168,6 +168,14 @@ extern "C" {
         w_down: *const u8, s_down: *const u8, s2_down: *const f32,
         out: *mut c_void, t: i32, top_k: i32, h: i32, inter_dim: i32,
     );
+    pub fn launch_moe_nvfp4_grouped_small_t(
+        x: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
+        w_gate: *const u8, s_gate: *const u8, s2_gate: *const f32,
+        w_up: *const u8, s_up: *const u8, s2_up: *const f32,
+        w_down: *const u8, s_down: *const u8, s2_down: *const f32,
+        group_buf: *mut i32, out_inter: *mut c_void, acc_f32: *mut f32, out: *mut c_void,
+        t: i32, top_k: i32, h: i32, inter_dim: i32,
+    );
     pub fn launch_dequant_nvfp4_expert_to_bf16(
         w_u8: *const u8, scale_fp8: *const u8, s2_f32: *const f32,
         dst_bf16: *mut c_void, expert_idx: i32, rows: i32, cols: i32,

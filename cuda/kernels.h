@@ -181,6 +181,14 @@ void launch_moe_nvfp4_down_reduce(
     const uint8_t* w_down, const uint8_t* s_down, const float* s2_down,
     void* out, int T, int top_k, int H, int inter_dim
 );
+void launch_moe_nvfp4_grouped_small_t(
+    const void* x, const int32_t* topk_indices, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* s_gate, const float* s2_gate,
+    const uint8_t* w_up, const uint8_t* s_up, const float* s2_up,
+    const uint8_t* w_down, const uint8_t* s_down, const float* s2_down,
+    int32_t* group_buf, void* out_inter, float* acc_f32, void* out,
+    int T, int top_k, int H, int inter_dim
+);
 
 // Expert-grouped Tensor-Core prefill MoE
 void launch_dequant_nvfp4_expert_to_bf16(

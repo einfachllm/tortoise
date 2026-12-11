@@ -2459,6 +2459,246 @@ __global__ void moe_nvfp4_down_reduce_kernel(
     }
 }
 
+// ============================================================================
+// Small-Batch (2 <= T <= 8) GPU-Only Expert-Grouped NVFP4 MoE (CUDA-Graph Safe!)
+// Reads each unique expert's gate/up/down weights ONCE across all tokens routed to it.
+// ============================================================================
+__global__ void moe_group_small_t_kernel(
+    const int32_t* __restrict__ topk_indices,
+    int32_t* __restrict__ group_buf, // [1 + 64 + 64 + 512]
+    int total_slots
+) {
+    __shared__ int16_t exp_to_grp[256];
+    int tid = threadIdx.x;
+    for (int i = tid; i < 256; i += blockDim.x) {
+        exp_to_grp[i] = -1;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t* unique_expert = group_buf + 1;
+        int32_t* group_count = group_buf + 65;
+        int32_t* group_tk = group_buf + 129;
+        int n_u = 0;
+        for (int tk = 0; tk < total_slots; ++tk) {
+            int e = topk_indices[tk];
+            int g = (int)exp_to_grp[e];
+            if (g < 0) {
+                g = n_u++;
+                exp_to_grp[e] = (int16_t)g;
+                unique_expert[g] = e;
+                group_count[g] = 0;
+            }
+            int c = group_count[g]++;
+            group_tk[g * 8 + c] = tk;
+        }
+        group_buf[0] = n_u;
+    }
+}
+
+__global__ void moe_nvfp4_gate_up_silu_grouped_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const int32_t* __restrict__ group_buf,
+    const uint8_t* __restrict__ w_gate, const uint8_t* __restrict__ s_gate, const float* __restrict__ s2_gate,
+    const uint8_t* __restrict__ w_up, const uint8_t* __restrict__ s_up, const float* __restrict__ s2_up,
+    __nv_bfloat16* __restrict__ out_inter,
+    int top_k, int H, int inter_dim
+) {
+    int g = blockIdx.y;
+    if (g >= group_buf[0]) return;
+
+    __shared__ __nv_bfloat162 s_x[8][1024]; // up to 8 tokens x 1024 bf162 = 32 KB
+    __shared__ int s_tk[8];
+
+    const int32_t* unique_expert = group_buf + 1;
+    const int32_t* group_count = group_buf + 65;
+    const int32_t* group_tk = group_buf + 129;
+
+    int expert = unique_expert[g];
+    int count = group_count[g];
+
+    if (threadIdx.x < count) {
+        s_tk[threadIdx.x] = group_tk[g * 8 + threadIdx.x];
+    }
+    __syncthreads();
+
+    int half_H = H >> 1;
+    for (int c = 0; c < count; ++c) {
+        int tok = s_tk[c] / top_k;
+        const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(x + (size_t)tok * H);
+        for (int i = threadIdx.x; i < half_H; i += blockDim.x) {
+            s_x[c][i] = src[i];
+        }
+    }
+    __syncthreads();
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + wid;
+    if (row >= inter_dim) return;
+
+    int num_blks = H >> 4;
+    int num_pairs = num_blks >> 1; // 64
+    size_t row_bytes = (size_t)(H >> 1);
+    size_t exp_w_off = (size_t)expert * inter_dim * row_bytes + (size_t)row * row_bytes;
+    size_t exp_s_off = (size_t)expert * inter_dim * num_blks + (size_t)row * num_blks;
+
+    const uint4* wg_pairs = reinterpret_cast<const uint4*>(w_gate + exp_w_off);
+    const uint4* wu_pairs = reinterpret_cast<const uint4*>(w_up + exp_w_off);
+    const uint16_t* sg_pairs = reinterpret_cast<const uint16_t*>(s_gate + exp_s_off);
+    const uint16_t* su_pairs = reinterpret_cast<const uint16_t*>(s_up + exp_s_off);
+
+    float acc_g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc_u[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int p = lane; p < num_pairs; p += 32) {
+        uint4 wg = wg_pairs[p];
+        uint4 wu = wu_pairs[p];
+        uint16_t sgp = sg_pairs[p];
+        uint16_t sup = su_pairs[p];
+        const uint8_t* bg = reinterpret_cast<const uint8_t*>(&wg);
+        const uint8_t* bu = reinterpret_cast<const uint8_t*>(&wu);
+
+        // Low 16 weights (sg0, su0)
+        float sg0 = fp8_e4m3_to_f32((uint8_t)(sgp & 0xFF));
+        float su0 = fp8_e4m3_to_f32((uint8_t)(sup & 0xFF));
+        float2 vg[8], vu[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            vg[j] = fp4x2_to_float2(bg[j]);
+            vu[j] = fp4x2_to_float2(bu[j]);
+        }
+        int xoff0 = p << 4;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c >= count) break;
+            const __nv_bfloat162* xb0 = s_x[c] + xoff0;
+            float dg0 = 0.0f, du0 = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 xv = __bfloat1622float2(xb0[j]);
+                dg0 = fmaf(vg[j].x, xv.x, fmaf(vg[j].y, xv.y, dg0));
+                du0 = fmaf(vu[j].x, xv.x, fmaf(vu[j].y, xv.y, du0));
+            }
+            acc_g[c] = fmaf(dg0, sg0, acc_g[c]);
+            acc_u[c] = fmaf(du0, su0, acc_u[c]);
+        }
+
+        // High 16 weights (sg1, su1) — reuses vg/vu registers!
+        float sg1 = fp8_e4m3_to_f32((uint8_t)(sgp >> 8));
+        float su1 = fp8_e4m3_to_f32((uint8_t)(sup >> 8));
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            vg[j] = fp4x2_to_float2(bg[j + 8]);
+            vu[j] = fp4x2_to_float2(bu[j + 8]);
+        }
+        int xoff1 = xoff0 + 8;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c >= count) break;
+            const __nv_bfloat162* xb1 = s_x[c] + xoff1;
+            float dg1 = 0.0f, du1 = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 xv = __bfloat1622float2(xb1[j]);
+                dg1 = fmaf(vg[j].x, xv.x, fmaf(vg[j].y, xv.y, dg1));
+                du1 = fmaf(vu[j].x, xv.x, fmaf(vu[j].y, xv.y, du1));
+            }
+            acc_g[c] = fmaf(dg1, sg1, acc_g[c]);
+            acc_u[c] = fmaf(du1, su1, acc_u[c]);
+        }
+    }
+
+    float s2g = s2_gate[expert];
+    float s2u = s2_up[expert];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        if (c >= count) break;
+        float gv = warp_reduce_sum(acc_g[c]) * s2g;
+        float uv = warp_reduce_sum(acc_u[c]) * s2u;
+        if (lane == 0) {
+            float silu = gv / (1.0f + expf(-gv));
+            out_inter[(size_t)s_tk[c] * inter_dim + row] = __float2bfloat16(silu * uv);
+        }
+    }
+}
+
+__global__ void moe_nvfp4_down_grouped_kernel(
+    const __nv_bfloat16* __restrict__ inter,
+    const int32_t* __restrict__ group_buf,
+    const float* __restrict__ topk_weights,
+    const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ s_down, const float* __restrict__ s2_down,
+    float* __restrict__ acc_f32,
+    int top_k, int H, int inter_dim
+) {
+    int g = blockIdx.y;
+    if (g >= group_buf[0]) return;
+
+    __shared__ __nv_bfloat162 s_inter[8][256]; // up to 8 tokens x 256 bf162 = 8 KB
+    __shared__ int s_tok[8];
+    __shared__ float s_rw[8];
+
+    const int32_t* unique_expert = group_buf + 1;
+    const int32_t* group_count = group_buf + 65;
+    const int32_t* group_tk = group_buf + 129;
+
+    int expert = unique_expert[g];
+    int count = group_count[g];
+    float s2d = s2_down[expert];
+
+    if (threadIdx.x < count) {
+        int tk = group_tk[g * 8 + threadIdx.x];
+        s_tok[threadIdx.x] = tk / top_k;
+        s_rw[threadIdx.x] = topk_weights[tk] * s2d;
+    }
+    __syncthreads();
+
+    int half_I = inter_dim >> 1;
+    for (int c = 0; c < count; ++c) {
+        int tk = group_tk[g * 8 + c];
+        const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(inter + (size_t)tk * inter_dim);
+        for (int i = threadIdx.x; i < half_I; i += blockDim.x) {
+            s_inter[c][i] = src[i];
+        }
+    }
+    __syncthreads();
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + wid;
+    if (row >= H) return;
+
+    int num_blks = inter_dim >> 4; // 32
+    size_t row_bytes = (size_t)(inter_dim >> 1); // 256 bytes
+    size_t w_off = (size_t)expert * H * row_bytes + (size_t)row * row_bytes;
+    size_t s_off = (size_t)expert * H * num_blks + (size_t)row * num_blks;
+
+    uint2 wd = reinterpret_cast<const uint2*>(w_down + w_off)[lane];
+    float sd = fp8_e4m3_to_f32(s_down[s_off + lane]);
+    const uint8_t* bd = reinterpret_cast<const uint8_t*>(&wd);
+
+    float2 vd[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) vd[j] = fp4x2_to_float2(bd[j]);
+
+    int xoff = lane << 3;
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        if (c >= count) break;
+        const __nv_bfloat162* xb = s_inter[c] + xoff;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 xv = __bfloat1622float2(xb[j]);
+            dot = fmaf(vd[j].x, xv.x, fmaf(vd[j].y, xv.y, dot));
+        }
+        float val = warp_reduce_sum(dot * sd) * s_rw[c];
+        if (lane == 0) {
+            atomicAdd(&acc_f32[(size_t)s_tok[c] * H + row], val);
+        }
+    }
+}
+
 // Expert-Grouped Tensor-Core Prefill MoE helpers
 __global__ void dequant_nvfp4_expert_to_bf16_kernel(
     const uint8_t* __restrict__ w_u8,
@@ -2930,6 +3170,35 @@ void launch_moe_nvfp4_down_reduce(
         (const __nv_bfloat16*)inter, topk_indices, topk_weights, w_down, s_down, s2_down,
         (__nv_bfloat16*)out, top_k, H, inter_dim
     );
+}
+
+void launch_moe_nvfp4_grouped_small_t(
+    const void* x, const int32_t* topk_indices, const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* s_gate, const float* s2_gate,
+    const uint8_t* w_up, const uint8_t* s_up, const float* s2_up,
+    const uint8_t* w_down, const uint8_t* s_down, const float* s2_down,
+    int32_t* group_buf, void* out_inter, float* acc_f32, void* out,
+    int T, int top_k, int H, int inter_dim
+) {
+    int total_slots = T * top_k;
+    moe_group_small_t_kernel<<<1, 64, 0, g_stream>>>(topk_indices, group_buf, total_slots);
+
+    dim3 grid_gu((inter_dim + 3) / 4, total_slots);
+    moe_nvfp4_gate_up_silu_grouped_kernel<<<grid_gu, 128, 0, g_stream>>>(
+        (const __nv_bfloat16*)x, group_buf,
+        w_gate, s_gate, s2_gate, w_up, s_up, s2_up,
+        (__nv_bfloat16*)out_inter, top_k, H, inter_dim
+    );
+
+    cudaMemsetAsync(acc_f32, 0, (size_t)T * H * sizeof(float), g_stream);
+    dim3 grid_dn((H + 3) / 4, total_slots);
+    moe_nvfp4_down_grouped_kernel<<<grid_dn, 128, 0, g_stream>>>(
+        (const __nv_bfloat16*)out_inter, group_buf, topk_weights,
+        w_down, s_down, s2_down, acc_f32, top_k, H, inter_dim
+    );
+
+    int total_out = T * H;
+    f32_to_bf16_kernel<<<(total_out + 255) / 256, 256, 0, g_stream>>>(acc_f32, (__nv_bfloat16*)out, total_out);
 }
 
 void launch_dequant_nvfp4_expert_to_bf16(
