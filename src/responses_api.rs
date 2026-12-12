@@ -420,6 +420,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/responses/{response_id}", get(get_response).delete(delete_response))
         .route("/v1/chat/completions", post(crate::chat_completions::create_chat_completion))
         .route("/chat/completions", post(crate::chat_completions::create_chat_completion))
+        .route("/v1/completions", post(crate::chat_completions::create_completion))
+        .route("/completions", post(crate::chat_completions::create_completion))
         .route("/v1/models", get(list_models))
         .route("/models", get(list_models))
         .route("/health", get(health))
@@ -497,6 +499,8 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         store: req.store,
         ignore_eos: false,
         cache_prompt: true,
+        cache_salt: None,
+        prompt_logprobs_tx: None,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),
     }).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": {"message": "scheduler closed"}})))?;
@@ -654,6 +658,8 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         store: req.store,
         ignore_eos: false,
         cache_prompt: true,
+        cache_salt: None,
+        prompt_logprobs_tx: None,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),
     })?;

@@ -279,6 +279,9 @@ extern "C" {
         idx_scores_batched: *mut f32, idx_top_blocks_batched: *mut i32, max_blocks: i32,
         out: *mut c_void, b: i32, d_positions: *const i32,
     );
+    pub fn launch_logprob_targets_f32(
+        logits: *const f32, targets: *const i32, out_lps: *mut f32, m: i32, vocab_size: i32,
+    );
 }
 
 pub fn init_device(device_id: i32) -> Result<()> {

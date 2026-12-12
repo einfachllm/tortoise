@@ -1373,6 +1373,72 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Teacher-forced prompt logprobs for `/v1/completions` (`echo=true, logprobs=1`).
+    /// Returns `Vec<Option<f32>>` of length `tokens.len()` where `out[0] = None` and
+    /// `out[i] = Some(log P(tokens[i] | tokens[0..i]))` for `i >= 1`.
+    pub fn compute_prompt_logprobs(
+        &self,
+        ws: &mut Workspace,
+        cache: &mut SessionCache,
+        tokens: &[i32],
+    ) -> Result<Vec<Option<f32>>> {
+        cache.reset();
+        let n = tokens.len();
+        let mut out: Vec<Option<f32>> = vec![None; n];
+        if n <= 1 {
+            return Ok(out);
+        }
+        if n > cache.max_ctx {
+            bail!("Prompt length {} exceeds max_ctx {}", n, cache.max_ctx);
+        }
+        let mut off = 0usize;
+        while off < n {
+            let end = (off + PREFILL_CHUNK).min(n);
+            let chunk = &tokens[off..end];
+            let t = chunk.len();
+            self.forward_chunk(ws, cache, 0, chunk, false, false)?;
+            self.run_hc_pre(ws, &self.final_hc_mixer, t)?;
+            let n_score = if end < n { t } else { t - 1 };
+            let mut i = 0usize;
+            while i < n_score {
+                let m = (n_score - i).min(DFLASH_BLOCK_SIZE);
+                let mut targets = [0i32; DFLASH_BLOCK_SIZE];
+                for k in 0..m {
+                    targets[k] = tokens[off + i + k + 1];
+                }
+                let tgt_bytes = unsafe { std::slice::from_raw_parts(targets.as_ptr() as *const u8, m * 4) };
+                ws.verify_argmax.copy_from_host_async(tgt_bytes)?;
+                let h_ptr = unsafe { (ws.block_in.as_ptr() as *const u8).add(i * H * 2) as *const c_void };
+                self.cublas.linear_nvfp4_nt(
+                    m as i32,
+                    &self.lm_head,
+                    h_ptr,
+                    ws.verify_logits.as_mut_ptr(),
+                    true,
+                    &ws.dequant_scratch,
+                )?;
+                unsafe {
+                    launch_logprob_targets_f32(
+                        ws.verify_logits.as_f32_ptr(),
+                        ws.verify_argmax.as_i32_ptr(),
+                        ws.topk20_vals_dev.as_mut_f32_ptr(),
+                        m as i32,
+                        VOCAB_SIZE as i32,
+                    );
+                }
+                let mut lps = [0.0f32; DFLASH_BLOCK_SIZE];
+                let lp_bytes = unsafe { std::slice::from_raw_parts_mut(lps.as_mut_ptr() as *mut u8, m * 4) };
+                ws.topk20_vals_dev.copy_to_host(lp_bytes)?;
+                for k in 0..m {
+                    out[off + i + k + 1] = Some(lps[k]);
+                }
+                i += m;
+            }
+            off = end;
+        }
+        Ok(out)
+    }
+
     /// Lossless batched MTP=1 verification for `B` concurrent agents (`1 <= B <= 4`, `T = 2*B <= 8`).
     /// Supports both greedy (`temp <= 1e-5`) and stochastic top-20/top-p rejection sampling per agent.
     /// Returns `(results_per_agent: Vec<(accepted_drafts 0|1, bonus_tok)>, old_ple_prevs)`.

@@ -4874,4 +4874,59 @@ void launch_qsa_attention_sparse_batched_slots_fp8(
     qsa_flash_decode_batched_merge_kernel<<<B * 16, 32, 0, g_stream>>>((__nv_bfloat16*)out);
 }
 
+// Compute exact FP32 log_softmax(logits[row])[targets[row]] for M rows in parallel.
+// Grid: M, Block: 256.
+__global__ void logprob_targets_f32_kernel(
+    const float* __restrict__ logits,
+    const int32_t* __restrict__ targets,
+    float* __restrict__ out_lps,
+    int vocab_size
+) {
+    int row = blockIdx.x;
+    const float* x = logits + (size_t)row * vocab_size;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    float local_max = -FLT_MAX;
+    for (int i = tid; i < vocab_size; i += 256) {
+        local_max = fmaxf(local_max, x[i]);
+    }
+    local_max = warp_reduce_max(local_max);
+    __shared__ float s_buf[8];
+    if (lane == 0) s_buf[wid] = local_max;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s_buf[lane] : -FLT_MAX;
+        v = warp_reduce_max(v);
+        if (lane == 0) s_buf[0] = v;
+    }
+    __syncthreads();
+    float max_val = s_buf[0];
+
+    float local_sum = 0.0f;
+    for (int i = tid; i < vocab_size; i += 256) {
+        local_sum += expf(x[i] - max_val);
+    }
+    local_sum = warp_reduce_sum(local_sum);
+    if (lane == 0) s_buf[wid] = local_sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? s_buf[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) {
+            int tgt = targets[row];
+            float lp = (tgt >= 0 && tgt < vocab_size) ? (x[tgt] - max_val - logf(v)) : -1e9f;
+            out_lps[row] = lp;
+        }
+    }
+}
+
+void launch_logprob_targets_f32(
+    const float* logits, const int32_t* targets, float* out_lps, int M, int vocab_size
+) {
+    if (M <= 0) return;
+    logprob_targets_f32_kernel<<<M, 256, 0, g_stream>>>(logits, targets, out_lps, vocab_size);
+}
+
 } // extern "C"
