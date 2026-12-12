@@ -966,3 +966,28 @@ pub async fn create_completion(
     }))
     .into_response()
 }
+
+#[derive(Deserialize)]
+pub struct TokenizeRequest {
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub add_special_tokens: Option<bool>,
+}
+
+pub async fn tokenize_text(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TokenizeRequest>,
+) -> Response {
+    let text = req.prompt.or(req.content).unwrap_or_default();
+    let allow_special = req.add_special_tokens.unwrap_or(false);
+    let tokens = state.tokenizer.encode_segment(&text, allow_special);
+    let count = tokens.len();
+    Json(json!({
+        "tokens": tokens,
+        "count": count
+    }))
+    .into_response()
+}
