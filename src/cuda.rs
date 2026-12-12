@@ -268,7 +268,7 @@ extern "C" {
         k_cache_fp8: *const u8, v_cache_fp8: *const u8,
         k_scale: *const f32, v_scale: *const f32,
         idx_k_cache: *const u8, idx_k_scale: *const f32,
-        idx_scores: *mut f32, idx_top_blocks: *mut i32,
+        idx_scores: *mut f32, idx_top_blocks: *mut i32, max_blocks: i32,
         out: *mut c_void, t: i32, start_pos: i32, d_pos: *const i32,
     );
     pub fn launch_qsa_attention_sparse_batched_slots_fp8(

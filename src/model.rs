@@ -694,8 +694,9 @@ pub struct Workspace {
     pub v_buf: DeviceBuf,          // [max_t, 512] bf16
     pub idx_qk_buf: DeviceBuf,     // [max_t, 640] bf16
     pub idx_q_buf: DeviceBuf,      // [max_t, 512] bf16
-    pub idx_scores: DeviceBuf,     // [8, QSA_IDX_MAX_BLOCKS] f32
-    pub idx_top_blocks: DeviceBuf, // [8, 512] i32
+    pub idx_max_blocks: usize,     // dynamic: max((max_ctx + 3) / 4, 65536) (supports up to 1M+ ctx)
+    pub idx_scores: DeviceBuf,     // [8, idx_max_blocks] f32
+    pub idx_top_blocks: DeviceBuf, // [max(8, ceil(max_t/16)), 512] i32
 
     // MoE scratch
     pub router_logits: DeviceBuf,  // [max_t, 256] f32
@@ -745,7 +746,9 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(max_t: usize) -> Result<Self> {
+    pub fn new(max_t: usize, max_ctx: usize) -> Result<Self> {
+        let idx_max_blocks = ((max_ctx + 3) / 4).max(QSA_IDX_MAX_BLOCKS);
+        let idx_top_rows = 8.max((max_t + 15) / 16);
         Ok(Self {
             max_t,
             token_ids: DeviceBuf::alloc(max_t * 4)?,
@@ -782,8 +785,9 @@ impl Workspace {
             v_buf: DeviceBuf::alloc(max_t * QSA_KV_DIM * 2)?,
             idx_qk_buf: DeviceBuf::alloc(max_t * QSA_IDX_QK_DIM * 2)?,
             idx_q_buf: DeviceBuf::alloc(max_t * QSA_IDX_Q_DIM * 2)?,
-            idx_scores: DeviceBuf::alloc(8 * QSA_IDX_MAX_BLOCKS * 4)?,
-            idx_top_blocks: DeviceBuf::alloc(8 * 512 * 4)?,
+            idx_max_blocks,
+            idx_scores: DeviceBuf::alloc(8 * idx_max_blocks * 4)?,
+            idx_top_blocks: DeviceBuf::alloc(idx_top_rows * 512 * 4)?,
 
             router_logits: DeviceBuf::alloc(max_t * NUM_EXPERTS * 4)?,
             topk_idx: DeviceBuf::alloc(max_t * TOP_K * 4)?,
@@ -1167,7 +1171,7 @@ impl Qwen4Model {
                                 k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
                                 s.len as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
                             );
-                            let need_idx_q = !dense_qsa && s.len <= 8;
+                            let need_idx_q = !dense_qsa && (s.len <= 8 || (s.start_pos + s.len > 2048));
                             launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
                                 bf16_row(&ws.idx_qk_buf, s.row, QSA_IDX_QK_DIM),
                                 qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
@@ -1183,7 +1187,7 @@ impl Qwen4Model {
                                     k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
                                     k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
                                     idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
-                                    ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(),
+                                    ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
                                     bf16_row(&ws.gdn_normed, s.row, QSA_Q_DIM), s.len as i32, s.start_pos as i32, s.d_pos,
                                 );
                             } else {
@@ -2055,7 +2059,7 @@ impl Qwen4Model {
                             launch_qsa_attention_sparse_batched_slots_fp8(
                                 ws.z_buf.as_ptr(), ws.idx_q_buf.as_ptr(),
                                 kc_p, vc_p, ks_p, vs_p, idx_kc_p, idx_ks_p,
-                                ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), QSA_IDX_MAX_BLOCKS as i32,
+                                ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
                                 ws.gdn_normed.as_mut_ptr(), bi, ws.d_batch_pos.as_i32_ptr(),
                             );
                         }

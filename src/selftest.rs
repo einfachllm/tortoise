@@ -99,7 +99,7 @@ pub fn run(model: &Qwen4Model, tokenizer: &Qwen4Tokenizer) -> Result<()> {
     crate::cuda::init_device(0)?;
     let prompts = build_prompts(tokenizer);
     let n = prompts.len();
-    let mut ws = Workspace::new(2 * PREFILL_CHUNK)?;
+    let mut ws = Workspace::new(2 * PREFILL_CHUNK, 4096)?;
 
     // A) Sequential reference (slots 0..n)
     let mut ref_logits = Vec::new();
