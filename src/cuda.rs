@@ -43,6 +43,13 @@ extern "C" {
         x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
         y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
     );
+    pub fn launch_quantize_bf16_to_q2_group64(
+        src_bf16: *const c_void, dst_q2: *mut u8, dst_scale_bf16: *mut c_void, n: i32, k: i32,
+    );
+    pub fn launch_q2_bf16_lmhead_rescore(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
+    );
     pub fn launch_quantize_bf16_to_nvfp4_group16(
         src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_fp8: *mut u8, dst_row_scale: *mut f32, n: i32, k: i32,
     );
@@ -488,6 +495,38 @@ impl CublasHandle {
             LinearWeight::Nvfp4(nw) => self.linear_nvfp4_nt(m, nw, a, c, out_f32, scratch_bf16),
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
             LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
+            LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
+                if out_f32 && *k == 2048 && (1..=8).contains(&m) {
+                    unsafe {
+                        launch_q2_bf16_lmhead_rescore(
+                            a,
+                            q2_data.as_u8_ptr(),
+                            q2_scale.as_ptr(),
+                            bf16_data.as_ptr(),
+                            scratch_bf16.as_mut_i32_ptr(),
+                            c as *mut f32,
+                            m,
+                            *n,
+                        );
+                    }
+                    Ok(())
+                } else {
+                    self.linear_bf16_nt(m, *n, *k, a, bf16_data.as_ptr(), c, out_f32)
+                }
+            }
+        }
+    }
+
+    /// Full exact matrix multiply (bypasses Q2 screening — used for full-vocab prompt logprobs).
+    pub fn linear_weight_full_nt(
+        &self, m: i32, w: &LinearWeight,
+        a: *const c_void, c: *mut c_void, out_f32: bool, scratch_bf16: &DeviceBuf,
+    ) -> Result<()> {
+        match w {
+            LinearWeight::Q2Bf16 { bf16_data, n, k, .. } => {
+                self.linear_bf16_nt(m, *n, *k, a, bf16_data.as_ptr(), c, out_f32)
+            }
+            _ => self.linear_weight_nt(m, w, a, c, out_f32, scratch_bf16),
         }
     }
 
