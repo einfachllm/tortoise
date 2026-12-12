@@ -322,7 +322,7 @@ pub fn spawn_scheduler(
                     slot.last_used = tick;
 
                     let mut use_dflash = dflash.is_some();
-                    let mut use_mtp = mtp.is_some() && job.temperature <= 1e-5;
+                    let mut use_mtp = mtp.is_some();
                     let mut prefix_matched = 0usize;
                     let cache_ready = if let Some(ref prev_id) = job.previous_response_id {
                         if slot.resident_resp_id.as_deref() == Some(prev_id.as_str()) {
@@ -557,7 +557,46 @@ pub fn spawn_scheduler(
                         let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
                         let chunks: Vec<&[i32]> = plan.iter().map(|&(pi, off, end)| &prefilling[pi].job.delta_tokens[off..end]).collect();
                         let need_logits: Vec<bool> = plan.iter().map(|&(pi, _, end)| end == prefilling[pi].job.delta_tokens.len()).collect();
-                        model.forward_prefill_batch(&mut workspace, &mut cache_refs, &chunks, &need_logits)
+                        let chunk_starts: Vec<usize> = plan.iter().map(|&(pi, _, _)| slots[prefilling[pi].slot_idx].cache.seq_len).collect();
+                        let r = model.forward_prefill_batch(&mut workspace, &mut cache_refs, &chunks, &need_logits);
+                        if r.is_ok() {
+                            if let (Some((ref m, _)), Some(ref mws)) = (&mtp, &mtp_ws) {
+                                let mut row_off = 0usize;
+                                for (k, &(pi, off, end)) in plan.iter().enumerate() {
+                                    let n = end - off;
+                                    let p = &prefilling[pi];
+                                    if p.use_mtp && n > 0 {
+                                        if let Some(ref mut mc) = slots[p.slot_idx].mtp_cache {
+                                            let cs = chunk_starts[k];
+                                            let mut ok = true;
+                                            if cs > 0 {
+                                                if m.forward(&model, &workspace.dequant_scratch, mws, mc, mc.pending_hyper.as_ptr(), &p.job.delta_tokens[off..off + 1], cs - 1, false).is_err() {
+                                                    ok = false;
+                                                }
+                                            }
+                                            if ok && n > 1 {
+                                                let mut sub = 0usize;
+                                                while sub < n - 1 {
+                                                    let step = (n - 1 - sub).min(PREFILL_CHUNK);
+                                                    let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + sub) * HC_DIM * 2) as *const std::ffi::c_void };
+                                                    if m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], cs + sub, false).is_err() {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                    sub += step;
+                                                }
+                                            }
+                                            if ok {
+                                                let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + n - 1) * HC_DIM * 2) as *const std::ffi::c_void };
+                                                let _ = mc.pending_hyper.copy_from_raw_device(last_src, HC_DIM * 2);
+                                            }
+                                        }
+                                    }
+                                    row_off += n;
+                                }
+                            }
+                        }
+                        r
                     };
                     // Synchronize so the fair-share accounting sees real GPU time.
                     if res.is_ok() {
@@ -590,9 +629,6 @@ pub fn spawn_scheduler(
                         let mut logits_row = 0usize;
                         for &(pi, off, end) in &plan {
                             let p = &mut prefilling[pi];
-                            if batched {
-                                p.use_mtp = false;
-                            }
                             let slot = &mut slots[p.slot_idx];
                             let total = p.job.delta_tokens.len();
                             p.compute_ms += step_ms * (end - off) as f64 / step_tokens.max(1) as f64;
@@ -830,7 +866,7 @@ pub fn spawn_scheduler(
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
-                    } else if a.use_mtp && a.mtp_drafts.len() >= 2 && slot.cache.seq_len + a.mtp_drafts.len() <= slot.cache.max_ctx {
+                    } else if a.use_mtp && a.mtp_drafts.len() >= 2 && a.temperature <= 1e-5 && slot.cache.seq_len + a.mtp_drafts.len() <= slot.cache.max_ctx {
                         let (ref m, mtp_k) = mtp.as_ref().unwrap();
                         let mws = mtp_ws.as_ref().unwrap();
                         let mc = slot.mtp_cache.as_mut().unwrap();
@@ -941,6 +977,104 @@ pub fn spawn_scheduler(
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
                     }
+                } else if b <= 2
+                    && mtp.is_some()
+                    && active.iter().all(|a| a.use_mtp && a.mtp_drafts.len() >= 2 && slots[a.slot_idx].cache.seq_len + 2 <= slots[a.slot_idx].cache.max_ctx)
+                {
+                    // Batched MTP=1 speculative decode for B = 2..4 concurrent agents (T = 2*B <= 8)!
+                    let (ref m, _) = mtp.as_ref().unwrap();
+                    let mws = mtp_ws.as_ref().unwrap();
+                    let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
+                    let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len).collect();
+                    let drafts: Vec<[i32; 2]> = active.iter().map(|a| [a.mtp_drafts[0], a.mtp_drafts[1]]).collect();
+                    let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
+                    let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
+
+                    let mut cache_ptrs: Vec<*mut SessionCache> = slot_indices
+                        .iter()
+                        .map(|&idx| &mut slots[idx].cache as *mut SessionCache)
+                        .collect();
+                    let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs
+                        .iter_mut()
+                        .map(|p| unsafe { &mut **p })
+                        .collect();
+
+                    let verified = match model.verify_batch_mtp1(&mut workspace, &mut cache_refs, &drafts, &temps, &top_ps) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!("Batched MTP=1 verify error (B={}): {:?}", b, e);
+                            for a in active.drain(..) {
+                                slots[a.slot_idx].busy = false;
+                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                            }
+                            continue;
+                        }
+                    };
+                    let (results, old_ples) = verified;
+
+                    let mut still_active = Vec::with_capacity(b);
+                    for (i, mut a) in active.into_iter().enumerate() {
+                        let (k, bonus) = results[i];
+                        let n_accept = k + 1;
+                        a.mtp_steps += 1;
+                        a.mtp_acc_total += n_accept;
+
+                        let slot = &mut slots[a.slot_idx];
+                        if k == 0 {
+                            let _ = model.rollback_batch_mtp1_slot(&workspace, &mut slot.cache, i, start_positions[i], old_ples[i], drafts[i][0]);
+                        }
+
+                        let mut done = false;
+                        let mut hit_eos = false;
+                        let mut mtp_toks = Vec::with_capacity(n_accept);
+                        if k == 1 {
+                            let tok = drafts[i][1];
+                            mtp_toks.push(tok);
+                            a.output_tokens += 1;
+                            let _ = a.token_tx.send(JobEvent::Token(tok));
+                            let is_eos = !a.ignore_eos && (tok == IM_END_ID || tok == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
+                                done = true;
+                            }
+                        }
+                        if !done {
+                            mtp_toks.push(bonus);
+                            a.output_tokens += 1;
+                            a.next_tok = bonus;
+                            let _ = a.token_tx.send(JobEvent::Token(bonus));
+                            let is_eos = !a.ignore_eos && (bonus == IM_END_ID || bonus == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
+                                done = true;
+                            }
+                        }
+                        if !done {
+                            let mc = slot.mtp_cache.as_mut().unwrap();
+                            let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((i * 2) * HC_DIM * 2) as *const std::ffi::c_void };
+                            match m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &mtp_toks, start_positions[i], true) {
+                                Ok(Some(next_d1)) => {
+                                    a.mtp_drafts.clear();
+                                    a.mtp_drafts.push(bonus);
+                                    a.mtp_drafts.push(next_d1);
+                                }
+                                _ => { a.use_mtp = false; }
+                            }
+                            still_active.push(a);
+                        } else {
+                            if a.mtp_steps > 0 {
+                                info!("mtp_batch_stats resp={} B={} steps={} avg_accept={:.2}/2", a.resp_id, b, a.mtp_steps, a.mtp_acc_total as f64 / a.mtp_steps as f64);
+                            }
+                            if hit_eos && a.store {
+                                let mut c_ref = [&mut slot.cache];
+                                let _ = model.decode_batch_slots(&mut workspace, &mut c_ref, &[IM_END_ID]);
+                            }
+                            let dec_s = a.decode_t0.elapsed().as_secs_f64();
+                            let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
+                        }
+                    }
+                    active = still_active;
                 } else {
                     // TRUE CONTINUOUS BATCHING across all B active parallel coding agents!
                     let batch_tokens: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
