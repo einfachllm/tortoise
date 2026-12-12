@@ -924,6 +924,33 @@ impl Qwen4Model {
             return Ok(());
         }
 
+        // Fused FP8 Hyper-Connection fast path (t <= 8: 2 launches instead of 6, zero hc_mix_pre DRAM traffic!)
+        if t <= 8 {
+            if let (LinearWeight::Fp8(md), LinearWeight::Fp8(mu)) = (&hc.mix_down, &hc.mix_up) {
+                unsafe {
+                    launch_group_rmsnorm_1pw_bf16(
+                        ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                        ti, HC_DIM as i32, H as i32, RMS_EPS,
+                    );
+                }
+                let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                unsafe {
+                    launch_hc_mix_down_silu_inject_fp8(
+                        ws.hyper_norm.as_ptr(),
+                        md.data.as_u8_ptr(), md.scale.as_f32_ptr(),
+                        inj_ptr, ws.hc_mid.as_mut_ptr(), ws.hc_inj_pre.as_mut_ptr(),
+                        ti,
+                    );
+                    launch_hc_mix_up_streams_fp8(
+                        ws.hc_mid.as_ptr(), ws.hyper_norm.as_ptr(),
+                        mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
+                        ws.block_in.as_mut_ptr(), ti,
+                    );
+                }
+                return Ok(());
+            }
+        }
+
         // Generic FP8 / BF16 Hyper-Connection path
         unsafe {
             launch_group_rmsnorm_1pw_bf16(

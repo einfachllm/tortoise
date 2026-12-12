@@ -7,6 +7,7 @@ mod responses_api;
 mod safetensors;
 mod scheduler;
 mod selftest;
+mod suffix;
 mod tokenizer;
 
 use anyhow::Result;
@@ -36,6 +37,9 @@ struct Args {
     /// Native Qwen4 Multi-Token Prediction speculative depth (0=off, 1=MTP-1, 2=MTP-2, 3=MTP-3).
     #[arg(long, default_value_t = 0)]
     mtp: usize,
+    /// Enable CPU Suffix Automaton (SAM-Decoding) speculative drafting (works standalone or hybrid with --mtp).
+    #[arg(long)]
+    suffix: bool,
     #[arg(long, default_value = "0.0.0.0")]
     host: String,
     #[arg(long, default_value_t = 8089)]
@@ -113,6 +117,7 @@ async fn main() -> Result<()> {
             prefill_chunk_busy: args.prefill_chunk_busy,
             prefill_share: args.prefill_share,
             prefill_batch_tokens: args.prefill_batch_tokens,
+            use_suffix: args.suffix,
         },
     )?;
 
