@@ -1,6 +1,6 @@
 # Plan: Chunked & Batched Prefill
 
-Status: proposal · Baseline: `chat-api-bench-v1` (`393e6f6`), see [`benchmarks/PERFORMANCE_LOG.md`](../benchmarks/PERFORMANCE_LOG.md)
+Status: **implemented** in v0.1.0 (phase 1 `c5167ea`, phase 2 `ba9e2e4`; defaults later raised to `--prefill-batch-tokens 8192`) · Kept for design history · Baseline: `chat-api-bench-v1` (`393e6f6`), see [`benchmarks/PERFORMANCE_LOG.md`](../benchmarks/PERFORMANCE_LOG.md)
 
 ## 1. Problem
 

@@ -4,6 +4,13 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 ## Version History Summary
 
+> **Release rule:** every release needs an entry here before it can be tagged
+> (`scripts/release-check.sh` enforces it; see [`docs/RELEASING.md`](../docs/RELEASING.md)).
+> A release that is intentionally not measured must say so explicitly on its own line.
+>
+> - `v0.1.4` — not benchmarked: released without a benchmark run (`--draft-k`, MTP-3, uncapped speculative prefill). Known DFlash2 out-of-bounds write on prompts > ~1K tokens with `--draft-dir`.
+> - `v0.1.3` — not benchmarked: released without a benchmark run (cuBLASLt plan cache, fused MoE gate_up, fused HC norm+quant, 8K prefill chunks). The `29c4cf3` numbers below are the latest measured state.
+
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | 2026-12-12 | `feat/qsa-sparse-indexer` (Tortoise, QSA Sparse + 1M ctx) | `29c4cf3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | **171.3 tok/s** (144.2 avg) | **73.9 tok/s** | **168.0 tok/s** (137.2 avg) | **0.78 s** (15.5× vs cold) |
