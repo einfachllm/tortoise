@@ -1,0 +1,42 @@
+name: GPU smoke test
+
+# Manual run of scripts/gpu-smoke.sh on a self-hosted GB10 runner for any branch.
+# Requires a runner with labels [self-hosted, linux, ARM64, gb10] and the repository
+# variables TORTOISE_MODEL_DIR (and optionally TORTOISE_DRAFT_DIR). See docs/RELEASING.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      long:
+        description: "Also send a 32K-token cold prompt per configuration"
+        type: boolean
+        default: false
+      sanitizer:
+        description: "Also run under compute-sanitizer memcheck (slow)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: [self-hosted, linux, ARM64, gb10]
+    timeout-minutes: 180
+    env:
+      RUSTFLAGS: ""
+      TORTOISE_CUDA_ARCH: sm_121
+      TORTOISE_MODEL_DIR: ${{ vars.TORTOISE_MODEL_DIR }}
+      TORTOISE_DRAFT_DIR: ${{ vars.TORTOISE_DRAFT_DIR }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --locked
+      - name: Unit tests
+        run: cargo test --release --locked
+      - name: Smoke test
+        run: |
+          args=(--selftest)
+          [[ "${{ inputs.long }}" == "true" ]] && args+=(--long)
+          [[ "${{ inputs.sanitizer }}" == "true" ]] && args+=(--sanitizer)
+          scripts/gpu-smoke.sh "${args[@]}"

@@ -1,5 +1,9 @@
 name: Release
 
+# Pipeline: verify (release gate + unit tests) -> build (both arches) -> gpu-smoke (optional,
+# self-hosted GB10) -> publish (checksums, Cosign signature, provenance, GitHub Release).
+# See docs/RELEASING.md.
+
 on:
   push:
     tags:
@@ -7,21 +11,47 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: false
-        default: ""
+        description: "Existing release tag to (re)build, e.g. v0.1.5"
+        required: true
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # .cargo/config.toml builds with target-cpu=native; release binaries must stay portable.
+  RUSTFLAGS: ""
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
+  verify:
+    name: Release gate & unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Release gate (version, Cargo.lock, CHANGELOG, PERFORMANCE_LOG)
+        run: scripts/release-check.sh "$TAG"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-cuda
+        with:
+          cuda_repo: ubuntu2404/x86_64
+
+      - name: Unit tests
+        env:
+          TORTOISE_CUDA_ARCH: sm_120
+        run: cargo test --release --locked
+
   build:
     name: Build ${{ matrix.label }}
+    needs: verify
     runs-on: ${{ matrix.runner }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - arch: aarch64
@@ -35,37 +65,33 @@ jobs:
             cuda_repo: ubuntu2404/x86_64
             cuda_arch: sm_120
     steps:
-      - name: Checkout
+      - name: Checkout tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install NVIDIA CUDA Toolkit 13.0 (nvcc + cublas)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y wget gnupg2
-          wget -q "https://developer.download.nvidia.com/compute/cuda/repos/${{ matrix.cuda_repo }}/cuda-keyring_1.1-1_all.deb"
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y cuda-nvcc-13-0 cuda-cudart-dev-13-0 libcublas-dev-13-0
-          echo "CUDA_HOME=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
-          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-cuda
+        with:
+          cuda_repo: ${{ matrix.cuda_repo }}
 
       - name: Build release binary
         env:
-          RUSTFLAGS: ""
           TORTOISE_CUDA_ARCH: ${{ matrix.cuda_arch }}
+        run: cargo build --release --locked
+
+      - name: Binary reports the tagged version
         run: |
-          cargo build --release
+          ./target/release/qwen4-engine --help >/dev/null
+          grep -q "^version = \"${TAG#v}\"" Cargo.toml
 
       - name: Package release tarball
         run: |
           mkdir -p dist
           cp target/release/qwen4-engine dist/tortoise
           cp target/release/qwen4-engine dist/qwen4-engine
-          cp README.md LICENSE install.sh dist/
-          tar -czf "tortoise-linux-${{ matrix.arch }}.tar.gz" -C dist tortoise qwen4-engine README.md LICENSE install.sh
+          cp README.md LICENSE CHANGELOG.md install.sh dist/
+          tar -czf "tortoise-linux-${{ matrix.arch }}.tar.gz" -C dist tortoise qwen4-engine README.md LICENSE CHANGELOG.md install.sh
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -73,12 +99,57 @@ jobs:
           name: tortoise-linux-${{ matrix.arch }}
           path: tortoise-linux-${{ matrix.arch }}.tar.gz
 
+  # Runs only when the repository variable TORTOISE_GPU_RUNNER is "true" and a self-hosted
+  # runner labelled `gb10` is registered (see docs/RELEASING.md). Otherwise it is skipped and
+  # the GPU smoke test must be run by hand before tagging.
+  gpu-smoke:
+    name: GPU smoke test (GB10)
+    needs: build
+    if: vars.TORTOISE_GPU_RUNNER == 'true'
+    runs-on: [self-hosted, linux, ARM64, gb10]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tortoise-linux-aarch64
+
+      - name: Unpack
+        run: mkdir -p dist && tar -xzf tortoise-linux-aarch64.tar.gz -C dist
+
+      - name: Selftest + smoke test across flag combinations
+        env:
+          TORTOISE_MODEL_DIR: ${{ vars.TORTOISE_MODEL_DIR }}
+          TORTOISE_DRAFT_DIR: ${{ vars.TORTOISE_DRAFT_DIR }}
+        run: scripts/gpu-smoke.sh --bin dist/qwen4-engine --selftest
+
   publish-release:
     name: Sign checksums & Publish GitHub Release
-    needs: [build]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [verify, build, gpu-smoke]
+    # gpu-smoke may be skipped (no GPU runner configured) but must not have failed.
+    if: >-
+      !cancelled()
+      && needs.verify.result == 'success'
+      && needs.build.result == 'success'
+      && (needs.gpu-smoke.result == 'success' || needs.gpu-smoke.result == 'skipped')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Release notes from CHANGELOG.md
+        run: scripts/release-notes.sh "$TAG" > release-notes.md && cat release-notes.md
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -111,7 +182,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag || 'v0.1.0' }}
+          tag_name: ${{ env.TAG }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             artifacts/tortoise-linux-aarch64.tar.gz

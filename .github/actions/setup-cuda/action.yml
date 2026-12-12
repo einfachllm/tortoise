@@ -1,0 +1,20 @@
+name: Set up CUDA toolkit
+description: Installs nvcc, cudart and cuBLAS 13.0 from NVIDIA's apt repository (no GPU needed to build or run unit tests).
+inputs:
+  cuda_repo:
+    description: "NVIDIA apt repo path, e.g. ubuntu2404/x86_64 or ubuntu2404/sbsa"
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install CUDA 13.0 (nvcc, cudart, cuBLAS)
+      shell: bash
+      run: |
+        set -euo pipefail
+        wget -q "https://developer.download.nvidia.com/compute/cuda/repos/${{ inputs.cuda_repo }}/cuda-keyring_1.1-1_all.deb"
+        sudo dpkg -i cuda-keyring_1.1-1_all.deb
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq cuda-nvcc-13-0 cuda-cudart-dev-13-0 libcublas-dev-13-0
+        echo "CUDA_HOME=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
+        echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+        echo "LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"

@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # .cargo/config.toml builds with target-cpu=native; CI binaries must stay portable.
+  RUSTFLAGS: ""
+
+jobs:
+  repo-checks:
+    name: Version, changelog & scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version / changelog consistency
+        run: scripts/release-check.sh --consistency-only
+      - name: Lint shell scripts
+        run: shellcheck scripts/*.sh install.sh
+
+  build-test:
+    name: Build & test ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64 (sm_120)
+            runner: ubuntu-24.04
+            cuda_repo: ubuntu2404/x86_64
+            cuda_arch: sm_120
+          - label: aarch64 (sm_121)
+            runner: ubuntu-24.04-arm
+            cuda_repo: ubuntu2404/sbsa
+            cuda_arch: sm_121
+    env:
+      TORTOISE_CUDA_ARCH: ${{ matrix.cuda_arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-cuda
+        with:
+          cuda_repo: ${{ matrix.cuda_repo }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ matrix.cuda_arch }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('cuda/**', 'build.rs') }}
+          restore-keys: cargo-${{ matrix.cuda_arch }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Build (release, locked)
+        run: cargo build --release --locked
+      - name: Unit tests (no GPU required)
+        run: cargo test --release --locked
+      - name: CLI starts and prints help
+        run: ./target/release/qwen4-engine --help
