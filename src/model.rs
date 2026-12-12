@@ -657,7 +657,7 @@ pub struct Workspace {
     pub batch_ptrs_dev: DeviceBuf,   // [(1 + NUM_LAYERS * 4) * 8] u64
     pub decode_graphs: Vec<Option<CudaGraphExec>>,       // 1 persistent CUDA graph per slot (T=1)
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
-    pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=3 MTP verify CUDA Graph [slot][k_blk]
+    pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=8 speculative verify CUDA Graph [slot][k_blk]
     pub ple_host_buf: Vec<u8>,       // reusable host scratch for PLE gather (zero allocs!)
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
@@ -750,7 +750,7 @@ impl Workspace {
             batch_ptrs_dev: DeviceBuf::alloc((1 + NUM_LAYERS * 7) * 8 * 8)?,
             decode_graphs: (0..8).map(|_| None).collect(),
             batch_decode_graphs: (0..9).map(|_| None).collect(),
-            verify_graphs: (0..8).map(|_| (0..4).map(|_| None).collect()).collect(),
+            verify_graphs: (0..8).map(|_| (0..=DFLASH_BLOCK_SIZE).map(|_| None).collect()).collect(),
             ple_host_buf: Vec::with_capacity(max_t * H * 2),
 
             hyper: DeviceBuf::alloc(max_t * HC_DIM * 2)?,
@@ -1690,13 +1690,14 @@ impl Qwen4Model {
     }
 
     /// Lossless K-token speculative verification (2 <= K <= 8) with automatic GDN+PLE backup for sub-ms rollback!
-    /// When `graph_slot` is `Some(slot)` and `k_blk <= 3`, uses a persistent CUDA Graph per `(slot, k_blk)`!
+    /// When `graph_slot` is `Some(slot)`, uses a persistent CUDA Graph per `(slot, k_blk)`!
     pub fn verify_block_k(
         &self,
         ws: &mut Workspace,
         cache: &mut SessionCache,
         draft_block: &[i32],
         graph_slot: Option<usize>,
+        record_taps: bool,
     ) -> Result<(Vec<i32>, [i32; 2])> {
         let k_blk = draft_block.len();
         if k_blk == 0 || k_blk > DFLASH_BLOCK_SIZE {
@@ -1713,7 +1714,7 @@ impl Qwen4Model {
         let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
-        if let Some(slot_idx) = graph_slot.filter(|&s| s < ws.verify_graphs.len() && k_blk < 4) {
+        if let Some(slot_idx) = graph_slot.filter(|&s| s < ws.verify_graphs.len() && k_blk <= DFLASH_BLOCK_SIZE) {
             let pos_i32 = start_pos as i32;
             ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
             if ws.verify_graphs[slot_idx][k_blk].is_none() {
@@ -1729,7 +1730,7 @@ impl Qwen4Model {
                             gdn_idx += 1;
                         }
                     }
-                    self.execute_forward_ops(ws, cache, k_blk, 0, ws.d_pos.as_i32_ptr(), true, false, true)?;
+                    self.execute_forward_ops(ws, cache, k_blk, 0, ws.d_pos.as_i32_ptr(), true, record_taps, true)?;
                     unsafe {
                         launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
                     }
@@ -1750,7 +1751,7 @@ impl Qwen4Model {
                     gdn_idx += 1;
                 }
             }
-            self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, false, true)?;
+            self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, record_taps, true)?;
             unsafe {
                 launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
             }
@@ -1855,19 +1856,24 @@ impl Qwen4Model {
         Ok((verified, old_ple_prev))
     }
 
-    /// Lossless stochastic 8-token DFlash2 verification with exact top-20/top-p rejection sampling!
-    /// Returns `(k_accepted_drafts, bonus_tok, old_ple_prev)` where `0 <= k_accepted_drafts <= 7`.
-    pub fn verify_block_8_stochastic(
+    /// Lossless stochastic K-token speculative verification (2 <= K <= 8) with exact top-20/top-p rejection sampling!
+    /// Returns `(k_accepted_drafts, bonus_tok, old_ple_prev)` where `0 <= k_accepted_drafts <= K - 1`.
+    pub fn verify_block_k_stochastic(
         &self,
         ws: &mut Workspace,
         cache: &mut SessionCache,
-        draft_block: &[i32; DFLASH_BLOCK_SIZE],
+        draft_block: &[i32],
         temperature: f32,
         top_p: f32,
+        record_taps: bool,
     ) -> Result<(usize, i32, [i32; 2])> {
+        let k_blk = draft_block.len();
+        if k_blk == 0 || k_blk > DFLASH_BLOCK_SIZE {
+            bail!("Invalid verify_block_k_stochastic size {}", k_blk);
+        }
         let start_pos = cache.seq_len;
-        if start_pos + DFLASH_BLOCK_SIZE > cache.max_ctx {
-            bail!("Context exceeds max_ctx during verify_block_8_stochastic");
+        if start_pos + k_blk > cache.max_ctx {
+            bail!("Context exceeds max_ctx during verify_block_k_stochastic");
         }
         let old_ple_prev = cache.ple_prev_tokens;
 
@@ -1882,26 +1888,26 @@ impl Qwen4Model {
         }
 
         self.compute_ple_embeddings_into(draft_block, &mut cache.ple_prev_tokens, &mut ws.ple_host_buf);
-        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
-        let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, DFLASH_BLOCK_SIZE * 4) };
+        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf[..k_blk * H * 2])?;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
-        self.execute_forward_ops(ws, cache, DFLASH_BLOCK_SIZE, start_pos, std::ptr::null(), true, true, true)?;
+        self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, record_taps, true)?;
 
         unsafe {
             launch_topk20_batched_f32(
                 ws.verify_logits.as_f32_ptr(),
                 ws.topk20_ids_dev.as_mut_i32_ptr(),
                 ws.topk20_vals_dev.as_mut_f32_ptr(),
-                DFLASH_BLOCK_SIZE as i32,
+                k_blk as i32,
                 VOCAB_SIZE as i32,
             );
         }
-        let mut ids = [0i32; DFLASH_BLOCK_SIZE * 20];
-        let mut vals = [0.0f32; DFLASH_BLOCK_SIZE * 20];
+        let mut ids = vec![0i32; k_blk * 20];
+        let mut vals = vec![0.0f32; k_blk * 20];
         ws.topk20_ids_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) })?;
         ws.topk20_vals_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) })?;
-        cache.seq_len += DFLASH_BLOCK_SIZE;
+        cache.seq_len += k_blk;
 
         let inv_t = 1.0 / temperature;
         let mut rng = rand::thread_rng();
@@ -1934,7 +1940,7 @@ impl Qwen4Model {
         };
 
         let mut k = 0usize;
-        while k < DFLASH_BLOCK_SIZE - 1 {
+        while k < k_blk - 1 {
             let (r_ids, mut probs, cut) = build_dist(k);
             let draft_tok = draft_block[k + 1];
             let mut found_idx = None;
@@ -1971,8 +1977,8 @@ impl Qwen4Model {
             return Ok((k, bonus, old_ple_prev));
         }
 
-        // All 7 draft tokens accepted -> sample 8th bonus token from position 7
-        let (r_ids, probs, cut) = build_dist(DFLASH_BLOCK_SIZE - 1);
+        // All draft tokens accepted -> sample bonus token from position k_blk - 1
+        let (r_ids, probs, cut) = build_dist(k_blk - 1);
         let mut r = rng.gen::<f32>();
         let mut bonus = r_ids[0];
         for i in 0..cut {

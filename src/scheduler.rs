@@ -6,8 +6,8 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Workspace, DFLASH_BLOCK_SIZE};
-use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, HC_DIM, PREFILL_CHUNK};
+use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Workspace, DFLASH_SLIDING_WINDOW};
+use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, H, HC_DIM, PREFILL_CHUNK};
 use crate::mtp::{MtpCache, MtpModel, MtpSnapshot, MtpWorkspace};
 use crate::responses_api::{ResponseObject, ResponseStore, StoredResponse};
 use crate::tokenizer::{ENDOFTEXT_ID, IM_END_ID};
@@ -225,7 +225,7 @@ pub struct BatchSchedulerHandle {
 
 pub fn spawn_scheduler(
     model: Qwen4Model,
-    dflash: Option<DFlash2Model>,
+    dflash: Option<(DFlash2Model, usize)>,
     mtp: Option<(MtpModel, usize)>,
     max_context: usize,
     max_slots: usize,
@@ -509,11 +509,7 @@ pub fn spawn_scheduler(
                         if p.use_dflash && !plan.is_empty() {
                             continue;
                         }
-                        let cap = if p.use_dflash || (p.use_mtp && prefilling.len() == 1) {
-                            budget.min(PREFILL_CHUNK)
-                        } else {
-                            budget
-                        };
+                        let cap = budget;
                         let total = p.job.delta_tokens.len();
                         let mut end = (p.off + cap).min(total);
                         if p.want_sys_snap && p.off < p.job.system_prefix_len && end > p.job.system_prefix_len {
@@ -533,19 +529,26 @@ pub fn spawn_scheduler(
                         let (pi, off, end) = plan[0];
                         let p = &prefilling[pi];
                         let slot = &mut slots[p.slot_idx];
-                        let is_last = end == p.job.delta_tokens.len();
+                        let total = p.job.delta_tokens.len();
+                        let is_last = end == total;
                         let chunk_start = slot.cache.seq_len;
+                        let df_keep_start = total.saturating_sub(DFLASH_SLIDING_WINDOW);
+                        let need_dflash_taps = p.use_dflash && end > df_keep_start;
                         let r = model.forward_chunk(
                             &mut workspace,
                             &mut slot.cache,
                             p.slot_idx,
                             &p.job.delta_tokens[off..end],
                             is_last,
-                            p.use_dflash,
+                            need_dflash_taps,
                         );
-                        if r.is_ok() && p.use_dflash {
-                            if let (Some(ref df), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
-                                let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, end - off, chunk_start);
+                        if r.is_ok() && need_dflash_taps {
+                            if let (Some((ref df, _)), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
+                                let ingest_start = off.max(df_keep_start);
+                                let ingest_n = end - ingest_start;
+                                let tap_row_off = ingest_start - off;
+                                let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * H * 2) as *const std::ffi::c_void };
+                                let _ = df.ingest_context_ptr(&model.cublas, dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off);
                             }
                         }
                         if r.is_ok() && p.use_mtp {
@@ -558,8 +561,15 @@ pub fn spawn_scheduler(
                                     }
                                 }
                                 if ok && n > 1 {
-                                    if m.forward(&model, &workspace.dequant_scratch, mws, mc, workspace.hyper.as_ptr(), &p.job.delta_tokens[off + 1..end], chunk_start, false).is_err() {
-                                        ok = false;
+                                    let mut sub = 0usize;
+                                    while sub < n - 1 {
+                                        let step = (n - 1 - sub).min(PREFILL_CHUNK);
+                                        let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add(sub * HC_DIM * 2) as *const std::ffi::c_void };
+                                        if m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], chunk_start + sub, false).is_err() {
+                                            ok = false;
+                                            break;
+                                        }
+                                        sub += step;
                                     }
                                 }
                                 if ok && n > 0 {
@@ -743,9 +753,13 @@ pub fn spawn_scheduler(
                                                         Ok(Some(d1)) => {
                                                             mtp_drafts.push(first_tok);
                                                             mtp_drafts.push(d1);
-                                                            if *mtp_k == 2 {
-                                                                if let Ok(Some(d2)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[d1], pos, true) {
-                                                                    mtp_drafts.push(d2);
+                                                            let mut prev_d = d1;
+                                                            for step in 1..*mtp_k {
+                                                                if let Ok(Some(dn)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[prev_d], pos + step - 1, true) {
+                                                                    mtp_drafts.push(dn);
+                                                                    prev_d = dn;
+                                                                } else {
+                                                                    break;
                                                                 }
                                                             }
                                                         }
@@ -809,12 +823,13 @@ pub fn spawn_scheduler(
                 if b == 1 {
                     let a = &mut active[0];
                     let slot = &mut slots[a.slot_idx];
-                    if a.use_dflash && slot.cache.seq_len + DFLASH_BLOCK_SIZE <= slot.cache.max_ctx {
-                        let df = dflash.as_ref().unwrap();
+                    if a.use_dflash && dflash.as_ref().is_some_and(|&(_, blk_sz)| slot.cache.seq_len + blk_sz <= slot.cache.max_ctx) {
+                        let (ref df, df_blk_sz) = dflash.as_ref().unwrap();
+                        let df_blk_sz = *df_blk_sz;
                         let dws = df_ws.as_ref().unwrap();
                         let dc = slot.df_cache.as_mut().unwrap();
                         let anchor_pos = slot.cache.seq_len;
-                        let draft_blk = match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos) {
+                        let draft_blk = match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, df_blk_sz) {
                             Ok(blk) => blk,
                             Err(e) => {
                                 error!("DFlash2 draft error: {:?}", e);
@@ -823,7 +838,7 @@ pub fn spawn_scheduler(
                             }
                         };
                         let (k, bonus, old_ple_prev) = if a.temperature <= 1e-5 {
-                            let (verified, old_ple_prev) = match model.verify_block_8(&mut workspace, &mut slot.cache, &draft_blk) {
+                            let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), true) {
                                 Ok(v) => v,
                                 Err(e) => {
                                     error!("DFlash2 verify error: {:?}", e);
@@ -834,12 +849,12 @@ pub fn spawn_scheduler(
                                 }
                             };
                             let mut k = 0usize;
-                            while k < DFLASH_BLOCK_SIZE - 1 && verified[k] == draft_blk[k + 1] {
+                            while k < df_blk_sz - 1 && verified[k] == draft_blk[k + 1] {
                                 k += 1;
                             }
                             (k, verified[k], old_ple_prev)
                         } else {
-                            match model.verify_block_8_stochastic(&mut workspace, &mut slot.cache, &draft_blk, a.temperature, a.top_p) {
+                            match model.verify_block_k_stochastic(&mut workspace, &mut slot.cache, &draft_blk, a.temperature, a.top_p, true) {
                                 Ok(v) => v,
                                 Err(e) => {
                                     error!("DFlash2 stochastic verify error: {:?}", e);
@@ -854,7 +869,7 @@ pub fn spawn_scheduler(
                         a.df_steps += 1;
                         a.df_acc_total += n_accept;
 
-                        let _ = model.rollback_verify(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
+                        let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
                         let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, n_accept, anchor_pos);
 
                         let mut done = false;
@@ -883,7 +898,7 @@ pub fn spawn_scheduler(
                         if done {
                             let a = active.remove(0);
                             if a.df_steps > 0 {
-                                info!("dflash2_stats resp={} steps={} avg_accept={:.2}/{}", a.resp_id, a.df_steps, a.df_acc_total as f64 / a.df_steps as f64, DFLASH_BLOCK_SIZE);
+                                info!("dflash2_stats resp={} steps={} avg_accept={:.2}/{}", a.resp_id, a.df_steps, a.df_acc_total as f64 / a.df_steps as f64, df_blk_sz);
                             }
                             if hit_eos && a.store {
                                 let _ = model.forward_chunk(&mut workspace, &mut slot.cache, a.slot_idx, &[IM_END_ID], false, false);
@@ -898,7 +913,7 @@ pub fn spawn_scheduler(
                         let mc = slot.mtp_cache.as_mut().unwrap();
                         let anchor_pos = slot.cache.seq_len;
                         let k_draft = a.mtp_drafts.len() - 1;
-                        let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &a.mtp_drafts, Some(a.slot_idx)) {
+                        let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &a.mtp_drafts, Some(a.slot_idx), false) {
                             Ok(v) => v,
                             Err(e) => {
                                 error!("MTP verify error: {:?}", e);
@@ -951,9 +966,13 @@ pub fn spawn_scheduler(
                                     a.mtp_drafts.clear();
                                     a.mtp_drafts.push(bonus);
                                     a.mtp_drafts.push(next_d1);
-                                    if *mtp_k == 2 {
-                                        if let Ok(Some(next_d2)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[next_d1], anchor_pos + n_accept, true) {
-                                            a.mtp_drafts.push(next_d2);
+                                    let mut prev_d = next_d1;
+                                    for step in 1..*mtp_k {
+                                        if let Ok(Some(next_dn)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[prev_d], anchor_pos + n_accept + step - 1, true) {
+                                            a.mtp_drafts.push(next_dn);
+                                            prev_d = next_dn;
+                                        } else {
+                                            break;
                                         }
                                     }
                                 }

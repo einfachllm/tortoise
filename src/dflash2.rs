@@ -212,9 +212,21 @@ impl DFlash2Model {
         n: usize,
         start_pos: usize,
     ) -> Result<()> {
+        self.ingest_context_ptr(cublas, ws, cache, taps_dev.as_ptr(), n, start_pos)
+    }
+
+    pub fn ingest_context_ptr(
+        &self,
+        cublas: &CublasHandle,
+        ws: &DFlash2Workspace,
+        cache: &mut DFlash2Cache,
+        taps_ptr: *const c_void,
+        n: usize,
+        start_pos: usize,
+    ) -> Result<()> {
         if n == 0 { return Ok(()); }
         let ni = n as i32;
-        cublas.linear_bf16_nt(ni, H as i32, (5 * H) as i32, taps_dev.as_ptr(), self.fc.as_ptr(), ws.ctx_proj.as_mut_ptr(), false)?;
+        cublas.linear_bf16_nt(ni, H as i32, (5 * H) as i32, taps_ptr, self.fc.as_ptr(), ws.ctx_proj.as_mut_ptr(), false)?;
         unsafe {
             launch_rmsnorm_plain_bf16(ws.ctx_proj.as_ptr(), self.hidden_norm.as_ptr(), ws.ctx_proj.as_mut_ptr(), ni, H as i32, RMS_EPS);
         }
@@ -238,7 +250,7 @@ impl DFlash2Model {
         Ok(())
     }
 
-    /// Draft 7 proposals following `anchor_tok` -> returns `[anchor_tok, d1..d7]` (8 tokens).
+    /// Draft `block_size - 1` proposals following `anchor_tok` -> returns `[anchor_tok, d1..d_{k}]` (`block_size` tokens).
     pub fn draft_block(
         &self,
         target: &Qwen4Model,
@@ -247,13 +259,15 @@ impl DFlash2Model {
         cache: &DFlash2Cache,
         anchor_tok: i32,
         anchor_pos: usize,
-    ) -> Result<[i32; DFLASH_BLOCK_SIZE]> {
-        let mut blk = [DFLASH_MASK_TOKEN_ID; DFLASH_BLOCK_SIZE];
+        block_size: usize,
+    ) -> Result<Vec<i32>> {
+        let blk_sz = block_size.clamp(2, DFLASH_BLOCK_SIZE);
+        let mut blk = vec![DFLASH_MASK_TOKEN_ID; blk_sz];
         blk[0] = anchor_tok;
-        let id_bytes = unsafe { std::slice::from_raw_parts(blk.as_ptr() as *const u8, DFLASH_BLOCK_SIZE * 4) };
+        let id_bytes = unsafe { std::slice::from_raw_parts(blk.as_ptr() as *const u8, blk_sz * 4) };
         ws.blk_ids.copy_from_host_async(id_bytes)?;
 
-        let bi = DFLASH_BLOCK_SIZE as i32;
+        let bi = blk_sz as i32;
         unsafe {
             launch_embed_lookup_bf16(ws.blk_ids.as_i32_ptr(), target.embed_weight.as_ptr(), ws.blk_h.as_mut_ptr(), bi, H as i32);
         }
@@ -314,11 +328,12 @@ impl DFlash2Model {
             launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), self.norm.as_ptr(), ws.blk_norm.as_mut_ptr(), bi, H as i32, RMS_EPS);
         }
 
-        // Proposals are slots 1..7 (7 tokens)
+        // Proposals are slots 1..blk_sz (blk_sz - 1 tokens)
         let prop_h = unsafe { (ws.blk_norm.as_ptr() as *const u8).add(H * 2) as *const c_void };
-        let slots = (DFLASH_BLOCK_SIZE - 1) as i32; // 7
+        let n_slots = blk_sz - 1;
+        let slots = n_slots as i32;
 
-        // Target LM head on all 7 proposal hidden states in ONE batched NVFP4 launch (reads lm_head ONCE!)
+        // Target LM head on all proposal hidden states in ONE batched NVFP4 launch (reads lm_head ONCE!)
         target.cublas.linear_nvfp4_nt(slots, &target.lm_head, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
         // Top-16 unary candidates per slot + selector hidden projection
         unsafe {
@@ -327,9 +342,9 @@ impl DFlash2Model {
         target.cublas.linear_bf16_nt(slots, DFLASH_SELECTOR_RANK as i32, H as i32, prop_h, self.selector_h_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
 
         // Copy tiny outputs to host (< 4 KB total!) and run exact CandidateSelector greedy walk
-        let mut cand_ids = [0i32; 7 * DFLASH_SELECTOR_TOPK];
-        let mut unary_vals = [0.0f32; 7 * DFLASH_SELECTOR_TOPK];
-        let mut h_proj_u16 = [0u16; 7 * DFLASH_SELECTOR_RANK];
+        let mut cand_ids = vec![0i32; n_slots * DFLASH_SELECTOR_TOPK];
+        let mut unary_vals = vec![0.0f32; n_slots * DFLASH_SELECTOR_TOPK];
+        let mut h_proj_u16 = vec![0u16; n_slots * DFLASH_SELECTOR_RANK];
         ws.topk_ids.copy_to_host(unsafe { std::slice::from_raw_parts_mut(cand_ids.as_mut_ptr() as *mut u8, cand_ids.len() * 4) })?;
         ws.topk_vals.copy_to_host(unsafe { std::slice::from_raw_parts_mut(unary_vals.as_mut_ptr() as *mut u8, unary_vals.len() * 4) })?;
         ws.sel_h.copy_to_host(unsafe { std::slice::from_raw_parts_mut(h_proj_u16.as_mut_ptr() as *mut u8, h_proj_u16.len() * 2) })?;
@@ -348,7 +363,7 @@ impl DFlash2Model {
         };
 
         let mut pred_tok = anchor_tok;
-        for s in 0..7usize {
+        for s in 0..n_slots {
             let pred_vec = read_cb_row(pred_cb, pred_tok);
             let mut ph = [0.0f32; DFLASH_SELECTOR_RANK];
             for r in 0..DFLASH_SELECTOR_RANK {
