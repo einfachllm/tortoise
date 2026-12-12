@@ -7,7 +7,8 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Workspace, DFLASH_BLOCK_SIZE};
-use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, PREFILL_CHUNK};
+use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, HC_DIM, PREFILL_CHUNK};
+use crate::mtp::{MtpCache, MtpModel, MtpSnapshot, MtpWorkspace};
 use crate::responses_api::{ResponseObject, ResponseStore, StoredResponse};
 use crate::tokenizer::{ENDOFTEXT_ID, IM_END_ID};
 
@@ -55,6 +56,10 @@ struct ActiveJob {
     use_dflash: bool,
     df_steps: usize,
     df_acc_total: usize,
+    use_mtp: bool,
+    mtp_drafts: Vec<i32>,
+    mtp_steps: usize,
+    mtp_acc_total: usize,
     prefix_cached: usize,
     prefill_ms: f64,
     decode_t0: Instant,
@@ -71,6 +76,7 @@ struct PrefillJob {
     off: usize,
     prefix_matched: usize,
     use_dflash: bool,
+    use_mtp: bool,
     want_sys_snap: bool,
     admitted_at: Instant,
     compute_ms: f64,
@@ -106,6 +112,7 @@ impl Default for SchedulerConfig {
 struct GpuSlot {
     cache: SessionCache,
     df_cache: Option<DFlash2Cache>,
+    mtp_cache: Option<MtpCache>,
     busy: bool,
     resident_resp_id: Option<String>,
     last_used: u64,
@@ -114,6 +121,7 @@ struct GpuSlot {
 struct PrefixEntry {
     tokens: Vec<i32>,
     snapshot: CacheSnapshot,
+    mtp_snapshot: Option<MtpSnapshot>,
     last_used: u64,
 }
 
@@ -129,10 +137,14 @@ fn insert_system_prefix(
     sys_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snapshot: CacheSnapshot,
+    mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
 ) {
     if let Some(e) = sys_cache.iter_mut().find(|e| e.tokens == tokens) {
         e.last_used = tick;
+        if e.mtp_snapshot.is_none() && mtp_snapshot.is_some() {
+            e.mtp_snapshot = mtp_snapshot;
+        }
         return;
     }
     if sys_cache.len() >= MAX_SYSTEM_PREFIXES {
@@ -143,6 +155,7 @@ fn insert_system_prefix(
     sys_cache.push(PrefixEntry {
         tokens,
         snapshot,
+        mtp_snapshot,
         last_used: tick,
     });
 }
@@ -151,15 +164,16 @@ fn insert_turn_prefix(
     turn_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snapshot: CacheSnapshot,
+    mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
 ) {
     if let Some(e) = turn_cache.iter_mut().find(|e| e.tokens == tokens) {
         e.last_used = tick;
+        if e.mtp_snapshot.is_none() && mtp_snapshot.is_some() {
+            e.mtp_snapshot = mtp_snapshot;
+        }
         return;
     }
-    // Supersede-in-place: if an existing turn entry is a strict prefix of this new turn
-    // (same agent advancing to its next turn), replace the longest matching ancestor in place
-    // so 16+ parallel agents each keep their latest turn without evicting each other!
     let ancestor = turn_cache
         .iter()
         .enumerate()
@@ -170,12 +184,14 @@ fn insert_turn_prefix(
         turn_cache[idx] = PrefixEntry {
             tokens,
             snapshot,
+            mtp_snapshot,
             last_used: tick,
         };
     } else {
         turn_cache.push(PrefixEntry {
             tokens,
             snapshot,
+            mtp_snapshot,
             last_used: tick,
         });
     }
@@ -202,6 +218,7 @@ pub struct BatchSchedulerHandle {
 pub fn spawn_scheduler(
     model: Qwen4Model,
     dflash: Option<DFlash2Model>,
+    mtp: Option<(MtpModel, usize)>,
     max_context: usize,
     max_slots: usize,
     max_stored_responses: usize,
@@ -223,11 +240,17 @@ pub fn spawn_scheduler(
     } else {
         None
     };
+    let mtp_ws = if mtp.is_some() {
+        Some(MtpWorkspace::new(PREFILL_CHUNK)?)
+    } else {
+        None
+    };
     let mut slots = Vec::with_capacity(max_slots);
     for _ in 0..max_slots {
         slots.push(GpuSlot {
             cache: SessionCache::new(max_context)?,
             df_cache: if dflash.is_some() { Some(DFlash2Cache::new()?) } else { None },
+            mtp_cache: if mtp.is_some() { Some(MtpCache::new(max_context)?) } else { None },
             busy: false,
             resident_resp_id: None,
             last_used: 0,
@@ -299,12 +322,15 @@ pub fn spawn_scheduler(
                     slot.last_used = tick;
 
                     let mut use_dflash = dflash.is_some();
+                    let mut use_mtp = mtp.is_some() && job.temperature <= 1e-5;
                     let mut prefix_matched = 0usize;
                     let cache_ready = if let Some(ref prev_id) = job.previous_response_id {
                         if slot.resident_resp_id.as_deref() == Some(prev_id.as_str()) {
+                            use_mtp = false;
                             Ok(())
                         } else {
                             use_dflash = false;
+                            use_mtp = false;
                             let guard = store_bg.lock().unwrap();
                             if let Some(stored) = guard.get(prev_id) {
                                 slot.cache.restore(&stored.snapshot)
@@ -315,6 +341,9 @@ pub fn spawn_scheduler(
                     } else if !job.cache_prompt {
                         if let Some(ref mut dc) = slot.df_cache {
                             dc.reset();
+                        }
+                        if let Some(ref mut mc) = slot.mtp_cache {
+                            mc.reset();
                         }
                         slot.cache.reset()
                     } else {
@@ -354,6 +383,15 @@ pub fn spawn_scheduler(
                             entry.last_used = tick;
                             prefix_matched = entry.tokens.len();
                             let r = slot.cache.restore(&entry.snapshot);
+                            if r.is_ok() && use_mtp {
+                                if let (Some(ref ms), Some(ref mut mc)) = (&entry.mtp_snapshot, &mut slot.mtp_cache) {
+                                    if mc.restore(ms).is_err() {
+                                        use_mtp = false;
+                                    }
+                                } else {
+                                    use_mtp = false;
+                                }
+                            }
                             info!(
                                 "prefix_cache_hit resp={} kind={} matched={}/{} ({:.1}% saved, restore={:.1}ms)",
                                 job.resp_id,
@@ -367,6 +405,9 @@ pub fn spawn_scheduler(
                         } else {
                             if let Some(ref mut dc) = slot.df_cache {
                                 dc.reset();
+                            }
+                            if let Some(ref mut mc) = slot.mtp_cache {
+                                mc.reset();
                             }
                             slot.cache.reset()
                         }
@@ -398,6 +439,7 @@ pub fn spawn_scheduler(
                         off: prefix_matched,
                         prefix_matched,
                         use_dflash,
+                        use_mtp,
                         want_sys_snap,
                         admitted_at: Instant::now(),
                         compute_ms: 0.0,
@@ -446,7 +488,11 @@ pub fn spawn_scheduler(
                         if p.use_dflash && !plan.is_empty() {
                             continue;
                         }
-                        let cap = if p.use_dflash { budget.min(PREFILL_CHUNK) } else { budget };
+                        let cap = if p.use_dflash || (p.use_mtp && prefilling.len() == 1) {
+                            budget.min(PREFILL_CHUNK)
+                        } else {
+                            budget
+                        };
                         let total = p.job.delta_tokens.len();
                         let mut end = (p.off + cap).min(total);
                         if p.want_sys_snap && p.off < p.job.system_prefix_len && end > p.job.system_prefix_len {
@@ -479,6 +525,26 @@ pub fn spawn_scheduler(
                         if r.is_ok() && p.use_dflash {
                             if let (Some(ref df), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
                                 let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, end - off, chunk_start);
+                            }
+                        }
+                        if r.is_ok() && p.use_mtp {
+                            if let (Some((ref m, _)), Some(ref mws), Some(ref mut mc)) = (&mtp, &mtp_ws, &mut slot.mtp_cache) {
+                                let n = end - off;
+                                let mut ok = true;
+                                if chunk_start > 0 {
+                                    if m.forward(&model, &workspace.dequant_scratch, mws, mc, mc.pending_hyper.as_ptr(), &p.job.delta_tokens[off..off + 1], chunk_start - 1, false).is_err() {
+                                        ok = false;
+                                    }
+                                }
+                                if ok && n > 1 {
+                                    if m.forward(&model, &workspace.dequant_scratch, mws, mc, workspace.hyper.as_ptr(), &p.job.delta_tokens[off + 1..end], chunk_start, false).is_err() {
+                                        ok = false;
+                                    }
+                                }
+                                if ok && n > 0 {
+                                    let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((n - 1) * HC_DIM * 2) as *const std::ffi::c_void };
+                                    let _ = mc.pending_hyper.copy_from_raw_device(last_src, HC_DIM * 2);
+                                }
                             }
                         }
                         r
@@ -524,13 +590,21 @@ pub fn spawn_scheduler(
                         let mut logits_row = 0usize;
                         for &(pi, off, end) in &plan {
                             let p = &mut prefilling[pi];
+                            if batched {
+                                p.use_mtp = false;
+                            }
                             let slot = &mut slots[p.slot_idx];
                             let total = p.job.delta_tokens.len();
                             p.compute_ms += step_ms * (end - off) as f64 / step_tokens.max(1) as f64;
                             if p.want_sys_snap && end == p.job.system_prefix_len {
                                 if let Ok(snap) = slot.cache.snapshot() {
+                                    let mtp_snap = if p.use_mtp {
+                                        slot.mtp_cache.as_ref().and_then(|mc| mc.snapshot().ok())
+                                    } else {
+                                        None
+                                    };
                                     info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
-                                    insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), snap, tick);
+                                    insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), snap, mtp_snap, tick);
                                 }
                             }
                             p.off = end;
@@ -549,7 +623,7 @@ pub fn spawn_scheduler(
                         finished.sort_unstable_by(|a, b| b.0.cmp(&a.0));
                         for (pi, row) in finished {
                             let p = prefilling.swap_remove(pi);
-                            let PrefillJob { job, slot_idx, prefix_matched, use_dflash, admitted_at, compute_ms, .. } = p;
+                            let PrefillJob { job, slot_idx, prefix_matched, use_dflash, mut use_mtp, admitted_at, compute_ms, .. } = p;
                             let slot = &mut slots[slot_idx];
                             let total = job.delta_tokens.len();
                             let tokens_to_prefill = total - prefix_matched;
@@ -561,7 +635,12 @@ pub fn spawn_scheduler(
                                 && prefix_matched < job.delta_tokens.len()
                             {
                                 if let Ok(snap) = slot.cache.snapshot() {
-                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), snap, tick);
+                                    let mtp_snap = if use_mtp {
+                                        slot.mtp_cache.as_ref().and_then(|mc| mc.snapshot().ok())
+                                    } else {
+                                        None
+                                    };
+                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), snap, mtp_snap, tick);
                                 }
                             }
 
@@ -593,6 +672,28 @@ pub fn spawn_scheduler(
                                         }
                                         finish_slot(slot, &job.resp_id, job.store, hit_eos, prefill_ms, 0.0, 1, prefix_matched, &job.token_tx, job.finalize_tx);
                                     } else {
+                                        let mut mtp_drafts = Vec::new();
+                                        if use_mtp {
+                                            if let (Some((ref m, mtp_k)), Some(ref mws), Some(ref mut mc)) = (&mtp, &mtp_ws, &mut slot.mtp_cache) {
+                                                let pos = slot.cache.seq_len;
+                                                if pos > 0 && pos + mtp_k + 1 <= slot.cache.max_ctx {
+                                                    match m.forward(&model, &workspace.dequant_scratch, mws, mc, mc.pending_hyper.as_ptr(), &[first_tok], pos - 1, true) {
+                                                        Ok(Some(d1)) => {
+                                                            mtp_drafts.push(first_tok);
+                                                            mtp_drafts.push(d1);
+                                                            if *mtp_k == 2 {
+                                                                if let Ok(Some(d2)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[d1], pos, true) {
+                                                                    mtp_drafts.push(d2);
+                                                                }
+                                                            }
+                                                        }
+                                                        _ => { use_mtp = false; }
+                                                    }
+                                                } else {
+                                                    use_mtp = false;
+                                                }
+                                            }
+                                        }
                                         active.push(ActiveJob {
                                             slot_idx,
                                             resp_id: job.resp_id,
@@ -606,6 +707,10 @@ pub fn spawn_scheduler(
                                             use_dflash,
                                             df_steps: 0,
                                             df_acc_total: 0,
+                                            use_mtp,
+                                            mtp_drafts,
+                                            mtp_steps: 0,
+                                            mtp_acc_total: 0,
                                             prefix_cached: prefix_matched,
                                             prefill_ms,
                                             decode_t0: Instant::now(),
@@ -725,6 +830,85 @@ pub fn spawn_scheduler(
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
+                    } else if a.use_mtp && a.mtp_drafts.len() >= 2 && slot.cache.seq_len + a.mtp_drafts.len() <= slot.cache.max_ctx {
+                        let (ref m, mtp_k) = mtp.as_ref().unwrap();
+                        let mws = mtp_ws.as_ref().unwrap();
+                        let mc = slot.mtp_cache.as_mut().unwrap();
+                        let anchor_pos = slot.cache.seq_len;
+                        let k_draft = a.mtp_drafts.len() - 1;
+                        let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &a.mtp_drafts, Some(a.slot_idx)) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                error!("MTP verify error: {:?}", e);
+                                slot.busy = false;
+                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                active.clear();
+                                continue;
+                            }
+                        };
+                        let mut k = 0usize;
+                        while k < k_draft && verified[k] == a.mtp_drafts[k + 1] {
+                            k += 1;
+                        }
+                        let n_accept = k + 1;
+                        let bonus = verified[k];
+                        a.mtp_steps += 1;
+                        a.mtp_acc_total += n_accept;
+
+                        let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &a.mtp_drafts, n_accept);
+
+                        let mut done = false;
+                        let mut hit_eos = false;
+                        let mut mtp_toks = Vec::with_capacity(n_accept);
+                        for idx in 0..k {
+                            let tok = a.mtp_drafts[idx + 1];
+                            mtp_toks.push(tok);
+                            a.output_tokens += 1;
+                            let _ = a.token_tx.send(JobEvent::Token(tok));
+                            let is_eos = !a.ignore_eos && (tok == IM_END_ID || tok == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
+                                done = true;
+                                break;
+                            }
+                        }
+                        if !done {
+                            mtp_toks.push(bonus);
+                            a.output_tokens += 1;
+                            a.next_tok = bonus;
+                            let _ = a.token_tx.send(JobEvent::Token(bonus));
+                            let is_eos = !a.ignore_eos && (bonus == IM_END_ID || bonus == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
+                                done = true;
+                            }
+                        }
+                        if !done {
+                            match m.forward(&model, &workspace.dequant_scratch, mws, mc, workspace.hyper.as_ptr(), &mtp_toks, anchor_pos, true) {
+                                Ok(Some(next_d1)) => {
+                                    a.mtp_drafts.clear();
+                                    a.mtp_drafts.push(bonus);
+                                    a.mtp_drafts.push(next_d1);
+                                    if *mtp_k == 2 {
+                                        if let Ok(Some(next_d2)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[next_d1], anchor_pos + n_accept, true) {
+                                            a.mtp_drafts.push(next_d2);
+                                        }
+                                    }
+                                }
+                                _ => { a.use_mtp = false; }
+                            }
+                        } else {
+                            let a = active.remove(0);
+                            if a.mtp_steps > 0 {
+                                info!("mtp_stats resp={} steps={} avg_accept={:.2}/{}", a.resp_id, a.mtp_steps, a.mtp_acc_total as f64 / a.mtp_steps as f64, mtp_k + 1);
+                            }
+                            if hit_eos && a.store {
+                                let _ = model.forward_chunk(&mut workspace, &mut slot.cache, a.slot_idx, &[IM_END_ID], false, false);
+                            }
+                            let dec_s = a.decode_t0.elapsed().as_secs_f64();
+                            let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
+                        }
                     } else {
                         // Ultra-fast 60.3 tok/s CUDA-Graphed T=1 NVFP4 decode!
                         if let Err(e) = model.forward_chunk(&mut workspace, &mut slot.cache, a.slot_idx, &[a.next_tok], true, false) {
@@ -804,6 +988,7 @@ pub fn spawn_scheduler(
                         a.output_tokens += 1;
                         a.next_tok = next_tok;
                         a.use_dflash = false; // df_cache not updated during batched steps
+                        a.use_mtp = false;    // mtp_cache not updated during batched steps
                         let _ = a.token_tx.send(JobEvent::Token(next_tok));
                         let hit_eos = !a.ignore_eos && (next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID);
                         if hit_eos || a.output_tokens >= a.max_output_tokens {

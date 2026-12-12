@@ -59,6 +59,24 @@ Raw output: [ti_curve_cached_32k_1k_256.md](ti_curve_cached_32k_1k_256.md)
 | 6 | 20.06 ± 1.85 | 103.67 ± 3.22 | 123.67 | 2,989 | 57,046 | **19.1×** |
 | 8 | 16.11 ± 1.63 | 107.65 ± 0.33 | 132.33 | 3,804 | 74,525 | **19.6×** |
 
+### 3. Extended Long-Context (`64K cached prefix + 1K delta / 256 out`, `depth=65536`, `B=1`)
+
+| Mode | Cached Decode (`tg256`) | Cold 64K Decode (`ctx_tg`) | Cached TTFT (`1K delta`) | Cold 64K TTFT (`ctx_pp`) | TTFT Speedup |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `--mtp 0` (baseline) | **51.18 ± 0.16 tok/s** | 51.53 ± 0.05 tok/s | **1,121 ms** | **32.49 s** (1,825 tok/s) | **29.0×** |
+| `--mtp 1` (`avg_accept` 1.63–1.98/2) | 49.04 ± 1.30 tok/s | **52.83 ± 3.06 tok/s** | 1,440 ms | 50.91 s (1,166 tok/s) | **35.4×** |
+
+### 4. Speculative Decoding Comparison on GB10 (`B=1`, `temp=0`, 256 out)
+
+| Workload | `--mtp 0` (baseline) | `--mtp 1` (CUDA-graphed `T=2`) | `--mtp 2` (CUDA-graphed `T=3`) | `--draft-dir` DFlash2 (`T=8`) |
+| :--- | ---: | ---: | ---: | ---: |
+| Rust code (`code_rust`) | 77.8 tok/s | **93.6 tok/s** (**1.20×**, `1.96/2`) | 89.2 tok/s (`2.42/3`) | 44.2 tok/s (`2.82/8`) |
+| Structured JSON (`json_structured`) | 77.7 tok/s | 93.9 tok/s (1.21×, `1.98/2`) | **96.2 tok/s** (**1.24×**, `2.59/3`) | 60.3 tok/s (`3.61/8`) |
+| Technical prose (`prose_explain`) | 76.9 tok/s | **82.9 tok/s** (**1.08×**, `1.78/2`) | 75.3 tok/s (`2.04/3`) | 32.7 tok/s (`2.09/8`) |
+| `llama-benchy` book prose (`1K`, `B=1`) | 75.7 tok/s | **77.0 tok/s** (peak `78.0`) | — | — |
+
+> **Recommendation:** Default remains `--mtp 0` (zero extra VRAM, maximum 4K-packed prefill & multi-agent throughput). Enable `--mtp 1` for solo `B=1` coding/JSON/tool-calling agents (`+20%` decode, up to **~94 tok/s** on GB10).
+
 ### Key Gains vs. `v0.1.1` (`399166d`)
 - **Fused Hyper-Connections (`t <= 8`):** Fused `mix_down + scale + silu + block_inject` and 100%-occupied `mix_up + stream_mix` (fixing 24/32 idle lanes on `K=256`), lifting solo `B=1` decode **+9.0%** at 1K (`69.4 → 75.7 tok/s`) and **+10.3%** at 32K (`55.4 → 61.1 tok/s`).
 - **Small-M NVFP4 GEMM + `m >= 6` Blackwell FP4 Tensor Cores + GPU-only small-batch grouped MoE (`2 <= t <= 8`):** Lifted `B=8` cold 1K decode **+8.5% avg / +6.4% peak** (`133.0 / 161.0 → 144.2 / 171.3 tok/s`), `B=6` 32K cached decode **+25.8% avg** (`82.4 → 103.7 tok/s`), and `B=8` 32K cached decode **+14.1% avg / +11.5% peak** (`94.3 / 118.7 → 107.7 / 132.3 tok/s`).

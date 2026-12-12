@@ -35,6 +35,7 @@ Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG
 ![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
 
 > **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 4096 --prefill-chunk-busy 2048 --prefill-share 1.0`). Tune `--prefill-chunk-busy 512 --prefill-share 0.5` to prioritize decode smoothness, or `--prefill-chunk-busy 4096` for maximum burst prefill throughput.
+> **Native MTP (`--mtp 1`):** optional single-layer Multi-Token Prediction using the checkpoint's built-in `mtp.*` weights (`--mtp 0` default). Boosts solo `B=1` coding/JSON decode to **~94 tok/s** (`+20%` over `--mtp 0`) with 32K/64K prefix-cache support.
 
 
 ## Quick Start

@@ -618,6 +618,7 @@ pub struct Workspace {
     pub batch_ptrs_dev: DeviceBuf,   // [(1 + NUM_LAYERS * 4) * 8] u64
     pub decode_graphs: Vec<Option<CudaGraphExec>>,       // 1 persistent CUDA graph per slot (T=1)
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
+    pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=3 MTP verify CUDA Graph [slot][k_blk]
     pub ple_host_buf: Vec<u8>,       // reusable host scratch for PLE gather (zero allocs!)
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
@@ -699,6 +700,7 @@ impl Workspace {
             batch_ptrs_dev: DeviceBuf::alloc((1 + NUM_LAYERS * 4) * 8 * 8)?,
             decode_graphs: (0..8).map(|_| None).collect(),
             batch_decode_graphs: (0..9).map(|_| None).collect(),
+            verify_graphs: (0..8).map(|_| (0..4).map(|_| None).collect()).collect(),
             ple_host_buf: Vec::with_capacity(max_t * H * 2),
 
             hyper: DeviceBuf::alloc(max_t * HC_DIM * 2)?,
@@ -1160,8 +1162,8 @@ impl Qwen4Model {
             }
         } else if compute_logits {
             self.run_hc_pre(ws, &self.final_hc_mixer, t)?;
-            if record_rollback && t == DFLASH_BLOCK_SIZE {
-                // Compute logits for ALL 8 tokens in ONE batched NVFP4 launch (reads lm_head ONCE!)
+            if record_rollback && t <= DFLASH_BLOCK_SIZE {
+                // Compute logits for ALL t speculative block tokens in ONE batched NVFP4 launch!
                 self.cublas.linear_nvfp4_nt(t as i32, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
             } else {
                 let last_h = unsafe { (ws.block_in.as_ptr() as *const u8).add((t - 1) * H * 2) as *const c_void };
@@ -1280,6 +1282,128 @@ impl Qwen4Model {
         }
 
         cache.seq_len += t;
+        Ok(())
+    }
+
+    /// Lossless K-token speculative verification (2 <= K <= 8) with automatic GDN+PLE backup for sub-ms rollback!
+    /// When `graph_slot` is `Some(slot)` and `k_blk <= 3`, uses a persistent CUDA Graph per `(slot, k_blk)`!
+    pub fn verify_block_k(
+        &self,
+        ws: &mut Workspace,
+        cache: &mut SessionCache,
+        draft_block: &[i32],
+        graph_slot: Option<usize>,
+    ) -> Result<(Vec<i32>, [i32; 2])> {
+        let k_blk = draft_block.len();
+        if k_blk == 0 || k_blk > DFLASH_BLOCK_SIZE {
+            bail!("Invalid verify_block_k size {}", k_blk);
+        }
+        let start_pos = cache.seq_len;
+        if start_pos + k_blk > cache.max_ctx {
+            bail!("Context exceeds max_ctx during verify_block_k");
+        }
+        let old_ple_prev = cache.ple_prev_tokens;
+
+        self.compute_ple_embeddings_into(draft_block, &mut cache.ple_prev_tokens, &mut ws.ple_host_buf);
+        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf[..k_blk * H * 2])?;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
+        ws.token_ids.copy_from_host_async(tok_bytes)?;
+
+        if let Some(slot_idx) = graph_slot.filter(|&s| s < ws.verify_graphs.len() && k_blk < 4) {
+            let pos_i32 = start_pos as i32;
+            ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
+            if ws.verify_graphs[slot_idx][k_blk].is_none() {
+                sync()?;
+                CudaGraphExec::begin_capture()?;
+                let res = (|| -> Result<()> {
+                    ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
+                    let mut gdn_idx = 0usize;
+                    for l in &cache.layers {
+                        if let LayerState::Gdn { conv_state, ssm_state } = l {
+                            ws.gdn_conv_backup[gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                            ws.gdn_ssm_backup[gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
+                            gdn_idx += 1;
+                        }
+                    }
+                    self.execute_forward_ops(ws, cache, k_blk, 0, ws.d_pos.as_i32_ptr(), true, false, true)?;
+                    unsafe {
+                        launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+                    }
+                    Ok(())
+                })();
+                let graph = CudaGraphExec::end_capture()?;
+                res?;
+                ws.verify_graphs[slot_idx][k_blk] = Some(graph);
+            }
+            ws.verify_graphs[slot_idx][k_blk].as_ref().unwrap().launch()?;
+        } else {
+            ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
+            let mut gdn_idx = 0usize;
+            for l in &cache.layers {
+                if let LayerState::Gdn { conv_state, ssm_state } = l {
+                    ws.gdn_conv_backup[gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                    ws.gdn_ssm_backup[gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
+                    gdn_idx += 1;
+                }
+            }
+            self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, false, true)?;
+            unsafe {
+                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+            }
+        }
+
+        let mut verified = vec![0i32; k_blk];
+        let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, k_blk * 4) };
+        ws.verify_argmax.copy_to_host(v_bytes)?;
+        cache.seq_len += k_blk;
+        Ok((verified, old_ple_prev))
+    }
+
+    pub fn rollback_verify_k(
+        &self,
+        ws: &Workspace,
+        cache: &mut SessionCache,
+        start_pos: usize,
+        old_ple_prev: [i32; 2],
+        draft_block: &[i32],
+        n_accept: usize,
+    ) -> Result<()> {
+        if n_accept >= draft_block.len() {
+            return Ok(());
+        }
+        let mut hist = Vec::with_capacity(2 + n_accept);
+        hist.push(old_ple_prev[0]);
+        hist.push(old_ple_prev[1]);
+        hist.extend_from_slice(&draft_block[..n_accept]);
+        cache.ple_prev_tokens = [hist[hist.len() - 2], hist[hist.len() - 1]];
+
+        cache.ple_conv_state.copy_from_raw_device(ws.ple_conv_backup.as_ptr(), ws.ple_conv_backup.len_bytes())?;
+        unsafe {
+            launch_dilated_conv1d_silu_bf16(
+                ws.ple_conv_in_hist.as_ptr(), self.ple.conv1d_w.as_ptr(), cache.ple_conv_state.as_mut_ptr(),
+                ws.ple_conv_out.as_mut_ptr(), n_accept as i32, HC_DIM as i32, 4, 3,
+            );
+        }
+
+        let mut gdn_idx = 0usize;
+        for l in 0..NUM_LAYERS {
+            if let (AttnBlockWeights::Gdn(gdn), LayerState::Gdn { conv_state, ssm_state }) = (&self.layers[l].attn, &cache.layers[l]) {
+                conv_state.copy_from_raw_device(ws.gdn_conv_backup[gdn_idx].as_ptr(), conv_state.len_bytes())?;
+                ssm_state.copy_from_raw_device(ws.gdn_ssm_backup[gdn_idx].as_ptr(), ssm_state.len_bytes())?;
+                unsafe {
+                    launch_causal_conv1d_silu_bf16(
+                        ws.gdn_qkv_in_hist[gdn_idx].as_ptr(), gdn.conv1d_w.as_ptr(),
+                        conv_state.as_mut_ptr(), ws.qkv_conv.as_mut_ptr(), n_accept as i32, GDN_QKV_DIM as i32,
+                    );
+                    launch_gdn_recurrent_bf16(
+                        ws.gdn_qkv_conv_hist[gdn_idx].as_ptr(), ws.gdn_a_hist[gdn_idx].as_ptr(), ws.gdn_b_hist[gdn_idx].as_ptr(),
+                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(), ssm_state.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), n_accept as i32,
+                    );
+                }
+                gdn_idx += 1;
+            }
+        }
+        cache.seq_len = start_pos + n_accept;
         Ok(())
     }
 

@@ -2,6 +2,7 @@ mod chat_completions;
 mod cuda;
 mod dflash2;
 mod model;
+mod mtp;
 mod responses_api;
 mod safetensors;
 mod scheduler;
@@ -16,6 +17,7 @@ use tracing::info;
 
 use crate::dflash2::DFlash2Model;
 use crate::model::Qwen4Model;
+use crate::mtp::MtpModel;
 use crate::responses_api::{build_router, AppState};
 use crate::scheduler::{spawn_scheduler, SchedulerConfig};
 use crate::tokenizer::Qwen4Tokenizer;
@@ -27,6 +29,9 @@ struct Args {
     model_dir: PathBuf,
     #[arg(long)]
     draft_dir: Option<PathBuf>,
+    /// Native Qwen4 Multi-Token Prediction speculative depth (0=off, 1=MTP-1, 2=MTP-2).
+    #[arg(long, default_value_t = 0)]
+    mtp: usize,
     #[arg(long, default_value = "0.0.0.0")]
     host: String,
     #[arg(long, default_value_t = 8089)]
@@ -73,9 +78,16 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let mtp_k = if dflash.is_some() { 0 } else { args.mtp.min(2) };
+    let mtp = if mtp_k > 0 {
+        Some((MtpModel::load(&args.model_dir)?, mtp_k))
+    } else {
+        None
+    };
     let scheduler = spawn_scheduler(
         model,
         dflash,
+        mtp,
         args.max_context,
         args.max_slots,
         args.max_stored_responses,
