@@ -6,10 +6,44 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| 2026-12-12 | `perf/decode-hc-smallm-moe` (Tortoise) | `30776b3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | **171.3 tok/s** (144.2 avg) | **61.1 tok/s** | **132.3 tok/s** (107.7 avg) | **0.89 s** (15.6× vs cold) |
+| 2026-12-12 | `feat/qsa-sparse-indexer` (Tortoise, QSA Sparse + 1M ctx) | `29c4cf3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | **171.3 tok/s** (144.2 avg) | **73.9 tok/s** | **168.0 tok/s** (137.2 avg) | **0.78 s** (15.5× vs cold) |
+| 2026-12-12 | `perf/decode-hc-smallm-moe` (Tortoise) | `30776b3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 75.7 tok/s | 171.3 tok/s (144.2 avg) | 61.1 tok/s | 132.3 tok/s (107.7 avg) | 0.89 s (15.6× vs cold) |
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-12` — `feat/qsa-sparse-indexer` (commit `29c4cf3`, Native QSA Sparse Indexer + Tile-Grouped Sparse TC Prefill + 1M Context)
+
+### What Changed
+- **Native QSA Sparse Attention Indexer (`indexer_budget = 2048`, `indexer_compress_ratio = 4`):** Loaded `indexer.index_qk_proj`, `q_layernorm`, and `k_layernorm` across all 10 QSA layers; 4:1 FP8 compressed K cache + 1-block 4-pass 8-bit radix `Top-512` selector (CUDA-Graph safe, zero CPU sync) + sparse split-K decode.
+- **Tile-Grouped Sparse QSA TC Prefill (`T > 8`):** 16-token query tiles score strictly-past compressed blocks and attend to `Top-512` past blocks (`2048` tokens) + local causal tail, lifting cold 128K prefill **+63%** (`1,386 → 2,261 tok/s`) and warm 128K `pp1024` TTFT **+72%** (`1,573 → 914 ms`).
+- **Dynamic 1M Context (`--max-context 1048576`):** Scaled `idx_max_blocks` dynamically with `--max-context` (verified with 40.5K and 262K NIAH exact hits on a 1M-context server).
+
+### 1. Coding-Agent Cached Prefix (`32K prefix + 1K delta / 256 out`, `depth=32768`, `--enable-prefix-caching`)
+
+Raw output: [ti_curve_cached_32k_1k_256.md](ti_curve_cached_32k_1k_256.md)
+
+| Concurrency (`B`) | Per-Agent Decode (tok/s) | Aggregate Avg Decode (tok/s) | Peak Decode (tok/s) | Cached TTFT (ms) | Cold 32K TTFT (ms) | Gain vs. Dense `30776b3` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **73.91 ± 0.03** | **73.91 ± 0.03** | **74.00** | **783** | 12,139 | **+21.0%** |
+| 2 | **47.78 ± 3.32** | **88.85 ± 1.20** | **96.50** | **1,113** | 20,217 | **+18.5% avg / +17.7% peak** |
+| 3 | **40.09 ± 2.93** | **107.55 ± 0.36** | **122.00** | **1,444** | 27,550 | **+24.5% avg / +24.9% peak** |
+| 4 | **32.36 ± 2.50** | **113.79 ± 0.69** | **131.00** | **1,777** | 35,105 | **+22.2% avg / +22.8% peak** |
+| 6 | **24.72 ± 2.20** | **126.93 ± 0.34** | **152.00** | **2,356** | 50,243 | **+22.4% avg / +22.9% peak** |
+| 8 | **20.45 ± 2.03** | **137.19 ± 0.47** | **168.00** | **2,993** | 65,486 | **+27.4% avg / +27.0% peak** |
+
+### 2. Ultra-Long Context Scaling (`64K` / `128K` / `256K` Warm + `1M`-Context Server)
+
+| Context & Mode | Cold `ctx_pp` | Warm `pp1024` (TTFT) | Decode `tg256` (avg / peak) | Coherence / NIAH |
+| :--- | ---: | ---: | ---: | :--- |
+| **64K warm (`B=1, --mtp 0`)** | 1,831 tok/s (`32.4 s`) | 922 tok/s (`1,112 ms`) | **72.0 / 72.5 tok/s** (+40.6% vs dense) | Coherence PASSED |
+| **64K warm (`B=1, --mtp 1`)** | 1,185 tok/s (`50.1 s`) | 803 tok/s (`1,294 ms`) | **75.2 / 75.5 tok/s** (+46.9% vs dense) | Coherence PASSED |
+| **128K warm (`B=1, --mtp 0`, 1M server)** | **2,261 tok/s (`52.4 s`)** | **1,124 tok/s (`914 ms`)** | **69.3 / 70.0 tok/s** | Coherence PASSED |
+| **128K warm (`B=4`, 4 agents, 512K total KV)** | 1,204 tok/s | 674 tok/s (`4,194 ms`) | **83.9 avg / 112.0 peak** (**27.4/agent**) | Coherence PASSED |
+| **256K warm (`B=1, --mtp 0`, 1M server)** | **1,961 tok/s (`121.2 s`)** | **869 tok/s (`1,180 ms`)** | **66.0 / 66.0 tok/s** | Coherence PASSED |
+| **NIAH @ 40.5K & 262K (`1M` server)** | 2,665 / 2,055 tok/s | — | — | **EXACT HIT (100%)** |
 
 ---
 
