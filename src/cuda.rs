@@ -253,6 +253,32 @@ extern "C" {
         k_scales: *const *mut f32, v_scales: *const *mut f32,
         out: *mut c_void, b: i32, d_positions: *const i32,
     );
+    pub fn launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
+        qk_bf16: *const c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
+        out_q_bf16: *mut c_void, pending_k_bf16: *mut c_void, idx_k_cache: *mut u8, idx_k_scale: *mut f32,
+        t: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_idx_q_norm_rope_and_k_compress_batched_slots_fp8(
+        qk_bf16: *const c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
+        out_q_bf16: *mut c_void, pending_k_ptrs: *const *mut c_void, idx_kc_ptrs: *const *mut c_void, idx_ks_ptrs: *const *mut f32,
+        b: i32, d_positions: *const i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_attention_sparse_fp8(
+        q: *const c_void, q_idx: *const c_void,
+        k_cache_fp8: *const u8, v_cache_fp8: *const u8,
+        k_scale: *const f32, v_scale: *const f32,
+        idx_k_cache: *const u8, idx_k_scale: *const f32,
+        idx_scores: *mut f32, idx_top_blocks: *mut i32,
+        out: *mut c_void, t: i32, start_pos: i32, d_pos: *const i32,
+    );
+    pub fn launch_qsa_attention_sparse_batched_slots_fp8(
+        q: *const c_void, q_idx: *const c_void,
+        k_caches_fp8: *const *mut c_void, v_caches_fp8: *const *mut c_void,
+        k_scales: *const *mut f32, v_scales: *const *mut f32,
+        idx_kc_ptrs: *const *mut c_void, idx_ks_ptrs: *const *mut f32,
+        idx_scores_batched: *mut f32, idx_top_blocks_batched: *mut i32, max_blocks: i32,
+        out: *mut c_void, b: i32, d_positions: *const i32,
+    );
 }
 
 pub fn init_device(device_id: i32) -> Result<()> {
