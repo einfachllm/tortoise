@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
@@ -20,7 +21,7 @@ use crate::responses_api::{
     AppState, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
 };
 use crate::scheduler::{InferenceJob, JobEvent};
-use crate::tokenizer::{ParseEvent, Qwen4OutputParser};
+use crate::tokenizer::{ParseEvent, Qwen4OutputParser, ENDOFTEXT_ID, IM_END_ID};
 
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
@@ -236,6 +237,8 @@ async fn run_chat_non_streaming(
             store: false,
             ignore_eos,
             cache_prompt,
+            cache_salt: None,
+            prompt_logprobs_tx: None,
             token_tx: tok_tx,
             finalize_tx: None,
         })
@@ -393,6 +396,8 @@ async fn run_chat_streaming(
             store: false,
             ignore_eos,
             cache_prompt,
+            cache_salt: None,
+            prompt_logprobs_tx: None,
             token_tx: tok_tx,
             finalize_tx: None,
         })
@@ -613,4 +618,351 @@ async fn run_chat_streaming(
 
     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     Ok(())
+}
+
+// ============================================================================
+// OpenAI Legacy Completions API (/v1/completions)
+// Supports string or raw token-ID prompts, streaming + include_usage, cache_salt,
+// ignore_eos, and echo=true + logprobs (teacher-forced prompt NLL for fidelity).
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CompletionPrompt {
+    Text(String),
+    Tokens(Vec<i32>),
+    TextList(Vec<String>),
+}
+
+#[derive(Deserialize)]
+pub struct CompletionRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: CompletionPrompt,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    pub ignore_eos: Option<bool>,
+    #[serde(default)]
+    pub echo: Option<bool>,
+    #[serde(default)]
+    pub logprobs: Option<u32>,
+    #[serde(default)]
+    pub cache_prompt: Option<bool>,
+    #[serde(default)]
+    pub cache_salt: Option<String>,
+}
+
+pub async fn create_completion(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompletionRequest>,
+) -> Response {
+    let model = req.model.clone().unwrap_or_else(|| "Qwen/Qwen4-35B-A3B-NVFP4".to_string());
+    let delta_tokens: Vec<i32> = match &req.prompt {
+        CompletionPrompt::Text(s) => state.tokenizer.encode_segment(s, true),
+        CompletionPrompt::Tokens(ids) => ids.clone(),
+        CompletionPrompt::TextList(v) => v.first().map(|s| state.tokenizer.encode_segment(s, true)).unwrap_or_default(),
+    };
+    if delta_tokens.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "empty prompt", "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
+
+    let id = gen_id("cmpl");
+    let created = unix_now();
+    let prompt_tokens = delta_tokens.len();
+
+    // Teacher-forced prompt logprobs path (echo=true && logprobs.is_some())
+    if req.echo.unwrap_or(false) && req.logprobs.is_some() {
+        let (lp_tx, lp_rx) = tokio::sync::oneshot::channel();
+        let (tok_tx, _tok_rx) = mpsc::unbounded_channel();
+        if state
+            .scheduler
+            .job_tx
+            .send(InferenceJob {
+                resp_id: id.clone(),
+                previous_response_id: None,
+                delta_tokens,
+                system_prefix_len: 0,
+                max_output_tokens: 1,
+                temperature: 0.0,
+                top_p: 1.0,
+                store: false,
+                ignore_eos: true,
+                cache_prompt: false,
+                cache_salt: None,
+                prompt_logprobs_tx: Some(lp_tx),
+                token_tx: tok_tx,
+                finalize_tx: None,
+            })
+            .is_err()
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": "scheduler closed"}})),
+            )
+                .into_response();
+        }
+        return match lp_rx.await {
+            Ok(Ok(token_logprobs)) => Json(json!({
+                "id": id,
+                "object": "text_completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "text": "",
+                    "logprobs": {
+                        "token_logprobs": token_logprobs
+                    },
+                    "finish_reason": "length"
+                }],
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": 0,
+                    "total_tokens": prompt_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 0
+                    }
+                }
+            }))
+            .into_response(),
+            Ok(Err(e)) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": e}})),
+            )
+                .into_response(),
+            Err(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": {"message": "prompt_logprobs channel closed"}})),
+            )
+                .into_response(),
+        };
+    }
+
+    let max_new = req.max_tokens.unwrap_or(16).clamp(1, 32768);
+    let ignore_eos = req.ignore_eos.unwrap_or(false);
+    let cache_prompt = req.cache_prompt.unwrap_or(true);
+    let cache_salt = req.cache_salt.clone();
+    // For salted prefill pairs (e.g. RigMark cold/replay), snapshot at N-1 so exact-match replay hits N-1 cached tokens.
+    let system_prefix_len = if cache_prompt && cache_salt.is_some() && prompt_tokens >= 1024 {
+        prompt_tokens - 1
+    } else {
+        0
+    };
+    let temperature = req.temperature.unwrap_or(0.0);
+    let top_p = req.top_p.unwrap_or(DEFAULT_TOP_P);
+    let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
+
+    if req.stream {
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
+            if state_clone
+                .scheduler
+                .job_tx
+                .send(InferenceJob {
+                    resp_id: id.clone(),
+                    previous_response_id: None,
+                    delta_tokens,
+                    system_prefix_len,
+                    max_output_tokens: max_new,
+                    temperature,
+                    top_p,
+                    store: false,
+                    ignore_eos,
+                    cache_prompt,
+                    cache_salt,
+                    prompt_logprobs_tx: None,
+                    token_tx: tok_tx,
+                    finalize_tx: None,
+                })
+                .is_err()
+            {
+                let _ = send_chunk(&tx, json!({"error": {"message": "scheduler closed"}})).await;
+                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                return;
+            }
+            let mut completion_tokens = 0usize;
+            let mut hit_eos = false;
+            let mut prefix_cached_tokens = 0usize;
+            while let Some(ev) = tok_rx.recv().await {
+                match ev {
+                    JobEvent::Token(tok_id) => {
+                        if !ignore_eos && (tok_id == IM_END_ID || tok_id == ENDOFTEXT_ID) {
+                            hit_eos = true;
+                            continue;
+                        }
+                        completion_tokens += 1;
+                        let piece = String::from_utf8_lossy(state_clone.tokenizer.decode_token_bytes(tok_id)).into_owned();
+                        let _ = send_chunk(
+                            &tx,
+                            json!({
+                                "id": id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "text": piece,
+                                    "logprobs": Value::Null,
+                                    "finish_reason": Value::Null
+                                }]
+                            }),
+                        )
+                        .await;
+                    }
+                    JobEvent::Done { hit_eos: eos, prefix_cached, .. } => {
+                        hit_eos = hit_eos || eos;
+                        prefix_cached_tokens = prefix_cached;
+                        break;
+                    }
+                    JobEvent::Error(e) => {
+                        let _ = send_chunk(&tx, json!({"error": {"message": e}})).await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                        return;
+                    }
+                }
+            }
+            let finish_reason = if hit_eos { "stop" } else { "length" };
+            let _ = send_chunk(
+                &tx,
+                json!({
+                    "id": id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "text": "",
+                        "logprobs": Value::Null,
+                        "finish_reason": finish_reason
+                    }]
+                }),
+            )
+            .await;
+            if include_usage {
+                let _ = send_chunk(
+                    &tx,
+                    json!({
+                        "id": id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": prefix_cached_tokens
+                            }
+                        }
+                    }),
+                )
+                .await;
+            }
+            let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+        });
+        let stream = ReceiverStream::new(rx);
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response();
+    }
+
+    let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
+    if state
+        .scheduler
+        .job_tx
+        .send(InferenceJob {
+            resp_id: id.clone(),
+            previous_response_id: None,
+            delta_tokens,
+            system_prefix_len,
+            max_output_tokens: max_new,
+            temperature,
+            top_p,
+            store: false,
+            ignore_eos,
+            cache_prompt,
+            cache_salt,
+            prompt_logprobs_tx: None,
+            token_tx: tok_tx,
+            finalize_tx: None,
+        })
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": "scheduler closed"}})),
+        )
+            .into_response();
+    }
+
+    let mut out_ids: Vec<i32> = Vec::new();
+    let mut hit_eos = false;
+    let mut prefix_cached_tokens = 0usize;
+    while let Some(ev) = tok_rx.recv().await {
+        match ev {
+            JobEvent::Token(tok_id) => {
+                if !ignore_eos && (tok_id == IM_END_ID || tok_id == ENDOFTEXT_ID) {
+                    hit_eos = true;
+                    continue;
+                }
+                out_ids.push(tok_id);
+            }
+            JobEvent::Done { hit_eos: eos, prefix_cached, .. } => {
+                hit_eos = hit_eos || eos;
+                prefix_cached_tokens = prefix_cached;
+                break;
+            }
+            JobEvent::Error(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": e}})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    for &tid in &out_ids {
+        bytes.extend_from_slice(state.tokenizer.decode_token_bytes(tid));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let completion_tokens = out_ids.len();
+    let finish_reason = if hit_eos { "stop" } else { "length" };
+    Json(json!({
+        "id": id,
+        "object": "text_completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "text": text,
+            "logprobs": Value::Null,
+            "finish_reason": finish_reason
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": prefix_cached_tokens
+            }
+        }
+    }))
+    .into_response()
 }

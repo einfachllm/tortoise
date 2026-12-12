@@ -300,6 +300,9 @@ void launch_qsa_attention_sparse_batched_slots_fp8(
     float* idx_scores_batched, int32_t* idx_top_blocks_batched, int max_blocks,
     void* out, int B, const int32_t* d_positions
 );
+void launch_logprob_targets_f32(
+    const float* logits, const int32_t* targets, float* out_lps, int M, int vocab_size
+);
 
 #ifdef __cplusplus
 }

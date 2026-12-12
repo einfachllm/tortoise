@@ -23,6 +23,8 @@ pub struct InferenceJob {
     pub store: bool,
     pub ignore_eos: bool,
     pub cache_prompt: bool,
+    pub cache_salt: Option<String>,
+    pub prompt_logprobs_tx: Option<tokio::sync::oneshot::Sender<Result<Vec<Option<f32>>, String>>>,
     pub token_tx: mpsc::UnboundedSender<JobEvent>,
     pub finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
 }
@@ -120,6 +122,7 @@ struct GpuSlot {
 
 struct PrefixEntry {
     tokens: Vec<i32>,
+    salt: Option<String>,
     snapshot: CacheSnapshot,
     mtp_snapshot: Option<MtpSnapshot>,
     last_used: u64,
@@ -136,11 +139,12 @@ const MAX_TURN_PREFIX_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap (saf
 fn insert_system_prefix(
     sys_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
+    salt: Option<String>,
     snapshot: CacheSnapshot,
     mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
 ) {
-    if let Some(e) = sys_cache.iter_mut().find(|e| e.tokens == tokens) {
+    if let Some(e) = sys_cache.iter_mut().find(|e| e.salt == salt && e.tokens == tokens) {
         e.last_used = tick;
         if e.mtp_snapshot.is_none() && mtp_snapshot.is_some() {
             e.mtp_snapshot = mtp_snapshot;
@@ -154,6 +158,7 @@ fn insert_system_prefix(
     }
     sys_cache.push(PrefixEntry {
         tokens,
+        salt,
         snapshot,
         mtp_snapshot,
         last_used: tick,
@@ -163,11 +168,12 @@ fn insert_system_prefix(
 fn insert_turn_prefix(
     turn_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
+    salt: Option<String>,
     snapshot: CacheSnapshot,
     mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
 ) {
-    if let Some(e) = turn_cache.iter_mut().find(|e| e.tokens == tokens) {
+    if let Some(e) = turn_cache.iter_mut().find(|e| e.salt == salt && e.tokens == tokens) {
         e.last_used = tick;
         if e.mtp_snapshot.is_none() && mtp_snapshot.is_some() {
             e.mtp_snapshot = mtp_snapshot;
@@ -177,12 +183,13 @@ fn insert_turn_prefix(
     let ancestor = turn_cache
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.tokens.len() < tokens.len() && tokens.starts_with(&e.tokens))
+        .filter(|(_, e)| e.salt == salt && e.tokens.len() < tokens.len() && tokens.starts_with(&e.tokens))
         .max_by_key(|(_, e)| e.tokens.len())
         .map(|(i, _)| i);
     if let Some(idx) = ancestor {
         turn_cache[idx] = PrefixEntry {
             tokens,
+            salt,
             snapshot,
             mtp_snapshot,
             last_used: tick,
@@ -190,6 +197,7 @@ fn insert_turn_prefix(
     } else {
         turn_cache.push(PrefixEntry {
             tokens,
+            salt,
             snapshot,
             mtp_snapshot,
             last_used: tick,
@@ -291,8 +299,8 @@ pub fn spawn_scheduler(
                     if !slots.iter().any(|s| !s.busy) {
                         break;
                     }
-                    let job = pending.pop_front().unwrap();
-                    if job.token_tx.is_closed() {
+                    let mut job = pending.pop_front().unwrap();
+                    if job.prompt_logprobs_tx.is_none() && job.token_tx.is_closed() {
                         info!("job_cancelled_queued resp={}", job.resp_id);
                         continue;
                     }
@@ -318,6 +326,17 @@ pub fn spawn_scheduler(
                     });
 
                     let slot = &mut slots[chosen_slot];
+                    if let Some(lp_tx) = job.prompt_logprobs_tx.take() {
+                        slot.busy = true;
+                        slot.last_used = tick;
+                        slot.resident_resp_id = None;
+                        let res = model
+                            .compute_prompt_logprobs(&mut workspace, &mut slot.cache, &job.delta_tokens)
+                            .map_err(|e| e.to_string());
+                        slot.busy = false;
+                        let _ = lp_tx.send(res);
+                        continue;
+                    }
                     slot.busy = true;
                     slot.last_used = tick;
 
@@ -352,7 +371,8 @@ pub fn spawn_scheduler(
                             .iter()
                             .enumerate()
                             .filter(|(_, e)| {
-                                e.tokens.len() < job.delta_tokens.len()
+                                e.salt == job.cache_salt
+                                    && e.tokens.len() < job.delta_tokens.len()
                                     && job.delta_tokens.starts_with(&e.tokens)
                             })
                             .max_by_key(|(_, e)| e.tokens.len())
@@ -361,7 +381,8 @@ pub fn spawn_scheduler(
                             .iter()
                             .enumerate()
                             .filter(|(_, e)| {
-                                e.tokens.len() < job.delta_tokens.len()
+                                e.salt == job.cache_salt
+                                    && e.tokens.len() < job.delta_tokens.len()
                                     && job.delta_tokens.starts_with(&e.tokens)
                             })
                             .max_by_key(|(_, e)| e.tokens.len())
@@ -639,8 +660,13 @@ pub fn spawn_scheduler(
                                     } else {
                                         None
                                     };
-                                    info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
-                                    insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), snap, mtp_snap, tick);
+                                    if p.job.cache_salt.is_some() {
+                                        info!("prefix_cache_save resp={} kind=salted_replay tokens={}", p.job.resp_id, end);
+                                        insert_turn_prefix(&mut turn_prefix_cache, p.job.delta_tokens[..end].to_vec(), p.job.cache_salt.clone(), snap, mtp_snap, tick);
+                                    } else {
+                                        info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
+                                        insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), None, snap, mtp_snap, tick);
+                                    }
                                 }
                             }
                             p.off = end;
@@ -676,7 +702,7 @@ pub fn spawn_scheduler(
                                     } else {
                                         None
                                     };
-                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), snap, mtp_snap, tick);
+                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), job.cache_salt.clone(), snap, mtp_snap, tick);
                                 }
                             }
 
