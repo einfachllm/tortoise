@@ -26,16 +26,18 @@ Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG
 
 ### llama-benchy (`32K cached prefix + 1K delta / 256 out`, coding-agent pattern)
 
-| Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Cached TTFT | Cold 32K TTFT |
-| ---: | ---: | ---: | ---: | ---: |
-| `B=1` | **61.1 tok/s** | 61.1 tok/s | **0.89 s** | 13.8 s |
-| `B=4` | 26.2 tok/s | 93.1 tok/s | 2.23 s | 40.1 s |
-| `B=8` | 16.1 tok/s | **107.7 tok/s** | 3.80 s | 74.5 s |
+| Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Cached TTFT | Cold 32K TTFT |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `B=1` | **73.9 tok/s** | 73.9 tok/s | 74.0 tok/s | **0.78 s** | 12.1 s |
+| `B=2` | 47.8 tok/s | 88.9 tok/s | 96.5 tok/s | 1.11 s | 20.2 s |
+| `B=4` | 32.4 tok/s | 113.8 tok/s | 131.0 tok/s | 1.78 s | 35.1 s |
+| `B=8` | **20.5 tok/s** | **137.2 tok/s** | **168.0 tok/s** | **2.99 s** | 65.5 s |
 
 ![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
 
+> **Native QSA Sparse Attention & 1M Context:** uses Qwen4's built-in 4:1 compressed QSA indexer (`budget=2048`) for both prefill and decode, keeping decode nearly flat up to 256K (**73.9 tok/s @ 32K**, **72.0 tok/s @ 64K**, **69.3 tok/s @ 128K**, **66.0 tok/s @ 256K**) with sub-second 1K warm TTFT up to 128K (`0.91 s`) and `--max-context 1048576` (1M) support.
 > **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 4096 --prefill-chunk-busy 2048 --prefill-share 1.0`). Tune `--prefill-chunk-busy 512 --prefill-share 0.5` to prioritize decode smoothness, or `--prefill-chunk-busy 4096` for maximum burst prefill throughput.
-> **Native MTP (`--mtp 1`):** optional single-layer Multi-Token Prediction using the checkpoint's built-in `mtp.*` weights (`--mtp 0` default). Boosts solo `B=1` coding/JSON decode to **~94 tok/s** (`+20%` over `--mtp 0`) with 32K/64K prefix-cache support.
+> **Native MTP (`--mtp 1`):** optional single-layer Multi-Token Prediction using the checkpoint's built-in `mtp.*` weights (`--mtp 0` default). Boosts solo `B=1` coding/JSON decode to **~94 tok/s** (`+20%` over `--mtp 0`) and **75.2 tok/s @ 64K warm**, with 32K/64K prefix-cache support.
 
 
 ## Quick Start
