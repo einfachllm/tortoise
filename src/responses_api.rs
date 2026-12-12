@@ -30,13 +30,15 @@ pub struct StoredResponse {
     pub call_id_to_name: FxHashMap<String, String>,
 }
 
-pub struct ResponseStore {
-    map: FxHashMap<String, StoredResponse>,
+/// FIFO-bounded store of completed responses (oldest inserted is evicted first).
+/// Generic so the eviction logic can be tested without GPU snapshots.
+pub struct ResponseStore<T = StoredResponse> {
+    map: FxHashMap<String, T>,
     order: VecDeque<String>,
     max_entries: usize,
 }
 
-impl ResponseStore {
+impl<T> ResponseStore<T> {
     pub fn new(max_entries: usize) -> Self {
         Self {
             map: FxHashMap::default(),
@@ -44,10 +46,10 @@ impl ResponseStore {
             max_entries: max_entries.max(4),
         }
     }
-    pub fn get(&self, id: &str) -> Option<&StoredResponse> {
+    pub fn get(&self, id: &str) -> Option<&T> {
         self.map.get(id)
     }
-    pub fn insert(&mut self, id: String, entry: StoredResponse) {
+    pub fn insert(&mut self, id: String, entry: T) {
         if !self.map.contains_key(&id) {
             self.order.push_back(id.clone());
         }
@@ -61,7 +63,16 @@ impl ResponseStore {
         }
     }
     pub fn delete(&mut self, id: &str) -> bool {
-        self.map.remove(id).is_some()
+        if self.map.remove(id).is_some() {
+            self.order.retain(|k| k != id);
+            true
+        } else {
+            false
+        }
+    }
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.map.len()
     }
 }
 
@@ -442,7 +453,7 @@ async fn list_models() -> impl IntoResponse {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(json!({ "status": "ok", "model": "qwen4-35b-a3b-nvfp4", "api": "responses" }))
+    Json(json!({ "status": "ok", "model": "qwen4-35b-a3b-nvfp4", "api": "responses", "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn get_response(State(state): State<Arc<AppState>>, AxumPath(response_id): AxumPath<String>) -> Response {
@@ -842,4 +853,97 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn store_evicts_oldest_first() {
+        let mut st: ResponseStore<u32> = ResponseStore::new(4);
+        for i in 0..6 {
+            st.insert(format!("r{i}"), i);
+        }
+        assert_eq!(st.len(), 4);
+        assert!(st.get("r0").is_none() && st.get("r1").is_none());
+        assert_eq!(st.get("r5"), Some(&5));
+    }
+
+    #[test]
+    fn store_minimum_capacity_is_four() {
+        let mut st: ResponseStore<u32> = ResponseStore::new(0);
+        for i in 0..10 {
+            st.insert(format!("r{i}"), i);
+        }
+        assert_eq!(st.len(), 4);
+    }
+
+    #[test]
+    fn store_overwrite_keeps_single_order_entry() {
+        let mut st: ResponseStore<u32> = ResponseStore::new(4);
+        st.insert("a".into(), 1);
+        st.insert("a".into(), 2);
+        for k in ["b", "c", "d"] {
+            st.insert(k.into(), 0);
+        }
+        assert_eq!(st.get("a"), Some(&2));
+        st.insert("e".into(), 0);
+        assert!(st.get("a").is_none());
+        assert_eq!(st.len(), 4);
+    }
+
+    /// Deleting and re-inserting an id must not leave a stale entry that later evicts the new one.
+    #[test]
+    fn store_delete_then_reinsert_is_not_evicted_early() {
+        let mut st: ResponseStore<u32> = ResponseStore::new(4);
+        st.insert("a".into(), 1);
+        assert!(st.delete("a"));
+        assert!(!st.delete("a"));
+        for k in ["b", "c", "d"] {
+            st.insert(k.into(), 0);
+        }
+        st.insert("a".into(), 2);
+        assert_eq!(st.len(), 4);
+        assert_eq!(st.get("a"), Some(&2));
+        st.insert("e".into(), 0);
+        assert_eq!(st.get("a"), Some(&2), "re-inserted id was evicted by its stale predecessor");
+        assert!(st.get("b").is_none());
+    }
+
+    #[test]
+    fn effort_mapping() {
+        assert_eq!(map_effort(Some("none")), "off");
+        assert_eq!(map_effort(Some("off")), "off");
+        assert_eq!(map_effort(Some("low")), "low");
+        assert_eq!(map_effort(Some("xhigh")), "xhigh");
+        assert_eq!(map_effort(Some("medium")), "high");
+        assert_eq!(map_effort(None), "high");
+    }
+
+    #[test]
+    fn text_content_from_string_and_parts() {
+        assert_eq!(extract_text_content(&json!("hi")), "hi");
+        assert_eq!(
+            extract_text_content(&json!([{"type": "input_text", "text": "a"}, "b", {"type": "image"}, {"text": "c"}])),
+            "abc"
+        );
+        assert_eq!(extract_text_content(&json!(42)), "");
+    }
+
+    #[test]
+    fn preview_flattens_newlines_and_truncates_on_chars() {
+        assert_eq!(preview_one_line("a\nb\rc", 10), "a b c");
+        assert_eq!(preview_one_line("héllo wörld", 5), "héllo...");
+        assert_eq!(preview_one_line("abc", 3), "abc");
+    }
+
+    #[test]
+    fn gen_id_has_prefix_and_is_unique() {
+        let a = gen_id("resp");
+        let b = gen_id("resp");
+        assert!(a.starts_with("resp_") && a.len() == 5 + 32);
+        assert_ne!(a, b);
+    }
 }

@@ -241,3 +241,28 @@ impl ShardedSafeTensors {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swizzled_scales_pad_to_128x4_tiles() {
+        assert_eq!(swizzled_scale_bytes(0, 0), 0);
+        assert_eq!(swizzled_scale_bytes(1, 1), 512);
+        assert_eq!(swizzled_scale_bytes(128, 4), 512);
+        assert_eq!(swizzled_scale_bytes(129, 4), 1024);
+        assert_eq!(swizzled_scale_bytes(128, 5), 1024);
+        // 2048 x (2048/16) weight: 16 row tiles x 32 k tiles
+        assert_eq!(swizzled_scale_bytes(2048, 128), 16 * 32 * 512);
+    }
+
+    #[test]
+    fn tensor_meta_parses_safetensors_header_entry() {
+        let m: TensorMeta =
+            serde_json::from_str(r#"{"dtype":"BF16","shape":[2048,8192],"data_offsets":[0,33554432]}"#).unwrap();
+        assert_eq!(m.dtype, "BF16");
+        assert_eq!(m.shape, vec![2048, 8192]);
+        assert_eq!(m.data_offsets[1] - m.data_offsets[0], 2048 * 8192 * 2);
+    }
+}

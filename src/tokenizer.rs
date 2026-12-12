@@ -626,3 +626,111 @@ pub fn parse_qwen4_xml_tool_call(body: &str, tools: &[Value]) -> Option<(String,
     let args_json = serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".to_string());
     Some((name, args_json))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn utf8_stream_buffers_split_multibyte_chars() {
+        let mut s = Utf8Stream::default();
+        let bytes = "é€😀".as_bytes();
+        let mut out = String::new();
+        for b in bytes {
+            out.push_str(&s.push(std::slice::from_ref(b)));
+        }
+        out.push_str(&s.flush());
+        assert_eq!(out, "é€😀");
+    }
+
+    #[test]
+    fn utf8_stream_replaces_invalid_bytes() {
+        let mut s = Utf8Stream::default();
+        assert_eq!(s.push(&[b'a', 0xff, b'b']), "a\u{FFFD}b");
+        // incomplete trailing sequence is held back, then flushed lossily
+        assert_eq!(s.push(&[0xe2, 0x82]), "");
+        assert_eq!(s.flush(), "\u{FFFD}");
+        assert_eq!(s.flush(), "");
+    }
+
+    #[test]
+    fn schema_type_inference() {
+        assert_eq!(infer_schema_type(None), None);
+        assert_eq!(infer_schema_type(Some(&json!({"type": "Integer"}))), Some("integer"));
+        assert_eq!(infer_schema_type(Some(&json!({"type": ["null", "number"]}))), Some("number"));
+        assert_eq!(infer_schema_type(Some(&json!({"type": ["null"]}))), Some("null"));
+        assert_eq!(infer_schema_type(Some(&json!({"anyOf": [{"type": "null"}, {"type": "boolean"}]}))), Some("boolean"));
+        assert_eq!(infer_schema_type(Some(&json!({"properties": {}}))), Some("object"));
+        assert_eq!(infer_schema_type(Some(&json!({"items": {}}))), Some("array"));
+        assert_eq!(infer_schema_type(Some(&json!({"enum": ["a", null]}))), Some("string"));
+        assert_eq!(infer_schema_type(Some(&json!({"enum": [1, 2]}))), Some("integer"));
+        assert_eq!(infer_schema_type(Some(&json!({"enum": [1, 2.5]}))), Some("number"));
+        assert_eq!(infer_schema_type(Some(&json!({"description": "x"}))), None);
+    }
+
+    #[test]
+    fn param_values_follow_schema() {
+        let s = |t: &str| json!({ "type": t });
+        assert_eq!(decode_param_value("42", Some(&s("string"))), json!("42"));
+        assert_eq!(decode_param_value("42", Some(&s("integer"))), json!(42));
+        assert_eq!(decode_param_value("42.0", Some(&s("integer"))), json!(42));
+        assert_eq!(decode_param_value("42.5", Some(&s("integer"))), json!("42.5"));
+        assert_eq!(decode_param_value("true", Some(&s("boolean"))), json!(true));
+        assert_eq!(decode_param_value("yes", Some(&s("boolean"))), json!("yes"));
+        assert_eq!(decode_param_value("[1,2]", Some(&s("array"))), json!([1, 2]));
+        assert_eq!(decode_param_value("{\"a\":1}", Some(&s("object"))), json!({"a": 1}));
+        assert_eq!(decode_param_value("null", Some(&s("null"))), Value::Null);
+        // no schema: JSON if it parses, else the raw string
+        assert_eq!(decode_param_value("3", None), json!(3));
+        assert_eq!(decode_param_value("src/main.rs", None), json!("src/main.rs"));
+    }
+
+    fn tools() -> Vec<Value> {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "recursive": {"type": "boolean"}
+                }}
+            }
+        })]
+    }
+
+    #[test]
+    fn xml_tool_call_parses_typed_arguments() {
+        let body = "\n<function=read_file>\n<parameter=path>\n123\n</parameter>\n<parameter=start_line>\n10\n</parameter>\n<parameter=recursive>\nfalse\n</parameter>\n</function>\n";
+        let (name, args) = parse_qwen4_xml_tool_call(body, &tools()).unwrap();
+        assert_eq!(name, "read_file");
+        let v: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v, json!({"path": "123", "start_line": 10, "recursive": false}));
+    }
+
+    #[test]
+    fn xml_tool_call_keeps_multiline_values_and_crlf() {
+        let body = "<function=write>\r\n<parameter=content>\r\nline1\r\n\r\nline2\r\n</parameter>\r\n</function>";
+        let (name, args) = parse_qwen4_xml_tool_call(body, &[]).unwrap();
+        assert_eq!(name, "write");
+        let v: Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["content"], json!("line1\n\nline2"));
+    }
+
+    #[test]
+    fn xml_tool_call_tolerates_truncation() {
+        // missing </function> and an unterminated parameter: keep what is complete
+        let body = "<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n<parameter=start_line>\n1";
+        let (name, args) = parse_qwen4_xml_tool_call(body, &tools()).unwrap();
+        assert_eq!(name, "read_file");
+        assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), json!({"path": "a.rs"}));
+    }
+
+    #[test]
+    fn xml_tool_call_rejects_missing_name() {
+        assert!(parse_qwen4_xml_tool_call("no function here", &[]).is_none());
+        assert!(parse_qwen4_xml_tool_call("<function=>\n</function>", &[]).is_none());
+        assert!(parse_qwen4_xml_tool_call("<function=abc", &[]).is_none());
+    }
+}

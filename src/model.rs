@@ -2354,3 +2354,41 @@ impl Qwen4Model {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fourth_layer_is_qsa() {
+        let qsa: Vec<usize> = (0..NUM_LAYERS).filter(|&l| is_full_attn_layer(l)).collect();
+        assert_eq!(qsa.len(), 10);
+        assert_eq!(qsa[0], 3);
+        assert_eq!(*qsa.last().unwrap(), NUM_LAYERS - 1);
+    }
+
+    #[test]
+    fn derived_dimensions_are_consistent() {
+        assert_eq!(HC_DIM, H * HC_COUNT);
+        assert_eq!(GDN_QKV_DIM, 8192);
+        assert_eq!(QSA_Q_DIM, 4096);
+        assert_eq!(QSA_KV_DIM, 512);
+        assert!(TOP_K <= NUM_EXPERTS);
+        // indexer compresses 4:1, sized for the default 256K context
+        assert_eq!(QSA_IDX_MAX_BLOCKS * 4, 262_144);
+    }
+
+    #[test]
+    fn fp8_e4m3_lut_known_values() {
+        let lut = build_fp8_e4m3_lut();
+        assert_eq!(lut[0x00], 0.0);
+        assert_eq!(lut[0x38], 1.0);
+        assert_eq!(lut[0xB8], -1.0);
+        assert_eq!(lut[0x40], 2.0);
+        assert_eq!(lut[0x7E], 448.0); // largest finite E4M3FN
+        assert_eq!(lut[0x01], 2.0f32.powi(-9)); // smallest subnormal
+        assert_eq!(lut[0x7F], 0.0); // NaN encodings map to 0
+        assert_eq!(lut[0xFF], 0.0);
+        assert!(lut.iter().all(|v| v.is_finite()));
+    }
+}

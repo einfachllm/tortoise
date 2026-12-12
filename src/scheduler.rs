@@ -111,6 +111,76 @@ impl Default for SchedulerConfig {
     }
 }
 
+impl SchedulerConfig {
+    /// Clamps user-supplied values into the ranges the workspaces are sized for.
+    pub fn normalized(self) -> Self {
+        let prefill_batch_tokens = self.prefill_batch_tokens.clamp(PREFILL_CHUNK, MAX_PREFILL_BATCH_TOKENS);
+        let prefill_share = if self.prefill_share.is_nan() { 1.0 } else { self.prefill_share.clamp(0.05, 1.0) };
+        Self {
+            prefill_chunk_busy: self.prefill_chunk_busy.clamp(16, prefill_batch_tokens),
+            prefill_share,
+            prefill_batch_tokens,
+        }
+    }
+
+    /// Prefill credit earned per ms of decode (share 0.5 -> 1 ms decode buys 1 ms prefill).
+    /// `INFINITY` means prefill always runs when pending.
+    pub fn credit_rate(&self) -> f64 {
+        if self.prefill_share >= 1.0 {
+            f64::INFINITY
+        } else {
+            self.prefill_share / (1.0 - self.prefill_share)
+        }
+    }
+}
+
+/// Hard limit on resident GPU slots (batched decode graphs and `verify_logits` hold 8 rows).
+pub const MAX_SLOTS: usize = 8;
+
+/// Longest cached prefix of `tokens` under the same `salt`.
+/// A prefix must be strictly shorter than `tokens`, so at least one token is left to prefill.
+/// Returns `(entry index, prefix length)`.
+fn longest_prefix<'a>(
+    entries: impl Iterator<Item = (&'a [i32], Option<&'a str>)>,
+    tokens: &[i32],
+    salt: Option<&str>,
+) -> Option<(usize, usize)> {
+    entries
+        .enumerate()
+        .filter(|(_, (t, s))| *s == salt && t.len() < tokens.len() && tokens.starts_with(t))
+        .map(|(i, (t, _))| (i, t.len()))
+        .max_by_key(|&(_, len)| len)
+}
+
+/// Chooses between the best turn-cache and system-cache hits; ties go to the turn cache.
+/// Returns `(is_system, index)`.
+fn pick_prefix(best_turn: Option<(usize, usize)>, best_sys: Option<(usize, usize)>) -> Option<(bool, usize)> {
+    match (best_turn, best_sys) {
+        (Some((ti, tl)), Some((si, sl))) => Some(if tl >= sl { (false, ti) } else { (true, si) }),
+        (Some((ti, _)), None) => Some((false, ti)),
+        (None, Some((si, _))) => Some((true, si)),
+        (None, None) => None,
+    }
+}
+
+/// Part of the prefill chunk `[off, end)` of a `total`-token prompt that DFlash2 must ingest:
+/// only the last `DFLASH_SLIDING_WINDOW` prompt tokens are visible to the drafter.
+/// Returns `(row offset inside the chunk, row count)`; the count never exceeds the window.
+pub(crate) fn dflash_ingest_window(off: usize, end: usize, total: usize) -> Option<(usize, usize)> {
+    let keep_start = total.saturating_sub(DFLASH_SLIDING_WINDOW);
+    if end <= keep_start || end <= off {
+        return None;
+    }
+    let ingest_start = off.max(keep_start);
+    Some((ingest_start - off, end - ingest_start))
+}
+
+/// Splits `n` rows into consecutive `(start, len)` pieces of at most `max` rows.
+pub(crate) fn sub_chunks(n: usize, max: usize) -> impl Iterator<Item = (usize, usize)> {
+    let max = max.max(1);
+    (0..n).step_by(max).map(move |s| (s, (n - s).min(max)))
+}
+
 struct GpuSlot {
     cache: SessionCache,
     df_cache: Option<DFlash2Cache>,
@@ -232,19 +302,19 @@ pub fn spawn_scheduler(
     max_stored_responses: usize,
     config: SchedulerConfig,
 ) -> Result<BatchSchedulerHandle> {
-    let max_slots = max_slots.clamp(1, 8);
-    let prefill_batch_tokens = config.prefill_batch_tokens.clamp(PREFILL_CHUNK, MAX_PREFILL_BATCH_TOKENS);
-    let prefill_chunk_busy = config.prefill_chunk_busy.clamp(16, prefill_batch_tokens);
-    let prefill_share = config.prefill_share.clamp(0.05, 1.0);
-    // Decode time earns prefill credit at this rate (share 0.5 -> 1 ms decode buys 1 ms prefill).
-    let credit_rate = if prefill_share >= 1.0 { f64::INFINITY } else { prefill_share / (1.0 - prefill_share) };
-    let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses)));
+    let max_slots = max_slots.clamp(1, MAX_SLOTS);
+    let config = config.normalized();
+    let SchedulerConfig { prefill_batch_tokens, prefill_chunk_busy, prefill_share } = config;
+    let credit_rate = config.credit_rate();
+    let store = Arc::new(StdMutex::new(ResponseStore::<StoredResponse>::new(max_stored_responses)));
     let store_bg = store.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
 
     let mut workspace = Workspace::new(prefill_batch_tokens, max_context)?;
     let df_ws = if dflash.is_some() {
-        Some(DFlash2Workspace::new(PREFILL_CHUNK)?)
+        // Prefill chunks are no longer capped for DFlash2, so the ingest scratch must hold
+        // the whole sliding window (see `dflash_ingest_window`).
+        Some(DFlash2Workspace::new(DFLASH_SLIDING_WINDOW)?)
     } else {
         None
     };
@@ -367,35 +437,18 @@ pub fn spawn_scheduler(
                         slot.cache.reset()
                     } else {
                         // Search BOTH pinned system_tools cache and per-agent turn cache for longest prefix match
-                        let best_turn = turn_prefix_cache
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, e)| {
-                                e.salt == job.cache_salt
-                                    && e.tokens.len() < job.delta_tokens.len()
-                                    && job.delta_tokens.starts_with(&e.tokens)
-                            })
-                            .max_by_key(|(_, e)| e.tokens.len())
-                            .map(|(i, e)| (i, e.tokens.len()));
-                        let best_sys = sys_prefix_cache
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, e)| {
-                                e.salt == job.cache_salt
-                                    && e.tokens.len() < job.delta_tokens.len()
-                                    && job.delta_tokens.starts_with(&e.tokens)
-                            })
-                            .max_by_key(|(_, e)| e.tokens.len())
-                            .map(|(i, e)| (i, e.tokens.len()));
-
-                        let chosen = match (best_turn, best_sys) {
-                            (Some((ti, tl)), Some((si, sl))) => {
-                                if tl >= sl { Some((false, ti)) } else { Some((true, si)) }
-                            }
-                            (Some((ti, _)), None) => Some((false, ti)),
-                            (None, Some((si, _))) => Some((true, si)),
-                            (None, None) => None,
-                        };
+                        let salt = job.cache_salt.as_deref();
+                        let best_turn = longest_prefix(
+                            turn_prefix_cache.iter().map(|e| (e.tokens.as_slice(), e.salt.as_deref())),
+                            &job.delta_tokens,
+                            salt,
+                        );
+                        let best_sys = longest_prefix(
+                            sys_prefix_cache.iter().map(|e| (e.tokens.as_slice(), e.salt.as_deref())),
+                            &job.delta_tokens,
+                            salt,
+                        );
+                        let chosen = pick_prefix(best_turn, best_sys);
 
                         if let Some((is_sys, idx)) = chosen {
                             use_dflash = false;
@@ -532,8 +585,8 @@ pub fn spawn_scheduler(
                         let total = p.job.delta_tokens.len();
                         let is_last = end == total;
                         let chunk_start = slot.cache.seq_len;
-                        let df_keep_start = total.saturating_sub(DFLASH_SLIDING_WINDOW);
-                        let need_dflash_taps = p.use_dflash && end > df_keep_start;
+                        let df_window = if p.use_dflash { dflash_ingest_window(off, end, total) } else { None };
+                        let need_dflash_taps = df_window.is_some();
                         let r = model.forward_chunk(
                             &mut workspace,
                             &mut slot.cache,
@@ -542,13 +595,12 @@ pub fn spawn_scheduler(
                             is_last,
                             need_dflash_taps,
                         );
-                        if r.is_ok() && need_dflash_taps {
+                        if let (true, Some((tap_row_off, ingest_n))) = (r.is_ok(), df_window) {
                             if let (Some((ref df, _)), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
-                                let ingest_start = off.max(df_keep_start);
-                                let ingest_n = end - ingest_start;
-                                let tap_row_off = ingest_start - off;
                                 let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * H * 2) as *const std::ffi::c_void };
-                                let _ = df.ingest_context_ptr(&model.cublas, dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off);
+                                if let Err(e) = df.ingest_context_ptr(&model.cublas, dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off) {
+                                    error!("DFlash2 ingest error: {:?}", e);
+                                }
                             }
                         }
                         if r.is_ok() && p.use_mtp {
@@ -561,15 +613,12 @@ pub fn spawn_scheduler(
                                     }
                                 }
                                 if ok && n > 1 {
-                                    let mut sub = 0usize;
-                                    while sub < n - 1 {
-                                        let step = (n - 1 - sub).min(PREFILL_CHUNK);
+                                    for (sub, step) in sub_chunks(n - 1, PREFILL_CHUNK) {
                                         let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add(sub * HC_DIM * 2) as *const std::ffi::c_void };
                                         if m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], chunk_start + sub, false).is_err() {
                                             ok = false;
                                             break;
                                         }
-                                        sub += step;
                                     }
                                 }
                                 if ok && n > 0 {
@@ -1246,5 +1295,144 @@ pub fn store_completed_response(
                 call_id_to_name,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(busy: usize, share: f64, batch: usize) -> SchedulerConfig {
+        SchedulerConfig { prefill_chunk_busy: busy, prefill_share: share, prefill_batch_tokens: batch }
+    }
+
+    #[test]
+    fn default_config_is_already_normalized() {
+        let d = SchedulerConfig::default();
+        let n = d.normalized();
+        assert_eq!((n.prefill_chunk_busy, n.prefill_batch_tokens), (d.prefill_chunk_busy, d.prefill_batch_tokens));
+        assert_eq!(n.prefill_share, d.prefill_share);
+    }
+
+    #[test]
+    fn config_clamps_to_workspace_limits() {
+        let n = cfg(1_000_000, 7.0, 1_000_000).normalized();
+        assert_eq!(n.prefill_batch_tokens, MAX_PREFILL_BATCH_TOKENS);
+        assert_eq!(n.prefill_chunk_busy, MAX_PREFILL_BATCH_TOKENS);
+        assert_eq!(n.prefill_share, 1.0);
+
+        let n = cfg(0, 0.0, 0).normalized();
+        assert_eq!(n.prefill_batch_tokens, PREFILL_CHUNK);
+        assert_eq!(n.prefill_chunk_busy, 16);
+        assert_eq!(n.prefill_share, 0.05);
+
+        // busy chunk can never exceed the packed batch budget
+        let n = cfg(4096, 0.5, 2048).normalized();
+        assert_eq!(n.prefill_chunk_busy, 2048);
+    }
+
+    #[test]
+    fn config_nan_share_falls_back_to_full_share() {
+        assert_eq!(cfg(2048, f64::NAN, 8192).normalized().prefill_share, 1.0);
+    }
+
+    #[test]
+    fn credit_rate_matches_share() {
+        assert!(cfg(2048, 1.0, 8192).credit_rate().is_infinite());
+        assert!((cfg(2048, 0.5, 8192).credit_rate() - 1.0).abs() < 1e-12);
+        assert!((cfg(2048, 0.25, 8192).credit_rate() - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    fn entries<'a>(v: &'a [(Vec<i32>, Option<String>)]) -> impl Iterator<Item = (&'a [i32], Option<&'a str>)> {
+        v.iter().map(|(t, s)| (t.as_slice(), s.as_deref()))
+    }
+
+    #[test]
+    fn longest_prefix_picks_longest_matching_entry() {
+        let cache = vec![
+            (vec![1, 2], None),
+            (vec![1, 2, 3, 4], None),
+            (vec![1, 9, 9], None),
+            (vec![1, 2, 3], None),
+        ];
+        assert_eq!(longest_prefix(entries(&cache), &[1, 2, 3, 4, 5], None), Some((1, 4)));
+        assert_eq!(longest_prefix(entries(&cache), &[1, 2, 3, 7], None), Some((3, 3)));
+        assert_eq!(longest_prefix(entries(&cache), &[7, 7, 7], None), None);
+    }
+
+    #[test]
+    fn longest_prefix_requires_a_token_left_to_prefill() {
+        let cache = vec![(vec![1, 2, 3], None)];
+        assert_eq!(longest_prefix(entries(&cache), &[1, 2, 3], None), None);
+        assert_eq!(longest_prefix(entries(&cache), &[1, 2, 3, 4], None), Some((0, 3)));
+    }
+
+    #[test]
+    fn longest_prefix_never_crosses_cache_salts() {
+        let cache = vec![(vec![1, 2, 3], Some("tenant-a".to_string())), (vec![1, 2], None)];
+        let q = [1, 2, 3, 4];
+        assert_eq!(longest_prefix(entries(&cache), &q, Some("tenant-a")), Some((0, 3)));
+        assert_eq!(longest_prefix(entries(&cache), &q, Some("tenant-b")), None);
+        assert_eq!(longest_prefix(entries(&cache), &q, None), Some((1, 2)));
+    }
+
+    #[test]
+    fn pick_prefix_prefers_longer_and_turn_on_ties() {
+        assert_eq!(pick_prefix(None, None), None);
+        assert_eq!(pick_prefix(Some((2, 10)), None), Some((false, 2)));
+        assert_eq!(pick_prefix(None, Some((1, 10))), Some((true, 1)));
+        assert_eq!(pick_prefix(Some((2, 10)), Some((1, 11))), Some((true, 1)));
+        assert_eq!(pick_prefix(Some((2, 11)), Some((1, 10))), Some((false, 2)));
+        assert_eq!(pick_prefix(Some((2, 10)), Some((1, 10))), Some((false, 2)));
+    }
+
+    #[test]
+    fn dflash_window_skips_chunks_before_the_window() {
+        let total = 10_000;
+        let keep = total - DFLASH_SLIDING_WINDOW;
+        assert_eq!(dflash_ingest_window(0, keep, total), None);
+        assert_eq!(dflash_ingest_window(0, keep + 1, total), Some((keep, 1)));
+    }
+
+    #[test]
+    fn dflash_window_short_prompt_ingests_whole_chunk() {
+        assert_eq!(dflash_ingest_window(0, 300, 300), Some((0, 300)));
+        assert_eq!(dflash_ingest_window(100, 300, 300), Some((0, 200)));
+        assert_eq!(dflash_ingest_window(300, 300, 300), None);
+    }
+
+    /// Regression test for v0.1.4: with the prefill cap removed, one chunk can cover the whole
+    /// window, so the DFlash2 ingest workspace must be sized for `DFLASH_SLIDING_WINDOW` rows.
+    #[test]
+    fn dflash_window_never_exceeds_ingest_workspace() {
+        for total in [1, 1023, 1024, 1025, 2047, 2048, 2049, 3000, 8192, 32_768, 100_000] {
+            for chunk in [16, 512, 1024, 2048, 4096, MAX_PREFILL_BATCH_TOKENS] {
+                let mut off = 0;
+                let mut ingested = 0;
+                while off < total {
+                    let end = (off + chunk).min(total);
+                    if let Some((row, n)) = dflash_ingest_window(off, end, total) {
+                        assert!(n <= DFLASH_SLIDING_WINDOW, "total={total} chunk={chunk} n={n}");
+                        assert!(row + n == end - off);
+                        ingested += n;
+                    }
+                    off = end;
+                }
+                assert_eq!(ingested, total.min(DFLASH_SLIDING_WINDOW), "total={total} chunk={chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn sub_chunks_cover_range_exactly() {
+        assert_eq!(sub_chunks(0, 1024).count(), 0);
+        assert_eq!(sub_chunks(5, 1024).collect::<Vec<_>>(), vec![(0, 5)]);
+        assert_eq!(sub_chunks(2049, 1024).collect::<Vec<_>>(), vec![(0, 1024), (1024, 1024), (2048, 1)]);
+        assert_eq!(sub_chunks(3, 0).collect::<Vec<_>>(), vec![(0, 1), (1, 1), (2, 1)]);
+        for n in [1, 1023, 1024, 1025, 8191] {
+            let total: usize = sub_chunks(n, PREFILL_CHUNK).map(|(_, l)| l).sum();
+            assert_eq!(total, n);
+            assert!(sub_chunks(n, PREFILL_CHUNK).all(|(_, l)| l >= 1 && l <= PREFILL_CHUNK));
+        }
     }
 }

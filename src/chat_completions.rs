@@ -991,3 +991,44 @@ pub async fn tokenize_text(
     }))
     .into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn req(v: Value) -> ChatCompletionRequest {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn minimal_request_gets_defaults() {
+        let r = req(json!({"messages": [{"role": "user", "content": "hi"}]}));
+        assert_eq!(r.model, default_model());
+        assert!(!r.stream && r.tools.is_none() && r.cache_prompt.is_none());
+    }
+
+    #[test]
+    fn effort_honours_enable_thinking_false() {
+        let r = req(json!({"messages": [], "reasoning_effort": "xhigh",
+                           "chat_template_kwargs": {"enable_thinking": false}}));
+        assert_eq!(resolve_effort(&r), "off");
+        let r = req(json!({"messages": [], "reasoning_effort": "low"}));
+        assert_eq!(resolve_effort(&r), "low");
+        let r = req(json!({"messages": [], "chat_template_kwargs": {"enable_thinking": true}}));
+        assert_eq!(resolve_effort(&r), "high");
+    }
+
+    #[test]
+    fn cache_prompt_body_overrides_header() {
+        let mut h = HeaderMap::new();
+        assert!(resolve_cache_prompt(&req(json!({"messages": []})), &h));
+        h.insert("cache-prompt", "FALSE".parse().unwrap());
+        assert!(!resolve_cache_prompt(&req(json!({"messages": []})), &h));
+        h.insert("cache-prompt", "0".parse().unwrap());
+        assert!(!resolve_cache_prompt(&req(json!({"messages": []})), &h));
+        assert!(resolve_cache_prompt(&req(json!({"messages": [], "cache_prompt": true})), &h));
+        h.insert("cache-prompt", "true".parse().unwrap());
+        assert!(!resolve_cache_prompt(&req(json!({"messages": [], "cache_prompt": false})), &h));
+    }
+}
