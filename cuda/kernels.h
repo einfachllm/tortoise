@@ -189,6 +189,17 @@ void launch_moe_nvfp4_grouped_small_t(
     int32_t* group_buf, void* out_inter, float* acc_f32, void* out,
     int T, int top_k, int H, int inter_dim
 );
+void launch_mtp_fuse_hyper_bf16(
+    const void* h_proj, const void* e_proj, void* out_hyper, int T, int H
+);
+void launch_moe_bf16_gate_up_silu(
+    const void* x, const int32_t* topk_indices, const void* w_gate_up,
+    void* out_inter, int T, int top_k, int H, int inter_dim
+);
+void launch_moe_bf16_down_reduce(
+    const void* inter, const int32_t* topk_indices, const float* topk_weights,
+    const void* w_down, void* out, int T, int top_k, int H, int inter_dim
+);
 
 // Expert-grouped Tensor-Core prefill MoE
 void launch_dequant_nvfp4_expert_to_bf16(
