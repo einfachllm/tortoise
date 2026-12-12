@@ -422,6 +422,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/chat/completions", post(crate::chat_completions::create_chat_completion))
         .route("/v1/completions", post(crate::chat_completions::create_completion))
         .route("/completions", post(crate::chat_completions::create_completion))
+        .route("/tokenize", post(crate::chat_completions::tokenize_text))
+        .route("/v1/tokenize", post(crate::chat_completions::tokenize_text))
         .route("/v1/models", get(list_models))
         .route("/models", get(list_models))
         .route("/health", get(health))
