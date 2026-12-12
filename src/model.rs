@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::cuda::*;
 use crate::dflash2::{DFLASH_BLOCK_SIZE, DFLASH_TARGET_LAYERS};
-use crate::safetensors::{swizzled_scale_bytes, LinearDtype, LinearWeight, Nvfp4Weight, ShardedSafeTensors};
+use crate::safetensors::{swizzled_scale_bytes, DenseSchedule, LinearDtype, LinearWeight, ShardedSafeTensors};
 use crate::tokenizer::ENDOFTEXT_ID;
 
 // ============================================================================
@@ -86,8 +86,8 @@ fn build_fp8_e4m3_lut() -> [f32; 256] {
 
 pub struct HyperConnWeights {
     pub hc_norm: DeviceBuf,       // [8192] bf16
-    pub mix_down: Nvfp4Weight,      // [256, 8192] fp8
-    pub mix_up: Nvfp4Weight,        // [8192, 256] fp8
+    pub mix_down: LinearWeight,     // [256, 8192]
+    pub mix_up: LinearWeight,       // [8192, 256]
     pub block_inject: Option<DeviceBuf>, // [4, 8192] bf16 (None for final mixer)
 }
 
@@ -172,13 +172,18 @@ pub struct Qwen4Model {
 impl Qwen4Model {
     #[allow(dead_code)]
     pub fn load(model_dir: &Path) -> Result<Self> {
-        Self::load_with_dtypes(model_dir, LinearDtype::Nvfp4, LinearDtype::Nvfp4)
+        Self::load_with_dtypes(model_dir, DenseSchedule::Uniform(LinearDtype::Nvfp4), LinearDtype::Nvfp4, LinearDtype::Nvfp4)
     }
 
-    pub fn load_with_dtypes(model_dir: &Path, dense_dtype: LinearDtype, lm_head_dtype: LinearDtype) -> Result<Self> {
+    pub fn load_with_dtypes(
+        model_dir: &Path,
+        dense_sched: DenseSchedule,
+        lm_head_dtype: LinearDtype,
+        hc_dtype: LinearDtype,
+    ) -> Result<Self> {
         init_device(0)?;
         let cublas = CublasHandle::new()?;
-        info!("Opening Qwen4-35B-A3B-NVFP4 sharded safetensors in {:?} (dense={:?}, lm_head={:?})", model_dir, dense_dtype, lm_head_dtype);
+        info!("Opening Qwen4-35B-A3B-NVFP4 sharded safetensors in {:?} (dense={:?}, lm_head={:?}, hc={:?})", model_dir, dense_sched, lm_head_dtype, hc_dtype);
         let st = ShardedSafeTensors::open(model_dir)?;
 
         let embed_weight = st.upload_device("model.language_model.embed_tokens.weight")?;
@@ -187,8 +192,8 @@ impl Qwen4Model {
         let load_hc = |prefix: &str, has_inject: bool| -> Result<HyperConnWeights> {
             Ok(HyperConnWeights {
                 hc_norm: st.upload_device(&format!("{}.hc_norm.weight", prefix))?,
-                mix_down: st.upload_device_nvfp4(&format!("{}.input_mix_weight_down.weight", prefix))?,
-                mix_up: st.upload_device_nvfp4(&format!("{}.input_mix_weight_up.weight", prefix))?,
+                mix_down: st.upload_device_linear(&format!("{}.input_mix_weight_down.weight", prefix), hc_dtype)?,
+                mix_up: st.upload_device_linear(&format!("{}.input_mix_weight_up.weight", prefix), hc_dtype)?,
                 block_inject: if has_inject {
                     Some(st.upload_device(&format!("{}.block_inject_weight.weight", prefix))?)
                 } else {
@@ -217,8 +222,8 @@ impl Qwen4Model {
             ngram_scale,
             fp8_lut: build_fp8_e4m3_lut(),
             shard_locs,
-            key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_dtype)?,
-            value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_dtype)?,
+            key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_sched.for_ple())?,
+            value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_sched.for_ple())?,
             norm_key: st.upload_device(&format!("{}.norm_key.weight", ple_p))?,
             norm_query: st.upload_device(&format!("{}.norm_query.weight", ple_p))?,
             norm_conv: st.upload_device(&format!("{}.norm_conv.weight", ple_p))?,
@@ -230,6 +235,7 @@ impl Qwen4Model {
         let mut layers = Vec::with_capacity(NUM_LAYERS);
         for l in 0..NUM_LAYERS {
             let p = format!("model.language_model.layers.{}", l);
+            let dense_dtype = dense_sched.for_layer(l);
             let attn_hc = load_hc(&format!("{}.attn_hyper_connection", p), true)?;
             let mlp_hc = load_hc(&format!("{}.mlp_hyper_connection", p), true)?;
 
@@ -336,7 +342,7 @@ impl Qwen4Model {
             }
         }
         sync()?;
-        info!("Qwen4-35B-A3B-NVFP4 loaded successfully (NVFP4 MoE + {:?} Dense + {:?} LM-Head + Zero-Copy PLE)", dense_dtype, lm_head_dtype);
+        info!("Qwen4-35B-A3B-NVFP4 loaded successfully (NVFP4 MoE + {:?} Dense + {:?} LM-Head + {:?} HC + Zero-Copy PLE)", dense_sched, lm_head_dtype, hc_dtype);
         Ok(Self {
             cublas,
             safetensors: st,
@@ -840,76 +846,98 @@ impl Workspace {
 impl Qwen4Model {
     fn run_hc_pre(&self, ws: &Workspace, hc: &HyperConnWeights, t: usize) -> Result<()> {
         let ti = t as i32;
-        if t <= 8 {
-            unsafe {
-                launch_group_rmsnorm_1pw_bf16(
-                    ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                    ti, HC_DIM as i32, H as i32, RMS_EPS,
-                );
+        if let (LinearWeight::Nvfp4(md), LinearWeight::Nvfp4(mu)) = (&hc.mix_down, &hc.mix_up) {
+            if t <= 8 {
+                unsafe {
+                    launch_group_rmsnorm_1pw_bf16(
+                        ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                        ti, HC_DIM as i32, H as i32, RMS_EPS,
+                    );
+                }
+                let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                unsafe {
+                    launch_hc_mix_down_silu_inject_nvfp4(
+                        ws.hyper_norm.as_ptr(),
+                        md.data.as_u8_ptr(),
+                        md.scale_fp8.as_u8_ptr(),
+                        md.row_scale.as_f32_ptr(),
+                        inj_ptr,
+                        ws.hc_mid.as_mut_ptr(),
+                        ws.hc_inj_pre.as_mut_ptr(),
+                        ti,
+                    );
+                    launch_hc_mix_up_streams_nvfp4(
+                        ws.hc_mid.as_ptr(),
+                        ws.hyper_norm.as_ptr(),
+                        mu.data.as_u8_ptr(),
+                        mu.scale_fp8.as_u8_ptr(),
+                        mu.row_scale.as_f32_ptr(),
+                        ws.block_in.as_mut_ptr(),
+                        ti,
+                    );
+                }
+                return Ok(());
             }
-            let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+            // Fused Group-RMSNorm + NVFP4 Quantize for mix_down (reads hyper ONCE, skips 67 MB re-read!)
+            let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+            let down_fp4_bytes = ((t * (HC_DIM / 2)) + 255) & !255;
+            let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
             unsafe {
-                launch_hc_mix_down_silu_inject_nvfp4(
-                    ws.hyper_norm.as_ptr(),
-                    hc.mix_down.data.as_u8_ptr(),
-                    hc.mix_down.scale_fp8.as_u8_ptr(),
-                    hc.mix_down.row_scale.as_f32_ptr(),
-                    inj_ptr,
+                launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+                    ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                    act_fp4, down_sc, ti, RMS_EPS,
+                );
+                let err_d = cublaslt_gemm_nvfp4_nt(
+                    ti, HC_LOWRANK as i32, HC_DIM as i32,
+                    act_fp4, down_sc,
+                    md.data.as_u8_ptr(), md.scale_fp8_swz.as_u8_ptr(),
                     ws.hc_mid.as_mut_ptr(),
-                    ws.hc_inj_pre.as_mut_ptr(),
-                    ti,
                 );
-                launch_hc_mix_up_streams_nvfp4(
-                    ws.hc_mid.as_ptr(),
-                    ws.hyper_norm.as_ptr(),
-                    hc.mix_up.data.as_u8_ptr(),
-                    hc.mix_up.scale_fp8.as_u8_ptr(),
-                    hc.mix_up.row_scale.as_f32_ptr(),
-                    ws.block_in.as_mut_ptr(),
-                    ti,
+                if err_d == 0 {
+                    launch_scale_rows_bf16(ws.hc_mid.as_mut_ptr(), md.row_scale.as_f32_ptr(), std::ptr::null(), ti, HC_LOWRANK as i32);
+                } else {
+                    self.cublas.linear_nvfp4_nt(ti, md, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                }
+                launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (t * HC_LOWRANK) as i32, 0.25);
+            }
+            // Fused mix_up (FP4 TC) + col_scale + stream_mix: skips 134 MB scale_rows_bf16 round-trip!
+            let act_fp4_bytes = ((t * (HC_LOWRANK / 2)) + 255) & !255;
+            let act_sc = unsafe { act_fp4.add(act_fp4_bytes) };
+            unsafe {
+                launch_quantize_bf16_act_to_nvfp4_swizzled(ws.hc_mid.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, HC_LOWRANK as i32);
+                let err = cublaslt_gemm_nvfp4_nt(
+                    ti, HC_DIM as i32, HC_LOWRANK as i32,
+                    act_fp4, act_sc,
+                    mu.data.as_u8_ptr(), mu.scale_fp8_swz.as_u8_ptr(),
+                    ws.hc_mix_pre.as_mut_ptr(),
                 );
+                if err == 0 {
+                    launch_hc_mix_streams_scaled_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), mu.row_scale.as_f32_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
+                } else {
+                    self.cublas.linear_nvfp4_nt(ti, mu, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
+                }
+            }
+            if let Some(ref inj_w) = hc.block_inject {
+                self.cublas.linear_bf16_nt(ti, HC_COUNT as i32, HC_DIM as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), ws.hc_inj_pre.as_mut_ptr(), false)?;
             }
             return Ok(());
         }
-        // Fused Group-RMSNorm + NVFP4 Quantize for mix_down (reads hyper ONCE, skips 67 MB re-read!)
-        let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
-        let down_fp4_bytes = ((t * (HC_DIM / 2)) + 255) & !255;
-        let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
+
+        // Generic FP8 / BF16 Hyper-Connection path
         unsafe {
-            launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+            launch_group_rmsnorm_1pw_bf16(
                 ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                act_fp4, down_sc, ti, RMS_EPS,
+                ti, HC_DIM as i32, H as i32, RMS_EPS,
             );
-            let err_d = cublaslt_gemm_nvfp4_nt(
-                ti, HC_LOWRANK as i32, HC_DIM as i32,
-                act_fp4, down_sc,
-                hc.mix_down.data.as_u8_ptr(), hc.mix_down.scale_fp8_swz.as_u8_ptr(),
-                ws.hc_mid.as_mut_ptr(),
-            );
-            if err_d == 0 {
-                launch_scale_rows_bf16(ws.hc_mid.as_mut_ptr(), hc.mix_down.row_scale.as_f32_ptr(), std::ptr::null(), ti, HC_LOWRANK as i32);
-            } else {
-                self.cublas.linear_nvfp4_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-            }
+        }
+        self.cublas.linear_weight_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        unsafe {
             launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (t * HC_LOWRANK) as i32, 0.25);
         }
-        // Fused mix_up (FP4 TC) + col_scale + stream_mix: skips 134 MB scale_rows_bf16 round-trip!
-        let act_fp4_bytes = ((t * (HC_LOWRANK / 2)) + 255) & !255;
-        let act_sc = unsafe { act_fp4.add(act_fp4_bytes) };
+        self.cublas.linear_weight_nt(ti, &hc.mix_up, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
         unsafe {
-            launch_quantize_bf16_act_to_nvfp4_swizzled(ws.hc_mid.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, HC_LOWRANK as i32);
-            let err = cublaslt_gemm_nvfp4_nt(
-                ti, HC_DIM as i32, HC_LOWRANK as i32,
-                act_fp4, act_sc,
-                hc.mix_up.data.as_u8_ptr(), hc.mix_up.scale_fp8_swz.as_u8_ptr(),
-                ws.hc_mix_pre.as_mut_ptr(),
-            );
-            if err == 0 {
-                launch_hc_mix_streams_scaled_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), hc.mix_up.row_scale.as_f32_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
-            } else {
-                self.cublas.linear_nvfp4_nt(ti, &hc.mix_up, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
-            }
+            launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
         }
         if let Some(ref inj_w) = hc.block_inject {
             self.cublas.linear_bf16_nt(ti, HC_COUNT as i32, HC_DIM as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), ws.hc_inj_pre.as_mut_ptr(), false)?;
@@ -1469,7 +1497,7 @@ impl Qwen4Model {
                 let tgt_bytes = unsafe { std::slice::from_raw_parts(targets.as_ptr() as *const u8, m * 4) };
                 ws.verify_argmax.copy_from_host_async(tgt_bytes)?;
                 let h_ptr = unsafe { (ws.block_in.as_ptr() as *const u8).add(i * H * 2) as *const c_void };
-                self.cublas.linear_weight_nt(
+                self.cublas.linear_weight_full_nt(
                     m as i32,
                     &self.lm_head,
                     h_ptr,
