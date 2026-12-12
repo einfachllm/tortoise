@@ -1124,7 +1124,8 @@ impl Qwen4Model {
         }
 
         let mut gdn_idx = 0usize;
-        let prof = t >= 512 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some();
+        let prof = (t >= 512 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some())
+            || (t <= 8 && segs[0].d_pos.is_null() && std::env::var_os("TORTOISE_PROFILE_SMALL").is_some());
         let (mut ms_hc, mut ms_gdn_proj, mut ms_gdn_rec, mut ms_qsa_proj, mut ms_qsa_attn, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
         for l in 0..NUM_LAYERS {

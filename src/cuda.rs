@@ -28,6 +28,9 @@ extern "C" {
     pub fn launch_bf16_gemv_nt(
         x_bf16: *const c_void, w_bf16: *const c_void, y: *mut c_void, n: i32, k: i32, out_f32: i32,
     );
+    pub fn launch_bf16_gemm_small_m_nt(
+        x_bf16: *const c_void, w_bf16: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
+    );
 
     pub fn launch_quantize_bf16_to_fp8_rowwise(
         src_bf16: *const c_void, dst_fp8: *mut u8, dst_scale: *mut f32, n: i32, k: i32,
@@ -479,6 +482,12 @@ impl CublasHandle {
         if m == 1 && (k & 7) == 0 {
             unsafe {
                 launch_bf16_gemv_nt(a, b, c, n, k, if out_f32 { 1 } else { 0 });
+            }
+            return Ok(());
+        }
+        if (2..=8).contains(&m) && (k & 7) == 0 && n <= 512 {
+            unsafe {
+                launch_bf16_gemm_small_m_nt(a, b, c, m, n, k, if out_f32 { 1 } else { 0 });
             }
             return Ok(());
         }
