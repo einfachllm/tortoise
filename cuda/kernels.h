@@ -274,6 +274,32 @@ void launch_qsa_attention_batched_slots_fp8(
     float* const* k_scales, float* const* v_scales,
     void* out, int B, const int32_t* d_positions
 );
+void launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
+    const void* qk_bf16, const void* q_norm_w, const void* k_norm_w,
+    void* out_q_bf16, void* pending_k_bf16, uint8_t* idx_k_cache, float* idx_k_scale,
+    int T, int start_pos, const int32_t* d_pos, float eps, float rope_theta
+);
+void launch_qsa_idx_q_norm_rope_and_k_compress_batched_slots_fp8(
+    const void* qk_bf16, const void* q_norm_w, const void* k_norm_w,
+    void* out_q_bf16, void* const* pending_k_ptrs, void* const* idx_kc_ptrs, float* const* idx_ks_ptrs,
+    int B, const int32_t* d_positions, float eps, float rope_theta
+);
+void launch_qsa_attention_sparse_fp8(
+    const void* q, const void* q_idx,
+    const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
+    const float* k_scale, const float* v_scale,
+    const uint8_t* idx_k_cache, const float* idx_k_scale,
+    float* idx_scores, int32_t* idx_top_blocks,
+    void* out, int T, int start_pos, const int32_t* d_pos
+);
+void launch_qsa_attention_sparse_batched_slots_fp8(
+    const void* q, const void* q_idx,
+    void* const* k_caches_fp8, void* const* v_caches_fp8,
+    float* const* k_scales, float* const* v_scales,
+    void* const* idx_kc_ptrs, float* const* idx_ks_ptrs,
+    float* idx_scores_batched, int32_t* idx_top_blocks_batched, int max_blocks,
+    void* out, int B, const int32_t* d_positions
+);
 
 #ifdef __cplusplus
 }

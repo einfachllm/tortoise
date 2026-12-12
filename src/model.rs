@@ -35,6 +35,10 @@ pub const QSA_KV_HEADS: usize = 2;
 pub const QSA_HEAD_DIM: usize = 256;
 pub const QSA_Q_DIM: usize = QSA_Q_HEADS * QSA_HEAD_DIM; // 4096
 pub const QSA_KV_DIM: usize = QSA_KV_HEADS * QSA_HEAD_DIM; // 512
+pub const QSA_IDX_HEAD_DIM: usize = 128;
+pub const QSA_IDX_Q_DIM: usize = 4 * QSA_IDX_HEAD_DIM; // 512
+pub const QSA_IDX_QK_DIM: usize = 5 * QSA_IDX_HEAD_DIM; // 640
+pub const QSA_IDX_MAX_BLOCKS: usize = 65536; // 262144 / 4
 
 // MoE (all 40 layers)
 pub const NUM_EXPERTS: usize = 256;
@@ -119,8 +123,11 @@ pub struct QsaWeights {
     pub k_proj: Nvfp4Weight,        // [512, 2048]
     pub v_proj: Nvfp4Weight,        // [512, 2048]
     pub o_proj: Nvfp4Weight,        // [2048, 4096]
-    pub q_norm: DeviceBuf,        // [256] bf16
-    pub k_norm: DeviceBuf,        // [256] bf16
+    pub q_norm: DeviceBuf,          // [256] bf16
+    pub k_norm: DeviceBuf,          // [256] bf16
+    pub idx_qk_proj: DeviceBuf,     // [640, 2048] bf16 (4*128 Q + 1*128 K)
+    pub idx_q_norm: DeviceBuf,      // [128] bf16
+    pub idx_k_norm: DeviceBuf,      // [128] bf16
 }
 
 pub enum AttnBlockWeights {
@@ -232,6 +239,9 @@ impl Qwen4Model {
                     o_proj: st.upload_device_nvfp4(&format!("{}.self_attn.o_proj.weight", p))?,
                     q_norm: st.upload_device(&format!("{}.self_attn.q_norm.weight", p))?,
                     k_norm: st.upload_device(&format!("{}.self_attn.k_norm.weight", p))?,
+                    idx_qk_proj: st.upload_device(&format!("{}.self_attn.indexer.index_qk_proj.weight", p))?,
+                    idx_q_norm: st.upload_device(&format!("{}.self_attn.indexer.q_layernorm.weight", p))?,
+                    idx_k_norm: st.upload_device(&format!("{}.self_attn.indexer.k_layernorm.weight", p))?,
                 })
             } else {
                 AttnBlockWeights::Gdn(GdnWeights {
@@ -442,10 +452,13 @@ pub enum LayerState {
         ssm_state: DeviceBuf,  // [32, 128, 128] fp16 (1 MB)
     },
     Qsa {
-        k_cache: DeviceBuf,    // [max_ctx, 2, 256] fp8
-        v_cache: DeviceBuf,    // [max_ctx, 2, 256] fp8
-        k_scale: DeviceBuf,    // [max_ctx, 2] f32
-        v_scale: DeviceBuf,    // [max_ctx, 2] f32
+        k_cache: DeviceBuf,       // [max_ctx, 2, 256] fp8
+        v_cache: DeviceBuf,       // [max_ctx, 2, 256] fp8
+        k_scale: DeviceBuf,       // [max_ctx, 2] f32
+        v_scale: DeviceBuf,       // [max_ctx, 2] f32
+        idx_k_cache: DeviceBuf,   // [max_ctx / 4, 128] fp8
+        idx_k_scale: DeviceBuf,   // [max_ctx / 4] f32
+        idx_pending_k: DeviceBuf, // [4, 128] bf16
     },
 }
 
@@ -468,11 +481,15 @@ impl SessionCache {
         let mut layers = Vec::with_capacity(NUM_LAYERS);
         for l in 0..NUM_LAYERS {
             if is_full_attn_layer(l) {
+                let max_blks = (max_ctx + 3) / 4;
                 layers.push(LayerState::Qsa {
                     k_cache: DeviceBuf::alloc_zeroed(max_ctx * QSA_KV_DIM)?,
                     v_cache: DeviceBuf::alloc_zeroed(max_ctx * QSA_KV_DIM)?,
                     k_scale: DeviceBuf::alloc_zeroed(max_ctx * QSA_KV_HEADS * 4)?,
                     v_scale: DeviceBuf::alloc_zeroed(max_ctx * QSA_KV_HEADS * 4)?,
+                    idx_k_cache: DeviceBuf::alloc_zeroed(max_blks * QSA_IDX_HEAD_DIM)?,
+                    idx_k_scale: DeviceBuf::alloc_zeroed(max_blks * 4)?,
+                    idx_pending_k: DeviceBuf::alloc_zeroed(4 * QSA_IDX_HEAD_DIM * 2)?,
                 });
             } else {
                 layers.push(LayerState::Gdn {
@@ -511,7 +528,12 @@ impl SessionCache {
                     total += conv_state.len_bytes() + ssm_state.len_bytes();
                 }
                 LayerState::Qsa { .. } => {
-                    total += self.seq_len * QSA_KV_DIM * 2 + self.seq_len * QSA_KV_HEADS * 4 * 2;
+                    let n_blks = self.seq_len >> 2;
+                    total += self.seq_len * QSA_KV_DIM * 2
+                        + self.seq_len * QSA_KV_HEADS * 4 * 2
+                        + n_blks * QSA_IDX_HEAD_DIM
+                        + n_blks * 4
+                        + 4 * QSA_IDX_HEAD_DIM * 2;
                 }
             }
         }
@@ -531,7 +553,7 @@ impl SessionCache {
                     ssm_state.copy_to_raw_device(unsafe { base.add(off) as *mut c_void }, sb)?;
                     off += sb;
                 }
-                LayerState::Qsa { k_cache, v_cache, k_scale, v_scale } => {
+                LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } => {
                     let kv_b = self.seq_len * QSA_KV_DIM;
                     let sc_b = self.seq_len * QSA_KV_HEADS * 4;
                     if kv_b > 0 {
@@ -544,6 +566,18 @@ impl SessionCache {
                         v_scale.copy_to_raw_device(unsafe { base.add(off) as *mut c_void }, sc_b)?;
                         off += sc_b;
                     }
+                    let n_blks = self.seq_len >> 2;
+                    if n_blks > 0 {
+                        let ik_b = n_blks * QSA_IDX_HEAD_DIM;
+                        let is_b = n_blks * 4;
+                        idx_k_cache.copy_to_raw_device(unsafe { base.add(off) as *mut c_void }, ik_b)?;
+                        off += ik_b;
+                        idx_k_scale.copy_to_raw_device(unsafe { base.add(off) as *mut c_void }, is_b)?;
+                        off += is_b;
+                    }
+                    let pk_b = 4 * QSA_IDX_HEAD_DIM * 2;
+                    idx_pending_k.copy_to_raw_device(unsafe { base.add(off) as *mut c_void }, pk_b)?;
+                    off += pk_b;
                 }
             }
         }
@@ -575,7 +609,7 @@ impl SessionCache {
                     ssm_state.copy_from_raw_device(unsafe { base.add(off) as *const c_void }, sb)?;
                     off += sb;
                 }
-                LayerState::Qsa { k_cache, v_cache, k_scale, v_scale } => {
+                LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } => {
                     let kv_b = snap.seq_len * QSA_KV_DIM;
                     let sc_b = snap.seq_len * QSA_KV_HEADS * 4;
                     if kv_b > 0 {
@@ -588,6 +622,18 @@ impl SessionCache {
                         v_scale.copy_from_raw_device(unsafe { base.add(off) as *const c_void }, sc_b)?;
                         off += sc_b;
                     }
+                    let n_blks = snap.seq_len >> 2;
+                    if n_blks > 0 {
+                        let ik_b = n_blks * QSA_IDX_HEAD_DIM;
+                        let is_b = n_blks * 4;
+                        idx_k_cache.copy_from_raw_device(unsafe { base.add(off) as *const c_void }, ik_b)?;
+                        off += ik_b;
+                        idx_k_scale.copy_from_raw_device(unsafe { base.add(off) as *const c_void }, is_b)?;
+                        off += is_b;
+                    }
+                    let pk_b = 4 * QSA_IDX_HEAD_DIM * 2;
+                    idx_pending_k.copy_from_raw_device(unsafe { base.add(off) as *const c_void }, pk_b)?;
+                    off += pk_b;
                 }
             }
         }
@@ -646,6 +692,10 @@ pub struct Workspace {
     pub gdn_normed: DeviceBuf,     // [max_t, 4096] bf16 (also QSA attn_out)
     pub k_buf: DeviceBuf,          // [max_t, 512] bf16
     pub v_buf: DeviceBuf,          // [max_t, 512] bf16
+    pub idx_qk_buf: DeviceBuf,     // [max_t, 640] bf16
+    pub idx_q_buf: DeviceBuf,      // [max_t, 512] bf16
+    pub idx_scores: DeviceBuf,     // [8, QSA_IDX_MAX_BLOCKS] f32
+    pub idx_top_blocks: DeviceBuf, // [8, 512] i32
 
     // MoE scratch
     pub router_logits: DeviceBuf,  // [max_t, 256] f32
@@ -701,7 +751,7 @@ impl Workspace {
             token_ids: DeviceBuf::alloc(max_t * 4)?,
             d_pos: DeviceBuf::alloc(4)?,
             d_batch_pos: DeviceBuf::alloc(8 * 4)?,
-            batch_ptrs_dev: DeviceBuf::alloc((1 + NUM_LAYERS * 4) * 8 * 8)?,
+            batch_ptrs_dev: DeviceBuf::alloc((1 + NUM_LAYERS * 7) * 8 * 8)?,
             decode_graphs: (0..8).map(|_| None).collect(),
             batch_decode_graphs: (0..9).map(|_| None).collect(),
             verify_graphs: (0..8).map(|_| (0..4).map(|_| None).collect()).collect(),
@@ -730,6 +780,10 @@ impl Workspace {
             gdn_normed: DeviceBuf::alloc(max_t * GDN_V_DIM * 2)?,
             k_buf: DeviceBuf::alloc(max_t * QSA_KV_DIM * 2)?,
             v_buf: DeviceBuf::alloc(max_t * QSA_KV_DIM * 2)?,
+            idx_qk_buf: DeviceBuf::alloc(max_t * QSA_IDX_QK_DIM * 2)?,
+            idx_q_buf: DeviceBuf::alloc(max_t * QSA_IDX_Q_DIM * 2)?,
+            idx_scores: DeviceBuf::alloc(8 * QSA_IDX_MAX_BLOCKS * 4)?,
+            idx_top_blocks: DeviceBuf::alloc(8 * 512 * 4)?,
 
             router_logits: DeviceBuf::alloc(max_t * NUM_EXPERTS * 4)?,
             topk_idx: DeviceBuf::alloc(max_t * TOP_K * 4)?,
@@ -1096,11 +1150,13 @@ impl Qwen4Model {
                     self.cublas.linear_nvfp4_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_nvfp4_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_nvfp4_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_bf16_nt(ti, QSA_IDX_QK_DIM as i32, H as i32, ws.block_in.as_ptr(), qsa.idx_qk_proj.as_ptr(), ws.idx_qk_buf.as_mut_ptr(), false)?;
                     unsafe {
                         launch_qsa_split_q_gate_bf16(ws.qkv_buf.as_ptr(), ws.z_buf.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), ti, QSA_Q_HEADS as i32, QSA_HEAD_DIM as i32);
                     }
+                    let dense_qsa = std::env::var_os("TORTOISE_DENSE_QSA").is_some();
                     for s in segs {
-                        let LayerState::Qsa { k_cache, v_cache, k_scale, v_scale } = &s.cache.layers[l] else { unreachable!() };
+                        let LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
                             launch_qsa_qk_norm_rope_cache_fp8(
                                 bf16_row(&ws.z_buf, s.row, QSA_Q_DIM),
@@ -1111,12 +1167,33 @@ impl Qwen4Model {
                                 k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
                                 s.len as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
                             );
-                            launch_qsa_attention_fp8(
-                                bf16_row(&ws.z_buf, s.row, QSA_Q_DIM),
-                                k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
-                                k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
-                                bf16_row(&ws.gdn_normed, s.row, QSA_Q_DIM), s.len as i32, s.start_pos as i32, s.d_pos,
+                            let need_idx_q = !dense_qsa && s.len <= 8;
+                            launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
+                                bf16_row(&ws.idx_qk_buf, s.row, QSA_IDX_QK_DIM),
+                                qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
+                                if need_idx_q { bf16_row(&ws.idx_q_buf, s.row, QSA_IDX_Q_DIM) } else { std::ptr::null_mut() },
+                                idx_pending_k.as_mut_ptr(),
+                                idx_k_cache.as_mut_u8_ptr(), idx_k_scale.as_mut_f32_ptr(),
+                                s.len as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
                             );
+                            if need_idx_q {
+                                launch_qsa_attention_sparse_fp8(
+                                    bf16_row(&ws.z_buf, s.row, QSA_Q_DIM),
+                                    bf16_row(&ws.idx_q_buf, s.row, QSA_IDX_Q_DIM),
+                                    k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                    k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                    idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
+                                    ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(),
+                                    bf16_row(&ws.gdn_normed, s.row, QSA_Q_DIM), s.len as i32, s.start_pos as i32, s.d_pos,
+                                );
+                            } else {
+                                launch_qsa_attention_fp8(
+                                    bf16_row(&ws.z_buf, s.row, QSA_Q_DIM),
+                                    k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                    k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                    bf16_row(&ws.gdn_normed, s.row, QSA_Q_DIM), s.len as i32, s.start_pos as i32, s.d_pos,
+                                );
+                            }
                         }
                     }
                     unsafe {
@@ -1902,7 +1979,7 @@ impl Qwen4Model {
 
         for l in 0..NUM_LAYERS {
             let layer = &self.layers[l];
-            let l_base = unsafe { ptr_base.add((1 + l * 4) * 8) };
+            let l_base = unsafe { ptr_base.add((1 + l * 7) * 8) };
 
             if l == PLE_LAYER_IDX {
                 self.cublas.linear_nvfp4_nt(bi, &self.ple.key_proj, ws.ple_emb.as_ptr(), ws.ple_key.as_mut_ptr(), false, &ws.dequant_scratch)?;
@@ -1949,9 +2026,14 @@ impl Qwen4Model {
                     let vc_p = unsafe { l_base.add(8) } as *const *mut c_void;
                     let ks_p = unsafe { l_base.add(16) } as *const *mut f32;
                     let vs_p = unsafe { l_base.add(24) } as *const *mut f32;
+                    let idx_kc_p = unsafe { l_base.add(32) } as *const *mut c_void;
+                    let idx_ks_p = unsafe { l_base.add(40) } as *const *mut f32;
+                    let idx_pk_p = unsafe { l_base.add(48) } as *const *mut c_void;
                     self.cublas.linear_nvfp4_nt(bi, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_nvfp4_nt(bi, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_nvfp4_nt(bi, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_bf16_nt(bi, QSA_IDX_QK_DIM as i32, H as i32, ws.block_in.as_ptr(), qsa.idx_qk_proj.as_ptr(), ws.idx_qk_buf.as_mut_ptr(), false)?;
+                    let dense_qsa = std::env::var_os("TORTOISE_DENSE_QSA").is_some();
                     unsafe {
                         launch_qsa_split_q_gate_bf16(ws.qkv_buf.as_ptr(), ws.z_buf.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), bi, QSA_Q_HEADS as i32, QSA_HEAD_DIM as i32);
                         launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
@@ -1959,10 +2041,24 @@ impl Qwen4Model {
                             qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
                             kc_p, vc_p, ks_p, vs_p, bi, ws.d_batch_pos.as_i32_ptr(), RMS_EPS, ROPE_THETA,
                         );
-                        launch_qsa_attention_batched_slots_fp8(
-                            ws.z_buf.as_ptr(), kc_p, vc_p, ks_p, vs_p,
-                            ws.gdn_normed.as_mut_ptr(), bi, ws.d_batch_pos.as_i32_ptr(),
+                        launch_qsa_idx_q_norm_rope_and_k_compress_batched_slots_fp8(
+                            ws.idx_qk_buf.as_ptr(), qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
+                            ws.idx_q_buf.as_mut_ptr(), idx_pk_p, idx_kc_p, idx_ks_p,
+                            bi, ws.d_batch_pos.as_i32_ptr(), RMS_EPS, ROPE_THETA,
                         );
+                        if dense_qsa {
+                            launch_qsa_attention_batched_slots_fp8(
+                                ws.z_buf.as_ptr(), kc_p, vc_p, ks_p, vs_p,
+                                ws.gdn_normed.as_mut_ptr(), bi, ws.d_batch_pos.as_i32_ptr(),
+                            );
+                        } else {
+                            launch_qsa_attention_sparse_batched_slots_fp8(
+                                ws.z_buf.as_ptr(), ws.idx_q_buf.as_ptr(),
+                                kc_p, vc_p, ks_p, vs_p, idx_kc_p, idx_ks_p,
+                                ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), QSA_IDX_MAX_BLOCKS as i32,
+                                ws.gdn_normed.as_mut_ptr(), bi, ws.d_batch_pos.as_i32_ptr(),
+                            );
+                        }
                         launch_sigmoid_gate_mul_bf16(ws.gdn_normed.as_mut_ptr(), ws.gdn_out.as_ptr(), (b * QSA_Q_DIM) as i32);
                     }
                     self.cublas.linear_nvfp4_nt(bi, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
@@ -2012,23 +2108,26 @@ impl Qwen4Model {
         ws.d_batch_pos.copy_from_host_async(pos_bytes)?;
 
         // 2. Pack per-slot device pointers on stack (zero heap alloc!)
-        let mut ptrs = [0u64; (1 + NUM_LAYERS * 4) * 8];
+        let mut ptrs = [0u64; (1 + NUM_LAYERS * 7) * 8];
         for i in 0..b {
             ptrs[i] = caches[i].ple_conv_state.as_ptr() as u64;
         }
         for l in 0..NUM_LAYERS {
-            let base = (1 + l * 4) * 8;
+            let base = (1 + l * 7) * 8;
             for i in 0..b {
                 match &caches[i].layers[l] {
                     LayerState::Gdn { conv_state, ssm_state } => {
                         ptrs[base + 0 * 8 + i] = conv_state.as_ptr() as u64;
                         ptrs[base + 1 * 8 + i] = ssm_state.as_ptr() as u64;
                     }
-                    LayerState::Qsa { k_cache, v_cache, k_scale, v_scale } => {
+                    LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } => {
                         ptrs[base + 0 * 8 + i] = k_cache.as_ptr() as u64;
                         ptrs[base + 1 * 8 + i] = v_cache.as_ptr() as u64;
                         ptrs[base + 2 * 8 + i] = k_scale.as_ptr() as u64;
                         ptrs[base + 3 * 8 + i] = v_scale.as_ptr() as u64;
+                        ptrs[base + 4 * 8 + i] = idx_k_cache.as_ptr() as u64;
+                        ptrs[base + 5 * 8 + i] = idx_k_scale.as_ptr() as u64;
+                        ptrs[base + 6 * 8 + i] = idx_pending_k.as_ptr() as u64;
                     }
                 }
             }
