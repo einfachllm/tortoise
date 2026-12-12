@@ -289,7 +289,7 @@ void launch_qsa_attention_sparse_fp8(
     const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
     const float* k_scale, const float* v_scale,
     const uint8_t* idx_k_cache, const float* idx_k_scale,
-    float* idx_scores, int32_t* idx_top_blocks,
+    float* idx_scores, int32_t* idx_top_blocks, int max_blocks,
     void* out, int T, int start_pos, const int32_t* d_pos
 );
 void launch_qsa_attention_sparse_batched_slots_fp8(

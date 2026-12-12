@@ -2013,7 +2013,8 @@ __global__ void qsa_flash_prefill_fp8_gqa8_tc_kernel(
     const float* __restrict__ k_scales,
     const float* __restrict__ v_scales,
     __nv_bfloat16* __restrict__ out,
-    int T, int start_pos_arg, const int32_t* __restrict__ d_pos
+    int T, int start_pos_arg, const int32_t* __restrict__ d_pos,
+    const int32_t* __restrict__ top_blocks
 ) {
     constexpr int BQ_TOK = 16;
     constexpr int BK = 32;
@@ -2042,6 +2043,14 @@ __global__ void qsa_flash_prefill_fp8_gqa8_tc_kernel(
     int my_kv_end1 = start_pos + t1 + 1;
     const float q_scale = rsqrtf(256.0f);
 
+    int past_end = (start_pos + t_first) & ~3;
+    int num_past_blocks = past_end >> 2;
+    bool is_sparse = (top_blocks != nullptr) && (num_past_blocks > 512);
+    const int32_t* my_top = is_sparse ? (top_blocks + (size_t)blockIdx.x * 512) : nullptr;
+    int num_iters = is_sparse
+        ? (64 + (blk_kv_end - past_end + BK - 1) / BK)
+        : ((blk_kv_end + BK - 1) / BK);
+
     float o0[32][2], o1[32][2];
     #pragma unroll
     for (int nt = 0; nt < 32; ++nt) {
@@ -2051,15 +2060,18 @@ __global__ void qsa_flash_prefill_fp8_gqa8_tc_kernel(
     float m0 = -FLT_MAX, m1 = -FLT_MAX;
     float l0 = 0.0f, l1 = 0.0f;
 
-    for (int tile_start = 0; tile_start < blk_kv_end; tile_start += BK) {
-        int tile_len = min(BK, blk_kv_end - tile_start);
+    for (int iter = 0; iter < num_iters; ++iter) {
+        bool sparse_iter = is_sparse && (iter < 64);
+        int tile_start = is_sparse ? (past_end + (iter - 64) * BK) : (iter * BK);
+        int tile_len = sparse_iter ? BK : min(BK, blk_kv_end - tile_start);
 
         for (int idx = threadIdx.x; idx < BK * (D / 16); idx += 256) {
             int j = idx >> 4;
             int c16 = idx & 15;
             uint4 dst0 = {0,0,0,0}, dst1 = {0,0,0,0};
             if (j < tile_len) {
-                size_t s_idx = (size_t)(tile_start + j) * 2 + kvh;
+                int tok_pos = sparse_iter ? (my_top[iter * 8 + (j >> 2)] * 4 + (j & 3)) : (tile_start + j);
+                size_t s_idx = (size_t)tok_pos * 2 + kvh;
                 float ks = k_scales[s_idx] * q_scale;
                 uint4 raw = reinterpret_cast<const uint4*>(k_cache_fp8 + s_idx * D)[c16];
                 float f0, f1, f2, f3;
@@ -2106,7 +2118,8 @@ __global__ void qsa_flash_prefill_fp8_gqa8_tc_kernel(
             int d0 = (idx & 15) * 16;
             float f[16] = {};
             if (j < tile_len) {
-                size_t s_idx = (size_t)(tile_start + j) * 2 + kvh;
+                int tok_pos = sparse_iter ? (my_top[iter * 8 + (j >> 2)] * 4 + (j & 3)) : (tile_start + j);
+                size_t s_idx = (size_t)tok_pos * 2 + kvh;
                 float vs = v_scales[s_idx];
                 uint4 raw = reinterpret_cast<const uint4*>(v_cache_fp8 + s_idx * D)[idx & 15];
                 unpack_fp8_u32(raw.x, f[0],  f[1],  f[2],  f[3]);
@@ -2125,12 +2138,14 @@ __global__ void qsa_flash_prefill_fp8_gqa8_tc_kernel(
         float row_max0 = -FLT_MAX, row_max1 = -FLT_MAX;
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
-            int c0 = tile_start + nt * 8 + tid * 2;
-            int c1 = c0 + 1;
-            if (c0 >= my_kv_end0) s0[nt * 2] = -FLT_MAX;
-            if (c1 >= my_kv_end0) s0[nt * 2 + 1] = -FLT_MAX;
-            if (c0 >= my_kv_end1) s1[nt * 2] = -FLT_MAX;
-            if (c1 >= my_kv_end1) s1[nt * 2 + 1] = -FLT_MAX;
+            if (!sparse_iter) {
+                int c0 = tile_start + nt * 8 + tid * 2;
+                int c1 = c0 + 1;
+                if (c0 >= my_kv_end0) s0[nt * 2] = -FLT_MAX;
+                if (c1 >= my_kv_end0) s0[nt * 2 + 1] = -FLT_MAX;
+                if (c0 >= my_kv_end1) s1[nt * 2] = -FLT_MAX;
+                if (c1 >= my_kv_end1) s1[nt * 2 + 1] = -FLT_MAX;
+            }
             row_max0 = fmaxf(row_max0, fmaxf(s0[nt * 2], s0[nt * 2 + 1]));
             row_max1 = fmaxf(row_max1, fmaxf(s1[nt * 2], s1[nt * 2 + 1]));
         }
@@ -3126,7 +3141,7 @@ void launch_qsa_attention_fp8(
         dim3 grid((T + 15) / 16, 2);
         qsa_flash_prefill_fp8_gqa8_tc_kernel<<<grid, 256, 0, g_stream>>>(
             (const __nv_bfloat16*)q, k_cache_fp8, v_cache_fp8, k_scale, v_scale,
-            (__nv_bfloat16*)out, T, start_pos, d_pos
+            (__nv_bfloat16*)out, T, start_pos, d_pos, nullptr
         );
     } else {
         dim3 grid((T + 7) / 8, 4);
@@ -4571,21 +4586,94 @@ __global__ void qsa_idx_score_batched_fp8_kernel(
     }
 }
 
+// Score all strictly-past compressed blocks for a batch of 16-token prefill query tiles.
+// Grid: (score_blocks, batch_tiles), Block: 256 (8 warps).
+// score[tile, blk] = max_{t in tile} sum_{h=0..3} relu(dot(q[t, h], k[blk])).
+__global__ void qsa_idx_score_prefill_tiles_fp8_kernel(
+    const __nv_bfloat16* __restrict__ q_idx,   // [T, 4, 128]
+    const uint8_t* __restrict__ idx_k_cache,   // [max_blocks, 128]
+    const float* __restrict__ idx_k_scale,     // [max_blocks]
+    float* __restrict__ scores_batched,        // [8, max_blocks]
+    int max_blocks, int T, int start_pos, int tile_base
+) {
+    int local_tb = blockIdx.y;
+    int tb = tile_base + local_tb;
+    int t_first = tb * 16;
+    if (t_first >= T) return;
+    int num_blocks = (start_pos + t_first) >> 2;
+    if (num_blocks <= 512) return;
+    int t_cnt = min(16, T - t_first);
+
+    __shared__ __nv_bfloat16 s_q[16][4][128]; // 16 KB
+    const __nv_bfloat16* q_src = q_idx + (size_t)t_first * 512;
+    int total_elems = t_cnt * 512;
+    for (int i = threadIdx.x; i < total_elems; i += blockDim.x) {
+        int dt = i >> 9;
+        int rem = i & 511;
+        s_q[dt][rem >> 7][rem & 127] = q_src[i];
+    }
+    __syncthreads();
+
+    float* scores = scores_batched + (size_t)local_tb * max_blocks;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int global_warp = blockIdx.x * 8 + wid;
+    int total_warps = gridDim.x * 8;
+    int d0 = lane << 2;
+
+    for (int blk = global_warp; blk < num_blocks; blk += total_warps) {
+        uint32_t ku = reinterpret_cast<const uint32_t*>(idx_k_cache + (size_t)blk * 128)[lane];
+        float ks = idx_k_scale[blk];
+        float k0, k1, k2, k3;
+        unpack_fp8_u32(ku, k0, k1, k2, k3);
+        float best_sc = 0.0f;
+        for (int dt = 0; dt < t_cnt; ++dt) {
+            float sc_sum = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&s_q[dt][h][d0]);
+                float2 q01 = __bfloat1622float2(qp[0]);
+                float2 q23 = __bfloat1622float2(qp[1]);
+                float dot = fmaf(q01.x, k0, fmaf(q01.y, k1, fmaf(q23.x, k2, q23.y * k3)));
+                dot = warp_reduce_sum(dot) * ks;
+                if (lane == 0) sc_sum += fmaxf(dot, 0.0f);
+            }
+            if (lane == 0) best_sc = fmaxf(best_sc, sc_sum);
+        }
+        if (lane == 0) scores[blk] = best_sc;
+    }
+}
+
 // Exact Top-512 block selector via 4-pass 8-bit radix select on non-negative FP32 scores (1 block = ~20 us!)
+// Modes:
+//   tile_step > 0: prefill tile batch (blockIdx.x = local_tb, pos_offset = tile_base,
+//                  num_blocks = (start_pos_arg + (tile_base + local_tb) * tile_step) >> 2,
+//                  top_blocks written at (tile_base + local_tb) * 512)
+//   batched_mode:  decode batched slots (blockIdx.x = slot b, q_pos = d_pos[b])
+//   else:          decode single token (q_pos = (d_pos ? *d_pos : start_pos_arg) + pos_offset)
 __global__ void qsa_idx_topk512_kernel(
     const float* __restrict__ scores_base,
     int32_t* __restrict__ top_blocks_base,
     int max_blocks,
     int start_pos_arg, const int32_t* __restrict__ d_pos, int pos_offset,
-    bool batched_mode
+    bool batched_mode, int tile_step
 ) {
-    int b = batched_mode ? blockIdx.x : 0;
-    int q_pos = batched_mode ? d_pos[b] : ((d_pos ? *d_pos : start_pos_arg) + pos_offset);
-    int num_blocks = (q_pos + 1) >> 2;
+    int b = (batched_mode || tile_step > 0) ? blockIdx.x : 0;
+    int num_blocks;
+    int top_row;
+    if (tile_step > 0) {
+        int tb = pos_offset + b;
+        num_blocks = (start_pos_arg + tb * tile_step) >> 2;
+        top_row = tb;
+    } else {
+        int q_pos = batched_mode ? d_pos[b] : ((d_pos ? *d_pos : start_pos_arg) + pos_offset);
+        num_blocks = (q_pos + 1) >> 2;
+        top_row = b;
+    }
     if (num_blocks <= 512) return;
 
     const float* scores = scores_base + (size_t)b * max_blocks;
-    int32_t* top_blocks = top_blocks_base + (size_t)b * 512;
+    int32_t* top_blocks = top_blocks_base + (size_t)top_row * 512;
 
     __shared__ uint32_t hist[256];
     __shared__ uint32_t prefix_val;
@@ -4720,7 +4808,7 @@ void launch_qsa_attention_sparse_fp8(
     const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
     const float* k_scale, const float* v_scale,
     const uint8_t* idx_k_cache, const float* idx_k_scale,
-    float* idx_scores, int32_t* idx_top_blocks,
+    float* idx_scores, int32_t* idx_top_blocks, int max_blocks,
     void* out, int T, int start_pos, const int32_t* d_pos
 ) {
     if (T <= 8) {
@@ -4731,7 +4819,7 @@ void launch_qsa_attention_sparse_fp8(
                 idx_k_cache, idx_k_scale, idx_scores, start_pos, d_pos, i
             );
             qsa_idx_topk512_kernel<<<1, 256, 0, g_stream>>>(
-                idx_scores, idx_top_blocks, 0, start_pos, d_pos, i, false
+                idx_scores, idx_top_blocks, 0, start_pos, d_pos, i, false, 0
             );
             qsa_flash_decode_fp8_splitk_kernel<<<grid, 128, 0, g_stream>>>(
                 (const __nv_bfloat16*)q + (size_t)i * 4096,
@@ -4739,6 +4827,26 @@ void launch_qsa_attention_sparse_fp8(
             );
             qsa_flash_decode_merge_kernel<<<16, 32, 0, g_stream>>>((__nv_bfloat16*)out + (size_t)i * 4096);
         }
+    } else if (d_pos == nullptr && (start_pos + T) > 2048 && q_idx != nullptr) {
+        int num_tiles = (T + 15) / 16;
+        for (int tile_base = 0; tile_base < num_tiles; tile_base += 8) {
+            int batch_tiles = min(8, num_tiles - tile_base);
+            int last_t_first = (tile_base + batch_tiles - 1) * 16;
+            if (((start_pos + last_t_first) >> 2) <= 512) continue;
+            dim3 score_grid(128, batch_tiles);
+            qsa_idx_score_prefill_tiles_fp8_kernel<<<score_grid, 256, 0, g_stream>>>(
+                (const __nv_bfloat16*)q_idx, idx_k_cache, idx_k_scale,
+                idx_scores, max_blocks, T, start_pos, tile_base
+            );
+            qsa_idx_topk512_kernel<<<batch_tiles, 256, 0, g_stream>>>(
+                idx_scores, idx_top_blocks, max_blocks, start_pos, nullptr, tile_base, false, 16
+            );
+        }
+        dim3 grid(num_tiles, 2);
+        qsa_flash_prefill_fp8_gqa8_tc_kernel<<<grid, 256, 0, g_stream>>>(
+            (const __nv_bfloat16*)q, k_cache_fp8, v_cache_fp8, k_scale, v_scale,
+            (__nv_bfloat16*)out, T, start_pos, nullptr, idx_top_blocks
+        );
     } else {
         launch_qsa_attention_fp8(q, k_cache_fp8, v_cache_fp8, k_scale, v_scale, out, T, start_pos, d_pos);
     }
@@ -4757,7 +4865,7 @@ void launch_qsa_attention_sparse_batched_slots_fp8(
         (const __nv_bfloat16*)q_idx, idx_kc_ptrs, idx_ks_ptrs, idx_scores_batched, max_blocks, d_positions
     );
     qsa_idx_topk512_kernel<<<B, 256, 0, g_stream>>>(
-        idx_scores_batched, idx_top_blocks_batched, max_blocks, 0, d_positions, 0, true
+        idx_scores_batched, idx_top_blocks_batched, max_blocks, 0, d_positions, 0, true, 0
     );
     dim3 grid(B * 4, QSA_SPLITS);
     qsa_flash_decode_batched_fp8_splitk_kernel<<<grid, 128, 0, g_stream>>>(

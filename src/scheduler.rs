@@ -234,7 +234,7 @@ pub fn spawn_scheduler(
     let store_bg = store.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
 
-    let mut workspace = Workspace::new(prefill_batch_tokens)?;
+    let mut workspace = Workspace::new(prefill_batch_tokens, max_context)?;
     let df_ws = if dflash.is_some() {
         Some(DFlash2Workspace::new(PREFILL_CHUNK)?)
     } else {
