@@ -688,6 +688,10 @@ pub struct Workspace {
     pub gdn_qkv_conv_hist: Vec<DeviceBuf>, // 30 x [8, 8192] bf16
     pub gdn_a_hist: Vec<DeviceBuf>,        // 30 x [8, 32] bf16
     pub gdn_b_hist: Vec<DeviceBuf>,        // 30 x [8, 32] bf16
+    // Batched MTP=1 rollback backups (up to 4 concurrent agents)
+    pub batch_ple_backup: Vec<DeviceBuf>,        // 4 x ple_conv_state
+    pub batch_gdn_conv_backup: Vec<Vec<DeviceBuf>>, // 4 x 30 x gdn_conv_state
+    pub batch_gdn_ssm_backup: Vec<Vec<DeviceBuf>>,  // 4 x 30 x gdn_ssm_state
 }
 
 impl Workspace {
@@ -764,6 +768,9 @@ impl Workspace {
             gdn_qkv_conv_hist: (0..30).map(|_| DeviceBuf::alloc(DFLASH_BLOCK_SIZE * GDN_QKV_DIM * 2)).collect::<Result<Vec<_>>>()?,
             gdn_a_hist: (0..30).map(|_| DeviceBuf::alloc(DFLASH_BLOCK_SIZE * GDN_V_HEADS * 2)).collect::<Result<Vec<_>>>()?,
             gdn_b_hist: (0..30).map(|_| DeviceBuf::alloc(DFLASH_BLOCK_SIZE * GDN_V_HEADS * 2)).collect::<Result<Vec<_>>>()?,
+            batch_ple_backup: (0..4).map(|_| DeviceBuf::alloc(HC_DIM * PLE_CONV_STATE_LEN * 2)).collect::<Result<Vec<_>>>()?,
+            batch_gdn_conv_backup: (0..4).map(|_| (0..30).map(|_| DeviceBuf::alloc(GDN_QKV_DIM * 3 * 2)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?,
+            batch_gdn_ssm_backup: (0..4).map(|_| (0..30).map(|_| DeviceBuf::alloc(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 2)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?,
         })
     }
 }
@@ -997,7 +1004,7 @@ impl Qwen4Model {
     ) -> Result<()> {
         debug_assert!(!segs.is_empty());
         debug_assert_eq!(segs.iter().map(|s| s.len).sum::<usize>(), t);
-        debug_assert!(segs.len() == 1 || (!record_taps && !record_rollback));
+        debug_assert!(segs.len() == 1 || (!record_taps && (!record_rollback || t <= DFLASH_BLOCK_SIZE)));
         let ti = t as i32;
         // Byte offset of row `r` in a [*, dim] bf16 buffer
         let bf16_row = |buf: &DeviceBuf, r: usize, dim: usize| unsafe { (buf.as_mut_u8_ptr()).add(r * dim * 2) as *mut c_void };
@@ -1282,6 +1289,201 @@ impl Qwen4Model {
         }
 
         cache.seq_len += t;
+        Ok(())
+    }
+
+    /// Lossless batched MTP=1 verification for `B` concurrent agents (`1 <= B <= 4`, `T = 2*B <= 8`).
+    /// Supports both greedy (`temp <= 1e-5`) and stochastic top-20/top-p rejection sampling per agent.
+    /// Returns `(results_per_agent: Vec<(accepted_drafts 0|1, bonus_tok)>, old_ple_prevs)`.
+    pub fn verify_batch_mtp1(
+        &self,
+        ws: &mut Workspace,
+        caches: &mut [&mut SessionCache],
+        drafts: &[[i32; 2]],
+        temps: &[f32],
+        top_ps: &[f32],
+    ) -> Result<(Vec<(usize, i32)>, Vec<[i32; 2]>)> {
+        let b = drafts.len();
+        if b == 0 || b > 4 || caches.len() != b {
+            bail!("verify_batch_mtp1: invalid batch size {}", b);
+        }
+        let t = b * 2;
+        let mut old_ples = Vec::with_capacity(b);
+        let mut ple_all: Vec<u8> = Vec::with_capacity(t * H * 2);
+        let mut flat_toks: Vec<i32> = Vec::with_capacity(t);
+
+        for i in 0..b {
+            if caches[i].seq_len + 2 > caches[i].max_ctx {
+                bail!("Context exceeds max_ctx during verify_batch_mtp1 (slot {})", i);
+            }
+            old_ples.push(caches[i].ple_prev_tokens);
+            ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+            let mut gdn_idx = 0usize;
+            for l in &caches[i].layers {
+                if let LayerState::Gdn { conv_state, ssm_state } = l {
+                    ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                    ws.batch_gdn_ssm_backup[i][gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
+                    gdn_idx += 1;
+                }
+            }
+            self.compute_ple_embeddings_into(&drafts[i], &mut caches[i].ple_prev_tokens, &mut ws.ple_host_buf);
+            ple_all.extend_from_slice(&ws.ple_host_buf[..2 * H * 2]);
+            flat_toks.push(drafts[i][0]);
+            flat_toks.push(drafts[i][1]);
+        }
+
+        ws.ple_emb.copy_from_host_async(&ple_all)?;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(flat_toks.as_ptr() as *const u8, t * 4) };
+        ws.token_ids.copy_from_host_async(tok_bytes)?;
+
+        let mut segs = Vec::with_capacity(b);
+        for i in 0..b {
+            segs.push(PrefillSeg { cache: &*caches[i], row: i * 2, len: 2, start_pos: caches[i].seq_len, d_pos: std::ptr::null() });
+        }
+        let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, false, true);
+        drop(segs);
+        res?;
+
+        let all_greedy = temps.iter().all(|&temp| temp <= 1e-5);
+        let mut out = Vec::with_capacity(b);
+        if all_greedy {
+            unsafe {
+                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), t as i32, VOCAB_SIZE as i32);
+            }
+            let mut verified = vec![0i32; t];
+            let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, t * 4) };
+            ws.verify_argmax.copy_to_host(v_bytes)?;
+            for i in 0..b {
+                if verified[i * 2] == drafts[i][1] {
+                    out.push((1, verified[i * 2 + 1]));
+                } else {
+                    out.push((0, verified[i * 2]));
+                }
+            }
+        } else {
+            unsafe {
+                launch_topk20_batched_f32(
+                    ws.verify_logits.as_f32_ptr(),
+                    ws.topk20_ids_dev.as_mut_i32_ptr(),
+                    ws.topk20_vals_dev.as_mut_f32_ptr(),
+                    t as i32,
+                    VOCAB_SIZE as i32,
+                );
+            }
+            let mut ids = vec![0i32; t * 20];
+            let mut vals = vec![0.0f32; t * 20];
+            ws.topk20_ids_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) })?;
+            ws.topk20_vals_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) })?;
+            let mut rng = rand::thread_rng();
+            for i in 0..b {
+                let temp = temps[i];
+                let top_p = top_ps[i];
+                if temp <= 1e-5 {
+                    let v0 = ids[i * 2 * 20];
+                    let v1 = ids[(i * 2 + 1) * 20];
+                    if v0 == drafts[i][1] { out.push((1, v1)); } else { out.push((0, v0)); }
+                    continue;
+                }
+                let build_dist = |row: usize| -> ([i32; 20], [f32; 20], usize) {
+                    let base = row * 20;
+                    let mut r_ids = [0i32; 20];
+                    let mut r_vals = [0.0f32; 20];
+                    r_ids.copy_from_slice(&ids[base..base + 20]);
+                    r_vals.copy_from_slice(&vals[base..base + 20]);
+                    for a in 0..20 {
+                        for c in (a + 1)..20 {
+                            if r_vals[c] > r_vals[a] {
+                                r_vals.swap(a, c);
+                                r_ids.swap(a, c);
+                            }
+                        }
+                    }
+                    let max_v = r_vals[0];
+                    let mut probs = [0.0f32; 20];
+                    let mut sum = 0.0f32;
+                    for a in 0..20 {
+                        probs[a] = ((r_vals[a] - max_v) / temp).exp();
+                        sum += probs[a];
+                    }
+                    for a in 0..20 { probs[a] /= sum; }
+                    let mut cum = 0.0f32;
+                    let mut cut = 20usize;
+                    for a in 0..20 {
+                        cum += probs[a];
+                        if cum >= top_p { cut = a + 1; break; }
+                    }
+                    let cut_sum: f32 = probs[..cut].iter().sum();
+                    for a in 0..cut { probs[a] /= cut_sum; }
+                    for a in cut..20 { probs[a] = 0.0; }
+                    (r_ids, probs, cut)
+                };
+                let (r0_ids, p0, cut0) = build_dist(i * 2);
+                let draft_tok = drafts[i][1];
+                let p_draft = r0_ids[..cut0].iter().position(|&id| id == draft_tok).map(|idx| p0[idx]).unwrap_or(0.0);
+                if rng.gen::<f32>() < p_draft {
+                    let (r1_ids, p1, cut1) = build_dist(i * 2 + 1);
+                    let mut u = rng.gen::<f32>();
+                    let mut bonus = r1_ids[0];
+                    for a in 0..cut1 {
+                        u -= p1[a];
+                        if u <= 0.0 { bonus = r1_ids[a]; break; }
+                    }
+                    out.push((1, bonus));
+                } else {
+                    let mut u = rng.gen::<f32>();
+                    let mut bonus = r0_ids[0];
+                    for a in 0..cut0 {
+                        u -= p0[a];
+                        if u <= 0.0 { bonus = r0_ids[a]; break; }
+                    }
+                    out.push((0, bonus));
+                }
+            }
+        }
+
+        for i in 0..b {
+            caches[i].seq_len += 2;
+        }
+        Ok((out, old_ples))
+    }
+
+    /// Roll back a single rejected agent `slot_in_batch` (`0..B`) from `start_pos + 2` to `start_pos + 1`.
+    pub fn rollback_batch_mtp1_slot(
+        &self,
+        ws: &Workspace,
+        cache: &mut SessionCache,
+        slot_in_batch: usize,
+        start_pos: usize,
+        old_ple_prev: [i32; 2],
+        anchor_tok: i32,
+    ) -> Result<()> {
+        let row = slot_in_batch * 2;
+        cache.ple_prev_tokens = [old_ple_prev[1], anchor_tok];
+        cache.ple_conv_state.copy_from_raw_device(ws.batch_ple_backup[slot_in_batch].as_ptr(), cache.ple_conv_state.len_bytes())?;
+        let ple_in = unsafe { (ws.ple_conv_in_hist.as_ptr() as *const u8).add(row * HC_DIM * 2) as *const c_void };
+        unsafe {
+            launch_dilated_conv1d_silu_bf16(
+                ple_in, self.ple.conv1d_w.as_ptr(), cache.ple_conv_state.as_mut_ptr(),
+                ws.ple_conv_out.as_mut_ptr(), 1, HC_DIM as i32, 4, 3,
+            );
+        }
+        let mut gdn_idx = 0usize;
+        for l in 0..NUM_LAYERS {
+            if let (AttnBlockWeights::Gdn(gdn), LayerState::Gdn { conv_state, ssm_state }) = (&self.layers[l].attn, &cache.layers[l]) {
+                conv_state.copy_from_raw_device(ws.batch_gdn_conv_backup[slot_in_batch][gdn_idx].as_ptr(), conv_state.len_bytes())?;
+                ssm_state.copy_from_raw_device(ws.batch_gdn_ssm_backup[slot_in_batch][gdn_idx].as_ptr(), ssm_state.len_bytes())?;
+                let qkv_in = unsafe { (ws.gdn_qkv_in_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_QKV_DIM * 2) as *const c_void };
+                let qkv_conv = unsafe { (ws.gdn_qkv_conv_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_QKV_DIM * 2) as *const c_void };
+                let a_in = unsafe { (ws.gdn_a_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_V_HEADS * 2) as *const c_void };
+                let b_in = unsafe { (ws.gdn_b_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_V_HEADS * 2) as *const c_void };
+                unsafe {
+                    launch_causal_conv1d_silu_bf16(qkv_in, gdn.conv1d_w.as_ptr(), conv_state.as_mut_ptr(), ws.qkv_conv.as_mut_ptr(), 1, GDN_QKV_DIM as i32);
+                    launch_gdn_recurrent_bf16(qkv_conv, a_in, b_in, gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(), ssm_state.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), 1);
+                }
+                gdn_idx += 1;
+            }
+        }
+        cache.seq_len = start_pos + 1;
         Ok(())
     }
 
