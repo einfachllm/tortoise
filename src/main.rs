@@ -19,6 +19,7 @@ use crate::dflash2::DFlash2Model;
 use crate::model::Qwen4Model;
 use crate::mtp::MtpModel;
 use crate::responses_api::{build_router, AppState};
+use crate::safetensors::LinearDtype;
 use crate::scheduler::{spawn_scheduler, SchedulerConfig};
 use crate::tokenizer::Qwen4Tokenizer;
 
@@ -56,6 +57,12 @@ struct Args {
     /// (1024..=8192). Larger = bigger expert GEMMs, more workspace memory.
     #[arg(long, default_value_t = 8192)]
     prefill_batch_tokens: usize,
+    /// Precision for dense projections (attention, GDN, PLE, shared expert): nvfp4, fp8, or bf16.
+    #[arg(long, default_value = "nvfp4")]
+    dense_dtype: String,
+    /// Precision for lm_head projection: nvfp4, fp8, or bf16.
+    #[arg(long, default_value = "nvfp4")]
+    lm_head_dtype: String,
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
     #[arg(long)]
     selftest_prefill: bool,
@@ -71,8 +78,10 @@ async fn main() -> Result<()> {
     info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
     info!("Model directory: {:?}", args.model_dir);
 
+    let dense_dtype = LinearDtype::parse(&args.dense_dtype)?;
+    let lm_head_dtype = LinearDtype::parse(&args.lm_head_dtype)?;
     let tokenizer = Arc::new(Qwen4Tokenizer::load(&args.model_dir)?);
-    let model = Qwen4Model::load(&args.model_dir)?;
+    let model = Qwen4Model::load_with_dtypes(&args.model_dir, dense_dtype, lm_head_dtype)?;
     if args.selftest_prefill {
         return selftest::run(&model, &tokenizer);
     }

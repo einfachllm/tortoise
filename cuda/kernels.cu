@@ -843,6 +843,69 @@ __global__ void fp8_gemv_nt_kernel(
     }
 }
 
+// Fused small-M (2..=8) FP8 E4M3FN row-wise GEMM: reads W_fp8 ONCE for all M tokens (zero BF16 DRAM dequant!)
+template<int WARPS_PER_BLOCK, int M_VAL>
+__global__ void fp8_gemm_small_m_nt_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ W_scale,
+    void* __restrict__ y,
+    int N, int K, int out_f32
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * WARPS_PER_BLOCK + wid;
+    if (row >= N) return;
+
+    const uint4* w_vec = reinterpret_cast<const uint4*>(W_fp8 + (size_t)row * K);
+    int k_chunks = K >> 4; // 16 elements per uint4 of FP8
+
+    float acc[M_VAL];
+    #pragma unroll
+    for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
+
+    for (int c = lane; c < k_chunks; c += 32) {
+        uint4 wv = w_vec[c];
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv);
+        float wf[16];
+        unpack_fp8_u32(w32[0], wf[0], wf[1], wf[2], wf[3]);
+        unpack_fp8_u32(w32[1], wf[4], wf[5], wf[6], wf[7]);
+        unpack_fp8_u32(w32[2], wf[8], wf[9], wf[10], wf[11]);
+        unpack_fp8_u32(w32[3], wf[12], wf[13], wf[14], wf[15]);
+
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) {
+            const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * K);
+            uint4 xv0 = x_vec[c * 2 + 0];
+            uint4 xv1 = x_vec[c * 2 + 1];
+            const uint2* x2_0 = reinterpret_cast<const uint2*>(&xv0);
+            const uint2* x2_1 = reinterpret_cast<const uint2*>(&xv1);
+            float xf0, xf1, xf2, xf3;
+            unpack_bf16_u2(x2_0[0], xf0, xf1, xf2, xf3);
+            acc[m] = fmaf(wf[0], xf0, fmaf(wf[1], xf1, fmaf(wf[2], xf2, fmaf(wf[3], xf3, acc[m]))));
+            unpack_bf16_u2(x2_0[1], xf0, xf1, xf2, xf3);
+            acc[m] = fmaf(wf[4], xf0, fmaf(wf[5], xf1, fmaf(wf[6], xf2, fmaf(wf[7], xf3, acc[m]))));
+            unpack_bf16_u2(x2_1[0], xf0, xf1, xf2, xf3);
+            acc[m] = fmaf(wf[8], xf0, fmaf(wf[9], xf1, fmaf(wf[10], xf2, fmaf(wf[11], xf3, acc[m]))));
+            unpack_bf16_u2(x2_1[1], xf0, xf1, xf2, xf3);
+            acc[m] = fmaf(wf[12], xf0, fmaf(wf[13], xf1, fmaf(wf[14], xf2, fmaf(wf[15], xf3, acc[m]))));
+        }
+    }
+    float sc = W_scale[row];
+    #pragma unroll
+    for (int m = 0; m < M_VAL; ++m) {
+        float val = warp_reduce_sum(acc[m]) * sc;
+        if (lane == 0) {
+            size_t out_idx = (size_t)m * N + row;
+            if (out_f32) {
+                ((float*)y)[out_idx] = val;
+            } else {
+                ((__nv_bfloat16*)y)[out_idx] = __float2bfloat16(val);
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ uint8_t float_to_e2m1(float x) {
     uint8_t sign = (x < 0.0f) ? 8u : 0u;
     float a = fabsf(x);
@@ -3690,6 +3753,27 @@ void launch_fp8_gemv_nt(const void* x_bf16, const uint8_t* W_fp8, const float* W
     } else {
         fp8_gemv_nt_kernel<8><<<(N + 7) / 8, 256, 0, g_stream>>>((const __nv_bfloat16*)x_bf16, W_fp8, W_scale, y, N, K, out_f32);
     }
+}
+
+void launch_fp8_gemm_small_m_nt(const void* x_bf16, const uint8_t* W_fp8, const float* W_scale, void* y, int M, int N, int K, int out_f32) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+#define DISPATCH_FP8_SMALL_M(M_VAL) \
+    if (N <= 256) { \
+        fp8_gemm_small_m_nt_kernel<4, M_VAL><<<(N + 3) / 4, 128, 0, g_stream>>>(x, W_fp8, W_scale, y, N, K, out_f32); \
+    } else { \
+        fp8_gemm_small_m_nt_kernel<8, M_VAL><<<(N + 7) / 8, 256, 0, g_stream>>>(x, W_fp8, W_scale, y, N, K, out_f32); \
+    }
+    switch (M) {
+        case 2: DISPATCH_FP8_SMALL_M(2); break;
+        case 3: DISPATCH_FP8_SMALL_M(3); break;
+        case 4: DISPATCH_FP8_SMALL_M(4); break;
+        case 5: DISPATCH_FP8_SMALL_M(5); break;
+        case 6: DISPATCH_FP8_SMALL_M(6); break;
+        case 7: DISPATCH_FP8_SMALL_M(7); break;
+        case 8: DISPATCH_FP8_SMALL_M(8); break;
+        default: launch_fp8_gemv_nt(x_bf16, W_fp8, W_scale, y, N, K, out_f32); break;
+    }
+#undef DISPATCH_FP8_SMALL_M
 }
 
 void launch_quantize_bf16_to_nvfp4_group16(const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_fp8, float* dst_row_scale, int N, int K) {
