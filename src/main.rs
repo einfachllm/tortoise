@@ -50,8 +50,8 @@ struct Args {
     #[arg(long, default_value_t = 1.0)]
     prefill_share: f64,
     /// Max tokens packed into one prefill pass across requests when nobody is decoding
-    /// (1024..=4096). Larger = bigger expert GEMMs, more workspace memory.
-    #[arg(long, default_value_t = 4096)]
+    /// (1024..=8192). Larger = bigger expert GEMMs, more workspace memory.
+    #[arg(long, default_value_t = 8192)]
     prefill_batch_tokens: usize,
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
     #[arg(long)]

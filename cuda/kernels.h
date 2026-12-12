@@ -303,6 +303,27 @@ void launch_qsa_attention_sparse_batched_slots_fp8(
 void launch_logprob_targets_f32(
     const float* logits, const int32_t* targets, float* out_lps, int M, int vocab_size
 );
+void launch_moe_gather_quantize_nvfp4(
+    const void* src_bf16, const int32_t* tok_indices,
+    uint8_t* dst_fp4, uint8_t* dst_scale_swizzled, int M, int K
+);
+void launch_moe_silu_mul_quantize_nvfp4(
+    const void* gate_up_bf16,
+    const float* s2_gate_dev, const float* s2_up_dev, int expert_idx,
+    uint8_t* dst_fp4, uint8_t* dst_scale_swizzled, int M, int K
+);
+void launch_hc_mix_streams_scaled_bf16(
+    const void* mix_pre, const void* normed, const float* col_scale, void* out, int T, int H
+);
+void launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+    const void* x, const void* weight, void* out_bf16,
+    uint8_t* dst_fp4, uint8_t* dst_scale_swizzled, int T, float eps
+);
+void launch_gdn_chunked_wy_bf16(
+    const void* qkv, const void* a_in, const void* b_in,
+    const void* a_log, const void* dt_bias, void* ssm_state_fp16, void* out,
+    void* scratch, int T
+);
 
 #ifdef __cplusplus
 }

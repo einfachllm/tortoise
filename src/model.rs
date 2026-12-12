@@ -136,13 +136,10 @@ pub enum AttnBlockWeights {
 }
 
 pub struct Nvfp4ExpertsWeights {
-    pub w_gate: DeviceBuf,        // [256, 512, 1024] u8
-    pub s_gate: DeviceBuf,        // [256, 512, 128] u8 (fp8 linear for decode)
-    pub s_gate_swz: DeviceBuf,    // [256, 512, 128] u8 (swizzled UE4M3 for Blackwell FP4 Tensor Cores)
+    pub w_gate_up: DeviceBuf,     // [256, 2 * 512, 1024] u8 (interleaved [gate_e; up_e] per expert!)
+    pub s_gate_up: DeviceBuf,     // [256, 2 * 512, 128] u8 (fp8 linear for decode)
+    pub s_gate_up_swz: DeviceBuf, // [256, 2 * swz(512, 128)] u8 (exact swizzled UE4M3 for [1024, 2048] FP4 TC!)
     pub s2_gate: DeviceBuf,       // [256] f32
-    pub w_up: DeviceBuf,          // [256, 512, 1024] u8
-    pub s_up: DeviceBuf,          // [256, 512, 128] u8
-    pub s_up_swz: DeviceBuf,      // [256, 512, 128] u8
     pub s2_up: DeviceBuf,         // [256] f32
     pub w_down: DeviceBuf,        // [256, 2048, 256] u8
     pub s_down: DeviceBuf,        // [256, 2048, 32] u8
@@ -265,12 +262,9 @@ impl Qwen4Model {
             let ds_bytes = H * (MOE_INTER / 16);
             let ds_swz_bytes = swizzled_scale_bytes(H, MOE_INTER / 16);
 
-            let w_gate = DeviceBuf::alloc(NUM_EXPERTS * gw_bytes)?;
-            let s_gate = DeviceBuf::alloc(NUM_EXPERTS * gs_bytes)?;
-            let s_gate_swz = DeviceBuf::alloc(NUM_EXPERTS * gs_swz_bytes)?;
-            let w_up = DeviceBuf::alloc(NUM_EXPERTS * gw_bytes)?;
-            let s_up = DeviceBuf::alloc(NUM_EXPERTS * gs_bytes)?;
-            let s_up_swz = DeviceBuf::alloc(NUM_EXPERTS * gs_swz_bytes)?;
+            let w_gate_up = DeviceBuf::alloc(NUM_EXPERTS * 2 * gw_bytes)?;
+            let s_gate_up = DeviceBuf::alloc(NUM_EXPERTS * 2 * gs_bytes)?;
+            let s_gate_up_swz = DeviceBuf::alloc(NUM_EXPERTS * 2 * gs_swz_bytes)?;
             let w_down = DeviceBuf::alloc(NUM_EXPERTS * dw_bytes)?;
             let s_down = DeviceBuf::alloc(NUM_EXPERTS * ds_bytes)?;
             let s_down_swz = DeviceBuf::alloc(NUM_EXPERTS * ds_swz_bytes)?;
@@ -281,12 +275,12 @@ impl Qwen4Model {
 
             for e in 0..NUM_EXPERTS {
                 let ep = format!("{}.mlp.experts.{}", p, e);
-                w_gate.copy_from_host_offset(e * gw_bytes, st.get_bytes(&format!("{}.gate_proj.weight", ep))?.0)?;
-                s_gate.copy_from_host_offset(e * gs_bytes, st.get_bytes(&format!("{}.gate_proj.weight_scale", ep))?.0)?;
+                w_gate_up.copy_from_host_offset((2 * e) * gw_bytes, st.get_bytes(&format!("{}.gate_proj.weight", ep))?.0)?;
+                s_gate_up.copy_from_host_offset((2 * e) * gs_bytes, st.get_bytes(&format!("{}.gate_proj.weight_scale", ep))?.0)?;
                 s2_g_host[e] = st.read_f32_scalar(&format!("{}.gate_proj.weight_scale_2", ep))?;
 
-                w_up.copy_from_host_offset(e * gw_bytes, st.get_bytes(&format!("{}.up_proj.weight", ep))?.0)?;
-                s_up.copy_from_host_offset(e * gs_bytes, st.get_bytes(&format!("{}.up_proj.weight_scale", ep))?.0)?;
+                w_gate_up.copy_from_host_offset((2 * e + 1) * gw_bytes, st.get_bytes(&format!("{}.up_proj.weight", ep))?.0)?;
+                s_gate_up.copy_from_host_offset((2 * e + 1) * gs_bytes, st.get_bytes(&format!("{}.up_proj.weight_scale", ep))?.0)?;
                 s2_u_host[e] = st.read_f32_scalar(&format!("{}.up_proj.weight_scale_2", ep))?;
 
                 w_down.copy_from_host_offset(e * dw_bytes, st.get_bytes(&format!("{}.down_proj.weight", ep))?.0)?;
@@ -295,13 +289,13 @@ impl Qwen4Model {
 
                 unsafe {
                     launch_swizzle_fp8_scales(
-                        s_gate.as_u8_ptr().add(e * gs_bytes),
-                        s_gate_swz.as_mut_u8_ptr().add(e * gs_swz_bytes),
+                        s_gate_up.as_u8_ptr().add((2 * e) * gs_bytes),
+                        s_gate_up_swz.as_mut_u8_ptr().add((2 * e) * gs_swz_bytes),
                         MOE_INTER as i32, (H / 16) as i32,
                     );
                     launch_swizzle_fp8_scales(
-                        s_up.as_u8_ptr().add(e * gs_bytes),
-                        s_up_swz.as_mut_u8_ptr().add(e * gs_swz_bytes),
+                        s_gate_up.as_u8_ptr().add((2 * e + 1) * gs_bytes),
+                        s_gate_up_swz.as_mut_u8_ptr().add((2 * e + 1) * gs_swz_bytes),
                         MOE_INTER as i32, (H / 16) as i32,
                     );
                     launch_swizzle_fp8_scales(
@@ -322,8 +316,7 @@ impl Qwen4Model {
                 mlp_hc,
                 router_w: st.upload_device(&format!("{}.mlp.gate.weight", p))?,
                 experts: Nvfp4ExpertsWeights {
-                    w_gate, s_gate, s_gate_swz, s2_gate,
-                    w_up, s_up, s_up_swz, s2_up,
+                    w_gate_up, s_gate_up, s_gate_up_swz, s2_gate, s2_up,
                     w_down, s_down, s_down_swz, s2_down,
                 },
                 shared_gate: st.upload_device_nvfp4(&format!("{}.mlp.shared_expert.gate_proj.weight", p))?,
@@ -801,15 +794,17 @@ impl Workspace {
             moe_deq_w1: DeviceBuf::alloc(MOE_INTER * H * 2)?,
             moe_deq_w2: DeviceBuf::alloc(H * MOE_INTER * 2)?,
             moe_gather: DeviceBuf::alloc(max_t * H * 2)?,
-            moe_eg: DeviceBuf::alloc(max_t * MOE_INTER * 2)?,
-            moe_eu: DeviceBuf::alloc(max_t * MOE_INTER * 2)?,
+            moe_eg: DeviceBuf::alloc(max_t * (2 * MOE_INTER) * 2)?, // fused [max_t, 1024] gate+up
+            moe_eu: DeviceBuf::alloc(16)?,
             moe_ed: DeviceBuf::alloc(max_t * H * 2)?,
             moe_acc_f32: DeviceBuf::alloc(max_t * H * 4)?,
             moe_group_buf: DeviceBuf::alloc(4096)?,
             moe_tok_idx: DeviceBuf::alloc(max_t * TOP_K * 4)?,
             moe_tok_w: DeviceBuf::alloc(max_t * TOP_K * 4)?,
 
-            dequant_scratch: DeviceBuf::alloc(HC_DIM * H * 2)?, // 32 MB
+            dequant_scratch: DeviceBuf::alloc(
+                (max_t * (HC_DIM / 2) + ((max_t + 127) / 128) * 128 * 512 + 4096).max(HC_DIM * H * 2)
+            )?,
             logits: DeviceBuf::alloc(VOCAB_SIZE * 4)?,
             argmax_dev: DeviceBuf::alloc(4)?,
             topk20_ids_dev: DeviceBuf::alloc(8 * 20 * 4)?,
@@ -840,13 +835,13 @@ impl Workspace {
 impl Qwen4Model {
     fn run_hc_pre(&self, ws: &Workspace, hc: &HyperConnWeights, t: usize) -> Result<()> {
         let ti = t as i32;
-        unsafe {
-            launch_group_rmsnorm_1pw_bf16(
-                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                ti, HC_DIM as i32, H as i32, RMS_EPS,
-            );
-        }
         if t <= 8 {
+            unsafe {
+                launch_group_rmsnorm_1pw_bf16(
+                    ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                    ti, HC_DIM as i32, H as i32, RMS_EPS,
+                );
+            }
             let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
             unsafe {
                 launch_hc_mix_down_silu_inject_nvfp4(
@@ -871,13 +866,45 @@ impl Qwen4Model {
             }
             return Ok(());
         }
-        self.cublas.linear_nvfp4_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        // Fused Group-RMSNorm + NVFP4 Quantize for mix_down (reads hyper ONCE, skips 67 MB re-read!)
+        let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+        let down_fp4_bytes = ((t * (HC_DIM / 2)) + 255) & !255;
+        let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
         unsafe {
+            launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                act_fp4, down_sc, ti, RMS_EPS,
+            );
+            let err_d = cublaslt_gemm_nvfp4_nt(
+                ti, HC_LOWRANK as i32, HC_DIM as i32,
+                act_fp4, down_sc,
+                hc.mix_down.data.as_u8_ptr(), hc.mix_down.scale_fp8_swz.as_u8_ptr(),
+                ws.hc_mid.as_mut_ptr(),
+            );
+            if err_d == 0 {
+                launch_scale_rows_bf16(ws.hc_mid.as_mut_ptr(), hc.mix_down.row_scale.as_f32_ptr(), std::ptr::null(), ti, HC_LOWRANK as i32);
+            } else {
+                self.cublas.linear_nvfp4_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+            }
             launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (t * HC_LOWRANK) as i32, 0.25);
         }
-        self.cublas.linear_nvfp4_nt(ti, &hc.mix_up, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        // Fused mix_up (FP4 TC) + col_scale + stream_mix: skips 134 MB scale_rows_bf16 round-trip!
+        let act_fp4_bytes = ((t * (HC_LOWRANK / 2)) + 255) & !255;
+        let act_sc = unsafe { act_fp4.add(act_fp4_bytes) };
         unsafe {
-            launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
+            launch_quantize_bf16_act_to_nvfp4_swizzled(ws.hc_mid.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, HC_LOWRANK as i32);
+            let err = cublaslt_gemm_nvfp4_nt(
+                ti, HC_DIM as i32, HC_LOWRANK as i32,
+                act_fp4, act_sc,
+                hc.mix_up.data.as_u8_ptr(), hc.mix_up.scale_fp8_swz.as_u8_ptr(),
+                ws.hc_mix_pre.as_mut_ptr(),
+            );
+            if err == 0 {
+                launch_hc_mix_streams_scaled_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), hc.mix_up.row_scale.as_f32_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
+            } else {
+                self.cublas.linear_nvfp4_nt(ti, &hc.mix_up, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
+            }
         }
         if let Some(ref inj_w) = hc.block_inject {
             self.cublas.linear_bf16_nt(ti, HC_COUNT as i32, HC_DIM as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), ws.hc_inj_pre.as_mut_ptr(), false)?;
@@ -894,12 +921,14 @@ impl Qwen4Model {
         }
 
         // 2. Routed NVFP4 Experts
+        let gw_bytes = MOE_INTER * (H / 2);
+        let gs_bytes = MOE_INTER * (H / 16);
         if (2..=8).contains(&t) {
             unsafe {
                 launch_moe_nvfp4_grouped_small_t(
                     ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
-                    layer.experts.w_gate.as_u8_ptr(), layer.experts.s_gate.as_u8_ptr(), layer.experts.s2_gate.as_f32_ptr(),
-                    layer.experts.w_up.as_u8_ptr(), layer.experts.s_up.as_u8_ptr(), layer.experts.s2_up.as_f32_ptr(),
+                    layer.experts.w_gate_up.as_u8_ptr(), layer.experts.s_gate_up.as_u8_ptr(), layer.experts.s2_gate.as_f32_ptr(),
+                    layer.experts.w_gate_up.as_u8_ptr().add(gw_bytes), layer.experts.s_gate_up.as_u8_ptr().add(gs_bytes), layer.experts.s2_up.as_f32_ptr(),
                     layer.experts.w_down.as_u8_ptr(), layer.experts.s_down.as_u8_ptr(), layer.experts.s2_down.as_f32_ptr(),
                     ws.moe_group_buf.as_mut_i32_ptr(), ws.moe_inter.as_mut_ptr(),
                     ws.moe_acc_f32.as_mut_f32_ptr(), ws.block_out.as_mut_ptr(),
@@ -910,8 +939,8 @@ impl Qwen4Model {
             unsafe {
                 launch_moe_nvfp4_gate_up_silu(
                     ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(),
-                    layer.experts.w_gate.as_u8_ptr(), layer.experts.s_gate.as_u8_ptr(), layer.experts.s2_gate.as_f32_ptr(),
-                    layer.experts.w_up.as_u8_ptr(), layer.experts.s_up.as_u8_ptr(), layer.experts.s2_up.as_f32_ptr(),
+                    layer.experts.w_gate_up.as_u8_ptr(), layer.experts.s_gate_up.as_u8_ptr(), layer.experts.s2_gate.as_f32_ptr(),
+                    layer.experts.w_gate_up.as_u8_ptr().add(gw_bytes), layer.experts.s_gate_up.as_u8_ptr().add(gs_bytes), layer.experts.s2_up.as_f32_ptr(),
                     ws.moe_inter.as_mut_ptr(), ti, TOP_K as i32, H as i32, MOE_INTER as i32,
                 );
                 launch_moe_nvfp4_down_reduce(
@@ -921,7 +950,7 @@ impl Qwen4Model {
                 );
             }
         } else {
-            // Native Blackwell sm_121 FP4 Tensor-Core Expert-Grouped Prefill MoE (zero BF16 weight dequant!)
+            // Native Blackwell sm_121 FP4 Tensor-Core Expert-Grouped Prefill MoE (fused gate+up!)
             let mut idx_host = vec![0i32; t * TOP_K];
             let mut w_host = vec![0.0f32; t * TOP_K];
             let idx_b = unsafe { std::slice::from_raw_parts_mut(idx_host.as_mut_ptr() as *mut u8, t * TOP_K * 4) };
@@ -955,15 +984,13 @@ impl Qwen4Model {
             ws.moe_tok_w.copy_from_host_async(pw_b)?;
             ws.moe_acc_f32.zero()?;
 
-            let gw_bytes = MOE_INTER * (H / 2);
             let gs_swz_bytes = swizzled_scale_bytes(MOE_INTER, H / 16);
             let dw_bytes = H * (MOE_INTER / 2);
             let ds_swz_bytes = swizzled_scale_bytes(H, MOE_INTER / 16);
 
             let scratch_base = ws.dequant_scratch.as_mut_u8_ptr();
             let act_fp4 = scratch_base;
-            let act_sc = unsafe { scratch_base.add(4 * 1024 * 1024) };
-            let act_s2 = unsafe { scratch_base.add(6 * 1024 * 1024) as *mut f32 };
+            let act_sc = unsafe { scratch_base.add(8 * 1024 * 1024) };
 
             for e in 0..NUM_EXPERTS {
                 let count = counts[e];
@@ -973,33 +1000,25 @@ impl Qwen4Model {
                 let tok_ptr = unsafe { ws.moe_tok_idx.as_i32_ptr().add(off) };
                 let w_ptr = unsafe { ws.moe_tok_w.as_f32_ptr().add(off) };
                 unsafe {
-                    launch_moe_gather_bf16(ws.block_in.as_ptr(), tok_ptr, ws.moe_gather.as_mut_ptr(), ci, H as i32);
-                    // Quantize gathered activations [count, 2048] ONCE for both gate & up!
-                    launch_quantize_bf16_act_to_nvfp4_swizzled(ws.moe_gather.as_ptr(), act_fp4, act_sc, act_s2, ci, H as i32);
+                    // Fused gather + NVFP4 quantize (zero absmax pass, zero moe_gather DRAM write/read!)
+                    launch_moe_gather_quantize_nvfp4(ws.block_in.as_ptr(), tok_ptr, act_fp4, act_sc, ci, H as i32);
+                    // Single fused [ci, 1024] gate+up Blackwell FP4 Tensor Core GEMM!
                     let e1 = cublaslt_gemm_nvfp4_nt(
-                        ci, MOE_INTER as i32, H as i32,
+                        ci, (2 * MOE_INTER) as i32, H as i32,
                         act_fp4, act_sc,
-                        layer.experts.w_gate.as_u8_ptr().add(e * gw_bytes),
-                        layer.experts.s_gate_swz.as_u8_ptr().add(e * gs_swz_bytes),
+                        layer.experts.w_gate_up.as_u8_ptr().add(e * 2 * gw_bytes),
+                        layer.experts.s_gate_up_swz.as_u8_ptr().add(e * 2 * gs_swz_bytes),
                         ws.moe_eg.as_mut_ptr(),
                     );
-                    let e2 = cublaslt_gemm_nvfp4_nt(
-                        ci, MOE_INTER as i32, H as i32,
-                        act_fp4, act_sc,
-                        layer.experts.w_up.as_u8_ptr().add(e * gw_bytes),
-                        layer.experts.s_up_swz.as_u8_ptr().add(e * gs_swz_bytes),
-                        ws.moe_eu.as_mut_ptr(),
-                    );
-                    if e1 != 0 || e2 != 0 {
-                        bail!("cublaslt_gemm_nvfp4_nt MoE gate/up failed: {}/{}", e1, e2);
+                    if e1 != 0 {
+                        bail!("cublaslt_gemm_nvfp4_nt MoE gate_up failed: {}", e1);
                     }
-                    launch_silu_mul_scaled_bf16(
-                        ws.moe_eg.as_ptr(), ws.moe_eu.as_ptr(), ws.moe_eg.as_mut_ptr(),
-                        layer.experts.s2_gate.as_f32_ptr(), layer.experts.s2_up.as_f32_ptr(), act_s2,
-                        e as i32, ci * MOE_INTER as i32,
+                    // Fused SiLU(gate)*up + NVFP4 quantize for down_proj!
+                    launch_moe_silu_mul_quantize_nvfp4(
+                        ws.moe_eg.as_ptr(),
+                        layer.experts.s2_gate.as_f32_ptr(), layer.experts.s2_up.as_f32_ptr(),
+                        e as i32, act_fp4, act_sc, ci, MOE_INTER as i32,
                     );
-                    // Quantize intermediate [count, 512] -> FP4 & run Blackwell FP4 Tensor-Core down_proj!
-                    launch_quantize_bf16_act_to_nvfp4_swizzled(ws.moe_eg.as_ptr(), act_fp4, act_sc, act_s2, ci, MOE_INTER as i32);
                     let e3 = cublaslt_gemm_nvfp4_nt(
                         ci, H as i32, MOE_INTER as i32,
                         act_fp4, act_sc,
@@ -1012,7 +1031,7 @@ impl Qwen4Model {
                     }
                     launch_moe_scatter_add_f32_scaled(
                         ws.moe_ed.as_ptr(), tok_ptr, w_ptr,
-                        layer.experts.s2_down.as_f32_ptr(), act_s2, e as i32,
+                        layer.experts.s2_down.as_f32_ptr(), std::ptr::null(), e as i32,
                         ws.moe_acc_f32.as_mut_f32_ptr(), ci, H as i32,
                     );
                 }
@@ -1072,6 +1091,9 @@ impl Qwen4Model {
         }
 
         let mut gdn_idx = 0usize;
+        let prof = t >= 512 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some();
+        let (mut ms_hc, mut ms_gdn_proj, mut ms_gdn_rec, mut ms_qsa_proj, mut ms_qsa_attn, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+
         for l in 0..NUM_LAYERS {
             let layer = &self.layers[l];
 
@@ -1103,11 +1125,14 @@ impl Qwen4Model {
             }
 
             // 1. Attention Hyper-Connection pre-mix
+            let t0 = if prof { sync()?; Some(std::time::Instant::now()) } else { None };
             self.run_hc_pre(ws, &layer.attn_hc, t)?;
+            if let Some(s0) = t0 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
 
             // 2. Attention block (GDN or QSA)
             match &layer.attn {
                 AttnBlockWeights::Gdn(gdn) => {
+                    let tp0 = if prof { Some(std::time::Instant::now()) } else { None };
                     self.cublas.linear_nvfp4_nt(ti, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_nvfp4_nt(ti, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_bf16_nt(ti, GDN_V_HEADS as i32, H as i32, ws.block_in.as_ptr(), gdn.in_proj_a.as_ptr(), ws.a_buf.as_mut_ptr(), false)?;
@@ -1129,6 +1154,8 @@ impl Qwen4Model {
                     if record_rollback {
                         ws.gdn_qkv_conv_hist[gdn_idx].copy_from_raw_device(ws.qkv_conv.as_ptr(), t * GDN_QKV_DIM * 2)?;
                     }
+                    if let Some(s0) = tp0 { sync()?; ms_gdn_proj += s0.elapsed().as_secs_f64() * 1000.0; }
+                    let tr0 = if prof { Some(std::time::Instant::now()) } else { None };
                     for s in segs {
                         let LayerState::Gdn { ssm_state, .. } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
@@ -1141,6 +1168,8 @@ impl Qwen4Model {
                             );
                         }
                     }
+                    if let Some(s0) = tr0 { sync()?; ms_gdn_rec += s0.elapsed().as_secs_f64() * 1000.0; }
+                    let tp1 = if prof { Some(std::time::Instant::now()) } else { None };
                     unsafe {
                         launch_rmsnorm_gated_sigmoid_bf16(
                             ws.gdn_out.as_ptr(), ws.z_buf.as_ptr(), gdn.norm_w.as_ptr(), ws.gdn_normed.as_mut_ptr(),
@@ -1148,9 +1177,11 @@ impl Qwen4Model {
                         );
                     }
                     self.cublas.linear_nvfp4_nt(ti, &gdn.out_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    if let Some(s0) = tp1 { sync()?; ms_gdn_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                     gdn_idx += 1;
                 }
                 AttnBlockWeights::Qsa(qsa) => {
+                    let tq0 = if prof { Some(std::time::Instant::now()) } else { None };
                     self.cublas.linear_nvfp4_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_nvfp4_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_nvfp4_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
@@ -1158,6 +1189,8 @@ impl Qwen4Model {
                     unsafe {
                         launch_qsa_split_q_gate_bf16(ws.qkv_buf.as_ptr(), ws.z_buf.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), ti, QSA_Q_HEADS as i32, QSA_HEAD_DIM as i32);
                     }
+                    if let Some(s0) = tq0 { sync()?; ms_qsa_proj += s0.elapsed().as_secs_f64() * 1000.0; }
+                    let ta0 = if prof { Some(std::time::Instant::now()) } else { None };
                     let dense_qsa = std::env::var_os("TORTOISE_DENSE_QSA").is_some();
                     for s in segs {
                         let LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } = &s.cache.layers[l] else { unreachable!() };
@@ -1200,24 +1233,33 @@ impl Qwen4Model {
                             }
                         }
                     }
+                    if let Some(s0) = ta0 { sync()?; ms_qsa_attn += s0.elapsed().as_secs_f64() * 1000.0; }
+                    let tq1 = if prof { Some(std::time::Instant::now()) } else { None };
                     unsafe {
                         launch_sigmoid_gate_mul_bf16(ws.gdn_normed.as_mut_ptr(), ws.gdn_out.as_ptr(), (t * QSA_Q_DIM) as i32);
                     }
                     self.cublas.linear_nvfp4_nt(ti, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    if let Some(s0) = tq1 { sync()?; ms_qsa_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                 }
             }
 
             // 3. Attention Hyper-Connection inject
+            let th1 = if prof { Some(std::time::Instant::now()) } else { None };
             unsafe {
                 launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, H as i32);
             }
 
             // 4. MLP Hyper-Connection pre-mix -> MoE -> inject
             self.run_hc_pre(ws, &layer.mlp_hc, t)?;
+            if let Some(s0) = th1 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
+            let tm0 = if prof { Some(std::time::Instant::now()) } else { None };
             self.run_moe(ws, layer, t)?;
+            if let Some(s0) = tm0 { sync()?; ms_moe += s0.elapsed().as_secs_f64() * 1000.0; }
+            let th2 = if prof { Some(std::time::Instant::now()) } else { None };
             unsafe {
                 launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, H as i32);
             }
+            if let Some(s0) = th2 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
 
             // Capture DFlash2 auxiliary target tap if this layer is in [19, 23, 27, 31, 35]
             if record_taps {
@@ -1230,6 +1272,19 @@ impl Qwen4Model {
                     }
                 }
             }
+        }
+        if prof {
+            let tot = ms_hc + ms_gdn_proj + ms_gdn_rec + ms_qsa_proj + ms_qsa_attn + ms_moe;
+            info!(
+                "PREFILL_PROFILE T={} total={:.1}ms ({:.0} tok/s) | MoE={:.1}ms ({:.0}%) | GDN_rec={:.1}ms ({:.0}%) | GDN_proj={:.1}ms ({:.0}%) | QSA_attn={:.1}ms ({:.0}%) | QSA_proj={:.1}ms ({:.0}%) | HC={:.1}ms ({:.0}%)",
+                t, tot, t as f64 / (tot / 1000.0),
+                ms_moe, 100.0 * ms_moe / tot,
+                ms_gdn_rec, 100.0 * ms_gdn_rec / tot,
+                ms_gdn_proj, 100.0 * ms_gdn_proj / tot,
+                ms_qsa_attn, 100.0 * ms_qsa_attn / tot,
+                ms_qsa_proj, 100.0 * ms_qsa_proj / tot,
+                ms_hc, 100.0 * ms_hc / tot
+            );
         }
 
         // 5. Final Hyper-Connection Mixer & LM Head
