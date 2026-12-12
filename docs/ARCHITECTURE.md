@@ -96,19 +96,20 @@ Large `--max-context` × `--max-slots` products are the main memory risk on the 
 
 These are deliberate today, but changing one usually requires changing the others:
 
-- **8 is a hard limit in several places:** `MAX_SLOTS`, `MAX_PREFILL_SEQS` (packed prefill rows
+- **8 is a hard limit in several places:** `--max-slots` is clamped to `1..=8`, `MAX_PREFILL_SEQS` (packed prefill rows
   share the 8-row `verify_logits` buffer), batched decode graphs for `B=2..8`, and
   `DFLASH_BLOCK_SIZE`.
 - **Workspace sizes follow chunk sizes.** MTP and DFlash2 workspaces are sized independently
   of `--prefill-batch-tokens`; MTP feeds its head in `PREFILL_CHUNK` sub-chunks and DFlash2
-  ingests at most `DFLASH_SLIDING_WINDOW` rows (`dflash_ingest_window`, unit-tested). Removing a
-  chunk cap without resizing these caused the 0.1.4 out-of-bounds write.
+  ingests up to `DFLASH_SLIDING_WINDOW` (2048) rows at once, but its workspace is still sized
+  for `PREFILL_CHUNK` (1024) rows. That mismatch, introduced when 0.1.4 removed the chunk cap,
+  is the open DFlash2 out-of-bounds write (see the changelog).
 - **One CUDA stream** (`g_stream`) and process-global cuBLASLt descriptors whose scale
   pointers are set per call. Safe because only the scheduler thread launches work; it rules out
   overlapping prefill and decode on separate streams without refactoring.
 - **CUDA graphs bake in pointers and flags at capture time.** Verify graphs are keyed by
   `(slot, block size)` only, so `record_taps` is fixed by whichever caller captures first.
-  This is safe because MTP and DFlash2 are mutually exclusive (`mtp_depth`).
+  This is safe because `main.rs` turns MTP off when a DFlash2 drafter is loaded.
 - **Model dimensions are constants.** Supporting another checkpoint means reading them from
   `config.json` and dispatching to specialised kernels.
 

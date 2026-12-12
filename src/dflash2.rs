@@ -112,8 +112,6 @@ impl DFlash2Cache {
 }
 
 pub struct DFlash2Workspace {
-    /// Rows the `ctx_*` ingest buffers hold; `ingest_context*` refuses larger inputs.
-    pub max_t: usize,
     pub ctx_proj: DeviceBuf,      // [max_t, 2048] bf16
     pub ctx_k: DeviceBuf,         // [max_t, 256] bf16
     pub ctx_v: DeviceBuf,         // [max_t, 256] bf16
@@ -141,7 +139,6 @@ pub struct DFlash2Workspace {
 impl DFlash2Workspace {
     pub fn new(max_t: usize) -> Result<Self> {
         Ok(Self {
-            max_t,
             ctx_proj: DeviceBuf::alloc(max_t * H * 2)?,
             ctx_k: DeviceBuf::alloc(max_t * 256 * 2)?,
             ctx_v: DeviceBuf::alloc(max_t * 256 * 2)?,
@@ -228,9 +225,6 @@ impl DFlash2Model {
         start_pos: usize,
     ) -> Result<()> {
         if n == 0 { return Ok(()); }
-        if n > ws.max_t {
-            bail!("DFlash2 ingest of {} rows exceeds workspace capacity {}", n, ws.max_t);
-        }
         let ni = n as i32;
         cublas.linear_bf16_nt(ni, H as i32, (5 * H) as i32, taps_ptr, self.fc.as_ptr(), ws.ctx_proj.as_mut_ptr(), false)?;
         unsafe {

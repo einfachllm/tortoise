@@ -86,7 +86,6 @@ cargo build --release
 | `--draft-dir` | — | DFlash2 drafter checkpoint; enables block speculative decoding for single-agent decode. |
 | `--draft-k` | `3` | DFlash2 draft tokens per verify step (`1..=7`). |
 | `--selftest-prefill` | — | Compare batched vs. sequential prefill on the loaded model, then exit. |
-| `--selftest-min-cosine` | `0.99` | Pass threshold for `--selftest-prefill` (first-token logit cosine similarity). |
 
 Logging uses `RUST_LOG` (default `info`). Every request logs prefix-cache hits, prefill time and decode speed.
 
@@ -96,7 +95,7 @@ Logging uses `RUST_LOG` (default `info`). Every request logs prefix-cache hits, 
 | :--- | :--- | :--- |
 | `--mtp 1` | Solo agent, code / JSON / tool calls (`~+20%` at `B=1`) | Uses the checkpoint's `mtp.*` weights, no extra download. Also runs batched at `B<=2`. |
 | `--mtp 2`, `--mtp 3` | Highly predictable output (structured JSON) | Single-agent only; at `B=2` only the first draft is verified. `--mtp 3` is not benchmarked yet. |
-| `--draft-dir` + `--draft-k` | Experimental | Separate DFlash2 drafter, `B=1` only. Measured slower than `--mtp 1` on GB10 with the old fixed `k=7`; `k=3` not benchmarked yet. Requires the fix listed under [Unreleased](CHANGELOG.md) for prompts > 1K tokens. |
+| `--draft-dir` + `--draft-k` | Experimental | Separate DFlash2 drafter, `B=1` only. Measured slower than `--mtp 1` on GB10 with the old fixed `k=7`; `k=3` not benchmarked yet. **Known issue:** can corrupt GPU memory on prompts > 1K tokens since 0.1.4 (see [changelog](CHANGELOG.md)); avoid for now. |
 
 With more than two agents decoding at once, speculative decoding switches itself off and the batched decode path is used.
 

@@ -11,21 +11,23 @@ notes, and refuses to release a version that has no section here (see
 
 ## [Unreleased]
 
+### Known issues
+- **DFlash2 GPU out-of-bounds write (since 0.1.4, not fixed yet).** 0.1.4 removed the
+  1024-token prefill cap for speculative decoding but left the DFlash2 ingest workspace
+  (`DFlash2Workspace::new(PREFILL_CHUNK)` in `src/scheduler.rs`) sized for 1024 rows, while up
+  to 2048 rows (the drafter's sliding window, `DFLASH_SLIDING_WINDOW`) are now ingested at once.
+  Any cold prompt longer than ~1K tokens with `--draft-dir` can write past the buffer. Avoid
+  `--draft-dir` until it is fixed. `scripts/gpu-smoke.sh --draft-dir ... --sanitizer` reproduces it.
+
 ### Fixed
-- **DFlash2 GPU out-of-bounds write (regression in 0.1.4).** 0.1.4 removed the 1024-token
-  prefill cap for speculative decoding but left the DFlash2 ingest workspace sized for 1024
-  rows, while up to 2048 rows (the drafter's sliding window) are now ingested at once. Any cold
-  prompt longer than ~1K tokens with `--draft-dir` wrote past the buffer. The workspace is now
-  sized for the full window, and `ingest_context` refuses inputs larger than its workspace
-  instead of corrupting memory.
 - `DELETE /v1/responses/{id}` left a stale entry in the eviction queue, so re-using the id
   could evict the new response early.
 - `Cargo.lock` still carried version 0.1.3 in the 0.1.4 release.
 
 ### Added
-- 41 unit tests (`cargo test`, no GPU needed): scheduler config clamping, prefix-cache
-  matching and salts, DFlash2 ingest windows, MTP sub-chunking, response store eviction,
-  tool-call XML parsing, streaming UTF-8 decoding, CLI defaults vs. documentation, FP8 LUT.
+- 22 unit tests (`cargo test`, no GPU needed) for the host-side code: response store
+  eviction, tool-call XML parsing and schema-aware argument decoding, streaming UTF-8
+  decoding, chat request options, CLI defaults vs. documentation. GPU/CUDA code is unchanged.
 - `scripts/gpu-smoke.sh`: starts the engine for each flag combination (`--mtp 0..3`,
   `--draft-dir`, 8 slots, small busy chunks) and drives every API path with short, 3K and
   optional 32K prompts, concurrency, streaming and `previous_response_id`; optional
@@ -33,8 +35,6 @@ notes, and refuses to release a version that has no section here (see
 - CI workflow (build + tests on x86_64 and aarch64 for every push and pull request),
   release gate (`scripts/release-check.sh`), optional self-hosted GB10 smoke job, and
   release notes taken from this file.
-- `--selftest-min-cosine` (default 0.99, previously a hard-coded 0.80 that contradicted the
-  documented > 0.99 expectation).
 - `/health` reports the engine `version`.
 - Documentation: `docs/ARCHITECTURE.md`, `docs/RELEASING.md`, `CONTRIBUTING.md`, full CLI
   and API reference in the README.
@@ -42,7 +42,7 @@ notes, and refuses to release a version that has no section here (see
 ## [0.1.4] - 2026-12-12
 
 > Not benchmarked. Known issue: DFlash2 (`--draft-dir`) can corrupt GPU memory on prompts
-> longer than ~1K tokens; fixed in the next release.
+> longer than ~1K tokens (see Unreleased → Known issues).
 
 ### Added
 - `--draft-k` (1–7, default 3): number of DFlash2 draft tokens per verify step (was fixed at 7).

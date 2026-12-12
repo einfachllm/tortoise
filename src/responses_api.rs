@@ -38,8 +38,14 @@ pub struct ResponseStore<T = StoredResponse> {
     max_entries: usize,
 }
 
-impl<T> ResponseStore<T> {
+impl ResponseStore<StoredResponse> {
     pub fn new(max_entries: usize) -> Self {
+        Self::with_capacity(max_entries)
+    }
+}
+
+impl<T> ResponseStore<T> {
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             map: FxHashMap::default(),
             order: VecDeque::new(),
@@ -862,7 +868,7 @@ mod tests {
 
     #[test]
     fn store_evicts_oldest_first() {
-        let mut st: ResponseStore<u32> = ResponseStore::new(4);
+        let mut st: ResponseStore<u32> = ResponseStore::with_capacity(4);
         for i in 0..6 {
             st.insert(format!("r{i}"), i);
         }
@@ -873,7 +879,7 @@ mod tests {
 
     #[test]
     fn store_minimum_capacity_is_four() {
-        let mut st: ResponseStore<u32> = ResponseStore::new(0);
+        let mut st: ResponseStore<u32> = ResponseStore::with_capacity(0);
         for i in 0..10 {
             st.insert(format!("r{i}"), i);
         }
@@ -882,7 +888,7 @@ mod tests {
 
     #[test]
     fn store_overwrite_keeps_single_order_entry() {
-        let mut st: ResponseStore<u32> = ResponseStore::new(4);
+        let mut st: ResponseStore<u32> = ResponseStore::with_capacity(4);
         st.insert("a".into(), 1);
         st.insert("a".into(), 2);
         for k in ["b", "c", "d"] {
@@ -897,7 +903,7 @@ mod tests {
     /// Deleting and re-inserting an id must not leave a stale entry that later evicts the new one.
     #[test]
     fn store_delete_then_reinsert_is_not_evicted_early() {
-        let mut st: ResponseStore<u32> = ResponseStore::new(4);
+        let mut st: ResponseStore<u32> = ResponseStore::with_capacity(4);
         st.insert("a".into(), 1);
         assert!(st.delete("a"));
         assert!(!st.delete("a"));
