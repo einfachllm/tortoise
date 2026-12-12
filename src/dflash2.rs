@@ -334,7 +334,7 @@ impl DFlash2Model {
         let slots = n_slots as i32;
 
         // Target LM head on all proposal hidden states in ONE batched NVFP4 launch (reads lm_head ONCE!)
-        target.cublas.linear_nvfp4_nt(slots, &target.lm_head, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
+        target.cublas.linear_weight_nt(slots, &target.lm_head, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
         // Top-16 unary candidates per slot + selector hidden projection
         unsafe {
             launch_topk16_f32(ws.unary_logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), slots, VOCAB_SIZE as i32);

@@ -34,8 +34,33 @@ pub struct ShardedSafeTensors {
     tensor_to_shard: FxHashMap<String, usize>,
 }
 
+/// Runtime weight precision for dense projections and LM-head (loaded from BF16 checkpoint tensors).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearDtype {
+    Nvfp4,
+    Fp8,
+    Bf16,
+}
+
+impl LinearDtype {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "nvfp4" | "fp4" => Ok(Self::Nvfp4),
+            "fp8" => Ok(Self::Fp8),
+            "bf16" => Ok(Self::Bf16),
+            _ => bail!("Invalid linear dtype '{}': expected nvfp4, fp8, or bf16", s),
+        }
+    }
+}
+
+/// Polymorphic 2D linear weight supporting NVFP4, row-wise FP8, or exact BF16.
+pub enum LinearWeight {
+    Nvfp4(Nvfp4Weight),
+    Fp8(Fp8Weight),
+    Bf16 { data: DeviceBuf, n: i32, k: i32 },
+}
+
 /// Per-row FP8 E4M3FN quantized dense weight on GPU (`[N, K]` u8 + `[N]` f32 scale).
-#[allow(dead_code)]
 pub struct Fp8Weight {
     pub data: DeviceBuf,
     pub scale: DeviceBuf,
@@ -160,7 +185,6 @@ impl ShardedSafeTensors {
         DeviceBuf::from_bytes(bytes)
     }
 
-    #[allow(dead_code)]
     pub fn upload_device_fp8(&self, name: &str) -> Result<Fp8Weight> {
         let (bytes, meta) = self.get_bytes(name)?;
         if meta.dtype != "BF16" || meta.shape.len() != 2 {
@@ -219,6 +243,21 @@ impl ShardedSafeTensors {
         }
         crate::cuda::sync()?;
         Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, n, k })
+    }
+
+    pub fn upload_device_linear(&self, name: &str, dtype: LinearDtype) -> Result<LinearWeight> {
+        match dtype {
+            LinearDtype::Nvfp4 => Ok(LinearWeight::Nvfp4(self.upload_device_nvfp4(name)?)),
+            LinearDtype::Fp8 => Ok(LinearWeight::Fp8(self.upload_device_fp8(name)?)),
+            LinearDtype::Bf16 => {
+                let (bytes, meta) = self.get_bytes(name)?;
+                if meta.dtype != "BF16" || meta.shape.len() != 2 {
+                    bail!("upload_device_linear(bf16) expects 2D BF16 tensor, got {} {:?} for {}", meta.dtype, meta.shape, name);
+                }
+                let data = DeviceBuf::from_bytes(bytes)?;
+                Ok(LinearWeight::Bf16 { data, n: meta.shape[0] as i32, k: meta.shape[1] as i32 })
+            }
+        }
     }
 
     pub fn read_f32_scalar(&self, name: &str) -> Result<f32> {
