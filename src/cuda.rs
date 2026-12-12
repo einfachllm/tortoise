@@ -121,6 +121,16 @@ extern "C" {
         out_bf16: *mut c_void,
         m: i32,
     );
+    pub fn launch_hc_mix_down_silu_inject_fp8(
+        x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
+        inj_w_bf16: *const c_void, out_mid_bf16: *mut c_void, out_inj_bf16: *mut c_void,
+        m: i32,
+    );
+    pub fn launch_hc_mix_up_streams_fp8(
+        mid_bf16: *const c_void, normed_bf16: *const c_void,
+        w_fp8: *const u8, w_scale: *const f32, out_bf16: *mut c_void,
+        m: i32,
+    );
 
     pub fn launch_ple_gate_bf16(
         key_normed: *const c_void, query_normed: *const c_void, value: *const c_void,
