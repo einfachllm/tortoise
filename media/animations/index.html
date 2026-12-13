@@ -63,8 +63,7 @@ function chrome(t, dur, idx, foot) {
       ${STILL ? '' : txt(990, 100, `0${idx} <tspan fill="${C.dim}">/ 05</tspan>`, { font: MONO, size: 19, fill: C.or, anchor: 'end', ls: 1.5 })}`,
     post: `
       <line x1="90" y1="1238" x2="990" y2="1238" stroke="${C.line}"/>
-      ${txt(90, 1272, foot, { font: MONO, size: 15, fill: C.mute })}
-      ${txt(90, 1304, 'github.com/einfachllm/tortoise', { font: MONO, size: 16, fill: C.ink, weight: 700 })}
+      ${txt(90, 1290, 'github.com/einfachllm/tortoise', { font: MONO, size: 16, fill: C.ink, weight: 700 })}
       </g>
       ${STILL ? '' : `<rect x="0" y="${H - 6}" width="${W * clamp(t / dur)}" height="6" fill="${C.or}"/>`}`
   };
