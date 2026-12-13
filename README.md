@@ -6,41 +6,36 @@ From-scratch **Rust + Blackwell (`sm_121` / `sm_120`) CUDA** inference engine bu
 
 ## Benchmarks (NVIDIA DGX Spark / GB10)
 
-Measured locally on a single **NVIDIA GB10** (273 GB/s LPDDR5X, `Qwen4-35B-A3B-NVFP4`, greedy `temp=0`, 256 output tokens per agent).
+Measured locally on a single **NVIDIA DGX Spark (GB10, `sm_121`, 273 GB/s LPDDR5X, 128 GB unified)** running **`Qwen4-35B-A3B-NVFP4`** via the official **SparkModelBench** 7-lane suite ([PR #89](https://github.com/Enntity/sparkmodelbench/pull/89), `v0.1.6` @ `f9d09c8`, `--dense-dtype fp8 --lm-head-dtype q2bf16 --hc-dtype fp8 --draft-k 3`).
 
-There are two kinds of numbers below, and they measure different things:
-
-- **llama-benchy (reproducible):** the standard `llama-benchy` harness against `/v1/chat/completions`. Its decode average includes time where decoding is paused while other requests prefill, so it is what a client actually sees. **Use these to compare with other engines.**
-- **Pure decode (engine-internal):** the engine's own decode timers, measured while all slots are decoding at once. This is the upper bound the batched decode path can reach, not what a mixed workload gets today.
-
-Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
-
-### llama-benchy (`1K in / 256 out`, cold, no prefix cache — `v0.1.4`, `--mtp 1`)
-
-| Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Prefill Total | Avg TTFT |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| `B=1` | 69.3 tok/s *(86.8–92.4 real code/JSON)* | 69.3 tok/s | 70.0 tok/s | 1,146 tok/s | 0.83 s |
-| `B=2` | 48.0 tok/s | **93.3 tok/s** | 97.0 tok/s | 1,469 tok/s | 1.18 s |
-| `B=4` | **33.7 tok/s** | **123.1 tok/s** | **136.3 tok/s** | **1,947 tok/s** | **1.36 s** |
-| `B=8` | **22.0 tok/s** | **156.0 tok/s** | **181.0 tok/s** | **2,314 tok/s** | **2.03 s** |
-
-### llama-benchy (`32K cached prefix + 1K delta / 256 out`, coding-agent pattern — `v0.1.4`, `--mtp 1`)
-
-| Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Cached TTFT | Cold 32K TTFT |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| `B=1` | 69.2 tok/s | 69.2 tok/s | 70.0 tok/s | **0.58 s** | **8.36 s** (`3,553 tok/s`) |
-| `B=2` | 43.4 tok/s | 81.5 tok/s | 88.0 tok/s | **0.87 s** | **14.5 s** |
-| `B=4` | **33.0 tok/s** | **118.7 tok/s** | **133.7 tok/s** | **1.36 s** | **25.2 s** |
-| `B=8` | **21.1 tok/s** | **147.3 tok/s** | **172.3 tok/s** | **2.17 s** | **47.3 s** |
-
-![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
+Full version history and historical `llama-benchy` sweeps: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
 
 ![SparkModelBench 7-Lane Progression (NVIDIA GB10)](benchmarks/sparkmodelbench_progress_gb10.png)
 
-> **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`):** `v0.1.6` (`--dense-dtype fp8 --lm-head-dtype q2bf16 --hc-dtype fp8 --draft-k 3`) scores **`68.8`** across all 7 lanes — **PERFECT `20.0/20.0` Fidelity** (`0.92455` NLL, **`24/24`** 2-hop needles `16K–128K`), **`10/12` RigMark Quality** (`4/4` coding incl. both Go `gofmt` checks, `15/15` decode gates), **`90.4` code / `63.0` prose / `126.3` structured tok/s**, **`3,801–4,028` tok/s** cold prefill (`8K–64K`, `3,619` @ `128K`, `3,446` @ `262K`, `0.02–0.07 s` warm replay up to `3.62M tok/s`), **`175.7` tok/s C8 aggregate**, and **`36.09 s`** staggered C4 (`0.82 s` max gap).
+### SparkModelBench 7-Lane Summary (`v0.1.6`, Official Score: **`68.2`**)
+
+| Pillar (Max) | `v0.1.4` (`62.3`) | `v0.1.5` (`64.3`) | `v0.1.6` (**`68.2`**) | Headline Results (`v0.1.6`) |
+| :--- | ---: | ---: | ---: | :--- |
+| **Quality (25)** | 21.7 (`10/12`) | 18.3 (`8/12`) | **21.7 (`10/12`)** | `4/4` coding incl. both Go `gofmt` checks · `15/15` decode gates |
+| **Fidelity (20)** | 13.5 | **20.0** | **20.0** | `0.92455` overall NLL (`1.32435` short / `0.61701` 32K, `0` non-finite) · **`24/24`** 2-hop needles (`16K–128K`) |
+| **Staggered C4 (20)** | 12.1 (`35.26 s`) | 11.5 (`39.53 s`) | **11.5 (`36.09 s`)** | `0.82 s` max visible gap · `Full streams: True` all rounds |
+| **Prefill (15)** | 9.0 | 8.8 | **9.0** | **`4,028 tok/s`** @ 32K · `3,968` @ 64K · `3,619` @ 128K · `3,446` @ 262K · up to **`3.62M tok/s`** replay |
+| **Decode (12)** | 3.5 | 3.4 | **3.7** | **`90.4` code** · `63.0` prose · **`126.3` structured** tok/s (`15/15` gates) |
+| **Concurrency (8)** | 2.5 | 2.3 | **2.4** | C1 **`87.0`** (`95.9` stream) · C2 **`97.8`** · C4 **`127.1`** · **C8 `175.7`** tok/s |
+
+### RigMark Concurrency & Long-Context Prefill (`v0.1.6`)
+
+| Concurrency | Aggregate Decode | Per-Stream Decode | Per-Stream TTFT | | Prefill Depth | Cold Prefill | Cold TTFT | Warm Replay |
+| ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `C=1` | **87.0 tok/s** | **95.9 tok/s** | 0.29 s | | `8K` | 3,801 tok/s | 2.15 s | **0.02 s** (`362K tok/s`) |
+| `C=2` | **97.8 tok/s** | 55.8 tok/s | 0.37 s | | `32K` | **4,028 tok/s** | 8.13 s | **0.03 s** (`1.28M tok/s`) |
+| `C=4` | **127.1 tok/s** | 34.3 tok/s | 0.67 s | | `64K` | **3,968 tok/s** | 16.52 s | **0.03 s** (`2.11M tok/s`) |
+| `C=8` | **175.7 tok/s** | 23.5 tok/s | 0.81 s | | `128K` | 3,619 tok/s | 36.22 s | **0.05 s** (`2.51M tok/s`) |
+| | | | | | `262K` | 3,446 tok/s | 76.07 s | **0.07 s** (**`3.62M tok/s`**) |
+
 > **Native QSA Sparse Attention & 1M Context:** uses Qwen4's built-in 4:1 compressed QSA indexer (`budget=2048`) for both prefill and decode, keeping decode nearly flat up to 256K (**73.9 tok/s @ 32K**, **72.0 tok/s @ 64K**, **69.3 tok/s @ 128K**, **66.0 tok/s @ 256K**) with sub-second 1K warm TTFT up to 128K (`0.91 s`) and `--max-context 1048576` (1M) support.
-> **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 8192 --prefill-chunk-busy 2048 --prefill-share 1.0`). Tune `--prefill-chunk-busy 512 --prefill-share 0.5` to prioritize decode smoothness, or `--prefill-chunk-busy 4096` for maximum burst prefill throughput.
-> **Native MTP (`--mtp 1|2|3`):** optional single-layer Multi-Token Prediction using the checkpoint's built-in `mtp.*` weights (`--mtp 0` default). Boosts real code/JSON decode to **86.8 / 92.4 tok/s** (`--mtp 1`, single + batched) and **90.8 / 96.5 tok/s** (`--mtp 2`) with zero prefill penalty (`~3.8–4.0K tok/s`).
+> **Speculative Decoding (`--draft-dir` DFlash2 & `--mtp 1|2|3`):** supports `Qwen4-35B-A3B-Dflash2` (64K hot-vocab FP8 draft head, GPU `CandidateSelector`, CUDA-graphed drafting, `B=1..2` batched verify) and native zero-extra-VRAM MTP (`--mtp 1|2|3`) + CPU Suffix Automaton (`--suffix`).
+> **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 8192 --prefill-chunk-busy 2048 --prefill-share 1.0`) with L2-tiled Hyper-Connections (`HC_TILE=256`), zero-memset 32-aligned NVFP4 MoE, and `cuBLASLt` FP8 Tensor Cores (`M >= 8`).
 
 
 ## Quick Start
