@@ -34,6 +34,20 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 
+# Installs start.sh as `tortoise-start` (from the given file, else from GitHub main).
+install_start_script() {
+    local src="${1:-}"
+    if [ -n "$src" ] && [ -f "$src" ]; then
+        install -m 755 "$src" "$INSTALL_DIR/tortoise-start"
+    elif curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/start.sh" -o "$INSTALL_DIR/tortoise-start"; then
+        chmod 755 "$INSTALL_DIR/tortoise-start"
+    else
+        echo "Warning: could not install tortoise-start (start.sh)." >&2
+        return 0
+    fi
+    echo "Installed start script to $INSTALL_DIR/tortoise-start"
+}
+
 try_download_release() {
     local asset="tortoise-linux-${ARCH}.tar.gz"
     local url="https://github.com/${REPO}/releases/latest/download/${asset}"
@@ -59,6 +73,7 @@ try_download_release() {
         if [ -n "$bin" ]; then
             install -m 755 "$bin" "$INSTALL_DIR/tortoise"
             ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"
+            install_start_script "$tmpdir/start.sh"
             echo "Installed prebuilt Tortoise binary to $INSTALL_DIR/tortoise"
             return 0
         fi
@@ -86,6 +101,7 @@ build_from_source() {
     (cd "$tmpdir/tortoise" && cargo build --release)
     install -m 755 "$tmpdir/tortoise/target/release/qwen4-engine" "$INSTALL_DIR/tortoise"
     ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"
+    install_start_script "$tmpdir/tortoise/start.sh"
     echo "Built and installed Tortoise to $INSTALL_DIR/tortoise"
 }
 
@@ -105,5 +121,9 @@ if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
 fi
 
 echo ""
-echo "Run Tortoise:"
-echo "  tortoise --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --port 8089 --max-context 262144 --max-slots 4"
+echo "Done! Next steps:"
+echo "  1. Download the model (about 47 GB):"
+echo "       pip install -U huggingface_hub"
+echo "       hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4"
+echo "  2. Start Tortoise:"
+echo "       tortoise-start"
