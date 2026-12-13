@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-13 | `v0.1.7` (Adaptive DFlash2 `T=2..8` + Bank-Conflict-Free FP32 Q2 LM-Head + Coalesced FP8 HC) | `bea42a6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **106.6 code / 72.9 prose / 178.5 struct** *(SparkModelBench)* | **177.5 agg** *(C4 145.7, C8 code)* | — | — | **0.03 s** *(32K replay, 1.27M tok/s; 262K 4.25M)* |
 | 2026-12-13 | `v0.1.6` (FP8 Dense/HC + Q2/BF16 LM-head + DFlash2 + L2-HC + FP8 TC) | `f9d09c8` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **90.4 code / 126.3 struct** *(SparkModelBench)* | **175.7 agg** *(C8 code)* | — | — | **0.03 s** *(32K replay, 1.28M tok/s)* |
 | 2026-12-13 | `v0.1.5` (FP8 Dense/HC + Q2/BF16 LM-head + `--mtp 1`) | `3bf62a4` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 85.0 code / 90.6 struct *(SparkModelBench)* | **162.7 agg** *(C8 code)* | — | — | **0.02 s** *(32K replay, 1.37M tok/s)* |
 | 2026-12-12 | `v0.1.4` (`--mtp 1`, 8K prefill + FP4 TC fused MoE) | `1e2659e` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.3 tok/s *(86.8–92.4 real)* | **181.0 tok/s** (**156.0 avg**) | 69.2 tok/s | **172.3 tok/s** (**147.3 avg**) | **0.58 s** (14.4× vs 8.36 s cold) |
@@ -14,6 +15,20 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-13` — `v0.1.7` (commit `bea42a6`, Adaptive DFlash2 `T=2..8` + Bank-Conflict-Free FP32 Q2 LM-Head + Coalesced FP8 HC)
+
+![Tortoise SparkModelBench 7-Lane Progression (NVIDIA GB10)](sparkmodelbench_progress_gb10.png)
+
+*(Vector source: [sparkmodelbench_progress_gb10.svg](sparkmodelbench_progress_gb10.svg), generator: [plot_sparkmodelbench.py](plot_sparkmodelbench.py))*
+
+### What Changed
+- **Bank-Conflict-Free Exact FP32 `q2_lmhead_screen_k2048_kernel`:** Preloads `x` transposed in SMEM (`s_x[M][32][32]`) with register-only 2-bit unpacking and exact FP32 accumulation (eliminating `M×` redundant weight unpacking and SMEM bank conflicts while preserving exact `10/12` RigMark Quality).
+- **Coalesced FP8 Hyper-Connection Kernels (`hc_mix_up_streams_fp8` & `hc_mix_down_silu_inject_fp8`):** Static `M=1..8` dispatch, 2 warps/block for `mix_down` (`22.9 → 20.1 µs`), coalesced 128B loads + halved register footprint for `mix_up` (`27.5 → 18.4 µs`).
+- **Confidence-Trimmed Adaptive DFlash2 (`B=1`, `T=2..8`):** Drafts `blk_sz=8` via CUDA Graph and dynamically trims verify width by cumulative top-16 draft softmax probability (`TORTOISE_DFLASH_TRIM_THRESH=0.25`) — short verify on prose, deep verify (`T=6..8`) on code and structured JSON.
+- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`):** **`69.2`** (`+1.0` vs `v0.1.6`, `+6.9` vs `v0.1.4`) — **PERFECT `20.0 / 20.0` Fidelity** (`0.92431` overall NLL: `1.32533` short / `0.61584` 32K, `0` non-finite, **`24/24` 2-hop needles**), **`10/12` RigMark Quality** (`4/4` coding incl. both Go `gofmt` checks), **`106.6` code (+17.9%) / `72.9` prose (+15.7%) / `178.5` structured (+41.3%) tok/s**, **`3,995–4,063` tok/s cold prefill** (`8K–64K`, `3,818` @ `128K`, `3,523` @ `262K`, replay up to **`4.25M tok/s`**), **`C4` `145.7` / `C8` `177.5 tok/s`**, **`35.12 s` staggered C4** (`0.82–0.98 s` gap).
 
 ---
 
