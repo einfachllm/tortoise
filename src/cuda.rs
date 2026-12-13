@@ -46,6 +46,10 @@ extern "C" {
         x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
         y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
     );
+    pub fn launch_fp8_gemm_skinny_tc_nt(
+        x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
+        y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
+    );
     pub fn launch_quantize_bf16_to_q2_group64(
         src_bf16: *const c_void, dst_q2: *mut u8, dst_scale_bf16: *mut c_void, n: i32, k: i32,
     );
@@ -79,6 +83,12 @@ extern "C" {
         a_fp4: *const u8, a_scale_swz: *const u8,
         b_fp4: *const u8, b_scale_swz: *const u8,
         c_bf16: *mut c_void,
+    ) -> i32;
+    pub fn cublaslt_gemm_fp8_nt(
+        m: i32, n: i32, k: i32,
+        a_fp8: *const u8, a_scale: *const f32,
+        w_fp8: *const u8, w_scale: *const f32,
+        c_out: *mut c_void, out_f32: i32,
     ) -> i32;
     pub fn launch_scale_rows_bf16(
         data_bf16: *mut c_void, col_scale: *const f32, scalar_scale_dev: *const f32, m: i32, n: i32,
@@ -237,7 +247,7 @@ extern "C" {
     );
     pub fn launch_dflash_qk_norm_rope_bf16(
         q: *mut c_void, k: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
-        t: i32, start_pos: i32, eps: f32, rope_theta: f32,
+        t: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
     );
     pub fn launch_dflash_kv_write_bf16(
         k_in: *const c_void, v_in: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
@@ -246,10 +256,15 @@ extern "C" {
     pub fn launch_dflash_block_attn_bf16(
         q: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
         block_k: *const c_void, block_v: *const c_void, out: *mut c_void,
-        block_size: i32, ctx_len: i32, cache_cap: i32,
+        block_size: i32, ctx_len: i32, d_ctx_len: *const i32, cache_cap: i32,
     );
     pub fn launch_topk16_f32(logits: *const f32, out_ids: *mut i32, out_vals: *mut f32, b: i32, vocab_size: i32);
     pub fn launch_copy_tap_bf16(hyper: *const c_void, dst_taps: *mut c_void, t: i32, h: i32, tap_idx: i32, num_taps: i32);
+    pub fn launch_copy_block_in_tap_bf16(block_in: *const c_void, dst_taps: *mut c_void, t: i32, h: i32, tap_idx: i32, num_taps: i32);
+    pub fn launch_dflash_candidate_selector_bf16(
+        blk_ids: *mut i32, topk_ids: *const i32, topk_vals: *const f32,
+        sel_h: *const c_void, pred_cb: *const c_void, succ_cb: *const c_void, n_slots: i32,
+    );
 
     // Continuous Batching (B <= 8 parallel coding agents!)
     pub fn launch_dilated_conv1d_silu_batched_slots_bf16(
@@ -515,18 +530,25 @@ impl CublasHandle {
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
             LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
             LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
-                if out_f32 && *k == 2048 && (1..=8).contains(&m) {
-                    unsafe {
-                        launch_q2_bf16_lmhead_rescore(
-                            a,
-                            q2_data.as_u8_ptr(),
-                            q2_scale.as_ptr(),
-                            bf16_data.as_ptr(),
-                            scratch_bf16.as_mut_i32_ptr(),
-                            c as *mut f32,
-                            m,
-                            *n,
-                        );
+                if out_f32 && *k == 2048 && (1..=32).contains(&m) {
+                    let mut off = 0i32;
+                    while off < m {
+                        let chunk = (m - off).min(8);
+                        let a_ptr = unsafe { (a as *const u8).add((off as usize) * (*k as usize) * 2) as *const c_void };
+                        let c_ptr = unsafe { (c as *mut f32).add((off as usize) * (*n as usize)) };
+                        unsafe {
+                            launch_q2_bf16_lmhead_rescore(
+                                a_ptr,
+                                q2_data.as_u8_ptr(),
+                                q2_scale.as_ptr(),
+                                bf16_data.as_ptr(),
+                                scratch_bf16.as_mut_i32_ptr(),
+                                c_ptr,
+                                chunk,
+                                *n,
+                            );
+                        }
+                        off += chunk;
                     }
                     Ok(())
                 } else {
@@ -559,6 +581,30 @@ impl CublasHandle {
             }
             return Ok(());
         }
+        // Native Blackwell sm_121 cuBLASLt FP8 Tensor Cores when 4*M < 3*K (avoids scale_outer DRAM blowup on wide M=8192!)
+        if m >= 8 && (m as usize) * 4 < (w.k as usize) * 3 && (w.k & 15) == 0 && (w.n & 15) == 0 {
+            let act_fp8_bytes = ((m as usize) * (w.k as usize) + 255) & !255;
+            let act_sc_bytes = ((m as usize) * 4 + 255) & !255;
+            if act_fp8_bytes + act_sc_bytes <= scratch_bf16.len_bytes() {
+                let base = scratch_bf16.as_mut_u8_ptr();
+                let act_fp8 = base;
+                let act_sc = unsafe { base.add(act_fp8_bytes) as *mut f32 };
+                unsafe {
+                    launch_quantize_bf16_to_fp8_rowwise(a, act_fp8, act_sc, m, w.k);
+                }
+                let err = unsafe {
+                    cublaslt_gemm_fp8_nt(
+                        m, w.n, w.k,
+                        act_fp8, act_sc,
+                        w.data.as_u8_ptr(), w.scale.as_f32_ptr(),
+                        c, if out_f32 { 1 } else { 0 },
+                    )
+                };
+                if err == 0 {
+                    return Ok(());
+                }
+            }
+        }
         if m <= 8 {
             unsafe {
                 launch_fp8_gemm_small_m_nt(a, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c, m, w.n, w.k, if out_f32 { 1 } else { 0 });
@@ -567,14 +613,21 @@ impl CublasHandle {
         }
         let needed = (w.n as usize) * (w.k as usize) * 2;
         if needed > scratch_bf16.len_bytes() {
-            // Large matrix (e.g., FP8 lm_head [248320, 2048]) with small m: run per-row FP8 GEMV with zero scratch!
+            // Large FP8 matrix (e.g., draft_lm_head or full lm_head): tile in chunks of 8!
             let out_elem = if out_f32 { 4usize } else { 2usize };
-            for row in 0..(m as usize) {
-                let a_row = unsafe { (a as *const u8).add(row * (w.k as usize) * 2) as *const c_void };
-                let c_row = unsafe { (c as *mut u8).add(row * (w.n as usize) * out_elem) as *mut c_void };
+            let mut off = 0i32;
+            while off < m {
+                let chunk = (m - off).min(8);
+                let a_row = unsafe { (a as *const u8).add((off as usize) * (w.k as usize) * 2) as *const c_void };
+                let c_row = unsafe { (c as *mut u8).add((off as usize) * (w.n as usize) * out_elem) as *mut c_void };
                 unsafe {
-                    launch_fp8_gemv_nt(a_row, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c_row, w.n, w.k, if out_f32 { 1 } else { 0 });
+                    if chunk == 1 {
+                        launch_fp8_gemv_nt(a_row, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c_row, w.n, w.k, if out_f32 { 1 } else { 0 });
+                    } else {
+                        launch_fp8_gemm_small_m_nt(a_row, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c_row, chunk, w.n, w.k, if out_f32 { 1 } else { 0 });
+                    }
                 }
+                off += chunk;
             }
             return Ok(());
         }

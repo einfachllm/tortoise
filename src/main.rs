@@ -31,7 +31,7 @@ struct Args {
     model_dir: PathBuf,
     #[arg(long)]
     draft_dir: Option<PathBuf>,
-    /// Number of speculative draft tokens for DFlash2 (1..=7; default 3 -> T=4 verify).
+    /// Number of speculative draft tokens for DFlash2 (1..=7; default 3 -> T=4 verify at B=1, T=8 at B=2).
     #[arg(long, default_value_t = 3)]
     draft_k: usize,
     /// Native Qwen4 Multi-Token Prediction speculative depth (0=off, 1=MTP-1, 2=MTP-2, 3=MTP-3).
@@ -95,8 +95,8 @@ async fn main() -> Result<()> {
     }
     let dflash = if let Some(ref ddir) = args.draft_dir {
         let df_blk_sz = args.draft_k.clamp(1, 7) + 1;
-        info!("DFlash2 speculative config: draft_k={} (verify T={})", df_blk_sz - 1, df_blk_sz);
-        Some((DFlash2Model::load(ddir)?, df_blk_sz))
+        info!("DFlash2 speculative config: draft_k={} (verify T={} at B=1, auto-scaled for B>1)", df_blk_sz - 1, df_blk_sz);
+        Some((DFlash2Model::load(ddir, &model)?, df_blk_sz))
     } else {
         None
     };
