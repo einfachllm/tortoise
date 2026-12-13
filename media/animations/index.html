@@ -46,7 +46,7 @@ function txt(x, y, s, o = {}) {
 }
 function reveal(t, at, dur = .7) { const p = eo(seg(t, at, at + dur)); return { op: p, dy: (1 - p) * 26 }; }
 
-function chrome(t, dur, idx, foot) {
+function chrome(t, dur, idx, foot, note) {
   const fadeIn = seg(t, 0, .35), fadeOut = 1 - seg(t, dur - .35, dur);
   return {
     pre: `<rect width="${W}" height="${H}" fill="${C.bg}"/>
@@ -63,7 +63,8 @@ function chrome(t, dur, idx, foot) {
       ${STILL ? '' : txt(990, 100, `0${idx} <tspan fill="${C.dim}">/ 05</tspan>`, { font: MONO, size: 19, fill: C.or, anchor: 'end', ls: 1.5 })}`,
     post: `
       <line x1="90" y1="1238" x2="990" y2="1238" stroke="${C.line}"/>
-      ${txt(90, 1290, 'github.com/einfachllm/tortoise', { font: MONO, size: 16, fill: C.ink, weight: 700 })}
+      ${note ? txt(90, 1272, note, { font: MONO, size: 15, fill: C.mute }) : ''}
+      ${txt(90, note ? 1304 : 1290, 'github.com/einfachllm/tortoise', { font: MONO, size: 16, fill: C.ink, weight: 700 })}
       </g>
       ${STILL ? '' : `<rect x="0" y="${H - 6}" width="${W * clamp(t / dur)}" height="6" fill="${C.or}"/>`}`
   };
@@ -163,7 +164,7 @@ const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 S
 }};
 
 // ---------- scene 2: token generation, day 1 vs today ----------
-const S2 = { dur: 9, foot: 'Dec 10: first commit · Dec 11: v0.1.1 llama-benchy 1K · Dec 13: v0.1.6 SparkModelBench code', render(t) {
+const S2 = { dur: 9, note: 'Each = decode speed per agent · Total = all tokens ÷ wall-clock, incl. wait for 1st token', foot: 'Dec 10: first commit · Dec 11: v0.1.1 llama-benchy 1K · Dec 13: v0.1.6 SparkModelBench code', render(t) {
   const x0 = 150, x1 = 960, yT = 640, yB = 1100, XM = 110, YM = 200;
   const X = v => x0 + v / XM * (x1 - x0), Y = v => yB - v / YM * (yB - yT);
   const series = [
@@ -181,8 +182,8 @@ const S2 = { dur: 9, foot: 'Dec 10: first commit · Dec 11: v0.1.1 llama-benchy 
     g += txt(x0 - 16, Y(v) + 6, v, { font: MONO, size: 15, fill: C.dim, anchor: 'end' });
   }
   for (let v = 0; v <= 100; v += 20) g += txt(X(v), yB + 34, v, { font: MONO, size: 15, fill: C.dim, anchor: 'middle' });
-  g += txt(x1, yB + 66, 'TOK/S PER AGENT  →  FASTER FOR ONE AGENT', { font: MONO, size: 14, fill: C.mute, anchor: 'end', ls: 1 });
-  g += `<text transform="translate(${x0 - 70},${yT + 10}) rotate(-90)" font-family='${MONO}' font-size="14" fill="${C.mute}" text-anchor="end" letter-spacing="1">TOTAL TOK/S (ALL AGENTS)</text>`;
+  g += txt(x1, yB + 66, 'DECODE TOK/S PER AGENT  →', { font: MONO, size: 14, fill: C.mute, anchor: 'end', ls: 1 });
+  g += `<text transform="translate(${x0 - 70},${yT + 10}) rotate(-90)" font-family='${MONO}' font-size="14" fill="${C.mute}" text-anchor="end" letter-spacing="1">TOTAL TOK/S · ALL AGENTS · END-TO-END</text>`;
   g += '</g>';
   let lines = '';
   series.forEach((sr, si) => {
@@ -210,7 +211,7 @@ const S2 = { dur: 9, foot: 'Dec 10: first commit · Dec 11: v0.1.1 llama-benchy 
         const ly = P[i][1] + [58, -48, -40, 4][i];
         lines += `<g opacity="${r.op}" transform="translate(0,${r.dy})">
           ${txt(lx, ly, `${q[2]} · ${f1(q[1])} <tspan font-size="18" font-weight="600" fill="${C.mute}">total</tspan>`, { size: 28, weight: 800, fill: C.or, anchor })}
-          ${txt(lx, ly + 26, `${f1(q[0])} TOK/S EACH`, { font: MONO, size: 14, fill: C.ink, anchor, ls: 1 })}
+          ${txt(lx, ly + 26, `${f1(q[0])} TOK/S DECODE EACH`, { font: MONO, size: 14, fill: C.ink, anchor, ls: 1 })}
         </g>`;
       }
     });
@@ -227,7 +228,7 @@ const S2 = { dur: 9, foot: 'Dec 10: first commit · Dec 11: v0.1.1 llama-benchy 
     lg += `<g opacity="${r.op}"><line x1="${xx}" x2="${xx + 44}" y1="${yy - 6}" y2="${yy - 6}" stroke="${sr.col}" stroke-width="${Math.min(sr.w, 5)}" stroke-dasharray="${sr.dash}" stroke-linecap="round"/>${txt(xx + 58, yy, sr.name, { font: MONO, size: 15, fill: i === 2 ? C.or : C.mute, ls: 1.2, weight: i === 2 ? 700 : 400 })}</g>`;
   });
   // stat row
-  const stats = [['1 AGENT · TOK/S', 60.3, 95.9], ['4 AGENTS · TOTAL TOK/S', 76.6, 127.1], ['8 AGENTS · TOTAL TOK/S', null, 175.7]];
+  const stats = [['1 AGENT · DECODE TOK/S', 60.3, 95.9], ['4 AGENTS · TOTAL TOK/S', 76.6, 127.1], ['8 AGENTS · TOTAL TOK/S', null, 175.7]];
   let st = '';
   stats.forEach((sv, i) => {
     const a = 5.0 + i * .25, r = reveal(t, a, .5), c = eo(seg(t, a + .1, a + 1.3));
@@ -377,7 +378,7 @@ const stage = document.getElementById('stage');
 
 function draw(i, t) {
   const S = SCENES[i];
-  const ch = chrome(t, S.dur, i + 1, S.foot);
+  const ch = chrome(t, S.dur, i + 1, S.foot, S.note);
   stage.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${ch.pre}${S.render(t)}${ch.post}</svg>`;
 }
 
