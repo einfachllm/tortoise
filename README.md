@@ -15,29 +15,30 @@ There are two kinds of numbers below, and they measure different things:
 
 Full methodology, raw output and version history: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
 
-### llama-benchy (`1K in / 256 out`, cold, no prefix cache)
+### llama-benchy (`1K in / 256 out`, cold, no prefix cache — `v0.1.4`, `--mtp 1`)
 
 | Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Prefill Total | Avg TTFT |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| `B=1` | **75.7 tok/s** | 75.7 tok/s | 76.0 tok/s | 1,255 tok/s | 0.74 s |
-| `B=2` | 48.3 tok/s | 89.9 tok/s | 97.3 tok/s | 1,320 tok/s | 1.09 s |
-| `B=4` | 33.4 tok/s | **120.6 tok/s** | 135.7 tok/s | 1,700 tok/s | 1.56 s |
-| `B=8` | 21.0 tok/s | **144.2 tok/s** | **171.3 tok/s** | 1,786 tok/s | 2.65 s |
+| `B=1` | 69.3 tok/s *(86.8–92.4 real code/JSON)* | 69.3 tok/s | 70.0 tok/s | 1,146 tok/s | 0.83 s |
+| `B=2` | 48.0 tok/s | **93.3 tok/s** | 97.0 tok/s | 1,469 tok/s | 1.18 s |
+| `B=4` | **33.7 tok/s** | **123.1 tok/s** | **136.3 tok/s** | **1,947 tok/s** | **1.36 s** |
+| `B=8` | **22.0 tok/s** | **156.0 tok/s** | **181.0 tok/s** | **2,314 tok/s** | **2.03 s** |
 
-### llama-benchy (`32K cached prefix + 1K delta / 256 out`, coding-agent pattern)
+### llama-benchy (`32K cached prefix + 1K delta / 256 out`, coding-agent pattern — `v0.1.4`, `--mtp 1`)
 
 | Concurrency | Per-Agent Decode | Aggregate Decode (avg) | Aggregate Decode (peak) | Cached TTFT | Cold 32K TTFT |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| `B=1` | **73.9 tok/s** | 73.9 tok/s | 74.0 tok/s | **0.78 s** | 12.1 s |
-| `B=2` | 47.8 tok/s | 88.9 tok/s | 96.5 tok/s | 1.11 s | 20.2 s |
-| `B=4` | 32.4 tok/s | 113.8 tok/s | 131.0 tok/s | 1.78 s | 35.1 s |
-| `B=8` | **20.5 tok/s** | **137.2 tok/s** | **168.0 tok/s** | **2.99 s** | 65.5 s |
+| `B=1` | 69.2 tok/s | 69.2 tok/s | 70.0 tok/s | **0.58 s** | **8.36 s** (`3,553 tok/s`) |
+| `B=2` | 43.4 tok/s | 81.5 tok/s | 88.0 tok/s | **0.87 s** | **14.5 s** |
+| `B=4` | **33.0 tok/s** | **118.7 tok/s** | **133.7 tok/s** | **1.36 s** | **25.2 s** |
+| `B=8` | **21.1 tok/s** | **147.3 tok/s** | **172.3 tok/s** | **2.17 s** | **47.3 s** |
 
 ![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
 
+> **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`):** `v0.1.4` (`--mtp 1`) scores **`62.30` (#25 / 37)** across all 7 lanes — **86.8 code / 76.7 prose / 92.4 structured tok/s**, **3,796–3,998 tok/s** cold prefill (`8K–128K`, `3,433` @ `262K`, `0.02–0.06 s` warm replay up to `4.12M tok/s`), **24/24** 2-hop needles (`16K–128K`), **10/12** RigMark Quality, and **35.26 s** staggered C4.
 > **Native QSA Sparse Attention & 1M Context:** uses Qwen4's built-in 4:1 compressed QSA indexer (`budget=2048`) for both prefill and decode, keeping decode nearly flat up to 256K (**73.9 tok/s @ 32K**, **72.0 tok/s @ 64K**, **69.3 tok/s @ 128K**, **66.0 tok/s @ 256K**) with sub-second 1K warm TTFT up to 128K (`0.91 s`) and `--max-context 1048576` (1M) support.
-> **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 4096 --prefill-chunk-busy 2048 --prefill-share 1.0`). Tune `--prefill-chunk-busy 512 --prefill-share 0.5` to prioritize decode smoothness, or `--prefill-chunk-busy 4096` for maximum burst prefill throughput.
-> **Native MTP (`--mtp 1`):** optional single-layer Multi-Token Prediction using the checkpoint's built-in `mtp.*` weights (`--mtp 0` default). Boosts solo `B=1` coding/JSON decode to **~94 tok/s** (`+20%` over `--mtp 0`) and **75.2 tok/s @ 64K warm**, with 32K/64K prefix-cache support.
+> **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 8192 --prefill-chunk-busy 2048 --prefill-share 1.0`). Tune `--prefill-chunk-busy 512 --prefill-share 0.5` to prioritize decode smoothness, or `--prefill-chunk-busy 4096` for maximum burst prefill throughput.
+> **Native MTP (`--mtp 1|2|3`):** optional single-layer Multi-Token Prediction using the checkpoint's built-in `mtp.*` weights (`--mtp 0` default). Boosts real code/JSON decode to **86.8 / 92.4 tok/s** (`--mtp 1`, single + batched) and **90.8 / 96.5 tok/s** (`--mtp 2`) with zero prefill penalty (`~3.8–4.0K tok/s`).
 
 
 ## Quick Start
