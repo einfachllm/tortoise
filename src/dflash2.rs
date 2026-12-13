@@ -10,6 +10,7 @@ use tracing::info;
 
 use crate::cuda::*;
 use crate::model::{Qwen4Model, H, RMS_EPS, ROPE_THETA, VOCAB_SIZE};
+use crate::safetensors::Fp8Weight;
 
 pub const DFLASH_LAYERS: usize = 5;
 pub const DFLASH_BLOCK_SIZE: usize = 8;
@@ -59,6 +60,22 @@ impl SingleSafeTensors {
     fn upload_device(&self, name: &str) -> Result<DeviceBuf> {
         DeviceBuf::from_bytes(self.get_bytes(name)?)
     }
+
+    fn upload_device_fp8(&self, name: &str) -> Result<Fp8Weight> {
+        let m = self.tensors.get(name).with_context(|| format!("Missing DFlash2 tensor: {}", name))?;
+        let s = self.data_start + m.data_offsets[0];
+        let e = self.data_start + m.data_offsets[1];
+        let n = m.shape[0] as i32;
+        let k = m.shape[1] as i32;
+        let tmp = DeviceBuf::from_bytes(&self.mmap[s..e])?;
+        let data = DeviceBuf::alloc((n as usize) * (k as usize))?;
+        let scale = DeviceBuf::alloc((n as usize) * 4)?;
+        unsafe {
+            launch_quantize_bf16_to_fp8_rowwise(tmp.as_ptr(), data.as_mut_u8_ptr(), scale.as_mut_f32_ptr(), n, k);
+        }
+        sync()?;
+        Ok(Fp8Weight { data, scale, n, k })
+    }
 }
 
 pub struct DFlash2LayerWeights {
@@ -68,15 +85,15 @@ pub struct DFlash2LayerWeights {
     pub attn_conv_proj: DeviceBuf, // [512, 2048] bf16
     pub mlp_conv_base: DeviceBuf,  // [2, 2, 2048] bf16
     pub mlp_conv_proj: DeviceBuf,  // [512, 2048] bf16
-    pub q_proj: DeviceBuf,         // [2048, 2048] bf16
+    pub q_proj: Fp8Weight,         // [2048, 2048] fp8
     pub k_proj: DeviceBuf,         // [256, 2048] bf16
     pub v_proj: DeviceBuf,         // [256, 2048] bf16
-    pub o_proj: DeviceBuf,         // [2048, 2048] bf16
+    pub o_proj: Fp8Weight,         // [2048, 2048] fp8
     pub q_norm: DeviceBuf,         // [128] bf16
     pub k_norm: DeviceBuf,         // [128] bf16
-    pub gate_proj: DeviceBuf,      // [6144, 2048] bf16
-    pub up_proj: DeviceBuf,        // [6144, 2048] bf16
-    pub down_proj: DeviceBuf,      // [2048, 6144] bf16
+    pub gate_proj: Fp8Weight,      // [6144, 2048] fp8
+    pub up_proj: Fp8Weight,        // [6144, 2048] fp8
+    pub down_proj: Fp8Weight,      // [2048, 6144] fp8
 }
 
 pub struct DFlash2Model {
@@ -186,19 +203,19 @@ impl DFlash2Model {
                 attn_conv_proj: st.upload_device(&format!("{}.attention_conv.kernel_projection.weight", p))?,
                 mlp_conv_base: st.upload_device(&format!("{}.mlp_conv.base_kernel", p))?,
                 mlp_conv_proj: st.upload_device(&format!("{}.mlp_conv.kernel_projection.weight", p))?,
-                q_proj: st.upload_device(&format!("{}.self_attn.q_proj.weight", p))?,
+                q_proj: st.upload_device_fp8(&format!("{}.self_attn.q_proj.weight", p))?,
                 k_proj: st.upload_device(&format!("{}.self_attn.k_proj.weight", p))?,
                 v_proj: st.upload_device(&format!("{}.self_attn.v_proj.weight", p))?,
-                o_proj: st.upload_device(&format!("{}.self_attn.o_proj.weight", p))?,
+                o_proj: st.upload_device_fp8(&format!("{}.self_attn.o_proj.weight", p))?,
                 q_norm: st.upload_device(&format!("{}.self_attn.q_norm.weight", p))?,
                 k_norm: st.upload_device(&format!("{}.self_attn.k_norm.weight", p))?,
-                gate_proj: st.upload_device(&format!("{}.mlp.gate_proj.weight", p))?,
-                up_proj: st.upload_device(&format!("{}.mlp.up_proj.weight", p))?,
-                down_proj: st.upload_device(&format!("{}.mlp.down_proj.weight", p))?,
+                gate_proj: st.upload_device_fp8(&format!("{}.mlp.gate_proj.weight", p))?,
+                up_proj: st.upload_device_fp8(&format!("{}.mlp.up_proj.weight", p))?,
+                down_proj: st.upload_device_fp8(&format!("{}.mlp.down_proj.weight", p))?,
             });
         }
         sync()?;
-        info!("Loaded DFlash2 drafter (5 layers, block_size=8, CandidateSelector mmap'd)");
+        info!("Loaded DFlash2 drafter (5 FP8 layers, CandidateSelector mmap'd)");
         Ok(Self { st, fc, hidden_norm, norm, layers, selector_h_proj })
     }
 
@@ -282,7 +299,7 @@ impl DFlash2Model {
                 launch_dflash_grouped_conv_bf16(ws.blk_norm.as_ptr(), ws.blk_conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, 0);
             }
             // 2. Self-attention (context KV + bidirectional block KV)
-            target.cublas.linear_bf16_nt(bi, H as i32, H as i32, ws.blk_conv_out.as_ptr(), layer.q_proj.as_ptr(), ws.blk_q.as_mut_ptr(), false)?;
+            target.cublas.linear_fp8_nt(bi, &layer.q_proj, ws.blk_conv_out.as_ptr(), ws.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
             target.cublas.linear_bf16_nt(bi, 256, H as i32, ws.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws.blk_k.as_mut_ptr(), false)?;
             target.cublas.linear_bf16_nt(bi, 256, H as i32, ws.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws.blk_v.as_mut_ptr(), false)?;
             unsafe {
@@ -297,7 +314,7 @@ impl DFlash2Model {
                     bi, cache.ctx_len as i32, DFLASH_SLIDING_WINDOW as i32,
                 );
             }
-            target.cublas.linear_bf16_nt(bi, H as i32, H as i32, ws.blk_attn.as_ptr(), layer.o_proj.as_ptr(), ws.blk_o.as_mut_ptr(), false)?;
+            target.cublas.linear_fp8_nt(bi, &layer.o_proj, ws.blk_attn.as_ptr(), ws.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
             unsafe {
                 launch_dflash_grouped_conv_bf16(ws.blk_o.as_ptr(), ws.blk_conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, 1);
                 launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_ptr(), bi * H as i32);
@@ -311,12 +328,12 @@ impl DFlash2Model {
             unsafe {
                 launch_dflash_grouped_conv_bf16(ws.blk_norm.as_ptr(), ws.blk_conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, 0);
             }
-            target.cublas.linear_bf16_nt(bi, DFLASH_INTER as i32, H as i32, ws.blk_conv_out.as_ptr(), layer.gate_proj.as_ptr(), ws.blk_g.as_mut_ptr(), false)?;
-            target.cublas.linear_bf16_nt(bi, DFLASH_INTER as i32, H as i32, ws.blk_conv_out.as_ptr(), layer.up_proj.as_ptr(), ws.blk_u.as_mut_ptr(), false)?;
+            target.cublas.linear_fp8_nt(bi, &layer.gate_proj, ws.blk_conv_out.as_ptr(), ws.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
+            target.cublas.linear_fp8_nt(bi, &layer.up_proj, ws.blk_conv_out.as_ptr(), ws.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
             unsafe {
                 launch_silu_mul_bf16(ws.blk_g.as_ptr(), ws.blk_u.as_ptr(), ws.blk_g.as_mut_ptr(), bi * DFLASH_INTER as i32);
             }
-            target.cublas.linear_bf16_nt(bi, H as i32, DFLASH_INTER as i32, ws.blk_g.as_ptr(), layer.down_proj.as_ptr(), ws.blk_mlp.as_mut_ptr(), false)?;
+            target.cublas.linear_fp8_nt(bi, &layer.down_proj, ws.blk_g.as_ptr(), ws.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
             unsafe {
                 launch_dflash_grouped_conv_bf16(ws.blk_mlp.as_ptr(), ws.blk_conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, 1);
                 launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_ptr(), bi * H as i32);
@@ -334,7 +351,7 @@ impl DFlash2Model {
         let slots = n_slots as i32;
 
         // Target LM head on all proposal hidden states in ONE batched NVFP4 launch (reads lm_head ONCE!)
-        target.cublas.linear_nvfp4_nt(slots, &target.lm_head, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
+        target.cublas.linear_weight_nt(slots, &target.lm_head, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
         // Top-16 unary candidates per slot + selector hidden projection
         unsafe {
             launch_topk16_f32(ws.unary_logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), slots, VOCAB_SIZE as i32);

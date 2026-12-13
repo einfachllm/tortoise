@@ -362,7 +362,7 @@ impl MtpModel {
         // Final HC mixer on last row -> target.lm_head -> argmax
         self.run_hc_pre(&target.cublas, ws, &self.final_hc, t)?;
         let last_in = unsafe { (ws.block_in.as_ptr() as *const u8).add((t - 1) * H * 2) as *const c_void };
-        target.cublas.linear_nvfp4_nt(1, &target.lm_head, last_in, ws.logits.as_mut_ptr(), true, target_deq_scratch)?;
+        target.cublas.linear_weight_nt(1, &target.lm_head, last_in, ws.logits.as_mut_ptr(), true, target_deq_scratch)?;
         unsafe {
             launch_argmax_f32(ws.logits.as_f32_ptr(), ws.argmax_dev.as_mut_i32_ptr(), VOCAB_SIZE as i32);
         }

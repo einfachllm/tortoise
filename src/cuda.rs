@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 
-use crate::safetensors::{Fp8Weight, Nvfp4Weight};
+use crate::safetensors::{Fp8Weight, LinearWeight, Nvfp4Weight};
 
 extern "C" {
     fn cuda_init_device(device_id: i32) -> i32;
@@ -28,6 +28,9 @@ extern "C" {
     pub fn launch_bf16_gemv_nt(
         x_bf16: *const c_void, w_bf16: *const c_void, y: *mut c_void, n: i32, k: i32, out_f32: i32,
     );
+    pub fn launch_bf16_gemm_small_m_nt(
+        x_bf16: *const c_void, w_bf16: *const c_void, y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
+    );
 
     pub fn launch_quantize_bf16_to_fp8_rowwise(
         src_bf16: *const c_void, dst_fp8: *mut u8, dst_scale: *mut f32, n: i32, k: i32,
@@ -38,6 +41,17 @@ extern "C" {
     pub fn launch_fp8_gemv_nt(
         x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
         y: *mut c_void, n: i32, k: i32, out_f32: i32,
+    );
+    pub fn launch_fp8_gemm_small_m_nt(
+        x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
+        y: *mut c_void, m: i32, n: i32, k: i32, out_f32: i32,
+    );
+    pub fn launch_quantize_bf16_to_q2_group64(
+        src_bf16: *const c_void, dst_q2: *mut u8, dst_scale_bf16: *mut c_void, n: i32, k: i32,
+    );
+    pub fn launch_q2_bf16_lmhead_rescore(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
     );
     pub fn launch_quantize_bf16_to_nvfp4_group16(
         src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_fp8: *mut u8, dst_row_scale: *mut f32, n: i32, k: i32,
@@ -105,6 +119,16 @@ extern "C" {
         mid_bf16: *const c_void, normed_bf16: *const c_void,
         w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
         out_bf16: *mut c_void,
+        m: i32,
+    );
+    pub fn launch_hc_mix_down_silu_inject_fp8(
+        x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
+        inj_w_bf16: *const c_void, out_mid_bf16: *mut c_void, out_inj_bf16: *mut c_void,
+        m: i32,
+    );
+    pub fn launch_hc_mix_up_streams_fp8(
+        mid_bf16: *const c_void, normed_bf16: *const c_void,
+        w_fp8: *const u8, w_scale: *const f32, out_bf16: *mut c_void,
         m: i32,
     );
 
@@ -471,12 +495,60 @@ impl CublasHandle {
             }
             return Ok(());
         }
+        if (2..=8).contains(&m) && (k & 7) == 0 && n <= 512 {
+            unsafe {
+                launch_bf16_gemm_small_m_nt(a, b, c, m, n, k, if out_f32 { 1 } else { 0 });
+            }
+            return Ok(());
+        }
         let err = unsafe { cublas_gemm_bf16_nt(self.ptr, m, n, k, a, b, c, if out_f32 { 1 } else { 0 }) };
         if err != 0 { bail!("cublasGemmEx({}, {}, {}) failed: {}", m, n, k, err); }
         Ok(())
     }
 
-    #[allow(dead_code)]
+    pub fn linear_weight_nt(
+        &self, m: i32, w: &LinearWeight,
+        a: *const c_void, c: *mut c_void, out_f32: bool, scratch_bf16: &DeviceBuf,
+    ) -> Result<()> {
+        match w {
+            LinearWeight::Nvfp4(nw) => self.linear_nvfp4_nt(m, nw, a, c, out_f32, scratch_bf16),
+            LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
+            LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
+            LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
+                if out_f32 && *k == 2048 && (1..=8).contains(&m) {
+                    unsafe {
+                        launch_q2_bf16_lmhead_rescore(
+                            a,
+                            q2_data.as_u8_ptr(),
+                            q2_scale.as_ptr(),
+                            bf16_data.as_ptr(),
+                            scratch_bf16.as_mut_i32_ptr(),
+                            c as *mut f32,
+                            m,
+                            *n,
+                        );
+                    }
+                    Ok(())
+                } else {
+                    self.linear_bf16_nt(m, *n, *k, a, bf16_data.as_ptr(), c, out_f32)
+                }
+            }
+        }
+    }
+
+    /// Full exact matrix multiply (bypasses Q2 screening — used for full-vocab prompt logprobs).
+    pub fn linear_weight_full_nt(
+        &self, m: i32, w: &LinearWeight,
+        a: *const c_void, c: *mut c_void, out_f32: bool, scratch_bf16: &DeviceBuf,
+    ) -> Result<()> {
+        match w {
+            LinearWeight::Q2Bf16 { bf16_data, n, k, .. } => {
+                self.linear_bf16_nt(m, *n, *k, a, bf16_data.as_ptr(), c, out_f32)
+            }
+            _ => self.linear_weight_nt(m, w, a, c, out_f32, scratch_bf16),
+        }
+    }
+
     pub fn linear_fp8_nt(
         &self, m: i32, w: &Fp8Weight,
         a: *const c_void, c: *mut c_void, out_f32: bool, scratch_bf16: &DeviceBuf,
@@ -487,8 +559,25 @@ impl CublasHandle {
             }
             return Ok(());
         }
+        if m <= 8 {
+            unsafe {
+                launch_fp8_gemm_small_m_nt(a, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c, m, w.n, w.k, if out_f32 { 1 } else { 0 });
+            }
+            return Ok(());
+        }
         let needed = (w.n as usize) * (w.k as usize) * 2;
-        assert!(needed <= scratch_bf16.len_bytes(), "dequant_scratch too small: {} > {}", needed, scratch_bf16.len_bytes());
+        if needed > scratch_bf16.len_bytes() {
+            // Large matrix (e.g., FP8 lm_head [248320, 2048]) with small m: run per-row FP8 GEMV with zero scratch!
+            let out_elem = if out_f32 { 4usize } else { 2usize };
+            for row in 0..(m as usize) {
+                let a_row = unsafe { (a as *const u8).add(row * (w.k as usize) * 2) as *const c_void };
+                let c_row = unsafe { (c as *mut u8).add(row * (w.n as usize) * out_elem) as *mut c_void };
+                unsafe {
+                    launch_fp8_gemv_nt(a_row, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c_row, w.n, w.k, if out_f32 { 1 } else { 0 });
+                }
+            }
+            return Ok(());
+        }
         unsafe {
             launch_dequant_fp8_to_bf16_rowwise(w.data.as_u8_ptr(), w.scale.as_f32_ptr(), scratch_bf16.as_mut_ptr(), w.n, w.k);
         }

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::cuda::{
     launch_quantize_bf16_to_fp8_rowwise, launch_quantize_bf16_to_nvfp4_group16,
-    launch_swizzle_fp8_scales, DeviceBuf,
+    launch_quantize_bf16_to_q2_group64, launch_swizzle_fp8_scales, DeviceBuf,
 };
 
 #[derive(Debug, Deserialize, Clone)]
@@ -34,8 +34,73 @@ pub struct ShardedSafeTensors {
     tensor_to_shard: FxHashMap<String, usize>,
 }
 
+/// Runtime weight precision for dense projections and LM-head (loaded from BF16 checkpoint tensors).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearDtype {
+    Nvfp4,
+    Fp8,
+    Bf16,
+    Q2Bf16,
+}
+
+impl LinearDtype {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "nvfp4" | "fp4" => Ok(Self::Nvfp4),
+            "fp8" => Ok(Self::Fp8),
+            "bf16" => Ok(Self::Bf16),
+            "q2bf16" | "q2" => Ok(Self::Q2Bf16),
+            _ => bail!("Invalid linear dtype '{}': expected nvfp4, fp8, bf16, or q2bf16", s),
+        }
+    }
+}
+
+/// Layer-wise precision schedule for dense projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseSchedule {
+    Uniform(LinearDtype),
+    /// Outer 12 layers (0..6 and 34..40) + PLE in FP8, middle 28 layers in NVFP4.
+    Outer12Fp8,
+}
+
+impl DenseSchedule {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "outer12" | "outer12fp8" => Ok(Self::Outer12Fp8),
+            other => Ok(Self::Uniform(LinearDtype::parse(other)?)),
+        }
+    }
+
+    pub fn for_layer(self, layer_idx: usize) -> LinearDtype {
+        match self {
+            Self::Uniform(dt) => dt,
+            Self::Outer12Fp8 => {
+                if layer_idx < 6 || layer_idx >= 34 {
+                    LinearDtype::Fp8
+                } else {
+                    LinearDtype::Nvfp4
+                }
+            }
+        }
+    }
+
+    pub fn for_ple(self) -> LinearDtype {
+        match self {
+            Self::Uniform(dt) => dt,
+            Self::Outer12Fp8 => LinearDtype::Fp8,
+        }
+    }
+}
+
+/// Polymorphic 2D linear weight supporting NVFP4, row-wise FP8, exact BF16, or Q2-screen + BF16-rescore.
+pub enum LinearWeight {
+    Nvfp4(Nvfp4Weight),
+    Fp8(Fp8Weight),
+    Bf16 { data: DeviceBuf, n: i32, k: i32 },
+    Q2Bf16 { q2_data: DeviceBuf, q2_scale: DeviceBuf, bf16_data: DeviceBuf, n: i32, k: i32 },
+}
+
 /// Per-row FP8 E4M3FN quantized dense weight on GPU (`[N, K]` u8 + `[N]` f32 scale).
-#[allow(dead_code)]
 pub struct Fp8Weight {
     pub data: DeviceBuf,
     pub scale: DeviceBuf,
@@ -160,7 +225,6 @@ impl ShardedSafeTensors {
         DeviceBuf::from_bytes(bytes)
     }
 
-    #[allow(dead_code)]
     pub fn upload_device_fp8(&self, name: &str) -> Result<Fp8Weight> {
         let (bytes, meta) = self.get_bytes(name)?;
         if meta.dtype != "BF16" || meta.shape.len() != 2 {
@@ -219,6 +283,37 @@ impl ShardedSafeTensors {
         }
         crate::cuda::sync()?;
         Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, n, k })
+    }
+
+    pub fn upload_device_linear(&self, name: &str, dtype: LinearDtype) -> Result<LinearWeight> {
+        match dtype {
+            LinearDtype::Nvfp4 => Ok(LinearWeight::Nvfp4(self.upload_device_nvfp4(name)?)),
+            LinearDtype::Fp8 => Ok(LinearWeight::Fp8(self.upload_device_fp8(name)?)),
+            LinearDtype::Bf16 => {
+                let (bytes, meta) = self.get_bytes(name)?;
+                if meta.dtype != "BF16" || meta.shape.len() != 2 {
+                    bail!("upload_device_linear(bf16) expects 2D BF16 tensor, got {} {:?} for {}", meta.dtype, meta.shape, name);
+                }
+                let data = DeviceBuf::from_bytes(bytes)?;
+                Ok(LinearWeight::Bf16 { data, n: meta.shape[0] as i32, k: meta.shape[1] as i32 })
+            }
+            LinearDtype::Q2Bf16 => {
+                let (bytes, meta) = self.get_bytes(name)?;
+                if meta.dtype != "BF16" || meta.shape.len() != 2 || meta.shape[1] % 64 != 0 {
+                    bail!("upload_device_linear(q2bf16) expects 2D BF16 tensor with K%64==0, got {} {:?} for {}", meta.dtype, meta.shape, name);
+                }
+                let n = meta.shape[0] as i32;
+                let k = meta.shape[1] as i32;
+                let bf16_data = DeviceBuf::from_bytes(bytes)?;
+                let q2_data = DeviceBuf::alloc((n as usize) * (k as usize / 4))?;
+                let q2_scale = DeviceBuf::alloc((n as usize) * (k as usize / 64) * 2)?;
+                unsafe {
+                    launch_quantize_bf16_to_q2_group64(bf16_data.as_ptr(), q2_data.as_mut_u8_ptr(), q2_scale.as_mut_ptr(), n, k);
+                }
+                crate::cuda::sync()?;
+                Ok(LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k })
+            }
+        }
     }
 
     pub fn read_f32_scalar(&self, name: &str) -> Result<f32> {
