@@ -51,23 +51,23 @@
 <text x="508.0" y="552" text-anchor="middle" class="axis-label">Interactivity — Per-Stream Decode Speed (tok/s/agent)  →  Faster single agent</text>
 <text x="24" y="294.0" text-anchor="middle" class="axis-label" transform="rotate(-90 24 294.0)">Aggregate Throughput (tok/s, incl. prefill &amp; scheduling)</text>
 <polyline fill="none" stroke="#94a3b8" stroke-width="2.4" stroke-dasharray="6,4" stroke-linejoin="round" stroke-linecap="round" points="762.8,321.0 478.1,298.6 325.5,237.7 249.1,136.5"/>
-<polyline fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" points="831.9,308.5 461.1,299.3 365.4,199.0 251.5,132.8"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round" points="828.4,304.9 469.4,294.4 369.8,195.5 255.0,124.0"/>
 <circle cx="762.8" cy="321.0" r="4.5" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
 <circle cx="478.1" cy="298.6" r="4.5" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
 <circle cx="325.5" cy="237.7" r="4.5" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
 <circle cx="249.1" cy="136.5" r="4.5" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
-<circle cx="831.9" cy="308.5" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
-<text x="831.9" y="284.5" text-anchor="middle" class="pt-label" fill="#2563eb">C=1: 93.0 agg / 105.6 stream</text>
-<text x="831.9" y="297.5" text-anchor="middle" class="pt-sub">TTFT 0.31s</text>
-<circle cx="461.1" cy="299.3" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
-<text x="471.1" y="281.3" text-anchor="start" class="pt-label" fill="#2563eb">C=2: 97.4 agg / 53.4 stream</text>
-<text x="471.1" y="294.3" text-anchor="start" class="pt-sub">TTFT 0.37s</text>
-<circle cx="365.4" cy="199.0" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
-<text x="377.4" y="185.0" text-anchor="start" class="pt-label" fill="#2563eb">C=4: 145.7 agg / 39.9 stream</text>
-<text x="377.4" y="198.0" text-anchor="start" class="pt-sub">TTFT 0.70s</text>
-<circle cx="251.5" cy="132.8" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
-<text x="263.5" y="124.8" text-anchor="start" class="pt-label" fill="#2563eb">C=8: 177.5 agg / 23.9 stream</text>
-<text x="263.5" y="137.8" text-anchor="start" class="pt-sub">TTFT 0.86s</text>
+<circle cx="828.4" cy="304.9" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
+<text x="828.4" y="280.9" text-anchor="middle" class="pt-label" fill="#2563eb">C=1: 94.8 agg / 105.1 stream</text>
+<text x="828.4" y="293.9" text-anchor="middle" class="pt-sub">TTFT 0.28s</text>
+<circle cx="469.4" cy="294.4" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
+<text x="479.4" y="276.4" text-anchor="start" class="pt-label" fill="#2563eb">C=2: 99.8 agg / 54.6 stream</text>
+<text x="479.4" y="289.4" text-anchor="start" class="pt-sub">TTFT 0.34s</text>
+<circle cx="369.8" cy="195.5" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
+<text x="381.8" y="181.5" text-anchor="start" class="pt-label" fill="#2563eb">C=4: 147.3 agg / 40.5 stream</text>
+<text x="381.8" y="194.5" text-anchor="start" class="pt-sub">TTFT 0.66s</text>
+<circle cx="255.0" cy="124.0" r="6" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
+<text x="267.0" y="116.0" text-anchor="start" class="pt-label" fill="#2563eb">C=8: 181.8 agg / 24.4 stream</text>
+<text x="267.0" y="129.0" text-anchor="start" class="pt-sub">TTFT 0.79s</text>
 <text x="762.8" y="343.0" text-anchor="middle" class="pt-sub" fill="#64748b">v0.1.6 C=1: 87.0 / 95.9</text>
 <text x="470.1" y="320.6" text-anchor="end" class="pt-sub" fill="#64748b">v0.1.6 C=2: 97.8 / 55.8</text>
 <text x="315.5" y="255.7" text-anchor="end" class="pt-sub" fill="#64748b">v0.1.6 C=4: 127.1 / 34.3</text>
@@ -75,7 +75,7 @@
 <rect x="569" y="100" width="352" height="64" rx="7" fill="#ffffff" fill-opacity="0.94" stroke="#cbd5e1" stroke-width="1"/>
 <line x1="583" y1="122" x2="611" y2="122" stroke="#2563eb" stroke-width="3.2"/>
 <circle cx="597" cy="122" r="4.5" fill="#2563eb"/>
-<text x="621" y="126" class="legend" font-weight="600">v0.1.7 — Adaptive DFlash2 + FP32 Q2 + Coalesced HC</text>
+<text x="621" y="126" class="legend" font-weight="600">v0.1.8 — Adaptive DFlash2 + Zero-Scatter MoE + FP32 Q2</text>
 <line x1="583" y1="146" x2="611" y2="146" stroke="#94a3b8" stroke-width="2.4" stroke-dasharray="6,4"/>
 <circle cx="597" cy="146" r="4" fill="#ffffff" stroke="#94a3b8" stroke-width="2"/>
 <text x="621" y="150" class="legend" fill="#475569">v0.1.6 — Fixed DFlash2 (--draft-k 3) baseline</text>

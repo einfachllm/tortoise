@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="650" viewBox="0 0 1040 650" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
-<rect width="1040" height="650" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="740" viewBox="0 0 1040 740" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+<rect width="1040" height="740" fill="#ffffff"/>
 <text x="36" y="42" font-size="22" font-weight="700" fill="#0f172a">Tortoise — SparkModelBench 7-Lane Progression (NVIDIA GB10)</text>
 <text x="36" y="66" font-size="13.5" fill="#475569">Qwen4-35B-A3B-NVFP4 · 1× DGX Spark (tp1-128gb) · Official SparkIndex Composite (0–100)</text>
 <rect x="36" y="81" width="12" height="12" rx="2.5" fill="#2563eb"/>
@@ -14,28 +14,28 @@
 <text x="577.8" y="92" font-size="12" fill="#334155" font-weight="500">Decode (12)</text>
 <rect x="674.0" y="81" width="12" height="12" rx="2.5" fill="#0891b2"/>
 <text x="691.0" y="92" font-size="12" fill="#334155" font-weight="500">Concurrency (8)</text>
-<line x1="185.0" y1="108" x2="185.0" y2="498" stroke="#cbd5e1" stroke-width="1"/>
-<text x="185.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">0</text>
-<line x1="264.0" y1="108" x2="264.0" y2="498" stroke="#f1f5f9" stroke-width="1"/>
-<text x="264.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">10</text>
-<line x1="343.0" y1="108" x2="343.0" y2="498" stroke="#cbd5e1" stroke-width="1"/>
-<text x="343.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">20</text>
-<line x1="422.0" y1="108" x2="422.0" y2="498" stroke="#f1f5f9" stroke-width="1"/>
-<text x="422.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">30</text>
-<line x1="501.0" y1="108" x2="501.0" y2="498" stroke="#cbd5e1" stroke-width="1"/>
-<text x="501.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">40</text>
-<line x1="580.0" y1="108" x2="580.0" y2="498" stroke="#f1f5f9" stroke-width="1"/>
-<text x="580.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">50</text>
-<line x1="659.0" y1="108" x2="659.0" y2="498" stroke="#cbd5e1" stroke-width="1"/>
-<text x="659.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">60</text>
-<line x1="738.0" y1="108" x2="738.0" y2="498" stroke="#f1f5f9" stroke-width="1"/>
-<text x="738.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">70</text>
-<line x1="817.0" y1="108" x2="817.0" y2="498" stroke="#cbd5e1" stroke-width="1"/>
-<text x="817.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">80</text>
-<line x1="896.0" y1="108" x2="896.0" y2="498" stroke="#f1f5f9" stroke-width="1"/>
-<text x="896.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">90</text>
-<line x1="975.0" y1="108" x2="975.0" y2="498" stroke="#cbd5e1" stroke-width="1"/>
-<text x="975.0" y="516" text-anchor="middle" font-size="11.5" fill="#64748b">100</text>
+<line x1="185.0" y1="108" x2="185.0" y2="598" stroke="#cbd5e1" stroke-width="1"/>
+<text x="185.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">0</text>
+<line x1="264.0" y1="108" x2="264.0" y2="598" stroke="#f1f5f9" stroke-width="1"/>
+<text x="264.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">10</text>
+<line x1="343.0" y1="108" x2="343.0" y2="598" stroke="#cbd5e1" stroke-width="1"/>
+<text x="343.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">20</text>
+<line x1="422.0" y1="108" x2="422.0" y2="598" stroke="#f1f5f9" stroke-width="1"/>
+<text x="422.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">30</text>
+<line x1="501.0" y1="108" x2="501.0" y2="598" stroke="#cbd5e1" stroke-width="1"/>
+<text x="501.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">40</text>
+<line x1="580.0" y1="108" x2="580.0" y2="598" stroke="#f1f5f9" stroke-width="1"/>
+<text x="580.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">50</text>
+<line x1="659.0" y1="108" x2="659.0" y2="598" stroke="#cbd5e1" stroke-width="1"/>
+<text x="659.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">60</text>
+<line x1="738.0" y1="108" x2="738.0" y2="598" stroke="#f1f5f9" stroke-width="1"/>
+<text x="738.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">70</text>
+<line x1="817.0" y1="108" x2="817.0" y2="598" stroke="#cbd5e1" stroke-width="1"/>
+<text x="817.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">80</text>
+<line x1="896.0" y1="108" x2="896.0" y2="598" stroke="#f1f5f9" stroke-width="1"/>
+<text x="896.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">90</text>
+<line x1="975.0" y1="108" x2="975.0" y2="598" stroke="#cbd5e1" stroke-width="1"/>
+<text x="975.0" y="616" text-anchor="middle" font-size="11.5" fill="#64748b">100</text>
 <text x="171" y="140" text-anchor="end" font-size="16" font-weight="600" fill="#334155">v0.1.4</text>
 <text x="171" y="158" text-anchor="end" font-size="11" fill="#64748b">NVFP4 + MTP-1</text>
 <rect x="185.0" y="118" width="171.4" height="54" rx="4" fill="#2563eb" opacity="0.85"/>
@@ -78,35 +78,50 @@
 <rect x="705.6" y="318" width="19.0" height="54" rx="4" fill="#0891b2" opacity="0.85"/>
 <text x="734.6" y="351.0" font-size="16" font-weight="700" fill="#334155">68.2 (+5.9)</text>
 <text x="185" y="388" font-size="11.5" fill="#475569">90.4 code · 126.3 struct · 10/12 Qual · 20.0/20 Fid · 36.1s C4 · 4,028 tok/s 32K</text>
-<text x="171" y="440" text-anchor="end" font-size="16" font-weight="700" fill="#0f172a">v0.1.7</text>
+<text x="171" y="440" text-anchor="end" font-size="16" font-weight="600" fill="#334155">v0.1.7</text>
 <text x="171" y="458" text-anchor="end" font-size="11" fill="#64748b">Adaptive DFlash2 + FP32 Q2 + Coalesced HC</text>
-<rect x="185.0" y="418" width="168.3" height="54" rx="4" fill="#2563eb" opacity="1.0"/>
+<rect x="185.0" y="418" width="168.3" height="54" rx="4" fill="#2563eb" opacity="0.85"/>
 <text x="269.1" y="450.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">21.3</text>
-<rect x="353.3" y="418" width="158.0" height="54" rx="0" fill="#059669" opacity="1.0"/>
+<rect x="353.3" y="418" width="158.0" height="54" rx="0" fill="#059669" opacity="0.85"/>
 <text x="432.3" y="450.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">20.0</text>
-<rect x="511.3" y="418" width="91.6" height="54" rx="0" fill="#d97706" opacity="1.0"/>
+<rect x="511.3" y="418" width="91.6" height="54" rx="0" fill="#d97706" opacity="0.85"/>
 <text x="557.1" y="450.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">11.6</text>
-<rect x="602.9" y="418" width="71.9" height="54" rx="0" fill="#7c3aed" opacity="1.0"/>
+<rect x="602.9" y="418" width="71.9" height="54" rx="0" fill="#7c3aed" opacity="0.85"/>
 <text x="638.9" y="450.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">9.1</text>
-<rect x="674.8" y="418" width="36.3" height="54" rx="0" fill="#dc2626" opacity="1.0"/>
+<rect x="674.8" y="418" width="36.3" height="54" rx="0" fill="#dc2626" opacity="0.85"/>
 <text x="693.0" y="450.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">4.6</text>
-<rect x="711.1" y="418" width="20.5" height="54" rx="4" fill="#0891b2" opacity="1.0"/>
-<text x="741.7" y="451.0" font-size="16" font-weight="700" fill="#0f172a">69.2 (+6.9)</text>
+<rect x="711.1" y="418" width="20.5" height="54" rx="4" fill="#0891b2" opacity="0.85"/>
+<text x="741.7" y="451.0" font-size="16" font-weight="700" fill="#334155">69.2 (+6.9)</text>
 <text x="185" y="488" font-size="11.5" fill="#475569">106.6 code · 178.5 struct · 10/12 Qual · 20.0/20 Fid · 35.1s C4 · 4,063 tok/s 32K</text>
-<rect x="36.0" y="536" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-<text x="50.0" y="558" font-size="11.5" font-weight="600" fill="#64748b">Fidelity & Needles</text>
-<text x="50.0" y="582" font-size="18" font-weight="700" fill="#0f172a">20.0 / 20.0</text>
-<text x="50.0" y="599" font-size="11" fill="#475569">0.92455 NLL · 24/24 2-hop</text>
-<rect x="281.0" y="536" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-<text x="295.0" y="558" font-size="11.5" font-weight="600" fill="#64748b">Structured / Code</text>
-<text x="295.0" y="582" font-size="18" font-weight="700" fill="#0f172a">126.3 / 90.4 tok/s</text>
-<text x="295.0" y="599" font-size="11" fill="#475569">15/15 output gates · DFlash2</text>
-<rect x="526.0" y="536" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-<text x="540.0" y="558" font-size="11.5" font-weight="600" fill="#64748b">Cold Prefill (32K)</text>
-<text x="540.0" y="582" font-size="18" font-weight="700" fill="#0f172a">4,028 tok/s</text>
-<text x="540.0" y="599" font-size="11" fill="#475569">3.62M tok/s warm replay</text>
-<rect x="771.0" y="536" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-<text x="785.0" y="558" font-size="11.5" font-weight="600" fill="#64748b">Concurrency (C8)</text>
-<text x="785.0" y="582" font-size="18" font-weight="700" fill="#0f172a">175.7 tok/s</text>
-<text x="785.0" y="599" font-size="11" fill="#475569">36.09s staggered C4 · 0.82s gap</text>
+<text x="171" y="540" text-anchor="end" font-size="16" font-weight="700" fill="#0f172a">v0.1.8</text>
+<text x="171" y="558" text-anchor="end" font-size="11" fill="#64748b">+ Zero-Scatter MoE + Pre-Quant Gather + HC512</text>
+<rect x="185.0" y="518" width="155.6" height="54" rx="4" fill="#2563eb" opacity="1.0"/>
+<text x="262.8" y="550.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">19.7</text>
+<rect x="340.6" y="518" width="158.0" height="54" rx="0" fill="#059669" opacity="1.0"/>
+<text x="419.6" y="550.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">20.0</text>
+<rect x="498.6" y="518" width="94.8" height="54" rx="0" fill="#d97706" opacity="1.0"/>
+<text x="546.0" y="550.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">12.0</text>
+<rect x="593.4" y="518" width="75.0" height="54" rx="0" fill="#7c3aed" opacity="1.0"/>
+<text x="631.0" y="550.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">9.5</text>
+<rect x="668.5" y="518" width="36.3" height="54" rx="0" fill="#dc2626" opacity="1.0"/>
+<text x="686.6" y="550.0" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff">4.6</text>
+<rect x="704.8" y="518" width="20.5" height="54" rx="4" fill="#0891b2" opacity="1.0"/>
+<text x="735.4" y="551.0" font-size="16" font-weight="700" fill="#0f172a">68.4 (+6.1)</text>
+<text x="185" y="588" font-size="11.5" fill="#475569">110.6 code · 170.2 struct · 9/12 Qual · 20.0/20 Fid · 32.8s C4 · 4,706 tok/s 32K</text>
+<rect x="36.0" y="636" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="50.0" y="658" font-size="11.5" font-weight="600" fill="#64748b">Fidelity & Needles</text>
+<text x="50.0" y="682" font-size="18" font-weight="700" fill="#0f172a">20.0 / 20.0</text>
+<text x="50.0" y="699" font-size="11" fill="#475569">0.92455 NLL · 24/24 2-hop</text>
+<rect x="281.0" y="636" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="295.0" y="658" font-size="11.5" font-weight="600" fill="#64748b">Structured / Code</text>
+<text x="295.0" y="682" font-size="18" font-weight="700" fill="#0f172a">126.3 / 90.4 tok/s</text>
+<text x="295.0" y="699" font-size="11" fill="#475569">15/15 output gates · DFlash2</text>
+<rect x="526.0" y="636" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="540.0" y="658" font-size="11.5" font-weight="600" fill="#64748b">Cold Prefill (32K)</text>
+<text x="540.0" y="682" font-size="18" font-weight="700" fill="#0f172a">4,028 tok/s</text>
+<text x="540.0" y="699" font-size="11" fill="#475569">3.62M tok/s warm replay</text>
+<rect x="771.0" y="636" width="233.0" height="74" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+<text x="785.0" y="658" font-size="11.5" font-weight="600" fill="#64748b">Concurrency (C8)</text>
+<text x="785.0" y="682" font-size="18" font-weight="700" fill="#0f172a">175.7 tok/s</text>
+<text x="785.0" y="699" font-size="11" fill="#475569">36.09s staggered C4 · 0.82s gap</text>
 </svg>
