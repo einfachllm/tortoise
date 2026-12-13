@@ -230,7 +230,7 @@ void launch_dflash_grouped_conv_bf16(
 );
 void launch_dflash_qk_norm_rope_bf16(
     void* q, void* k, const void* q_norm_w, const void* k_norm_w,
-    int T, int start_pos, float eps, float rope_theta
+    int T, int start_pos, const int32_t* d_pos, float eps, float rope_theta
 );
 void launch_dflash_kv_write_bf16(
     const void* k_in, const void* v_in, void* k_cache, void* v_cache,
@@ -239,13 +239,20 @@ void launch_dflash_kv_write_bf16(
 void launch_dflash_block_attn_bf16(
     const void* q, const void* k_cache, const void* v_cache,
     const void* block_k, const void* block_v, void* out,
-    int block_size, int ctx_len, int cache_cap
+    int block_size, int ctx_len, const int32_t* d_ctx_len, int cache_cap
 );
 void launch_topk16_f32(
     const float* logits, int32_t* out_ids, float* out_vals, int B, int vocab_size
 );
 void launch_copy_tap_bf16(
     const void* hyper, void* dst_taps, int T, int H, int tap_idx, int num_taps
+);
+void launch_copy_block_in_tap_bf16(
+    const void* block_in, void* dst_taps, int T, int H, int tap_idx, int num_taps
+);
+void launch_dflash_candidate_selector_bf16(
+    int32_t* blk_ids, const int32_t* topk_ids, const float* topk_vals,
+    const void* sel_h, const void* pred_cb, const void* succ_cb, int n_slots
 );
 
 // Continuous Batching (B <= 8 parallel coding agents streaming simultaneously!)

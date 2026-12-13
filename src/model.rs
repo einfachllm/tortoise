@@ -19,6 +19,7 @@ pub const HC_DIM: usize = H * HC_COUNT; // 8192
 pub const HC_LOWRANK: usize = 256;
 pub const NUM_LAYERS: usize = 40;
 pub const VOCAB_SIZE: usize = 248320;
+pub const MAX_BATCH_VERIFY_T: usize = 32;
 pub const RMS_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10_000_000.0;
 
@@ -809,32 +810,34 @@ impl Workspace {
             moe_eu: DeviceBuf::alloc(16)?,
             moe_ed: DeviceBuf::alloc(max_t * H * 2)?,
             moe_acc_f32: DeviceBuf::alloc(max_t * H * 4)?,
-            moe_group_buf: DeviceBuf::alloc(4096)?,
+            moe_group_buf: DeviceBuf::alloc(5121 * 4)?,
             moe_tok_idx: DeviceBuf::alloc(max_t * TOP_K * 4)?,
             moe_tok_w: DeviceBuf::alloc(max_t * TOP_K * 4)?,
 
             dequant_scratch: DeviceBuf::alloc(
-                (max_t * (HC_DIM / 2) + ((max_t + 127) / 128) * 128 * 512 + 4096).max(HC_DIM * H * 2)
+                (max_t * HC_DIM + max_t * 4 + 4096)
+                    .max(max_t * (HC_DIM / 2) + ((max_t + 127) / 128) * 128 * 512 + 4096)
+                    .max(HC_DIM * H * 2)
             )?,
             logits: DeviceBuf::alloc(VOCAB_SIZE * 4)?,
             argmax_dev: DeviceBuf::alloc(4)?,
-            topk20_ids_dev: DeviceBuf::alloc(8 * 20 * 4)?,
-            topk20_vals_dev: DeviceBuf::alloc(8 * 20 * 4)?,
+            topk20_ids_dev: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * 20 * 4)?,
+            topk20_vals_dev: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * 20 * 4)?,
 
             dflash_taps: DeviceBuf::alloc(max_t * 5 * H * 2)?,
-            verify_logits: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * VOCAB_SIZE * 4)?,
-            verify_argmax: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * 4)?,
+            verify_logits: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * VOCAB_SIZE * 4)?,
+            verify_argmax: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * 4)?,
             ple_conv_backup: DeviceBuf::alloc(HC_DIM * PLE_CONV_STATE_LEN * 2)?,
-            ple_conv_in_hist: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * HC_DIM * 2)?,
+            ple_conv_in_hist: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * HC_DIM * 2)?,
             gdn_conv_backup: (0..30).map(|_| DeviceBuf::alloc(GDN_QKV_DIM * 3 * 2)).collect::<Result<Vec<_>>>()?,
             gdn_ssm_backup: (0..30).map(|_| DeviceBuf::alloc(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 2)).collect::<Result<Vec<_>>>()?,
-            gdn_qkv_in_hist: (0..30).map(|_| DeviceBuf::alloc(DFLASH_BLOCK_SIZE * GDN_QKV_DIM * 2)).collect::<Result<Vec<_>>>()?,
-            gdn_qkv_conv_hist: (0..30).map(|_| DeviceBuf::alloc(DFLASH_BLOCK_SIZE * GDN_QKV_DIM * 2)).collect::<Result<Vec<_>>>()?,
-            gdn_a_hist: (0..30).map(|_| DeviceBuf::alloc(DFLASH_BLOCK_SIZE * GDN_V_HEADS * 2)).collect::<Result<Vec<_>>>()?,
-            gdn_b_hist: (0..30).map(|_| DeviceBuf::alloc(DFLASH_BLOCK_SIZE * GDN_V_HEADS * 2)).collect::<Result<Vec<_>>>()?,
-            batch_ple_backup: (0..4).map(|_| DeviceBuf::alloc(HC_DIM * PLE_CONV_STATE_LEN * 2)).collect::<Result<Vec<_>>>()?,
-            batch_gdn_conv_backup: (0..4).map(|_| (0..30).map(|_| DeviceBuf::alloc(GDN_QKV_DIM * 3 * 2)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?,
-            batch_gdn_ssm_backup: (0..4).map(|_| (0..30).map(|_| DeviceBuf::alloc(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 2)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?,
+            gdn_qkv_in_hist: (0..30).map(|_| DeviceBuf::alloc(MAX_BATCH_VERIFY_T * GDN_QKV_DIM * 2)).collect::<Result<Vec<_>>>()?,
+            gdn_qkv_conv_hist: (0..30).map(|_| DeviceBuf::alloc(MAX_BATCH_VERIFY_T * GDN_QKV_DIM * 2)).collect::<Result<Vec<_>>>()?,
+            gdn_a_hist: (0..30).map(|_| DeviceBuf::alloc(MAX_BATCH_VERIFY_T * GDN_V_HEADS * 2)).collect::<Result<Vec<_>>>()?,
+            gdn_b_hist: (0..30).map(|_| DeviceBuf::alloc(MAX_BATCH_VERIFY_T * GDN_V_HEADS * 2)).collect::<Result<Vec<_>>>()?,
+            batch_ple_backup: (0..8).map(|_| DeviceBuf::alloc(HC_DIM * PLE_CONV_STATE_LEN * 2)).collect::<Result<Vec<_>>>()?,
+            batch_gdn_conv_backup: (0..8).map(|_| (0..30).map(|_| DeviceBuf::alloc(GDN_QKV_DIM * 3 * 2)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?,
+            batch_gdn_ssm_backup: (0..8).map(|_| (0..30).map(|_| DeviceBuf::alloc(GDN_V_HEADS * GDN_HEAD_DIM * GDN_HEAD_DIM * 2)).collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>()?,
         })
     }
 }
@@ -924,8 +927,8 @@ impl Qwen4Model {
             return Ok(());
         }
 
-        // Fused FP8 Hyper-Connection fast path (t <= 8: 2 launches instead of 6, zero hc_mix_pre DRAM traffic!)
-        if t <= 8 {
+        // Fused FP8 Hyper-Connection fast path (t <= 7: 1-launch scalar is faster; t >= 8 uses cuBLASLt FP8 TC!)
+        if t <= 7 {
             if let (LinearWeight::Fp8(md), LinearWeight::Fp8(mu)) = (&hc.mix_down, &hc.mix_up) {
                 unsafe {
                     launch_group_rmsnorm_1pw_bf16(
@@ -946,6 +949,59 @@ impl Qwen4Model {
                         mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
                         ws.block_in.as_mut_ptr(), ti,
                     );
+                }
+                return Ok(());
+            }
+        }
+
+        // L2-cache-tiled prefill HC path (t >= 512): keeps hyper_norm_tile (4 MB) + hc_mix_pre_tile (4 MB)
+        // + dequantized mix_down/mix_up (4 MB each) 100% resident in GB10's 24 MB L2 cache -> cuts DRAM traffic ~5x!
+        if t >= 512 {
+            // Pre-dequantize mix_down and mix_up once if FP8 (4 MB each, stays hot in L2 across all tiles!)
+            let (md_bf16, mu_bf16) = match (&hc.mix_down, &hc.mix_up) {
+                (LinearWeight::Fp8(md), LinearWeight::Fp8(mu)) => {
+                    let md_bytes = (md.n as usize) * (md.k as usize) * 2;
+                    let md_ptr = ws.dequant_scratch.as_mut_ptr();
+                    let mu_ptr = unsafe { ws.dequant_scratch.as_mut_u8_ptr().add(md_bytes) as *mut c_void };
+                    unsafe {
+                        launch_dequant_fp8_to_bf16_rowwise(md.data.as_u8_ptr(), md.scale.as_f32_ptr(), md_ptr, md.n, md.k);
+                        launch_dequant_fp8_to_bf16_rowwise(mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(), mu_ptr, mu.n, mu.k);
+                    }
+                    (Some(md_ptr as *const c_void), Some(mu_ptr as *const c_void))
+                }
+                (LinearWeight::Bf16 { data: md, .. }, LinearWeight::Bf16 { data: mu, .. }) => {
+                    (Some(md.as_ptr()), Some(mu.as_ptr()))
+                }
+                _ => (None, None),
+            };
+            if let (Some(md_w), Some(mu_w)) = (md_bf16, mu_bf16) {
+                const HC_TILE: usize = 256;
+                let mut off = 0usize;
+                while off < t {
+                    let cur = (t - off).min(HC_TILE);
+                    let cur_i = cur as i32;
+                    let hyp_ptr = unsafe { (ws.hyper.as_ptr() as *const u8).add(off * HC_DIM * 2) as *const c_void };
+                    let blk_ptr = unsafe { (ws.block_in.as_mut_u8_ptr()).add(off * H * 2) as *mut c_void };
+                    // Reuse row 0..cur of ws.hyper_norm, ws.hc_mid, ws.hc_mix_pre so the same 8 MB stays hot in L2!
+                    unsafe {
+                        launch_group_rmsnorm_1pw_bf16(
+                            hyp_ptr, hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                            cur_i, HC_DIM as i32, H as i32, RMS_EPS,
+                        );
+                    }
+                    self.cublas.linear_bf16_nt(cur_i, HC_LOWRANK as i32, HC_DIM as i32, ws.hyper_norm.as_ptr(), md_w, ws.hc_mid.as_mut_ptr(), false)?;
+                    unsafe {
+                        launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (cur * HC_LOWRANK) as i32, 0.25);
+                    }
+                    self.cublas.linear_bf16_nt(cur_i, HC_DIM as i32, HC_LOWRANK as i32, ws.hc_mid.as_ptr(), mu_w, ws.hc_mix_pre.as_mut_ptr(), false)?;
+                    unsafe {
+                        launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), blk_ptr, cur_i, H as i32);
+                    }
+                    if let Some(ref inj_w) = hc.block_inject {
+                        let inj_out = unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * HC_COUNT * 2) as *mut c_void };
+                        self.cublas.linear_bf16_nt(cur_i, HC_COUNT as i32, HC_DIM as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), inj_out, false)?;
+                    }
+                    off += cur;
                 }
                 return Ok(());
             }
@@ -983,7 +1039,7 @@ impl Qwen4Model {
         // 2. Routed NVFP4 Experts
         let gw_bytes = MOE_INTER * (H / 2);
         let gs_bytes = MOE_INTER * (H / 16);
-        if (2..=8).contains(&t) {
+        if (2..=64).contains(&t) {
             unsafe {
                 launch_moe_nvfp4_grouped_small_t(
                     ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
@@ -1056,15 +1112,16 @@ impl Qwen4Model {
                 let count = counts[e];
                 if count == 0 { continue; }
                 let ci = count as i32;
+                let ci_pad = (ci + 31) & !31;
                 let off = offsets[e];
                 let tok_ptr = unsafe { ws.moe_tok_idx.as_i32_ptr().add(off) };
                 let w_ptr = unsafe { ws.moe_tok_w.as_f32_ptr().add(off) };
                 unsafe {
-                    // Fused gather + NVFP4 quantize (zero absmax pass, zero moe_gather DRAM write/read!)
+                    // Fused gather + NVFP4 quantize (in-kernel tail zeroing, zero cudaMemsetAsync!)
                     launch_moe_gather_quantize_nvfp4(ws.block_in.as_ptr(), tok_ptr, act_fp4, act_sc, ci, H as i32);
-                    // Single fused [ci, 1024] gate+up Blackwell FP4 Tensor Core GEMM!
+                    // Single fused [ci_pad, 1024] gate+up Blackwell FP4 Tensor Core GEMM (32-aligned for 95%+ plan cache hits!)
                     let e1 = cublaslt_gemm_nvfp4_nt(
-                        ci, (2 * MOE_INTER) as i32, H as i32,
+                        ci_pad, (2 * MOE_INTER) as i32, H as i32,
                         act_fp4, act_sc,
                         layer.experts.w_gate_up.as_u8_ptr().add(e * 2 * gw_bytes),
                         layer.experts.s_gate_up_swz.as_u8_ptr().add(e * 2 * gs_swz_bytes),
@@ -1073,14 +1130,14 @@ impl Qwen4Model {
                     if e1 != 0 {
                         bail!("cublaslt_gemm_nvfp4_nt MoE gate_up failed: {}", e1);
                     }
-                    // Fused SiLU(gate)*up + NVFP4 quantize for down_proj!
+                    // Fused SiLU(gate)*up + NVFP4 quantize for down_proj (zero cudaMemsetAsync!)
                     launch_moe_silu_mul_quantize_nvfp4(
                         ws.moe_eg.as_ptr(),
                         layer.experts.s2_gate.as_f32_ptr(), layer.experts.s2_up.as_f32_ptr(),
                         e as i32, act_fp4, act_sc, ci, MOE_INTER as i32,
                     );
                     let e3 = cublaslt_gemm_nvfp4_nt(
-                        ci, H as i32, MOE_INTER as i32,
+                        ci_pad, H as i32, MOE_INTER as i32,
                         act_fp4, act_sc,
                         layer.experts.w_down.as_u8_ptr().add(e * dw_bytes),
                         layer.experts.s_down_swz.as_u8_ptr().add(e * ds_swz_bytes),
@@ -1141,7 +1198,7 @@ impl Qwen4Model {
     ) -> Result<()> {
         debug_assert!(!segs.is_empty());
         debug_assert_eq!(segs.iter().map(|s| s.len).sum::<usize>(), t);
-        debug_assert!(segs.len() == 1 || (!record_taps && (!record_rollback || t <= DFLASH_BLOCK_SIZE)));
+        debug_assert!(segs.len() == 1 || !record_rollback || t <= MAX_BATCH_VERIFY_T);
         let ti = t as i32;
         // Byte offset of row `r` in a [*, dim] bf16 buffer
         let bf16_row = |buf: &DeviceBuf, r: usize, dim: usize| unsafe { (buf.as_mut_u8_ptr()).add(r * dim * 2) as *mut c_void };
@@ -1188,6 +1245,17 @@ impl Qwen4Model {
             // 1. Attention Hyper-Connection pre-mix
             let t0 = if prof { sync()?; Some(std::time::Instant::now()) } else { None };
             self.run_hc_pre(ws, &layer.attn_hc, t)?;
+            // Capture DFlash2 next-layer attn_hc pre-mixed readout taps at layers [20, 24, 28, 32, 36]
+            if record_taps {
+                if let Some(tap_idx) = DFLASH_TARGET_LAYERS.iter().position(|&id| id == l) {
+                    unsafe {
+                        launch_copy_block_in_tap_bf16(
+                            ws.block_in.as_ptr(), ws.dflash_taps.as_mut_ptr(),
+                            ti, H as i32, tap_idx as i32, DFLASH_TARGET_LAYERS.len() as i32,
+                        );
+                    }
+                }
+            }
             if let Some(s0) = t0 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
 
             // 2. Attention block (GDN or QSA)
@@ -1321,18 +1389,6 @@ impl Qwen4Model {
                 launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, H as i32);
             }
             if let Some(s0) = th2 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
-
-            // Capture DFlash2 auxiliary target tap if this layer is in [19, 23, 27, 31, 35]
-            if record_taps {
-                if let Some(tap_idx) = DFLASH_TARGET_LAYERS.iter().position(|&id| id == l) {
-                    unsafe {
-                        launch_copy_tap_bf16(
-                            ws.hyper.as_ptr(), ws.dflash_taps.as_mut_ptr(),
-                            ti, H as i32, tap_idx as i32, DFLASH_TARGET_LAYERS.len() as i32,
-                        );
-                    }
-                }
-            }
         }
         if prof {
             let tot = ms_hc + ms_gdn_proj + ms_gdn_rec + ms_qsa_proj + ms_qsa_attn + ms_moe;
@@ -1366,7 +1422,7 @@ impl Qwen4Model {
             }
         } else if compute_logits {
             self.run_hc_pre(ws, &self.final_hc_mixer, t)?;
-            if record_rollback && t <= DFLASH_BLOCK_SIZE {
+            if record_rollback && t <= MAX_BATCH_VERIFY_T {
                 // Compute logits for ALL t speculative block tokens in ONE batched launch!
                 self.cublas.linear_weight_nt(t as i32, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
             } else {
@@ -1388,6 +1444,7 @@ impl Qwen4Model {
         caches: &mut [&mut SessionCache],
         chunks: &[&[i32]],
         need_logits: &[bool],
+        record_taps: bool,
     ) -> Result<()> {
         let n = chunks.len();
         if n == 0 || caches.len() != n || need_logits.len() != n {
@@ -1424,7 +1481,7 @@ impl Qwen4Model {
             row += c.len();
         }
         let logit_segs: Vec<usize> = (0..n).filter(|&i| need_logits[i]).collect();
-        let res = self.execute_forward_ops_segs(ws, &segs, t, false, Some(&logit_segs), false, false);
+        let res = self.execute_forward_ops_segs(ws, &segs, t, false, Some(&logit_segs), record_taps, false);
         // Async H2D copies above read `ple_all` / `tokens`: keep them alive until the stream is done.
         let synced = sync();
         drop(segs);
@@ -1747,6 +1804,227 @@ impl Qwen4Model {
             }
         }
         cache.seq_len = start_pos + 1;
+        Ok(())
+    }
+
+    /// Batched DFlash2 speculative verification across `B` concurrent agents (`1 <= B <= 8`, `B * blk_sz <= 32`)!
+    /// Records both DFlash2 target taps (`ws.dflash_taps`) and GDN/PLE rollback history.
+    /// Returns `(results_per_agent: Vec<(n_accept 1..=blk_sz, bonus_tok)>, old_ple_prevs)`.
+    pub fn verify_batch_dflash(
+        &self,
+        ws: &mut Workspace,
+        caches: &mut [&mut SessionCache],
+        drafts: &[Vec<i32>],
+        temps: &[f32],
+        top_ps: &[f32],
+    ) -> Result<(Vec<(usize, i32)>, Vec<[i32; 2]>)> {
+        let b = drafts.len();
+        if b == 0 || b > 8 || caches.len() != b {
+            bail!("verify_batch_dflash: invalid batch size {}", b);
+        }
+        let blk_sz = drafts[0].len();
+        let t = b * blk_sz;
+        if blk_sz < 2 || t > MAX_BATCH_VERIFY_T {
+            bail!("verify_batch_dflash: invalid block size {} for B={} (T={})", blk_sz, b, t);
+        }
+
+        let mut old_ples = Vec::with_capacity(b);
+        let mut ple_all: Vec<u8> = Vec::with_capacity(t * H * 2);
+        let mut flat_toks: Vec<i32> = Vec::with_capacity(t);
+
+        for i in 0..b {
+            if caches[i].seq_len + blk_sz > caches[i].max_ctx {
+                bail!("Context exceeds max_ctx during verify_batch_dflash (slot {})", i);
+            }
+            old_ples.push(caches[i].ple_prev_tokens);
+            ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+            let mut gdn_idx = 0usize;
+            for l in &caches[i].layers {
+                if let LayerState::Gdn { conv_state, ssm_state } = l {
+                    ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                    ws.batch_gdn_ssm_backup[i][gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
+                    gdn_idx += 1;
+                }
+            }
+            self.compute_ple_embeddings_into(&drafts[i], &mut caches[i].ple_prev_tokens, &mut ws.ple_host_buf);
+            ple_all.extend_from_slice(&ws.ple_host_buf[..blk_sz * H * 2]);
+            flat_toks.extend_from_slice(&drafts[i]);
+        }
+
+        ws.ple_emb.copy_from_host_async(&ple_all)?;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(flat_toks.as_ptr() as *const u8, t * 4) };
+        ws.token_ids.copy_from_host_async(tok_bytes)?;
+
+        let mut segs = Vec::with_capacity(b);
+        for i in 0..b {
+            segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: caches[i].seq_len, d_pos: std::ptr::null() });
+        }
+        let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true);
+        drop(segs);
+        res?;
+
+        let all_greedy = temps.iter().all(|&temp| temp <= 1e-5);
+        let mut out = Vec::with_capacity(b);
+        if all_greedy {
+            unsafe {
+                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), t as i32, VOCAB_SIZE as i32);
+            }
+            let mut verified = vec![0i32; t];
+            let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, t * 4) };
+            ws.verify_argmax.copy_to_host(v_bytes)?;
+            for i in 0..b {
+                let base = i * blk_sz;
+                let mut k = 0usize;
+                while k < blk_sz - 1 && verified[base + k] == drafts[i][k + 1] {
+                    k += 1;
+                }
+                out.push((k + 1, verified[base + k]));
+            }
+        } else {
+            unsafe {
+                launch_topk20_batched_f32(
+                    ws.verify_logits.as_f32_ptr(),
+                    ws.topk20_ids_dev.as_mut_i32_ptr(),
+                    ws.topk20_vals_dev.as_mut_f32_ptr(),
+                    t as i32,
+                    VOCAB_SIZE as i32,
+                );
+            }
+            let mut ids = vec![0i32; t * 20];
+            let mut vals = vec![0.0f32; t * 20];
+            ws.topk20_ids_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) })?;
+            ws.topk20_vals_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) })?;
+            let mut rng = rand::thread_rng();
+            for i in 0..b {
+                let base = i * blk_sz;
+                let temp = temps[i];
+                let top_p = top_ps[i];
+                if temp <= 1e-5 {
+                    let mut k = 0usize;
+                    while k < blk_sz - 1 && ids[(base + k) * 20] == drafts[i][k + 1] {
+                        k += 1;
+                    }
+                    out.push((k + 1, ids[(base + k) * 20]));
+                    continue;
+                }
+                let build_dist = |row: usize| -> ([i32; 20], [f32; 20], usize) {
+                    let rbase = row * 20;
+                    let mut r_ids = [0i32; 20];
+                    let mut r_vals = [0.0f32; 20];
+                    r_ids.copy_from_slice(&ids[rbase..rbase + 20]);
+                    r_vals.copy_from_slice(&vals[rbase..rbase + 20]);
+                    for a in 0..20 {
+                        for c in (a + 1)..20 {
+                            if r_vals[c] > r_vals[a] {
+                                r_vals.swap(a, c);
+                                r_ids.swap(a, c);
+                            }
+                        }
+                    }
+                    let max_v = r_vals[0];
+                    let mut probs = [0.0f32; 20];
+                    let mut sum = 0.0f32;
+                    for a in 0..20 {
+                        probs[a] = ((r_vals[a] - max_v) / temp).exp();
+                        sum += probs[a];
+                    }
+                    for a in 0..20 { probs[a] /= sum; }
+                    let mut cum = 0.0f32;
+                    let mut cut = 20usize;
+                    for a in 0..20 {
+                        cum += probs[a];
+                        if cum >= top_p { cut = a + 1; break; }
+                    }
+                    let cut_sum: f32 = probs[..cut].iter().sum();
+                    for a in 0..cut { probs[a] /= cut_sum; }
+                    for a in cut..20 { probs[a] = 0.0; }
+                    (r_ids, probs, cut)
+                };
+                let mut k = 0usize;
+                let mut bonus = 0i32;
+                let mut rejected = false;
+                while k < blk_sz - 1 {
+                    let (r_ids, p, cut) = build_dist(base + k);
+                    let draft_tok = drafts[i][k + 1];
+                    let p_draft = r_ids[..cut].iter().position(|&id| id == draft_tok).map(|idx| p[idx]).unwrap_or(0.0);
+                    if rng.gen::<f32>() < p_draft {
+                        k += 1;
+                    } else {
+                        let mut u = rng.gen::<f32>();
+                        bonus = r_ids[0];
+                        for a in 0..cut {
+                            u -= p[a];
+                            if u <= 0.0 { bonus = r_ids[a]; break; }
+                        }
+                        rejected = true;
+                        break;
+                    }
+                }
+                if !rejected {
+                    let (r_ids, p, cut) = build_dist(base + k);
+                    let mut u = rng.gen::<f32>();
+                    bonus = r_ids[0];
+                    for a in 0..cut {
+                        u -= p[a];
+                        if u <= 0.0 { bonus = r_ids[a]; break; }
+                    }
+                }
+                out.push((k + 1, bonus));
+            }
+        }
+
+        for i in 0..b {
+            caches[i].seq_len += blk_sz;
+        }
+        Ok((out, old_ples))
+    }
+
+    /// Roll back a single agent `slot_in_batch` (`0..B`) from `start_pos + blk_sz` to `start_pos + n_accept`.
+    pub fn rollback_batch_dflash_slot(
+        &self,
+        ws: &Workspace,
+        cache: &mut SessionCache,
+        slot_in_batch: usize,
+        blk_sz: usize,
+        start_pos: usize,
+        n_accept: usize,
+        old_ple_prev: [i32; 2],
+        draft_block: &[i32],
+    ) -> Result<()> {
+        if n_accept >= blk_sz {
+            return Ok(());
+        }
+        let row = slot_in_batch * blk_sz;
+        let mut ple_prev = old_ple_prev;
+        for &tok in &draft_block[..n_accept] {
+            ple_prev = [ple_prev[1], tok];
+        }
+        cache.ple_prev_tokens = ple_prev;
+        cache.ple_conv_state.copy_from_raw_device(ws.batch_ple_backup[slot_in_batch].as_ptr(), cache.ple_conv_state.len_bytes())?;
+        let ple_in = unsafe { (ws.ple_conv_in_hist.as_ptr() as *const u8).add(row * HC_DIM * 2) as *const c_void };
+        unsafe {
+            launch_dilated_conv1d_silu_bf16(
+                ple_in, self.ple.conv1d_w.as_ptr(), cache.ple_conv_state.as_mut_ptr(),
+                ws.ple_conv_out.as_mut_ptr(), n_accept as i32, HC_DIM as i32, 4, 3,
+            );
+        }
+        let mut gdn_idx = 0usize;
+        for l in 0..NUM_LAYERS {
+            if let (AttnBlockWeights::Gdn(gdn), LayerState::Gdn { conv_state, ssm_state }) = (&self.layers[l].attn, &cache.layers[l]) {
+                conv_state.copy_from_raw_device(ws.batch_gdn_conv_backup[slot_in_batch][gdn_idx].as_ptr(), conv_state.len_bytes())?;
+                ssm_state.copy_from_raw_device(ws.batch_gdn_ssm_backup[slot_in_batch][gdn_idx].as_ptr(), ssm_state.len_bytes())?;
+                let qkv_in = unsafe { (ws.gdn_qkv_in_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_QKV_DIM * 2) as *const c_void };
+                let qkv_conv = unsafe { (ws.gdn_qkv_conv_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_QKV_DIM * 2) as *const c_void };
+                let a_in = unsafe { (ws.gdn_a_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_V_HEADS * 2) as *const c_void };
+                let b_in = unsafe { (ws.gdn_b_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_V_HEADS * 2) as *const c_void };
+                unsafe {
+                    launch_causal_conv1d_silu_bf16(qkv_in, gdn.conv1d_w.as_ptr(), conv_state.as_mut_ptr(), ws.qkv_conv.as_mut_ptr(), n_accept as i32, GDN_QKV_DIM as i32);
+                    launch_gdn_recurrent_bf16(qkv_conv, a_in, b_in, gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(), ssm_state.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), n_accept as i32);
+                }
+                gdn_idx += 1;
+            }
+        }
+        cache.seq_len = start_pos + n_accept;
         Ok(())
     }
 

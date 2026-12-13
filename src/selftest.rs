@@ -148,7 +148,7 @@ pub fn run(model: &Qwen4Model, tokenizer: &Qwen4Tokenizer) -> Result<()> {
             }
             let chunks: Vec<&[i32]> = plan.iter().map(|&(i, o, e)| &prompts[i][o..e]).collect();
             let need: Vec<bool> = plan.iter().map(|&(i, _, e)| e == prompts[i].len()).collect();
-            model.forward_prefill_batch(&mut ws, &mut refs, &chunks, &need)?;
+            model.forward_prefill_batch(&mut ws, &mut refs, &chunks, &need, false)?;
         }
         let mut row = 0;
         for &(i, _, e) in &plan {

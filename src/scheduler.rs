@@ -6,7 +6,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Workspace, DFLASH_SLIDING_WINDOW};
+use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot, DFlash2Workspace, DFLASH_SLIDING_WINDOW};
 use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, H, HC_DIM, PREFILL_CHUNK};
 use crate::mtp::{MtpCache, MtpModel, MtpSnapshot, MtpWorkspace};
 use crate::responses_api::{ResponseObject, ResponseStore, StoredResponse};
@@ -130,6 +130,7 @@ struct PrefixEntry {
     tokens: Vec<i32>,
     salt: Option<String>,
     snapshot: CacheSnapshot,
+    df_snapshot: Option<DFlash2Snapshot>,
     mtp_snapshot: Option<MtpSnapshot>,
     last_used: u64,
 }
@@ -147,11 +148,15 @@ fn insert_system_prefix(
     tokens: Vec<i32>,
     salt: Option<String>,
     snapshot: CacheSnapshot,
+    df_snapshot: Option<DFlash2Snapshot>,
     mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
 ) {
     if let Some(e) = sys_cache.iter_mut().find(|e| e.salt == salt && e.tokens == tokens) {
         e.last_used = tick;
+        if e.df_snapshot.is_none() && df_snapshot.is_some() {
+            e.df_snapshot = df_snapshot;
+        }
         if e.mtp_snapshot.is_none() && mtp_snapshot.is_some() {
             e.mtp_snapshot = mtp_snapshot;
         }
@@ -166,6 +171,7 @@ fn insert_system_prefix(
         tokens,
         salt,
         snapshot,
+        df_snapshot,
         mtp_snapshot,
         last_used: tick,
     });
@@ -176,11 +182,15 @@ fn insert_turn_prefix(
     tokens: Vec<i32>,
     salt: Option<String>,
     snapshot: CacheSnapshot,
+    df_snapshot: Option<DFlash2Snapshot>,
     mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
 ) {
     if let Some(e) = turn_cache.iter_mut().find(|e| e.salt == salt && e.tokens == tokens) {
         e.last_used = tick;
+        if e.df_snapshot.is_none() && df_snapshot.is_some() {
+            e.df_snapshot = df_snapshot;
+        }
         if e.mtp_snapshot.is_none() && mtp_snapshot.is_some() {
             e.mtp_snapshot = mtp_snapshot;
         }
@@ -197,6 +207,7 @@ fn insert_turn_prefix(
             tokens,
             salt,
             snapshot,
+            df_snapshot,
             mtp_snapshot,
             last_used: tick,
         };
@@ -205,6 +216,7 @@ fn insert_turn_prefix(
             tokens,
             salt,
             snapshot,
+            df_snapshot,
             mtp_snapshot,
             last_used: tick,
         });
@@ -250,8 +262,8 @@ pub fn spawn_scheduler(
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
 
     let mut workspace = Workspace::new(prefill_batch_tokens, max_context)?;
-    let df_ws = if dflash.is_some() {
-        Some(DFlash2Workspace::new(PREFILL_CHUNK)?)
+    let mut df_ws = if let Some((ref df, _)) = dflash {
+        Some(DFlash2Workspace::new(prefill_batch_tokens, df.hot_vocab)?)
     } else {
         None
     };
@@ -406,12 +418,20 @@ pub fn spawn_scheduler(
                         };
 
                         if let Some((is_sys, idx)) = chosen {
-                            use_dflash = false;
                             let rt0 = Instant::now();
                             let entry = if is_sys { &mut sys_prefix_cache[idx] } else { &mut turn_prefix_cache[idx] };
                             entry.last_used = tick;
                             prefix_matched = entry.tokens.len();
                             let r = slot.cache.restore(&entry.snapshot);
+                            if r.is_ok() && use_dflash {
+                                if let (Some(ref ds), Some(ref mut dc)) = (&entry.df_snapshot, &mut slot.df_cache) {
+                                    if dc.restore(ds).is_err() {
+                                        use_dflash = false;
+                                    }
+                                } else {
+                                    use_dflash = false;
+                                }
+                            }
                             if r.is_ok() && use_mtp {
                                 if let (Some(ref ms), Some(ref mut mc)) = (&entry.mtp_snapshot, &mut slot.mtp_cache) {
                                     if mc.restore(ms).is_err() {
@@ -521,9 +541,6 @@ pub fn spawn_scheduler(
                             break;
                         }
                         let p = &prefilling[i];
-                        if p.use_dflash && !plan.is_empty() {
-                            continue;
-                        }
                         let cap = budget;
                         let total = p.job.delta_tokens.len();
                         let mut end = (p.off + cap).min(total);
@@ -532,9 +549,6 @@ pub fn spawn_scheduler(
                         }
                         plan.push((i, p.off, end));
                         budget -= end - p.off;
-                        if p.use_dflash {
-                            break;
-                        }
                     }
                     let step_tokens: usize = plan.iter().map(|&(_, off, end)| end - off).sum();
                     let batched = plan.len() > 1;
@@ -563,7 +577,7 @@ pub fn spawn_scheduler(
                                 let ingest_n = end - ingest_start;
                                 let tap_row_off = ingest_start - off;
                                 let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * H * 2) as *const std::ffi::c_void };
-                                let _ = df.ingest_context_ptr(&model.cublas, dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off);
+                                let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off);
                             }
                         }
                         if r.is_ok() && p.use_mtp {
@@ -604,7 +618,33 @@ pub fn spawn_scheduler(
                         let chunks: Vec<&[i32]> = plan.iter().map(|&(pi, off, end)| &prefilling[pi].job.delta_tokens[off..end]).collect();
                         let need_logits: Vec<bool> = plan.iter().map(|&(pi, _, end)| end == prefilling[pi].job.delta_tokens.len()).collect();
                         let chunk_starts: Vec<usize> = plan.iter().map(|&(pi, _, _)| slots[prefilling[pi].slot_idx].cache.seq_len).collect();
-                        let r = model.forward_prefill_batch(&mut workspace, &mut cache_refs, &chunks, &need_logits);
+                        let need_any_dflash_taps = plan.iter().any(|&(pi, _, end)| {
+                            let p = &prefilling[pi];
+                            let total = p.job.delta_tokens.len();
+                            p.use_dflash && end > total.saturating_sub(DFLASH_SLIDING_WINDOW)
+                        });
+                        let r = model.forward_prefill_batch(&mut workspace, &mut cache_refs, &chunks, &need_logits, need_any_dflash_taps);
+                        if r.is_ok() && need_any_dflash_taps {
+                            if let (Some((ref df, _)), Some(ref dws)) = (&dflash, &df_ws) {
+                                let mut row_off = 0usize;
+                                for (k, &(pi, off, end)) in plan.iter().enumerate() {
+                                    let n = end - off;
+                                    let p = &prefilling[pi];
+                                    let total = p.job.delta_tokens.len();
+                                    let df_keep_start = total.saturating_sub(DFLASH_SLIDING_WINDOW);
+                                    if p.use_dflash && end > df_keep_start {
+                                        if let Some(ref mut dc) = slots[p.slot_idx].df_cache {
+                                            let ingest_start = off.max(df_keep_start);
+                                            let ingest_n = end - ingest_start;
+                                            let tap_row_off = row_off + (ingest_start - off);
+                                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * H * 2) as *const std::ffi::c_void };
+                                            let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, ingest_n, chunk_starts[k] + (ingest_start - off));
+                                        }
+                                    }
+                                    row_off += n;
+                                }
+                            }
+                        }
                         if r.is_ok() {
                             if let (Some((ref m, _)), Some(ref mws)) = (&mtp, &mtp_ws) {
                                 let mut row_off = 0usize;
@@ -680,6 +720,11 @@ pub fn spawn_scheduler(
                             p.compute_ms += step_ms * (end - off) as f64 / step_tokens.max(1) as f64;
                             if p.want_sys_snap && end == p.job.system_prefix_len {
                                 if let Ok(snap) = slot.cache.snapshot() {
+                                    let df_snap = if p.use_dflash {
+                                        slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok())
+                                    } else {
+                                        None
+                                    };
                                     let mtp_snap = if p.use_mtp {
                                         slot.mtp_cache.as_ref().and_then(|mc| mc.snapshot().ok())
                                     } else {
@@ -687,10 +732,10 @@ pub fn spawn_scheduler(
                                     };
                                     if p.job.cache_salt.is_some() {
                                         info!("prefix_cache_save resp={} kind=salted_replay tokens={}", p.job.resp_id, end);
-                                        insert_turn_prefix(&mut turn_prefix_cache, p.job.delta_tokens[..end].to_vec(), p.job.cache_salt.clone(), snap, mtp_snap, tick);
+                                        insert_turn_prefix(&mut turn_prefix_cache, p.job.delta_tokens[..end].to_vec(), p.job.cache_salt.clone(), snap, df_snap, mtp_snap, tick);
                                     } else {
                                         info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
-                                        insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), None, snap, mtp_snap, tick);
+                                        insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), None, snap, df_snap, mtp_snap, tick);
                                     }
                                 }
                             }
@@ -722,12 +767,17 @@ pub fn spawn_scheduler(
                                 && prefix_matched < job.delta_tokens.len()
                             {
                                 if let Ok(snap) = slot.cache.snapshot() {
+                                    let df_snap = if use_dflash {
+                                        slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok())
+                                    } else {
+                                        None
+                                    };
                                     let mtp_snap = if use_mtp {
                                         slot.mtp_cache.as_ref().and_then(|mc| mc.snapshot().ok())
                                     } else {
                                         None
                                     };
-                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), job.cache_salt.clone(), snap, mtp_snap, tick);
+                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), job.cache_salt.clone(), snap, df_snap, mtp_snap, tick);
                                 }
                             }
 
@@ -948,10 +998,10 @@ pub fn spawn_scheduler(
                     } else if a.use_dflash && dflash.as_ref().is_some_and(|&(_, blk_sz)| slot.cache.seq_len + blk_sz <= slot.cache.max_ctx) {
                         let (ref df, df_blk_sz) = dflash.as_ref().unwrap();
                         let df_blk_sz = *df_blk_sz;
-                        let dws = df_ws.as_ref().unwrap();
+                        let dws = df_ws.as_mut().unwrap();
                         let dc = slot.df_cache.as_mut().unwrap();
                         let anchor_pos = slot.cache.seq_len;
-                        let draft_blk = match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, df_blk_sz) {
+                        let draft_blk = match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, df_blk_sz, Some(a.slot_idx)) {
                             Ok(blk) => blk,
                             Err(e) => {
                                 error!("DFlash2 draft error: {:?}", e);
@@ -992,7 +1042,7 @@ pub fn spawn_scheduler(
                         a.df_acc_total += n_accept;
 
                         let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
-                        let _ = df.ingest_context(&model.cublas, dws, dc, &workspace.dflash_taps, n_accept, anchor_pos);
+                        let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, workspace.dflash_taps.as_ptr(), n_accept, anchor_pos);
 
                         let mut done = false;
                         let mut hit_eos = false;
@@ -1147,6 +1197,120 @@ pub fn spawn_scheduler(
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
                     }
+                } else if b <= 2
+                    && dflash.is_some()
+                    && active.iter().all(|a| {
+                        let base_blk = dflash.as_ref().unwrap().1;
+                        let blk_sz = base_blk.min(4);
+                        a.use_dflash && slots[a.slot_idx].cache.seq_len + blk_sz <= slots[a.slot_idx].cache.max_ctx
+                    })
+                {
+                    // Batched DFlash2 speculative decode for B = 2 (T <= 8, hits fused FP8 HC & small-M fast paths)!
+                    let (ref df, base_blk) = dflash.as_ref().unwrap();
+                    let blk_sz = (*base_blk).min(4);
+                    let dws = df_ws.as_mut().unwrap();
+                    let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
+                    let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len).collect();
+                    let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
+                    let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
+
+                    let mut drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
+                    let mut draft_ok = true;
+                    for (i, a) in active.iter().enumerate() {
+                        let dc = slots[a.slot_idx].df_cache.as_ref().unwrap();
+                        match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, start_positions[i], blk_sz, Some(a.slot_idx)) {
+                            Ok(blk) => drafts.push(blk),
+                            Err(e) => {
+                                error!("Batched DFlash2 draft error (slot {}): {:?}", a.slot_idx, e);
+                                draft_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !draft_ok {
+                        for a in &mut active { a.use_dflash = false; }
+                        continue;
+                    }
+
+                    let mut cache_ptrs: Vec<*mut SessionCache> = slot_indices
+                        .iter()
+                        .map(|&idx| &mut slots[idx].cache as *mut SessionCache)
+                        .collect();
+                    let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs
+                        .iter_mut()
+                        .map(|p| unsafe { &mut **p })
+                        .collect();
+
+                    let verified = match model.verify_batch_dflash(&mut workspace, &mut cache_refs, &drafts, &temps, &top_ps) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!("Batched DFlash2 verify error (B={}): {:?}", b, e);
+                            for a in active.drain(..) {
+                                slots[a.slot_idx].busy = false;
+                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                            }
+                            continue;
+                        }
+                    };
+                    let (results, old_ples) = verified;
+
+                    let mut still_active = Vec::with_capacity(b);
+                    for (i, mut a) in active.into_iter().enumerate() {
+                        let (n_accept, bonus) = results[i];
+                        let k = n_accept - 1;
+                        a.df_steps += 1;
+                        a.df_acc_total += n_accept;
+
+                        let slot = &mut slots[a.slot_idx];
+                        if n_accept < blk_sz {
+                            let _ = model.rollback_batch_dflash_slot(&workspace, &mut slot.cache, i, blk_sz, start_positions[i], n_accept, old_ples[i], &drafts[i]);
+                        }
+                        if let Some(ref mut dc) = slot.df_cache {
+                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add((i * blk_sz) * 5 * H * 2) as *const std::ffi::c_void };
+                            let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, n_accept, start_positions[i]);
+                        }
+
+                        let mut done = false;
+                        let mut hit_eos = false;
+                        for idx in 0..k {
+                            let tok = drafts[i][idx + 1];
+                            if use_suffix { slot.sam.push(tok); }
+                            a.output_tokens += 1;
+                            let _ = a.token_tx.send(JobEvent::Token(tok));
+                            let is_eos = !a.ignore_eos && (tok == IM_END_ID || tok == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
+                                done = true;
+                                break;
+                            }
+                        }
+                        if !done {
+                            if use_suffix { slot.sam.push(bonus); }
+                            a.output_tokens += 1;
+                            a.next_tok = bonus;
+                            let _ = a.token_tx.send(JobEvent::Token(bonus));
+                            let is_eos = !a.ignore_eos && (bonus == IM_END_ID || bonus == ENDOFTEXT_ID);
+                            if is_eos || a.output_tokens >= a.max_output_tokens {
+                                hit_eos = is_eos;
+                                done = true;
+                            }
+                        }
+                        if !done {
+                            still_active.push(a);
+                        } else {
+                            if a.df_steps > 0 {
+                                info!("dflash2_batch_stats resp={} B={} blk={} steps={} avg_accept={:.2}/{}", a.resp_id, b, blk_sz, a.df_steps, a.df_acc_total as f64 / a.df_steps as f64, blk_sz);
+                            }
+                            if hit_eos && a.store {
+                                let mut c_ref = [&mut slot.cache];
+                                let _ = model.decode_batch_slots(&mut workspace, &mut c_ref, &[IM_END_ID]);
+                            }
+                            let dec_s = a.decode_t0.elapsed().as_secs_f64();
+                            let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
+                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
+                        }
+                    }
+                    active = still_active;
                 } else if b <= 2
                     && mtp.is_some()
                     && active.iter().all(|a| a.use_mtp && a.mtp_drafts.len() >= 2 && slots[a.slot_idx].cache.seq_len + 2 <= slots[a.slot_idx].cache.max_ctx)
