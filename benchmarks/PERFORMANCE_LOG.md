@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-13 | `v0.1.6` (FP8 Dense/HC + Q2/BF16 LM-head + DFlash2 + L2-HC + FP8 TC) | `f9d09c8` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **90.4 code / 126.3 struct** *(SparkModelBench)* | **175.7 agg** *(C8 code)* | — | — | **0.03 s** *(32K replay, 1.28M tok/s)* |
 | 2026-12-13 | `v0.1.5` (FP8 Dense/HC + Q2/BF16 LM-head + `--mtp 1`) | `3bf62a4` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 85.0 code / 90.6 struct *(SparkModelBench)* | **162.7 agg** *(C8 code)* | — | — | **0.02 s** *(32K replay, 1.37M tok/s)* |
 | 2026-12-12 | `v0.1.4` (`--mtp 1`, 8K prefill + FP4 TC fused MoE) | `1e2659e` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.3 tok/s *(86.8–92.4 real)* | **181.0 tok/s** (**156.0 avg**) | 69.2 tok/s | **172.3 tok/s** (**147.3 avg**) | **0.58 s** (14.4× vs 8.36 s cold) |
 | 2026-12-12 | `feat/qsa-sparse-indexer` (Tortoise, QSA Sparse + 1M ctx) | `29c4cf3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | 171.3 tok/s (144.2 avg) | **73.9 tok/s** | 168.0 tok/s (137.2 avg) | 0.78 s (15.5× vs cold) |
@@ -13,6 +14,31 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-13` — `v0.1.6` (commit `f9d09c8`, Fixed DFlash2 + Hot-Vocab GPU Selector + cuBLASLt FP8 TC + L2-Tiled HC + 32-Aligned MoE)
+
+![Tortoise SparkModelBench 7-Lane Progression (NVIDIA GB10)](sparkmodelbench_progress_gb10.png)
+
+*(Vector source: [sparkmodelbench_progress_gb10.svg](sparkmodelbench_progress_gb10.svg), generator: [plot_sparkmodelbench.py](plot_sparkmodelbench.py))*
+
+### What Changed
+- **DFlash2 Next-Layer `attn_hc` Taps + Hot-Vocab GPU Selector + CUDA-Graphed Drafting:** Fixed DFlash2 target taps from raw `ws.hyper` mean at `[19,23,27,31,35]` to next-layer `attn_hc` pre-mixed readout (`ws.block_in`) at `[20,24,28,32,36]` (+42–53% acceptance), added a 64K hot-vocab FP8 draft LM head, FP8 `fc`, GPU-resident `CandidateSelector` kernel, per-`(slot, blk_sz)` CUDA-graphed drafting, DFlash2 prefix-cache snapshots, batched prefill tap capture, and `B=1..2` batched DFlash2 verify.
+- **Native `cuBLASLt` FP8 Tensor-Core GEMM (`M >= 8` & `4*M < 3*K`):** Eliminates FP8→BF16 DRAM dequant on `C=8` and short prefill, boosting `C=8` aggregate decode from `162.7 → 175.7 tok/s` (+8.0%) and short prefill +38%.
+- **L2-Tiled Hyper-Connection Prefill (`HC_TILE=256`) + Zero-Memset 32-Aligned NVFP4 MoE Prefill:** Keeps `hyper_norm` + `hc_mix_pre` inside GB10's 24 MB L2 cache and eliminates 20,480 per-chunk `cudaMemsetAsync` calls + `cuBLASLt` plan-cache misses, pushing 32K cold prefill over **4,028 tok/s** and cutting Staggered C4 wall time from `39.53 s → 36.09 s` (`-3.44 s`, `0.82 s` max gap).
+- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`):** **`68.80`** (`+4.50` vs `v0.1.5`, `+6.50` vs `v0.1.4`) — **PERFECT `20.0 / 20.0` Fidelity** (`0.92455` overall NLL: `1.32435` short / `0.61701` 32K, `0` non-finite, **`24/24` 2-hop needles** in `456.2 s`), **`10/12` RigMark Quality** (`4/4` coding incl. both Go `gofmt` checks, `15/15` decode gates), **`90.4` code / `63.0` prose / `126.3` structured tok/s**, **`3,801–4,028` tok/s cold prefill** (`8K–64K`, `3,619` @ `128K`, `3,446` @ `262K`, replay up to `3.62M tok/s`), **`C8` aggregate `175.73 tok/s`**, **`36.09 s` staggered C4**.
+
+### SparkModelBench 7-Lane Summary (`--dense-dtype fp8 --lm-head-dtype q2bf16 --hc-dtype fp8 --draft-k 3`)
+
+| Pillar (Max) | `v0.1.4` (`62.3`) | `v0.1.5` (`64.3`) | `v0.1.6` (`68.8`) | Notes |
+|---|---:|---:|---:|---|
+| **Quality (25)** | `21.7` (`10/12`) | `18.3` (`8/12`) | **`21.7` (`10/12`)** | `4/4` coding incl. both Go `gofmt` checks + `15/15` gates |
+| **Fidelity (20)** | `13.5` | **`20.0`** | **`20.0`** | `0.92455` NLL (`1.3244` short / `0.6170` 32K), `24/24` needles |
+| **Staggered C4 (20)** | `12.1` (`35.26 s`) | `11.5` (`39.53 s`) | **`12.0` (`36.09 s`)** | `0.82 s` max gap, `Full streams: True` all rounds |
+| **Prefill (15)** | `9.0` | `8.8` | **`9.0`** | `3,801–4,028 tok/s` cold (`8K–64K`), `3.62M tok/s` replay |
+| **Decode (12)** | `3.5` | `3.4` | **`3.7`** | `90.4` code / `63.0` prose / **`126.3` structured** (`15/15`) |
+| **Concurrency (8)** | `2.5` | `2.3` | **`2.4`** | C1 **`87.0`** / C2 **`97.8`** / C4 **`127.1`** / **C8 `175.7`** tok/s |
 
 ---
 
