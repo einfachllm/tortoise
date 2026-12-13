@@ -1297,24 +1297,13 @@ impl Qwen4Model {
                     for s in segs {
                         let LayerState::Gdn { ssm_state, .. } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
-                            if s.len >= 128 && ws.dequant_scratch.len_bytes() >= 58 * 1024 * 1024 {
-                                launch_gdn_chunked_wy_bf16(
-                                    bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
-                                    bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
-                                    bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
-                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
-                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM),
-                                    ws.dequant_scratch.as_mut_ptr(), s.len as i32,
-                                );
-                            } else {
-                                launch_gdn_recurrent_bf16(
-                                    bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
-                                    bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
-                                    bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
-                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
-                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM), s.len as i32,
-                                );
-                            }
+                            launch_gdn_recurrent_bf16(
+                                bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
+                                bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
+                                bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
+                                gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM), s.len as i32,
+                            );
                         }
                     }
                     if let Some(s0) = tr0 { sync()?; ms_gdn_rec += s0.elapsed().as_secs_f64() * 1000.0; }
