@@ -37,7 +37,7 @@ def render_png(svg: str, png_path: Path, width: int, height: int):
 
 
 def build_svg() -> str:
-    W, H = 1040, 650
+    W, H = 1040, 740
     # Versions and pillar scores (Quality/25, Fidelity/20, C4/20, Prefill/15, Decode/12, Concurrency/8)
     versions = [
         {
@@ -67,6 +67,13 @@ def build_svg() -> str:
             "total": 69.2,
             "pillars": [21.3, 20.0, 11.6, 9.1, 4.6, 2.6],
             "stats": "106.6 code · 178.5 struct · 10/12 Qual · 20.0/20 Fid · 35.1s C4 · 4,063 tok/s 32K",
+        },
+        {
+            "label": "v0.1.8",
+            "sub": "+ Zero-Scatter MoE + Pre-Quant Gather + HC512",
+            "total": 68.4,
+            "pillars": [19.7, 20.0, 12.0, 9.5, 4.6, 2.6],
+            "stats": "110.6 code · 170.2 struct · 9/12 Qual · 20.0/20 Fid · 32.8s C4 · 4,706 tok/s 32K",
         },
     ]
     pillar_names = ["Quality (25)", "Fidelity (20)", "Staggered C4 (20)", "Prefill (15)", "Decode (12)", "Concurrency (8)"]

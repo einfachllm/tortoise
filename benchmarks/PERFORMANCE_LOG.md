@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-14 | `v0.1.8` (Zero-Scatter MoE Gather-Reduce + Pre-Quant NVFP4 Gather + `HC_TILE=512` + Adaptive DFlash2) | `0a48fd2` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **110.6 code / 74.7 prose / 170.2 struct** *(SparkModelBench)* | **181.8 agg** *(C4 147.4, C8 code)* | — | — | **0.03 s** *(32K replay 1.26M; 262K 4.59M)* |
 | 2026-12-13 | `v0.1.7` (Adaptive DFlash2 `T=2..8` + Bank-Conflict-Free FP32 Q2 LM-Head + Coalesced FP8 HC) | `bea42a6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **106.6 code / 72.9 prose / 178.5 struct** *(SparkModelBench)* | **177.5 agg** *(C4 145.7, C8 code)* | — | — | **0.03 s** *(32K replay, 1.27M tok/s; 262K 4.25M)* |
 | 2026-12-13 | `v0.1.6` (FP8 Dense/HC + Q2/BF16 LM-head + DFlash2 + L2-HC + FP8 TC) | `f9d09c8` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **90.4 code / 126.3 struct** *(SparkModelBench)* | **175.7 agg** *(C8 code)* | — | — | **0.03 s** *(32K replay, 1.28M tok/s)* |
 | 2026-12-13 | `v0.1.5` (FP8 Dense/HC + Q2/BF16 LM-head + `--mtp 1`) | `3bf62a4` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 85.0 code / 90.6 struct *(SparkModelBench)* | **162.7 agg** *(C8 code)* | — | — | **0.02 s** *(32K replay, 1.37M tok/s)* |
@@ -15,6 +16,19 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-14` — `v0.1.8` (commit `0a48fd2`, Zero-Scatter MoE Gather-Reduce + Pre-Quantized NVFP4 Gather + `HC_TILE=512`)
+
+![Tortoise SparkModelBench 7-Lane Progression (NVIDIA GB10)](sparkmodelbench_progress_gb10.png)
+
+*(Vector source: [sparkmodelbench_progress_gb10.svg](sparkmodelbench_progress_gb10.svg), generator: [plot_sparkmodelbench.py](plot_sparkmodelbench.py))*
+
+### What Changed
+- **Zero-Scatter Prefill MoE (`moe_gather_reduce_bf16_kernel`) + Once-Per-Layer Pre-Quantized NVFP4 Gather:** Replaced 6,000 per-expert `moe_scatter_add_f32_scaled` launches (which thrashed GB10's 24 MB L2 across 64 MB `moe_acc_f32`), 40× 64 MB memsets, and 40× `f32_to_bf16` launches with a single coalesced `moe_gather_reduce_bf16` per layer (`265 → 50 ms`) plus once-per-layer NVFP4 input quantization (`84 → 53 ms`), cutting 8K prefill MoE **2.3× (`740 → 321 ms`)**.
+- **Wider L2-Tiled Hyper-Connection Prefill (`HC_TILE=512`):** Halves HC kernel launches while staying inside GB10's 24 MB L2 cache, keeping exact FP32 recurrent GDN prefill.
+- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`, PR #92):** **`68.4`** validated (`+0.2` vs `v0.1.6` even with `9/12` Quality; every speed pillar hit a new best) — **PERFECT `20.0 / 20.0` Fidelity** (`0.92482` overall NLL: `1.32614` short / `0.61609` 32K, `0` non-finite, **`24/24` 2-hop needles** in `396.6 s`), **`110.6` code (+22.3% vs `v0.1.6`) / `74.7` prose (+18.6%) / `170.2` structured (+34.8%) tok/s**, **`4,577–4,706` tok/s cold prefill** (`8K–64K`, `4,404` @ `128K`, `4,049` @ `262K`, replay up to **`4.59M tok/s`**), **`C4` `147.4` / `C8` `181.8 tok/s`**, **`32.83 s` staggered C4** (`-3.26 s` vs `v0.1.6`, `0.75–0.98 s` max gap).
 
 ---
 

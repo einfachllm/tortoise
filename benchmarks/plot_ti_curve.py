@@ -44,10 +44,10 @@ def build_ti_svg() -> str:
 
     # Official SparkModelBench RigMark Concurrency (code prompts, 256 out, median of 3 rounds)
     v016 = [
-        {"c": 1, "stream": 105.62, "agg": 93.05, "ttft": 0.31},
-        {"c": 2, "stream": 53.39, "agg": 97.44, "ttft": 0.37},
-        {"c": 4, "stream": 39.91, "agg": 145.69, "ttft": 0.70},
-        {"c": 8, "stream": 23.88, "agg": 177.52, "ttft": 0.86},
+        {"c": 1, "stream": 105.12, "agg": 94.75, "ttft": 0.28},
+        {"c": 2, "stream": 54.57, "agg": 99.82, "ttft": 0.34},
+        {"c": 4, "stream": 40.54, "agg": 147.35, "ttft": 0.66},
+        {"c": 8, "stream": 24.36, "agg": 181.75, "ttft": 0.79},
     ]
     v015 = [
         {"c": 1, "stream": 95.89, "agg": 87.04, "ttft": 0.29},
@@ -161,7 +161,7 @@ def build_ti_svg() -> str:
     lines.append(f'<rect x="{lx}" y="{ly}" width="352" height="64" rx="7" fill="#ffffff" fill-opacity="0.94" stroke="#cbd5e1" stroke-width="1"/>')
     lines.append(f'<line x1="{lx + 14}" y1="{ly + 22}" x2="{lx + 42}" y2="{ly + 22}" stroke="{c_v16}" stroke-width="3.2"/>')
     lines.append(f'<circle cx="{lx + 28}" cy="{ly + 22}" r="4.5" fill="{c_v16}"/>')
-    lines.append(f'<text x="{lx + 52}" y="{ly + 26}" class="legend" font-weight="600">v0.1.7 — Adaptive DFlash2 + FP32 Q2 + Coalesced HC</text>')
+    lines.append(f'<text x="{lx + 52}" y="{ly + 26}" class="legend" font-weight="600">v0.1.8 — Adaptive DFlash2 + Zero-Scatter MoE + FP32 Q2</text>')
 
     lines.append(f'<line x1="{lx + 14}" y1="{ly + 46}" x2="{lx + 42}" y2="{ly + 46}" stroke="{c_v15}" stroke-width="2.4" stroke-dasharray="6,4"/>')
     lines.append(f'<circle cx="{lx + 28}" cy="{ly + 46}" r="4" fill="#ffffff" stroke="{c_v15}" stroke-width="2"/>')
