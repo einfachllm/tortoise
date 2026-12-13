@@ -33,6 +33,8 @@ Full version history and historical `llama-benchy` sweeps: **[`benchmarks/PERFOR
 | `C=8` | **175.7 tok/s** | 23.5 tok/s | 0.81 s | | `128K` | 3,619 tok/s | 36.22 s | **0.05 s** (`2.51M tok/s`) |
 | | | | | | `262K` | 3,446 tok/s | 76.07 s | **0.07 s** (**`3.62M tok/s`**) |
 
+![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
+
 > **Native QSA Sparse Attention & 1M Context:** uses Qwen4's built-in 4:1 compressed QSA indexer (`budget=2048`) for both prefill and decode, keeping decode nearly flat up to 256K (**73.9 tok/s @ 32K**, **72.0 tok/s @ 64K**, **69.3 tok/s @ 128K**, **66.0 tok/s @ 256K**) with sub-second 1K warm TTFT up to 128K (`0.91 s`) and `--max-context 1048576` (1M) support.
 > **Speculative Decoding (`--draft-dir` DFlash2 & `--mtp 1|2|3`):** supports `Qwen4-35B-A3B-Dflash2` (64K hot-vocab FP8 draft head, GPU `CandidateSelector`, CUDA-graphed drafting, `B=1..2` batched verify) and native zero-extra-VRAM MTP (`--mtp 1|2|3`) + CPU Suffix Automaton (`--suffix`).
 > **Chunked & batched prefill:** enabled by default (`--prefill-batch-tokens 8192 --prefill-chunk-busy 2048 --prefill-share 1.0`) with L2-tiled Hyper-Connections (`HC_TILE=256`), zero-memset 32-aligned NVFP4 MoE, and `cuBLASLt` FP8 Tensor Cores (`M >= 8`).
@@ -46,12 +48,28 @@ Full version history and historical `llama-benchy` sweeps: **[`benchmarks/PERFOR
 # Install (verifies SHA256SUMS.txt automatically for prebuilt releases)
 curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
 
-# Run
+# Run (recommended v0.1.6 SparkModelBench 20/20-fidelity config with DFlash2)
 qwen4-engine \
   --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
+  --draft-dir /path/to/Qwen4-35B-A3B-Dflash2 \
+  --draft-k 3 \
+  --dense-dtype fp8 \
+  --lm-head-dtype q2bf16 \
+  --hc-dtype fp8 \
   --port 8089 \
-  --max-context 262144 \
-  --max-slots 4
+  --max-context 270336 \
+  --max-slots 8
+
+# Or without DFlash2 (uses built-in checkpoint MTP-1 weights, zero extra download):
+qwen4-engine \
+  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
+  --mtp 1 \
+  --dense-dtype fp8 \
+  --lm-head-dtype q2bf16 \
+  --hc-dtype fp8 \
+  --port 8089 \
+  --max-context 270336 \
+  --max-slots 8
 ```
 
 Build from source (`TORTOISE_CUDA_ARCH` defaults to `sm_121` on `aarch64` and `sm_120` on `x86_64`):
