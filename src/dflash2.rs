@@ -13,6 +13,8 @@ use crate::safetensors::{Fp8Weight, LinearWeight};
 
 pub const DFLASH_LAYERS: usize = 5;
 pub const DFLASH_BLOCK_SIZE: usize = 8;
+pub const DFLASH_MAX_BATCH_T: usize = 32;
+pub const DFLASH_MAX_BATCH_SLOTS: usize = 24;
 pub const DFLASH_MASK_TOKEN_ID: i32 = 248077;
 pub const DFLASH_SLIDING_WINDOW: usize = 2048;
 pub const DFLASH_INTER: usize = 6144;
@@ -169,26 +171,27 @@ pub struct DFlash2Workspace {
     pub ctx_k: DeviceBuf,         // [max_t, 256] bf16
     pub ctx_v: DeviceBuf,         // [max_t, 256] bf16
 
-    pub blk_ids: DeviceBuf,       // [8] i32
+    pub blk_ids: DeviceBuf,       // [DFLASH_MAX_BATCH_T] i32
     pub d_pos: DeviceBuf,         // [1] i32 (for CUDA Graph replay)
     pub d_ctx_len: DeviceBuf,     // [1] i32 (for CUDA Graph replay)
-    pub blk_h: DeviceBuf,         // [8, 2048] bf16
-    pub blk_norm: DeviceBuf,      // [8, 2048] bf16
-    pub blk_conv_c: DeviceBuf,    // [8, 512] bf16
-    pub blk_conv_out: DeviceBuf,  // [8, 2048] bf16
-    pub blk_q: DeviceBuf,         // [8, 2048] bf16
-    pub blk_k: DeviceBuf,         // [8, 256] bf16
-    pub blk_v: DeviceBuf,         // [8, 256] bf16
-    pub blk_attn: DeviceBuf,      // [8, 2048] bf16
-    pub blk_o: DeviceBuf,         // [8, 2048] bf16
-    pub blk_g: DeviceBuf,         // [8, 6144] bf16
-    pub blk_u: DeviceBuf,         // [8, 6144] bf16
-    pub blk_mlp: DeviceBuf,       // [8, 2048] bf16
+    pub blk_h: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 2048] bf16
+    pub blk_norm: DeviceBuf,      // [DFLASH_MAX_BATCH_T, 2048] bf16
+    pub blk_prop_h: DeviceBuf,    // [DFLASH_MAX_BATCH_SLOTS, 2048] bf16 (packed proposal hidden states)
+    pub blk_conv_c: DeviceBuf,    // [DFLASH_MAX_BATCH_T, 512] bf16
+    pub blk_conv_out: DeviceBuf,  // [DFLASH_MAX_BATCH_T, 2048] bf16
+    pub blk_q: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 2048] bf16
+    pub blk_k: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 256] bf16
+    pub blk_v: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 256] bf16
+    pub blk_attn: DeviceBuf,      // [DFLASH_MAX_BATCH_T, 2048] bf16
+    pub blk_o: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 2048] bf16
+    pub blk_g: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 6144] bf16
+    pub blk_u: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 6144] bf16
+    pub blk_mlp: DeviceBuf,       // [DFLASH_MAX_BATCH_T, 2048] bf16
 
-    pub unary_logits: DeviceBuf,  // [7, hot_vocab] f32
-    pub topk_ids: DeviceBuf,      // [7, 16] i32
-    pub topk_vals: DeviceBuf,     // [7, 16] f32
-    pub sel_h: DeviceBuf,         // [7, 256] bf16
+    pub unary_logits: DeviceBuf,  // [DFLASH_MAX_BATCH_SLOTS, hot_vocab] f32
+    pub topk_ids: DeviceBuf,      // [DFLASH_MAX_BATCH_SLOTS, 16] i32
+    pub topk_vals: DeviceBuf,     // [DFLASH_MAX_BATCH_SLOTS, 16] f32
+    pub sel_h: DeviceBuf,         // [DFLASH_MAX_BATCH_SLOTS, 256] bf16
 
     /// Persistent CUDA Graphs per (slot_idx, blk_sz) for zero-overhead drafting!
     pub draft_graphs: Vec<Vec<Option<CudaGraphExec>>>,
@@ -201,26 +204,27 @@ impl DFlash2Workspace {
             ctx_k: DeviceBuf::alloc(max_t * 256 * 2)?,
             ctx_v: DeviceBuf::alloc(max_t * 256 * 2)?,
 
-            blk_ids: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * 4)?,
+            blk_ids: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * 4)?,
             d_pos: DeviceBuf::alloc(4)?,
             d_ctx_len: DeviceBuf::alloc(4)?,
-            blk_h: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * H * 2)?,
-            blk_norm: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * H * 2)?,
-            blk_conv_c: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * 512 * 2)?,
-            blk_conv_out: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * H * 2)?,
-            blk_q: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * H * 2)?,
-            blk_k: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * 256 * 2)?,
-            blk_v: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * 256 * 2)?,
-            blk_attn: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * H * 2)?,
-            blk_o: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * H * 2)?,
-            blk_g: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * DFLASH_INTER * 2)?,
-            blk_u: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * DFLASH_INTER * 2)?,
-            blk_mlp: DeviceBuf::alloc(DFLASH_BLOCK_SIZE * H * 2)?,
+            blk_h: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
+            blk_norm: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
+            blk_prop_h: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * H * 2)?,
+            blk_conv_c: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * 512 * 2)?,
+            blk_conv_out: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
+            blk_q: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
+            blk_k: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * 256 * 2)?,
+            blk_v: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * 256 * 2)?,
+            blk_attn: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
+            blk_o: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
+            blk_g: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * DFLASH_INTER * 2)?,
+            blk_u: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * DFLASH_INTER * 2)?,
+            blk_mlp: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
 
-            unary_logits: DeviceBuf::alloc((DFLASH_BLOCK_SIZE - 1) * hot_vocab * 4)?,
-            topk_ids: DeviceBuf::alloc((DFLASH_BLOCK_SIZE - 1) * DFLASH_SELECTOR_TOPK * 4)?,
-            topk_vals: DeviceBuf::alloc((DFLASH_BLOCK_SIZE - 1) * DFLASH_SELECTOR_TOPK * 4)?,
-            sel_h: DeviceBuf::alloc((DFLASH_BLOCK_SIZE - 1) * DFLASH_SELECTOR_RANK * 2)?,
+            unary_logits: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * hot_vocab * 4)?,
+            topk_ids: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_TOPK * 4)?,
+            topk_vals: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_TOPK * 4)?,
+            sel_h: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_RANK * 2)?,
             draft_graphs: (0..8).map(|_| (0..=DFLASH_BLOCK_SIZE).map(|_| None).collect()).collect(),
         })
     }
@@ -480,5 +484,208 @@ impl DFlash2Model {
         let out_bytes = unsafe { std::slice::from_raw_parts_mut(blk.as_mut_ptr() as *mut u8, blk_sz * 4) };
         ws.blk_ids.copy_to_host(out_bytes)?;
         Ok(blk)
+    }
+
+    /// Confidence-trimmed adaptive draft for B=1: drafts `max_block_size` (typically 8) via CUDA Graph,
+    /// reads the top-16 draft logits (`<= 448 B`), and trims the verify block to `2..=max_block_size`
+    /// where cumulative top-16 softmax probability stays >= `trim_thresh`.
+    pub fn draft_block_adaptive(
+        &self,
+        target: &Qwen4Model,
+        target_deq_scratch: &DeviceBuf,
+        ws: &mut DFlash2Workspace,
+        cache: &DFlash2Cache,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        max_block_size: usize,
+        trim_thresh: f32,
+        graph_slot: Option<usize>,
+    ) -> Result<Vec<i32>> {
+        let mut blk = self.draft_block(
+            target, target_deq_scratch, ws, cache, anchor_tok, anchor_pos, max_block_size, graph_slot,
+        )?;
+        if trim_thresh <= 0.0 || blk.len() <= 2 {
+            return Ok(blk);
+        }
+        let n_slots = blk.len() - 1;
+        let mut vals = vec![0.0f32; n_slots * DFLASH_SELECTOR_TOPK];
+        let v_bytes = unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) };
+        ws.topk_vals.copy_to_host(v_bytes)?;
+
+        let mut cum_p = 1.0f32;
+        let mut keep_slots = 1usize; // always verify at least 1 draft token (T >= 2)
+        for s in 0..n_slots {
+            let row = &vals[s * DFLASH_SELECTOR_TOPK..(s + 1) * DFLASH_SELECTOR_TOPK];
+            let mut vmax = f32::NEG_INFINITY;
+            for &v in row {
+                if v > vmax { vmax = v; }
+            }
+            let mut sum_exp = 0.0f32;
+            for &v in row {
+                sum_exp += (v - vmax).exp();
+            }
+            let p_top1 = if sum_exp > 0.0 { 1.0f32 / sum_exp } else { 0.0f32 };
+            cum_p *= p_top1;
+            if s >= 1 {
+                if cum_p >= trim_thresh {
+                    keep_slots = s + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        blk.truncate(1 + keep_slots);
+        Ok(blk)
+    }
+
+    /// Batched DFlash2 drafting for `B = 2..=8` slots in ONE forward pass (reads 330 MB DFlash2 FP8 weights once!).
+    pub fn draft_batch(
+        &self,
+        target: &Qwen4Model,
+        target_deq_scratch: &DeviceBuf,
+        ws: &DFlash2Workspace,
+        caches: &[&DFlash2Cache],
+        anchor_toks: &[i32],
+        anchor_positions: &[usize],
+        block_size: usize,
+    ) -> Result<Vec<Vec<i32>>> {
+        let b = caches.len();
+        let blk_sz = block_size.clamp(2, DFLASH_BLOCK_SIZE);
+        let total_t = b * blk_sz;
+        let slots_per = blk_sz - 1;
+        let total_slots = b * slots_per;
+        anyhow::ensure!(
+            b >= 1 && total_t <= DFLASH_MAX_BATCH_T && total_slots <= DFLASH_MAX_BATCH_SLOTS,
+            "draft_batch: B={} blk_sz={} exceeds workspace limits", b, blk_sz
+        );
+
+        let mut flat_ids = vec![DFLASH_MASK_TOKEN_ID; total_t];
+        for i in 0..b {
+            flat_ids[i * blk_sz] = anchor_toks[i];
+        }
+        let id_bytes = unsafe { std::slice::from_raw_parts(flat_ids.as_ptr() as *const u8, total_t * 4) };
+        ws.blk_ids.copy_from_host_async(id_bytes)?;
+
+        let ti = total_t as i32;
+        let bi = blk_sz as i32;
+        unsafe {
+            launch_embed_lookup_bf16(ws.blk_ids.as_i32_ptr(), target.embed_weight.as_ptr(), ws.blk_h.as_mut_ptr(), ti, H as i32);
+        }
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            unsafe {
+                launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), layer.input_layernorm.as_ptr(), ws.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
+            }
+            target.cublas.linear_bf16_nt(ti, 512, H as i32, ws.blk_norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
+            for i in 0..b {
+                unsafe {
+                    let norm_p = (ws.blk_norm.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                    launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, 0);
+                }
+            }
+            target.cublas.linear_fp8_nt(ti, &layer.q_proj, ws.blk_conv_out.as_ptr(), ws.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
+            target.cublas.linear_bf16_nt(ti, 256, H as i32, ws.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws.blk_k.as_mut_ptr(), false)?;
+            target.cublas.linear_bf16_nt(ti, 256, H as i32, ws.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws.blk_v.as_mut_ptr(), false)?;
+            for i in 0..b {
+                unsafe {
+                    let q_p = (ws.blk_q.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                    let k_p = (ws.blk_k.as_mut_ptr() as *mut u8).add(i * blk_sz * 256 * 2) as *mut c_void;
+                    let v_p = (ws.blk_v.as_ptr() as *const u8).add(i * blk_sz * 256 * 2) as *const c_void;
+                    let attn_p = (ws.blk_attn.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                    launch_dflash_qk_norm_rope_bf16(
+                        q_p, k_p, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
+                        bi, anchor_positions[i] as i32, std::ptr::null(), RMS_EPS, ROPE_THETA,
+                    );
+                    launch_dflash_block_attn_bf16(
+                        q_p as *const c_void, caches[i].k_caches[l].as_ptr(), caches[i].v_caches[l].as_ptr(),
+                        k_p as *const c_void, v_p, attn_p,
+                        bi, caches[i].ctx_len as i32, std::ptr::null(), DFLASH_SLIDING_WINDOW as i32,
+                    );
+                }
+            }
+            target.cublas.linear_fp8_nt(ti, &layer.o_proj, ws.blk_attn.as_ptr(), ws.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
+            for i in 0..b {
+                unsafe {
+                    let o_p = (ws.blk_o.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                    launch_dflash_grouped_conv_bf16(o_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, 1);
+                }
+            }
+            unsafe {
+                launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_mut_ptr(), ti * H as i32);
+                launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), layer.post_attention_layernorm.as_ptr(), ws.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
+            }
+            target.cublas.linear_bf16_nt(ti, 512, H as i32, ws.blk_norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
+            for i in 0..b {
+                unsafe {
+                    let norm_p = (ws.blk_norm.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                    launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, 0);
+                }
+            }
+            target.cublas.linear_fp8_nt(ti, &layer.gate_proj, ws.blk_conv_out.as_ptr(), ws.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
+            target.cublas.linear_fp8_nt(ti, &layer.up_proj, ws.blk_conv_out.as_ptr(), ws.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
+            unsafe {
+                launch_silu_mul_bf16(ws.blk_g.as_ptr(), ws.blk_u.as_ptr(), ws.blk_g.as_mut_ptr(), ti * DFLASH_INTER as i32);
+            }
+            target.cublas.linear_fp8_nt(ti, &layer.down_proj, ws.blk_g.as_ptr(), ws.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
+            for i in 0..b {
+                unsafe {
+                    let mlp_p = (ws.blk_mlp.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                    launch_dflash_grouped_conv_bf16(mlp_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, 1);
+                }
+            }
+            unsafe {
+                launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_mut_ptr(), ti * H as i32);
+            }
+        }
+
+        unsafe {
+            launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), self.norm.as_ptr(), ws.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
+        }
+
+        // Pack all B * (blk_sz - 1) proposal rows contiguously into ws.blk_prop_h
+        let prop_bytes = slots_per * H * 2;
+        for i in 0..b {
+            unsafe {
+                let src_p = (ws.blk_norm.as_ptr() as *const u8).add((i * blk_sz + 1) * H * 2) as *const c_void;
+                let dst_p = (ws.blk_prop_h.as_mut_ptr() as *mut u8).add(i * prop_bytes) as *mut c_void;
+                memcpy_d2d(dst_p, src_p, prop_bytes)?;
+            }
+        }
+
+        let si = total_slots as i32;
+        target.cublas.linear_fp8_nt(si, &self.draft_lm_head, ws.blk_prop_h.as_ptr(), ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
+        unsafe {
+            launch_topk16_f32(ws.unary_logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), si, self.hot_vocab as i32);
+        }
+        target.cublas.linear_bf16_nt(si, DFLASH_SELECTOR_RANK as i32, H as i32, ws.blk_prop_h.as_ptr(), self.selector_h_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
+
+        for i in 0..b {
+            unsafe {
+                let ids_p = ws.blk_ids.as_mut_i32_ptr().add(i * blk_sz);
+                let topk_ids_p = ws.topk_ids.as_i32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
+                let topk_vals_p = ws.topk_vals.as_f32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
+                let sel_h_p = (ws.sel_h.as_ptr() as *const u8).add(i * slots_per * DFLASH_SELECTOR_RANK * 2) as *const c_void;
+                launch_dflash_candidate_selector_bf16(
+                    ids_p, topk_ids_p, topk_vals_p, sel_h_p,
+                    self.pred_cb.as_ptr(), self.succ_cb.as_ptr(), slots_per as i32,
+                );
+            }
+        }
+
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(flat_ids.as_mut_ptr() as *mut u8, total_t * 4) };
+        ws.blk_ids.copy_to_host(out_bytes)?;
+        let mut out = Vec::with_capacity(b);
+        for i in 0..b {
+            out.push(flat_ids[i * blk_sz..(i + 1) * blk_sz].to_vec());
+        }
+        Ok(out)
     }
 }
