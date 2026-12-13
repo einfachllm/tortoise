@@ -99,15 +99,15 @@ function tortoise(x, y, t, s = 1, col = C.or) {
 }
 
 // ---------- scene 1: single-stream decode journey ----------
-const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 SparkModelBench (code lane 90.4)', render(t) {
+const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 SparkModelBench C=1 code stream', render(t) {
   const pts = [
     { d: 'DEC 10', v: 60.3, l: 'first commit' },
     { d: 'DEC 10', v: 69.6, l: 'FP4 tensor cores' },
     { d: 'DEC 12', v: 75.7, l: 'fused HC kernels' },
     { d: 'DEC 12', v: 93.6, l: 'MTP-1 spec. decode' },
-    { d: 'DEC 13', v: 126.3, l: 'v0.1.6 · DFlash2' },
+    { d: 'DEC 13', v: 95.9, l: 'v0.1.6 · DFlash2' },
   ];
-  const x0 = 150, x1 = 930, yT = 600, yB = 1100, vMin = 40, vMax = 140;
+  const x0 = 150, x1 = 930, yT = 600, yB = 1100, vMin = 40, vMax = 110;
   const X = i => x0 + i * (x1 - x0) / (pts.length - 1);
   const Y = v => yB - (v - vMin) / (vMax - vMin) * (yB - yT);
   const P = pts.map((p, i) => [X(i), Y(p.v)]);
@@ -123,7 +123,7 @@ const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 S
   const showChart = seg(t, .6, 1.2);
 
   let g = '';
-  [40, 60, 80, 100, 120, 140].forEach(v => {
+  [40, 50, 60, 70, 80, 90, 100, 110].forEach(v => {
     g += `<line x1="${x0 - 40}" x2="${x1 + 40}" y1="${Y(v)}" y2="${Y(v)}" stroke="${C.line}" stroke-dasharray="${v === 40 ? '' : '3 7'}"/>`;
     g += txt(x0 - 52, Y(v) + 6, v, { font: MONO, size: 16, fill: C.dim, anchor: 'end' });
   });
@@ -141,6 +141,7 @@ const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 S
       dots += txt(lx, P[i][1] - 60, f1(p.v), { size: last ? 44 : 34, weight: 800, anchor, op: r.op, dy: r.dy, fill: last ? C.or : C.ink });
       dots += txt(lx, P[i][1] - 32, p.l.toUpperCase(), { size: 14, font: MONO, anchor, op: r.op, dy: r.dy, fill: C.mute, ls: 1 });
     }
+    if (last && reached) { const r = reveal(t, 6.9, .5); dots += txt(P[i][0] + 14, P[i][1] + 84, 'STRUCTURED JSON LANE: 126.3', { size: 14, font: MONO, anchor: 'end', op: r.op, fill: C.mute, ls: 1 }); }
     dots += txt(P[i][0], yB + 44, p.d, { size: 15, font: MONO, anchor: 'middle', fill: reached ? C.ink : C.dim, ls: 1.5 });
   });
   const counterOp = seg(t, .9, 1.3);
@@ -148,8 +149,8 @@ const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 S
     ${title(t, [[['Single-stream decode.']], [['Day 1 → ', C.mute], ['day 4.', C.ink]]], 215, 80, 92)}
     <g opacity="${counterOp}">
       ${txt(84, 490, f1(prog > 0 ? headV : 60.3), { size: 168, weight: 900, fill: C.or, ls: -8 })}
-      ${txt(580, 490, 'tok/s', { size: 46, weight: 700, fill: C.ink })}
-      ${txt(582, 436, 'ONE STREAM · GB10', { size: 16, font: MONO, fill: C.mute, ls: 1.5 })}
+      ${txt(470, 490, 'tok/s', { size: 46, weight: 700, fill: C.ink })}
+      ${txt(472, 436, 'ONE STREAM · CODE · GB10', { size: 16, font: MONO, fill: C.mute, ls: 1.5 })}
     </g>
     <g opacity="${showChart}">${g}</g>
     <path d="${area}" fill="url(#area)" opacity="${showChart}"/>
@@ -157,7 +158,7 @@ const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 S
     <path d="${dPath}" fill="none" stroke="${C.or}" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
     ${dots}
     ${prog > 0 && prog < L[L.length - 1] ? `<circle cx="${head[0]}" cy="${head[1]}" r="18" fill="${C.or}" opacity=".3"/>` : ''}
-    ${stamp(t, 6.5, 360, 700, '2.1×', 'IN 4 DAYS', -7)}
+    ${stamp(t, 6.5, 360, 680, '1.6×', 'IN 4 DAYS', -7)}
   `;
 }};
 
