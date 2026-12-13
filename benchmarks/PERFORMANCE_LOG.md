@@ -6,12 +6,33 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-13 | `v0.1.5` (FP8 Dense/HC + Q2/BF16 LM-head + `--mtp 1`) | `3bf62a4` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 85.0 code / 90.6 struct *(SparkModelBench)* | **162.7 agg** *(C8 code)* | — | — | **0.02 s** *(32K replay, 1.37M tok/s)* |
 | 2026-12-12 | `v0.1.4` (`--mtp 1`, 8K prefill + FP4 TC fused MoE) | `1e2659e` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.3 tok/s *(86.8–92.4 real)* | **181.0 tok/s** (**156.0 avg**) | 69.2 tok/s | **172.3 tok/s** (**147.3 avg**) | **0.58 s** (14.4× vs 8.36 s cold) |
 | 2026-12-12 | `feat/qsa-sparse-indexer` (Tortoise, QSA Sparse + 1M ctx) | `29c4cf3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | 171.3 tok/s (144.2 avg) | **73.9 tok/s** | 168.0 tok/s (137.2 avg) | 0.78 s (15.5× vs cold) |
 | 2026-12-12 | `perf/decode-hc-smallm-moe` (Tortoise) | `30776b3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 75.7 tok/s | 171.3 tok/s (144.2 avg) | 61.1 tok/s | 132.3 tok/s (107.7 avg) | 0.89 s (15.6× vs cold) |
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-13` — `v0.1.5` (commit `3bf62a4`, Hybrid FP8 Dense/HC + Q2/BF16 Rescore LM-Head + `--mtp 1`)
+
+### What Changed
+- **Mixed-Precision Linear & HC Paths:** Added `--dense-dtype fp8`, `--hc-dtype fp8`, and `--lm-head-dtype q2bf16` (2-bit group-64 screen + exact BF16 top-1024 + control-token rescore), fused FP8 small-M GEMM (`M=2..8`), and fused FP8 Hyper-Connection kernels.
+- **CPU Suffix Automaton (`--suffix`):** O(1) amortized SAM-Decoding for copy-heavy coding-agent turns (up to `108.0 tok/s` with `--mtp 1 --suffix`).
+- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`):** **`64.30` (#24 / 37, `+2.0` vs `v0.1.4`)** — **PERFECT `20.0 / 20.0` Fidelity** (`0.92380` overall NLL: `1.32311` short / `0.61664` 32K, `0` non-finite, **`24/24` 2-hop needles**), `85.04` code / `73.76` prose / `90.58` structured tok/s (`15/15` gates), `3,562–3,782` tok/s cold prefill (`8K–128K`, `3,233` @ `262K`, replay up to `4.08M tok/s`), `C8` aggregate **`162.73 tok/s`**, `39.53 s` staggered C4, `8/12` RigMark Quality (`go-worker-pool` and `go-transfer-ledger` hit the 8K token cap).
+
+### SparkModelBench 7-Lane Summary (`--dense-dtype fp8 --lm-head-dtype q2bf16 --hc-dtype fp8 --mtp 1`)
+
+| Pillar | `v0.1.4` (`62.30`) | `v0.1.5` (`64.30`) | Notes |
+|---|---:|---:|---|
+| **Fidelity** | `13.5 / 20.0` | **`20.0 / 20.0`** | `0.92380` NLL (`1.3231` short / `0.6166` 32K), `24/24` needles |
+| **Quality** | `21.7 / 26.0` (`10/12`) | `18.3 / 26.0` (`8/12`) | `go-worker-pool` & `go-transfer-ledger` hit 8K cap |
+| **Staggered C4** | `12.1 / 15.0` (`35.26 s`) | `11.5 / 15.0` (`39.53 s`) | `Full streams: True` all rounds |
+| **Prefill** | `9.0 / 9.0` | `8.8 / 9.0` | `3,562–3,782 tok/s` cold, `4.08M tok/s` replay |
+| **Decode** | `3.5 / 10.0` | `3.4 / 10.0` | `85.0` code / `73.8` prose / `90.6` structured (`15/15`) |
+| **Concurrency** | `2.5 / 10.0` | `2.3 / 10.0` | C1 `76.4` / C2 `92.2` / C4 `124.5` / **C8 `162.7`** tok/s |
 
 ---
 
