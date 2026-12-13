@@ -57,8 +57,8 @@ def build_svg() -> str:
         {
             "label": "v0.1.6",
             "sub": "FP8/Q2 + DFlash2 + L2-HC + FP8 TC",
-            "total": 68.8,
-            "pillars": [21.7, 20.0, 12.0, 9.0, 3.7, 2.4],
+            "total": 68.2,
+            "pillars": [21.7, 20.0, 11.5, 9.0, 3.7, 2.4],
             "stats": "90.4 code · 126.3 struct · 10/12 Qual · 20.0/20 Fid · 36.1s C4 · 4,028 tok/s 32K",
         },
     ]

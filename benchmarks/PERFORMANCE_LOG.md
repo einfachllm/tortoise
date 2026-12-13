@@ -27,15 +27,15 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 - **DFlash2 Next-Layer `attn_hc` Taps + Hot-Vocab GPU Selector + CUDA-Graphed Drafting:** Fixed DFlash2 target taps from raw `ws.hyper` mean at `[19,23,27,31,35]` to next-layer `attn_hc` pre-mixed readout (`ws.block_in`) at `[20,24,28,32,36]` (+42–53% acceptance), added a 64K hot-vocab FP8 draft LM head, FP8 `fc`, GPU-resident `CandidateSelector` kernel, per-`(slot, blk_sz)` CUDA-graphed drafting, DFlash2 prefix-cache snapshots, batched prefill tap capture, and `B=1..2` batched DFlash2 verify.
 - **Native `cuBLASLt` FP8 Tensor-Core GEMM (`M >= 8` & `4*M < 3*K`):** Eliminates FP8→BF16 DRAM dequant on `C=8` and short prefill, boosting `C=8` aggregate decode from `162.7 → 175.7 tok/s` (+8.0%) and short prefill +38%.
 - **L2-Tiled Hyper-Connection Prefill (`HC_TILE=256`) + Zero-Memset 32-Aligned NVFP4 MoE Prefill:** Keeps `hyper_norm` + `hc_mix_pre` inside GB10's 24 MB L2 cache and eliminates 20,480 per-chunk `cudaMemsetAsync` calls + `cuBLASLt` plan-cache misses, pushing 32K cold prefill over **4,028 tok/s** and cutting Staggered C4 wall time from `39.53 s → 36.09 s` (`-3.44 s`, `0.82 s` max gap).
-- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`):** **`68.80`** (`+4.50` vs `v0.1.5`, `+6.50` vs `v0.1.4`) — **PERFECT `20.0 / 20.0` Fidelity** (`0.92455` overall NLL: `1.32435` short / `0.61701` 32K, `0` non-finite, **`24/24` 2-hop needles** in `456.2 s`), **`10/12` RigMark Quality** (`4/4` coding incl. both Go `gofmt` checks, `15/15` decode gates), **`90.4` code / `63.0` prose / `126.3` structured tok/s**, **`3,801–4,028` tok/s cold prefill** (`8K–64K`, `3,619` @ `128K`, `3,446` @ `262K`, replay up to `3.62M tok/s`), **`C8` aggregate `175.73 tok/s`**, **`36.09 s` staggered C4**.
+- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`, PR #89):** **`68.2`** (`+3.9` vs `v0.1.5`, `+5.9` vs `v0.1.4`) — **PERFECT `20.0 / 20.0` Fidelity** (`0.92455` overall NLL: `1.32435` short / `0.61701` 32K, `0` non-finite, **`24/24` 2-hop needles** in `456.2 s`), **`10/12` RigMark Quality** (`4/4` coding incl. both Go `gofmt` checks, `15/15` decode gates), **`90.4` code / `63.0` prose / `126.3` structured tok/s**, **`3,801–4,028` tok/s cold prefill** (`8K–64K`, `3,619` @ `128K`, `3,446` @ `262K`, replay up to `3.62M tok/s`), **`C8` aggregate `175.73 tok/s`**, **`36.09 s` staggered C4**.
 
 ### SparkModelBench 7-Lane Summary (`--dense-dtype fp8 --lm-head-dtype q2bf16 --hc-dtype fp8 --draft-k 3`)
 
-| Pillar (Max) | `v0.1.4` (`62.3`) | `v0.1.5` (`64.3`) | `v0.1.6` (`68.8`) | Notes |
+| Pillar (Max) | `v0.1.4` (`62.3`) | `v0.1.5` (`64.3`) | `v0.1.6` (`68.2`) | Notes |
 |---|---:|---:|---:|---|
 | **Quality (25)** | `21.7` (`10/12`) | `18.3` (`8/12`) | **`21.7` (`10/12`)** | `4/4` coding incl. both Go `gofmt` checks + `15/15` gates |
 | **Fidelity (20)** | `13.5` | **`20.0`** | **`20.0`** | `0.92455` NLL (`1.3244` short / `0.6170` 32K), `24/24` needles |
-| **Staggered C4 (20)** | `12.1` (`35.26 s`) | `11.5` (`39.53 s`) | **`12.0` (`36.09 s`)** | `0.82 s` max gap, `Full streams: True` all rounds |
+| **Staggered C4 (20)** | `12.1` (`35.26 s`) | `11.5` (`39.53 s`) | **`11.5` (`36.09 s`)** | `0.82 s` max gap, `Full streams: True` all rounds |
 | **Prefill (15)** | `9.0` | `8.8` | **`9.0`** | `3,801–4,028 tok/s` cold (`8K–64K`), `3.62M tok/s` replay |
 | **Decode (12)** | `3.5` | `3.4` | **`3.7`** | `90.4` code / `63.0` prose / **`126.3` structured** (`15/15`) |
 | **Concurrency (8)** | `2.5` | `2.3` | **`2.4`** | C1 **`87.0`** / C2 **`97.8`** / C4 **`127.1`** / **C8 `175.7`** tok/s |
