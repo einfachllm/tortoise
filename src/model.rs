@@ -7,7 +7,7 @@ use tracing::info;
 
 use crate::cuda::*;
 use crate::dflash2::{DFLASH_BLOCK_SIZE, DFLASH_TARGET_LAYERS};
-use crate::safetensors::{swizzled_scale_bytes, Nvfp4Weight, ShardedSafeTensors};
+use crate::safetensors::{swizzled_scale_bytes, DenseSchedule, LinearDtype, LinearWeight, ShardedSafeTensors};
 use crate::tokenizer::ENDOFTEXT_ID;
 
 // ============================================================================
@@ -86,8 +86,8 @@ fn build_fp8_e4m3_lut() -> [f32; 256] {
 
 pub struct HyperConnWeights {
     pub hc_norm: DeviceBuf,       // [8192] bf16
-    pub mix_down: Nvfp4Weight,      // [256, 8192] fp8
-    pub mix_up: Nvfp4Weight,        // [8192, 256] fp8
+    pub mix_down: LinearWeight,     // [256, 8192]
+    pub mix_up: LinearWeight,       // [8192, 256]
     pub block_inject: Option<DeviceBuf>, // [4, 8192] bf16 (None for final mixer)
 }
 
@@ -98,8 +98,8 @@ pub struct PleWeights {
     pub ngram_scale: f32,
     pub fp8_lut: [f32; 256],
     pub shard_locs: [(usize, usize, usize); PLE_NGRAM_SHARDS],
-    pub key_proj: Nvfp4Weight,      // [8192, 2048] fp8
-    pub value_proj: Nvfp4Weight,    // [2048, 2048] fp8
+    pub key_proj: LinearWeight,     // [8192, 2048]
+    pub value_proj: LinearWeight,   // [2048, 2048]
     pub norm_key: DeviceBuf,      // [8192] bf16
     pub norm_query: DeviceBuf,    // [8192] bf16
     pub norm_conv: DeviceBuf,     // [8192] bf16
@@ -107,22 +107,22 @@ pub struct PleWeights {
 }
 
 pub struct GdnWeights {
-    pub in_proj_qkv: Nvfp4Weight,   // [8192, 2048]
-    pub in_proj_z: Nvfp4Weight,     // [4096, 2048]
+    pub in_proj_qkv: LinearWeight,  // [8192, 2048]
+    pub in_proj_z: LinearWeight,    // [4096, 2048]
     pub in_proj_a: DeviceBuf,     // [32, 2048] bf16
     pub in_proj_b: DeviceBuf,     // [32, 2048] bf16
     pub conv1d_w: DeviceBuf,      // [8192, 4] bf16
     pub a_log: DeviceBuf,         // [32] bf16
     pub dt_bias: DeviceBuf,       // [32] bf16
     pub norm_w: DeviceBuf,        // [128] bf16
-    pub out_proj: Nvfp4Weight,      // [2048, 4096]
+    pub out_proj: LinearWeight,     // [2048, 4096]
 }
 
 pub struct QsaWeights {
-    pub q_proj: Nvfp4Weight,        // [8192, 2048] (16 * 512 -> Q + Gate)
-    pub k_proj: Nvfp4Weight,        // [512, 2048]
-    pub v_proj: Nvfp4Weight,        // [512, 2048]
-    pub o_proj: Nvfp4Weight,        // [2048, 4096]
+    pub q_proj: LinearWeight,       // [8192, 2048] (16 * 512 -> Q + Gate)
+    pub k_proj: LinearWeight,       // [512, 2048]
+    pub v_proj: LinearWeight,       // [512, 2048]
+    pub o_proj: LinearWeight,       // [2048, 4096]
     pub q_norm: DeviceBuf,          // [256] bf16
     pub k_norm: DeviceBuf,          // [256] bf16
     pub idx_qk_proj: DeviceBuf,     // [640, 2048] bf16 (4*128 Q + 1*128 K)
@@ -153,9 +153,9 @@ pub struct LayerWeights {
     pub mlp_hc: HyperConnWeights,
     pub router_w: DeviceBuf,         // [256, 2048] bf16
     pub experts: Nvfp4ExpertsWeights,
-    pub shared_gate: Nvfp4Weight,      // [512, 2048]
-    pub shared_up: Nvfp4Weight,        // [512, 2048]
-    pub shared_down: Nvfp4Weight,      // [2048, 512]
+    pub shared_gate: LinearWeight,     // [512, 2048]
+    pub shared_up: LinearWeight,       // [512, 2048]
+    pub shared_down: LinearWeight,     // [2048, 512]
     pub shared_gate_proj: DeviceBuf, // [1, 2048] bf16
 }
 
@@ -166,24 +166,34 @@ pub struct Qwen4Model {
     pub ple: PleWeights,
     pub layers: Vec<LayerWeights>,       // 40 layers
     pub final_hc_mixer: HyperConnWeights,
-    pub lm_head: Nvfp4Weight,              // [248320, 2048] fp8
+    pub lm_head: LinearWeight,             // [248320, 2048]
 }
 
 impl Qwen4Model {
+    #[allow(dead_code)]
     pub fn load(model_dir: &Path) -> Result<Self> {
+        Self::load_with_dtypes(model_dir, DenseSchedule::Uniform(LinearDtype::Nvfp4), LinearDtype::Nvfp4, LinearDtype::Nvfp4)
+    }
+
+    pub fn load_with_dtypes(
+        model_dir: &Path,
+        dense_sched: DenseSchedule,
+        lm_head_dtype: LinearDtype,
+        hc_dtype: LinearDtype,
+    ) -> Result<Self> {
         init_device(0)?;
         let cublas = CublasHandle::new()?;
-        info!("Opening Qwen4-35B-A3B-NVFP4 sharded safetensors in {:?}", model_dir);
+        info!("Opening Qwen4-35B-A3B-NVFP4 sharded safetensors in {:?} (dense={:?}, lm_head={:?}, hc={:?})", model_dir, dense_sched, lm_head_dtype, hc_dtype);
         let st = ShardedSafeTensors::open(model_dir)?;
 
         let embed_weight = st.upload_device("model.language_model.embed_tokens.weight")?;
-        let lm_head = st.upload_device_nvfp4("lm_head.weight")?;
+        let lm_head = st.upload_device_linear("lm_head.weight", lm_head_dtype)?;
 
         let load_hc = |prefix: &str, has_inject: bool| -> Result<HyperConnWeights> {
             Ok(HyperConnWeights {
                 hc_norm: st.upload_device(&format!("{}.hc_norm.weight", prefix))?,
-                mix_down: st.upload_device_nvfp4(&format!("{}.input_mix_weight_down.weight", prefix))?,
-                mix_up: st.upload_device_nvfp4(&format!("{}.input_mix_weight_up.weight", prefix))?,
+                mix_down: st.upload_device_linear(&format!("{}.input_mix_weight_down.weight", prefix), hc_dtype)?,
+                mix_up: st.upload_device_linear(&format!("{}.input_mix_weight_up.weight", prefix), hc_dtype)?,
                 block_inject: if has_inject {
                     Some(st.upload_device(&format!("{}.block_inject_weight.weight", prefix))?)
                 } else {
@@ -212,8 +222,8 @@ impl Qwen4Model {
             ngram_scale,
             fp8_lut: build_fp8_e4m3_lut(),
             shard_locs,
-            key_proj: st.upload_device_nvfp4(&format!("{}.key_proj.weight", ple_p))?,
-            value_proj: st.upload_device_nvfp4(&format!("{}.value_proj.weight", ple_p))?,
+            key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_sched.for_ple())?,
+            value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_sched.for_ple())?,
             norm_key: st.upload_device(&format!("{}.norm_key.weight", ple_p))?,
             norm_query: st.upload_device(&format!("{}.norm_query.weight", ple_p))?,
             norm_conv: st.upload_device(&format!("{}.norm_conv.weight", ple_p))?,
@@ -225,15 +235,16 @@ impl Qwen4Model {
         let mut layers = Vec::with_capacity(NUM_LAYERS);
         for l in 0..NUM_LAYERS {
             let p = format!("model.language_model.layers.{}", l);
+            let dense_dtype = dense_sched.for_layer(l);
             let attn_hc = load_hc(&format!("{}.attn_hyper_connection", p), true)?;
             let mlp_hc = load_hc(&format!("{}.mlp_hyper_connection", p), true)?;
 
             let attn = if is_full_attn_layer(l) {
                 AttnBlockWeights::Qsa(QsaWeights {
-                    q_proj: st.upload_device_nvfp4(&format!("{}.self_attn.q_proj.weight", p))?,
-                    k_proj: st.upload_device_nvfp4(&format!("{}.self_attn.k_proj.weight", p))?,
-                    v_proj: st.upload_device_nvfp4(&format!("{}.self_attn.v_proj.weight", p))?,
-                    o_proj: st.upload_device_nvfp4(&format!("{}.self_attn.o_proj.weight", p))?,
+                    q_proj: st.upload_device_linear(&format!("{}.self_attn.q_proj.weight", p), dense_dtype)?,
+                    k_proj: st.upload_device_linear(&format!("{}.self_attn.k_proj.weight", p), dense_dtype)?,
+                    v_proj: st.upload_device_linear(&format!("{}.self_attn.v_proj.weight", p), dense_dtype)?,
+                    o_proj: st.upload_device_linear(&format!("{}.self_attn.o_proj.weight", p), dense_dtype)?,
                     q_norm: st.upload_device(&format!("{}.self_attn.q_norm.weight", p))?,
                     k_norm: st.upload_device(&format!("{}.self_attn.k_norm.weight", p))?,
                     idx_qk_proj: st.upload_device(&format!("{}.self_attn.indexer.index_qk_proj.weight", p))?,
@@ -242,15 +253,15 @@ impl Qwen4Model {
                 })
             } else {
                 AttnBlockWeights::Gdn(GdnWeights {
-                    in_proj_qkv: st.upload_device_nvfp4(&format!("{}.linear_attn.in_proj_qkv.weight", p))?,
-                    in_proj_z: st.upload_device_nvfp4(&format!("{}.linear_attn.in_proj_z.weight", p))?,
+                    in_proj_qkv: st.upload_device_linear(&format!("{}.linear_attn.in_proj_qkv.weight", p), dense_dtype)?,
+                    in_proj_z: st.upload_device_linear(&format!("{}.linear_attn.in_proj_z.weight", p), dense_dtype)?,
                     in_proj_a: st.upload_device(&format!("{}.linear_attn.in_proj_a.weight", p))?,
                     in_proj_b: st.upload_device(&format!("{}.linear_attn.in_proj_b.weight", p))?,
                     conv1d_w: st.upload_device(&format!("{}.linear_attn.conv1d.weight", p))?,
                     a_log: st.upload_device(&format!("{}.linear_attn.A_log", p))?,
                     dt_bias: st.upload_device(&format!("{}.linear_attn.dt_bias", p))?,
                     norm_w: st.upload_device(&format!("{}.linear_attn.norm.weight", p))?,
-                    out_proj: st.upload_device_nvfp4(&format!("{}.linear_attn.out_proj.weight", p))?,
+                    out_proj: st.upload_device_linear(&format!("{}.linear_attn.out_proj.weight", p), dense_dtype)?,
                 })
             };
 
@@ -319,9 +330,9 @@ impl Qwen4Model {
                     w_gate_up, s_gate_up, s_gate_up_swz, s2_gate, s2_up,
                     w_down, s_down, s_down_swz, s2_down,
                 },
-                shared_gate: st.upload_device_nvfp4(&format!("{}.mlp.shared_expert.gate_proj.weight", p))?,
-                shared_up: st.upload_device_nvfp4(&format!("{}.mlp.shared_expert.up_proj.weight", p))?,
-                shared_down: st.upload_device_nvfp4(&format!("{}.mlp.shared_expert.down_proj.weight", p))?,
+                shared_gate: st.upload_device_linear(&format!("{}.mlp.shared_expert.gate_proj.weight", p), dense_dtype)?,
+                shared_up: st.upload_device_linear(&format!("{}.mlp.shared_expert.up_proj.weight", p), dense_dtype)?,
+                shared_down: st.upload_device_linear(&format!("{}.mlp.shared_expert.down_proj.weight", p), dense_dtype)?,
                 shared_gate_proj: st.upload_device(&format!("{}.mlp.shared_expert_gate.weight", p))?,
             });
 
@@ -331,7 +342,7 @@ impl Qwen4Model {
             }
         }
         sync()?;
-        info!("Qwen4-35B-A3B-NVFP4 loaded successfully (NVFP4 MoE + FP8 Dense + Zero-Copy PLE)");
+        info!("Qwen4-35B-A3B-NVFP4 loaded successfully (NVFP4 MoE + {:?} Dense + {:?} LM-Head + {:?} HC + Zero-Copy PLE)", dense_sched, lm_head_dtype, hc_dtype);
         Ok(Self {
             cublas,
             safetensors: st,
@@ -835,76 +846,125 @@ impl Workspace {
 impl Qwen4Model {
     fn run_hc_pre(&self, ws: &Workspace, hc: &HyperConnWeights, t: usize) -> Result<()> {
         let ti = t as i32;
-        if t <= 8 {
-            unsafe {
-                launch_group_rmsnorm_1pw_bf16(
-                    ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                    ti, HC_DIM as i32, H as i32, RMS_EPS,
-                );
+        if let (LinearWeight::Nvfp4(md), LinearWeight::Nvfp4(mu)) = (&hc.mix_down, &hc.mix_up) {
+            if t <= 8 {
+                unsafe {
+                    launch_group_rmsnorm_1pw_bf16(
+                        ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                        ti, HC_DIM as i32, H as i32, RMS_EPS,
+                    );
+                }
+                let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                unsafe {
+                    launch_hc_mix_down_silu_inject_nvfp4(
+                        ws.hyper_norm.as_ptr(),
+                        md.data.as_u8_ptr(),
+                        md.scale_fp8.as_u8_ptr(),
+                        md.row_scale.as_f32_ptr(),
+                        inj_ptr,
+                        ws.hc_mid.as_mut_ptr(),
+                        ws.hc_inj_pre.as_mut_ptr(),
+                        ti,
+                    );
+                    launch_hc_mix_up_streams_nvfp4(
+                        ws.hc_mid.as_ptr(),
+                        ws.hyper_norm.as_ptr(),
+                        mu.data.as_u8_ptr(),
+                        mu.scale_fp8.as_u8_ptr(),
+                        mu.row_scale.as_f32_ptr(),
+                        ws.block_in.as_mut_ptr(),
+                        ti,
+                    );
+                }
+                return Ok(());
             }
-            let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+            // Fused Group-RMSNorm + NVFP4 Quantize for mix_down (reads hyper ONCE, skips 67 MB re-read!)
+            let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+            let down_fp4_bytes = ((t * (HC_DIM / 2)) + 255) & !255;
+            let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
             unsafe {
-                launch_hc_mix_down_silu_inject_nvfp4(
-                    ws.hyper_norm.as_ptr(),
-                    hc.mix_down.data.as_u8_ptr(),
-                    hc.mix_down.scale_fp8.as_u8_ptr(),
-                    hc.mix_down.row_scale.as_f32_ptr(),
-                    inj_ptr,
+                launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+                    ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                    act_fp4, down_sc, ti, RMS_EPS,
+                );
+                let err_d = cublaslt_gemm_nvfp4_nt(
+                    ti, HC_LOWRANK as i32, HC_DIM as i32,
+                    act_fp4, down_sc,
+                    md.data.as_u8_ptr(), md.scale_fp8_swz.as_u8_ptr(),
                     ws.hc_mid.as_mut_ptr(),
-                    ws.hc_inj_pre.as_mut_ptr(),
-                    ti,
                 );
-                launch_hc_mix_up_streams_nvfp4(
-                    ws.hc_mid.as_ptr(),
-                    ws.hyper_norm.as_ptr(),
-                    hc.mix_up.data.as_u8_ptr(),
-                    hc.mix_up.scale_fp8.as_u8_ptr(),
-                    hc.mix_up.row_scale.as_f32_ptr(),
-                    ws.block_in.as_mut_ptr(),
-                    ti,
+                if err_d == 0 {
+                    launch_scale_rows_bf16(ws.hc_mid.as_mut_ptr(), md.row_scale.as_f32_ptr(), std::ptr::null(), ti, HC_LOWRANK as i32);
+                } else {
+                    self.cublas.linear_nvfp4_nt(ti, md, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                }
+                launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (t * HC_LOWRANK) as i32, 0.25);
+            }
+            // Fused mix_up (FP4 TC) + col_scale + stream_mix: skips 134 MB scale_rows_bf16 round-trip!
+            let act_fp4_bytes = ((t * (HC_LOWRANK / 2)) + 255) & !255;
+            let act_sc = unsafe { act_fp4.add(act_fp4_bytes) };
+            unsafe {
+                launch_quantize_bf16_act_to_nvfp4_swizzled(ws.hc_mid.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, HC_LOWRANK as i32);
+                let err = cublaslt_gemm_nvfp4_nt(
+                    ti, HC_DIM as i32, HC_LOWRANK as i32,
+                    act_fp4, act_sc,
+                    mu.data.as_u8_ptr(), mu.scale_fp8_swz.as_u8_ptr(),
+                    ws.hc_mix_pre.as_mut_ptr(),
                 );
+                if err == 0 {
+                    launch_hc_mix_streams_scaled_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), mu.row_scale.as_f32_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
+                } else {
+                    self.cublas.linear_nvfp4_nt(ti, mu, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
+                }
+            }
+            if let Some(ref inj_w) = hc.block_inject {
+                self.cublas.linear_bf16_nt(ti, HC_COUNT as i32, HC_DIM as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), ws.hc_inj_pre.as_mut_ptr(), false)?;
             }
             return Ok(());
         }
-        // Fused Group-RMSNorm + NVFP4 Quantize for mix_down (reads hyper ONCE, skips 67 MB re-read!)
-        let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
-        let down_fp4_bytes = ((t * (HC_DIM / 2)) + 255) & !255;
-        let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
-        unsafe {
-            launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
-                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                act_fp4, down_sc, ti, RMS_EPS,
-            );
-            let err_d = cublaslt_gemm_nvfp4_nt(
-                ti, HC_LOWRANK as i32, HC_DIM as i32,
-                act_fp4, down_sc,
-                hc.mix_down.data.as_u8_ptr(), hc.mix_down.scale_fp8_swz.as_u8_ptr(),
-                ws.hc_mid.as_mut_ptr(),
-            );
-            if err_d == 0 {
-                launch_scale_rows_bf16(ws.hc_mid.as_mut_ptr(), hc.mix_down.row_scale.as_f32_ptr(), std::ptr::null(), ti, HC_LOWRANK as i32);
-            } else {
-                self.cublas.linear_nvfp4_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+
+        // Fused FP8 Hyper-Connection fast path (t <= 8: 2 launches instead of 6, zero hc_mix_pre DRAM traffic!)
+        if t <= 8 {
+            if let (LinearWeight::Fp8(md), LinearWeight::Fp8(mu)) = (&hc.mix_down, &hc.mix_up) {
+                unsafe {
+                    launch_group_rmsnorm_1pw_bf16(
+                        ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                        ti, HC_DIM as i32, H as i32, RMS_EPS,
+                    );
+                }
+                let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                unsafe {
+                    launch_hc_mix_down_silu_inject_fp8(
+                        ws.hyper_norm.as_ptr(),
+                        md.data.as_u8_ptr(), md.scale.as_f32_ptr(),
+                        inj_ptr, ws.hc_mid.as_mut_ptr(), ws.hc_inj_pre.as_mut_ptr(),
+                        ti,
+                    );
+                    launch_hc_mix_up_streams_fp8(
+                        ws.hc_mid.as_ptr(), ws.hyper_norm.as_ptr(),
+                        mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
+                        ws.block_in.as_mut_ptr(), ti,
+                    );
+                }
+                return Ok(());
             }
+        }
+
+        // Generic FP8 / BF16 Hyper-Connection path
+        unsafe {
+            launch_group_rmsnorm_1pw_bf16(
+                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                ti, HC_DIM as i32, H as i32, RMS_EPS,
+            );
+        }
+        self.cublas.linear_weight_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        unsafe {
             launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (t * HC_LOWRANK) as i32, 0.25);
         }
-        // Fused mix_up (FP4 TC) + col_scale + stream_mix: skips 134 MB scale_rows_bf16 round-trip!
-        let act_fp4_bytes = ((t * (HC_LOWRANK / 2)) + 255) & !255;
-        let act_sc = unsafe { act_fp4.add(act_fp4_bytes) };
+        self.cublas.linear_weight_nt(ti, &hc.mix_up, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
         unsafe {
-            launch_quantize_bf16_act_to_nvfp4_swizzled(ws.hc_mid.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, HC_LOWRANK as i32);
-            let err = cublaslt_gemm_nvfp4_nt(
-                ti, HC_DIM as i32, HC_LOWRANK as i32,
-                act_fp4, act_sc,
-                hc.mix_up.data.as_u8_ptr(), hc.mix_up.scale_fp8_swz.as_u8_ptr(),
-                ws.hc_mix_pre.as_mut_ptr(),
-            );
-            if err == 0 {
-                launch_hc_mix_streams_scaled_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), hc.mix_up.row_scale.as_f32_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
-            } else {
-                self.cublas.linear_nvfp4_nt(ti, &hc.mix_up, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
-            }
+            launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, H as i32);
         }
         if let Some(ref inj_w) = hc.block_inject {
             self.cublas.linear_bf16_nt(ti, HC_COUNT as i32, HC_DIM as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), ws.hc_inj_pre.as_mut_ptr(), false)?;
@@ -1042,12 +1102,12 @@ impl Qwen4Model {
         }
 
         // 3. Shared expert + sigmoid gate
-        self.cublas.linear_nvfp4_nt(ti, &layer.shared_gate, ws.block_in.as_ptr(), ws.shared_g.as_mut_ptr(), false, &ws.dequant_scratch)?;
-        self.cublas.linear_nvfp4_nt(ti, &layer.shared_up, ws.block_in.as_ptr(), ws.shared_u.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        self.cublas.linear_weight_nt(ti, &layer.shared_gate, ws.block_in.as_ptr(), ws.shared_g.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        self.cublas.linear_weight_nt(ti, &layer.shared_up, ws.block_in.as_ptr(), ws.shared_u.as_mut_ptr(), false, &ws.dequant_scratch)?;
         unsafe {
             launch_silu_mul_bf16(ws.shared_g.as_ptr(), ws.shared_u.as_ptr(), ws.shared_g.as_mut_ptr(), (t * SHARED_INTER) as i32);
         }
-        self.cublas.linear_nvfp4_nt(ti, &layer.shared_down, ws.shared_g.as_ptr(), ws.shared_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        self.cublas.linear_weight_nt(ti, &layer.shared_down, ws.shared_g.as_ptr(), ws.shared_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
         self.cublas.linear_bf16_nt(ti, 1, H as i32, ws.block_in.as_ptr(), layer.shared_gate_proj.as_ptr(), ws.shared_logit.as_mut_ptr(), false)?;
         unsafe {
             launch_shared_expert_gate_add_bf16(ws.block_out.as_mut_ptr(), ws.shared_out.as_ptr(), ws.shared_logit.as_ptr(), ti, H as i32);
@@ -1091,7 +1151,8 @@ impl Qwen4Model {
         }
 
         let mut gdn_idx = 0usize;
-        let prof = t >= 512 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some();
+        let prof = (t >= 512 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some())
+            || (t <= 8 && segs[0].d_pos.is_null() && std::env::var_os("TORTOISE_PROFILE_SMALL").is_some());
         let (mut ms_hc, mut ms_gdn_proj, mut ms_gdn_rec, mut ms_qsa_proj, mut ms_qsa_attn, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
         for l in 0..NUM_LAYERS {
@@ -1099,8 +1160,8 @@ impl Qwen4Model {
 
             // PLE injection at layer 1
             if l == PLE_LAYER_IDX {
-                self.cublas.linear_nvfp4_nt(ti, &self.ple.key_proj, ws.ple_emb.as_ptr(), ws.ple_key.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                self.cublas.linear_nvfp4_nt(ti, &self.ple.value_proj, ws.ple_emb.as_ptr(), ws.ple_val.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                self.cublas.linear_weight_nt(ti, &self.ple.key_proj, ws.ple_emb.as_ptr(), ws.ple_key.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                self.cublas.linear_weight_nt(ti, &self.ple.value_proj, ws.ple_emb.as_ptr(), ws.ple_val.as_mut_ptr(), false, &ws.dequant_scratch)?;
                 unsafe {
                     launch_group_rmsnorm_1pw_bf16(ws.ple_key.as_ptr(), self.ple.norm_key.as_ptr(), ws.ple_key.as_mut_ptr(), ti, HC_DIM as i32, H as i32, RMS_EPS);
                     launch_group_rmsnorm_1pw_bf16(ws.hyper.as_ptr(), self.ple.norm_query.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, HC_DIM as i32, H as i32, RMS_EPS);
@@ -1133,8 +1194,8 @@ impl Qwen4Model {
             match &layer.attn {
                 AttnBlockWeights::Gdn(gdn) => {
                     let tp0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    self.cublas.linear_nvfp4_nt(ti, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_nvfp4_nt(ti, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(ti, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(ti, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_bf16_nt(ti, GDN_V_HEADS as i32, H as i32, ws.block_in.as_ptr(), gdn.in_proj_a.as_ptr(), ws.a_buf.as_mut_ptr(), false)?;
                     self.cublas.linear_bf16_nt(ti, GDN_V_HEADS as i32, H as i32, ws.block_in.as_ptr(), gdn.in_proj_b.as_ptr(), ws.b_buf.as_mut_ptr(), false)?;
                     if record_rollback {
@@ -1176,15 +1237,15 @@ impl Qwen4Model {
                             ti, GDN_V_HEADS as i32, GDN_HEAD_DIM as i32, RMS_EPS,
                         );
                     }
-                    self.cublas.linear_nvfp4_nt(ti, &gdn.out_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(ti, &gdn.out_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     if let Some(s0) = tp1 { sync()?; ms_gdn_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                     gdn_idx += 1;
                 }
                 AttnBlockWeights::Qsa(qsa) => {
                     let tq0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    self.cublas.linear_nvfp4_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_nvfp4_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_nvfp4_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_bf16_nt(ti, QSA_IDX_QK_DIM as i32, H as i32, ws.block_in.as_ptr(), qsa.idx_qk_proj.as_ptr(), ws.idx_qk_buf.as_mut_ptr(), false)?;
                     unsafe {
                         launch_qsa_split_q_gate_bf16(ws.qkv_buf.as_ptr(), ws.z_buf.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), ti, QSA_Q_HEADS as i32, QSA_HEAD_DIM as i32);
@@ -1238,7 +1299,7 @@ impl Qwen4Model {
                     unsafe {
                         launch_sigmoid_gate_mul_bf16(ws.gdn_normed.as_mut_ptr(), ws.gdn_out.as_ptr(), (t * QSA_Q_DIM) as i32);
                     }
-                    self.cublas.linear_nvfp4_nt(ti, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(ti, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     if let Some(s0) = tq1 { sync()?; ms_qsa_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                 }
             }
@@ -1301,16 +1362,16 @@ impl Qwen4Model {
                     let src = bf16_row(&ws.block_in, s.row + s.len - 1, H) as *const c_void;
                     memcpy_d2d(bf16_row(&ws.moe_gather, i, H), src, H * 2)?;
                 }
-                self.cublas.linear_nvfp4_nt(idx.len() as i32, &self.lm_head, ws.moe_gather.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+                self.cublas.linear_weight_nt(idx.len() as i32, &self.lm_head, ws.moe_gather.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
             }
         } else if compute_logits {
             self.run_hc_pre(ws, &self.final_hc_mixer, t)?;
             if record_rollback && t <= DFLASH_BLOCK_SIZE {
-                // Compute logits for ALL t speculative block tokens in ONE batched NVFP4 launch!
-                self.cublas.linear_nvfp4_nt(t as i32, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+                // Compute logits for ALL t speculative block tokens in ONE batched launch!
+                self.cublas.linear_weight_nt(t as i32, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
             } else {
                 let last_h = unsafe { (ws.block_in.as_ptr() as *const u8).add((t - 1) * H * 2) as *const c_void };
-                self.cublas.linear_nvfp4_nt(1, &self.lm_head, last_h, ws.logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+                self.cublas.linear_weight_nt(1, &self.lm_head, last_h, ws.logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
             }
         }
         Ok(())
@@ -1464,7 +1525,7 @@ impl Qwen4Model {
                 let tgt_bytes = unsafe { std::slice::from_raw_parts(targets.as_ptr() as *const u8, m * 4) };
                 ws.verify_argmax.copy_from_host_async(tgt_bytes)?;
                 let h_ptr = unsafe { (ws.block_in.as_ptr() as *const u8).add(i * H * 2) as *const c_void };
-                self.cublas.linear_nvfp4_nt(
+                self.cublas.linear_weight_full_nt(
                     m as i32,
                     &self.lm_head,
                     h_ptr,
@@ -2113,8 +2174,8 @@ impl Qwen4Model {
             let l_base = unsafe { ptr_base.add((1 + l * 7) * 8) };
 
             if l == PLE_LAYER_IDX {
-                self.cublas.linear_nvfp4_nt(bi, &self.ple.key_proj, ws.ple_emb.as_ptr(), ws.ple_key.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                self.cublas.linear_nvfp4_nt(bi, &self.ple.value_proj, ws.ple_emb.as_ptr(), ws.ple_val.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                self.cublas.linear_weight_nt(bi, &self.ple.key_proj, ws.ple_emb.as_ptr(), ws.ple_key.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                self.cublas.linear_weight_nt(bi, &self.ple.value_proj, ws.ple_emb.as_ptr(), ws.ple_val.as_mut_ptr(), false, &ws.dequant_scratch)?;
                 unsafe {
                     launch_group_rmsnorm_1pw_bf16(ws.ple_key.as_ptr(), self.ple.norm_key.as_ptr(), ws.ple_key.as_mut_ptr(), bi, HC_DIM as i32, H as i32, RMS_EPS);
                     launch_group_rmsnorm_1pw_bf16(ws.hyper.as_ptr(), self.ple.norm_query.as_ptr(), ws.hyper_norm.as_mut_ptr(), bi, HC_DIM as i32, H as i32, RMS_EPS);
@@ -2135,8 +2196,8 @@ impl Qwen4Model {
                 AttnBlockWeights::Gdn(gdn) => {
                     let conv_p = l_base as *const *mut c_void;
                     let ssm_p = unsafe { l_base.add(8) } as *const *mut c_void;
-                    self.cublas.linear_nvfp4_nt(bi, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_nvfp4_nt(bi, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(bi, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(bi, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_bf16_nt(bi, GDN_V_HEADS as i32, H as i32, ws.block_in.as_ptr(), gdn.in_proj_a.as_ptr(), ws.a_buf.as_mut_ptr(), false)?;
                     self.cublas.linear_bf16_nt(bi, GDN_V_HEADS as i32, H as i32, ws.block_in.as_ptr(), gdn.in_proj_b.as_ptr(), ws.b_buf.as_mut_ptr(), false)?;
                     unsafe {
@@ -2150,7 +2211,7 @@ impl Qwen4Model {
                             bi, GDN_V_HEADS as i32, GDN_HEAD_DIM as i32, RMS_EPS,
                         );
                     }
-                    self.cublas.linear_nvfp4_nt(bi, &gdn.out_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(bi, &gdn.out_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
                 }
                 AttnBlockWeights::Qsa(qsa) => {
                     let kc_p = l_base as *const *mut c_void;
@@ -2160,9 +2221,9 @@ impl Qwen4Model {
                     let idx_kc_p = unsafe { l_base.add(32) } as *const *mut c_void;
                     let idx_ks_p = unsafe { l_base.add(40) } as *const *mut f32;
                     let idx_pk_p = unsafe { l_base.add(48) } as *const *mut c_void;
-                    self.cublas.linear_nvfp4_nt(bi, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_nvfp4_nt(bi, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_nvfp4_nt(bi, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(bi, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(bi, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(bi, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_bf16_nt(bi, QSA_IDX_QK_DIM as i32, H as i32, ws.block_in.as_ptr(), qsa.idx_qk_proj.as_ptr(), ws.idx_qk_buf.as_mut_ptr(), false)?;
                     let dense_qsa = std::env::var_os("TORTOISE_DENSE_QSA").is_some();
                     unsafe {
@@ -2192,7 +2253,7 @@ impl Qwen4Model {
                         }
                         launch_sigmoid_gate_mul_bf16(ws.gdn_normed.as_mut_ptr(), ws.gdn_out.as_ptr(), (b * QSA_Q_DIM) as i32);
                     }
-                    self.cublas.linear_nvfp4_nt(bi, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.cublas.linear_weight_nt(bi, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
                 }
             }
 
@@ -2207,7 +2268,7 @@ impl Qwen4Model {
         }
 
         self.run_hc_pre(ws, &self.final_hc_mixer, b)?;
-        self.cublas.linear_nvfp4_nt(bi, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+        self.cublas.linear_weight_nt(bi, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
         Ok(())
     }
 
