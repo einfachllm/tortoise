@@ -1165,6 +1165,16 @@ __global__ void quantize_bf16_to_q2_group64_kernel(
 
 // Pass 1: 512 blocks x 8 warps. Each lane 0..31 owns 1 group of 64 elements (K=2048 -> 1 uint4 load!).
 // Writes (q2_logit - 1000.0f) to y and records top-2 candidate IDs per block into cand_ids[m * 1024 + blk*2 + {0,1}].
+__device__ __forceinline__ __nv_bfloat162 unpack_q2_pair_bf162(uint32_t nib) {
+    uint32_t q0 = nib & 3u;
+    uint32_t q1 = (nib >> 2) & 3u;
+    // q=0 -> 0xBFC0 (-1.5), q=1 -> 0xBF00 (-0.5), q=2 -> 0x3F00 (+0.5), q=3 -> 0x3FC0 (+1.5)
+    uint32_t b0 = (((~q0) & 2u) << 14) | (((q0 ^ (q0 >> 1)) & 1u) ? 0x3F00u : 0x3FC0u);
+    uint32_t b1 = (((~q1) & 2u) << 14) | (((q1 ^ (q1 >> 1)) & 1u) ? 0x3F00u : 0x3FC0u);
+    uint32_t packed = b0 | (b1 << 16);
+    return *reinterpret_cast<const __nv_bfloat162*>(&packed);
+}
+
 template<int M_VAL>
 __global__ void q2_lmhead_screen_k2048_kernel(
     const __nv_bfloat16* __restrict__ x,      // [M_VAL, 2048]
@@ -1177,10 +1187,24 @@ __global__ void q2_lmhead_screen_k2048_kernel(
     constexpr int NUM_BLOCKS = 512;
     constexpr int WARPS = 8;
     int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31; // group g = 0..31
+    int lane = threadIdx.x & 31; // group g = 0..31 (64 elements = 32 bf16x2 pairs per lane)
 
-    // Preload this lane's 64 input elements for all M_VAL rows into registers (16 uint2s per m -> cached in L1!)
-    // For M_VAL <= 4 we can keep x in registers; for general M_VAL <= 8 read from L1 cache per row.
+    // Preload x TRANSPOSED as s_x[M_VAL][32][32] (j in 0..31, lane in 0..31) so that
+    // lane=0..31 reading s_x[m][j][lane] has ZERO shared-memory bank conflicts!
+    __shared__ __nv_bfloat162 s_x[M_VAL][32][32];
+    {
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x);
+        constexpr int TOTAL_PAIRS = M_VAL * 1024;
+        for (int idx = threadIdx.x; idx < TOTAL_PAIRS; idx += blockDim.x) {
+            int m = idx >> 10;
+            int rem = idx & 1023;
+            int g = rem >> 5;  // lane 0..31
+            int j = rem & 31;  // pair 0..31 within lane's 64 elements
+            s_x[m][j][g] = x2[idx];
+        }
+    }
+    __syncthreads();
+
     float best_v0[M_VAL], best_v1[M_VAL];
     int32_t best_i0[M_VAL], best_i1[M_VAL];
     #pragma unroll
@@ -1195,26 +1219,32 @@ __global__ void q2_lmhead_screen_k2048_kernel(
         float sc = __bfloat162float(W_sc[(size_t)row * 32 + lane]);
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&qv);
 
+        __nv_bfloat162 acc[M_VAL];
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) {
-            const uint2* xv = reinterpret_cast<const uint2*>(x + (size_t)m * 2048 + lane * 64);
-            float dot = 0.0f;
+            acc[m] = __float2bfloat162_rn(0.0f);
+        }
+
+        // Unpack each 4-bit nibble (2 weights) in registers (zero SMEM) and __hfma2 across all M_VAL tokens!
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            uint32_t bits = w32[w];
             #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                uint32_t bits = w32[w];
+            for (int j = 0; j < 8; ++j) {
+                __nv_bfloat162 w2 = unpack_q2_pair_bf162(bits);
+                bits >>= 4;
+                int jj = w * 8 + j;
                 #pragma unroll
-                for (int b = 0; b < 4; ++b) {
-                    float xf0, xf1, xf2, xf3;
-                    unpack_bf16_u2(xv[w * 4 + b], xf0, xf1, xf2, xf3);
-                    float wf0 = (float)((bits >> 0) & 3u) - 1.5f;
-                    float wf1 = (float)((bits >> 2) & 3u) - 1.5f;
-                    float wf2 = (float)((bits >> 4) & 3u) - 1.5f;
-                    float wf3 = (float)((bits >> 6) & 3u) - 1.5f;
-                    bits >>= 8;
-                    dot = fmaf(wf0, xf0, fmaf(wf1, xf1, fmaf(wf2, xf2, fmaf(wf3, xf3, dot))));
+                for (int m = 0; m < M_VAL; ++m) {
+                    acc[m] = __hfma2(w2, s_x[m][jj][lane], acc[m]);
                 }
             }
-            float val = warp_reduce_sum(dot * sc);
+        }
+
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) {
+            float2 f2 = __bfloat1622float2(acc[m]);
+            float val = warp_reduce_sum((f2.x + f2.y) * sc);
             if (lane == 0) {
                 y[(size_t)m * N + row] = val - 1000.0f;
                 if (val > best_v0[m]) {
@@ -2073,7 +2103,7 @@ __global__ void hc_mix_down_silu_inject_fp8_kernel(
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    int row = blockIdx.x * 4 + wid;
+    int row = blockIdx.x * 2 + wid;
 
     if (row < N_DOWN) {
         const uint4* w_vec = reinterpret_cast<const uint4*>(W_fp8 + (size_t)row * K);
@@ -2183,41 +2213,63 @@ __global__ void hc_mix_up_streams_fp8_kernel(
     int row = s * H + h;
 
     const uint4* w_row = reinterpret_cast<const uint4*>(W_fp8 + (size_t)row * 256);
-    uint4 wv0 = w_row[p * 2 + 0];
-    uint4 wv1 = w_row[p * 2 + 1];
-    const uint32_t* w32_0 = reinterpret_cast<const uint32_t*>(&wv0);
-    const uint32_t* w32_1 = reinterpret_cast<const uint32_t*>(&wv1);
-    float wf0[16], wf1[16];
-    unpack_fp8_u32(w32_0[0], wf0[0], wf0[1], wf0[2], wf0[3]);
-    unpack_fp8_u32(w32_0[1], wf0[4], wf0[5], wf0[6], wf0[7]);
-    unpack_fp8_u32(w32_0[2], wf0[8], wf0[9], wf0[10], wf0[11]);
-    unpack_fp8_u32(w32_0[3], wf0[12], wf0[13], wf0[14], wf0[15]);
-    unpack_fp8_u32(w32_1[0], wf1[0], wf1[1], wf1[2], wf1[3]);
-    unpack_fp8_u32(w32_1[1], wf1[4], wf1[5], wf1[6], wf1[7]);
-    unpack_fp8_u32(w32_1[2], wf1[8], wf1[9], wf1[10], wf1[11]);
-    unpack_fp8_u32(w32_1[3], wf1[12], wf1[13], wf1[14], wf1[15]);
+    float partial[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) partial[m] = 0.0f;
+
+    // Pass 0: coalesced 128B load across lanes p=0..7 (elements 0..127 -> s_mid[m][0..63])
+    {
+        uint4 wv0 = w_row[p];
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv0);
+        float wf[16];
+        unpack_fp8_u32(w32[0], wf[0], wf[1], wf[2], wf[3]);
+        unpack_fp8_u32(w32[1], wf[4], wf[5], wf[6], wf[7]);
+        unpack_fp8_u32(w32[2], wf[8], wf[9], wf[10], wf[11]);
+        unpack_fp8_u32(w32[3], wf[12], wf[13], wf[14], wf[15]);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (M_STATIC == 0 && m >= M) break;
+            const float2* x0 = &s_mid[m][p << 3];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 a0 = x0[j];
+                partial[m] = fmaf(wf[j * 2 + 0], a0.x, fmaf(wf[j * 2 + 1], a0.y, partial[m]));
+            }
+        }
+    }
+    // Pass 1: coalesced 128B load across lanes p=0..7 (elements 128..255 -> s_mid[m][64..127])
+    {
+        uint4 wv1 = w_row[p + 8];
+        const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv1);
+        float wf[16];
+        unpack_fp8_u32(w32[0], wf[0], wf[1], wf[2], wf[3]);
+        unpack_fp8_u32(w32[1], wf[4], wf[5], wf[6], wf[7]);
+        unpack_fp8_u32(w32[2], wf[8], wf[9], wf[10], wf[11]);
+        unpack_fp8_u32(w32[3], wf[12], wf[13], wf[14], wf[15]);
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (M_STATIC == 0 && m >= M) break;
+            const float2* x1 = &s_mid[m][(p + 8) << 3];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 a1 = x1[j];
+                partial[m] = fmaf(wf[j * 2 + 0], a1.x, fmaf(wf[j * 2 + 1], a1.y, partial[m]));
+            }
+        }
+    }
     float rsc = W_scale[row];
 
     #pragma unroll
     for (int m = 0; m < MAX_M; ++m) {
         if (M_STATIC == 0 && m >= M) break;
-        const float2* x0 = &s_mid[m][p << 4];
-        const float2* x1 = x0 + 8;
-        float partial = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            float2 a0 = x0[j];
-            float2 a1 = x1[j];
-            partial = fmaf(wf0[j * 2 + 0], a0.x, fmaf(wf0[j * 2 + 1], a0.y, partial));
-            partial = fmaf(wf1[j * 2 + 0], a1.x, fmaf(wf1[j * 2 + 1], a1.y, partial));
-        }
-        partial += __shfl_down_sync(0xffffffff, partial, 4);
-        partial += __shfl_down_sync(0xffffffff, partial, 2);
-        partial += __shfl_down_sync(0xffffffff, partial, 1);
+        float acc = partial[m];
+        acc += __shfl_down_sync(0xffffffff, acc, 4);
+        acc += __shfl_down_sync(0xffffffff, acc, 2);
+        acc += __shfl_down_sync(0xffffffff, acc, 1);
 
         float contrib = 0.0f;
         if (p == 0) {
-            float mp = partial * rsc;
+            float mp = acc * rsc;
             float w = 1.0f / (1.0f + expf(-mp));
             contrib = w * __bfloat162float(normed[(size_t)m * (4 * H) + (size_t)s * H + h]);
         }
@@ -4773,18 +4825,23 @@ void launch_hc_mix_down_silu_inject_fp8(
     int M
 ) {
     int total_rows = inj_w_bf16 ? 260 : 256;
-    int grid = (total_rows + 3) / 4;
-    if (M == 1) {
-        hc_mix_down_silu_inject_fp8_kernel<1><<<grid, 128, 0, g_stream>>>(
-            (const __nv_bfloat16*)x_bf16, W_fp8, W_scale,
-            (const __nv_bfloat16*)inj_w_bf16, (__nv_bfloat16*)out_mid_bf16, (__nv_bfloat16*)out_inj_bf16, 1
-        );
-    } else {
-        hc_mix_down_silu_inject_fp8_kernel<0><<<grid, 128, 0, g_stream>>>(
-            (const __nv_bfloat16*)x_bf16, W_fp8, W_scale,
-            (const __nv_bfloat16*)inj_w_bf16, (__nv_bfloat16*)out_mid_bf16, (__nv_bfloat16*)out_inj_bf16, M
-        );
+    int grid = (total_rows + 1) / 2;
+#define DISPATCH_HC_DOWN(M_VAL) \
+    hc_mix_down_silu_inject_fp8_kernel<M_VAL><<<grid, 64, 0, g_stream>>>( \
+        (const __nv_bfloat16*)x_bf16, W_fp8, W_scale, \
+        (const __nv_bfloat16*)inj_w_bf16, (__nv_bfloat16*)out_mid_bf16, (__nv_bfloat16*)out_inj_bf16, M)
+    switch (M) {
+        case 1: DISPATCH_HC_DOWN(1); break;
+        case 2: DISPATCH_HC_DOWN(2); break;
+        case 3: DISPATCH_HC_DOWN(3); break;
+        case 4: DISPATCH_HC_DOWN(4); break;
+        case 5: DISPATCH_HC_DOWN(5); break;
+        case 6: DISPATCH_HC_DOWN(6); break;
+        case 7: DISPATCH_HC_DOWN(7); break;
+        case 8: DISPATCH_HC_DOWN(8); break;
+        default: DISPATCH_HC_DOWN(0); break;
     }
+#undef DISPATCH_HC_DOWN
 }
 
 void launch_hc_mix_up_streams_fp8(
@@ -4792,17 +4849,22 @@ void launch_hc_mix_up_streams_fp8(
     const uint8_t* W_fp8, const float* W_scale,
     void* out_bf16, int M
 ) {
-    if (M == 1) {
-        hc_mix_up_streams_fp8_kernel<1><<<2048 / 8, 256, 0, g_stream>>>(
-            (const __nv_bfloat16*)mid_bf16, (const __nv_bfloat16*)normed_bf16,
-            W_fp8, W_scale, (__nv_bfloat16*)out_bf16, 1
-        );
-    } else {
-        hc_mix_up_streams_fp8_kernel<0><<<2048 / 8, 256, 0, g_stream>>>(
-            (const __nv_bfloat16*)mid_bf16, (const __nv_bfloat16*)normed_bf16,
-            W_fp8, W_scale, (__nv_bfloat16*)out_bf16, M
-        );
+#define DISPATCH_HC_UP(M_VAL) \
+    hc_mix_up_streams_fp8_kernel<M_VAL><<<2048 / 8, 256, 0, g_stream>>>( \
+        (const __nv_bfloat16*)mid_bf16, (const __nv_bfloat16*)normed_bf16, \
+        W_fp8, W_scale, (__nv_bfloat16*)out_bf16, M)
+    switch (M) {
+        case 1: DISPATCH_HC_UP(1); break;
+        case 2: DISPATCH_HC_UP(2); break;
+        case 3: DISPATCH_HC_UP(3); break;
+        case 4: DISPATCH_HC_UP(4); break;
+        case 5: DISPATCH_HC_UP(5); break;
+        case 6: DISPATCH_HC_UP(6); break;
+        case 7: DISPATCH_HC_UP(7); break;
+        case 8: DISPATCH_HC_UP(8); break;
+        default: DISPATCH_HC_UP(0); break;
     }
+#undef DISPATCH_HC_UP
 }
 
 void launch_ple_gate_bf16(const void* key_normed, const void* query_normed, const void* value, void* out_gated, int T, int H) {
