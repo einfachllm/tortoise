@@ -1,48 +1,119 @@
 ![Tortoise — Rust + Blackwell CUDA Inference Engine](assets/tortoise-banner.png)
 
-# Tortoise (`qwen4-engine`)
+# Tortoise
 
-From-scratch **Rust + Blackwell (`sm_121` / `sm_120`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`** on **NVIDIA DGX Spark (GB10)** and Blackwell Linux workstations. Exposes the **OpenAI Responses API** (`POST /v1/responses`) and **Chat Completions API** (`POST /v1/chat/completions`) with native QSA sparse attention (up to 1M context), sub-millisecond prefix caching, DFlash2 / MTP speculative decoding, and CUDA-graphed continuous batching — zero vLLM, SGLang, llama.cpp, PyTorch, or Candle dependencies.
+**Your own fast AI coding assistant on an NVIDIA DGX Spark.** No cloud, no subscription, and your code never leaves your machine.
 
-## Benchmarks (NVIDIA DGX Spark / GB10)
+Tortoise runs the **Qwen4-35B-A3B** model and gives your apps the same kind of connection they use for OpenAI, so most AI coding tools and chat apps can use it right away.
 
-Official **SparkModelBench** 7-lane results ([PR #89](https://github.com/Enntity/sparkmodelbench/pull/89), `v0.1.6`, 1× GB10 128 GB): **`68.2`** composite score with **20.0 / 20.0 fidelity** (`0.92455` NLL, `24/24` 2-hop needles up to 128K) and **`10/12` RigMark Quality** (`4/4` coding).
+## What you need
+
+- An **NVIDIA DGX Spark**, or a Linux PC with a large-memory NVIDIA Blackwell GPU (such as an RTX PRO 6000)
+- About **60 GB** of free disk space
+- An internet connection for the one-time download
+
+## Setup in 3 steps
+
+Open a terminal on your DGX Spark and copy these commands one by one.
+
+**1. Install Tortoise**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
+```
+
+If it tells you to add something to your `PATH`, run the line it shows you, or just open a new terminal.
+
+**2. Download the model** (about 47 GB, this can take a while)
+
+```bash
+pip install -U huggingface_hub
+```
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
+```
+
+Optional, makes answers faster (a small extra download):
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
+```
+
+**3. Start Tortoise**
+
+```bash
+tortoise-start
+```
+
+Loading takes about half a minute. Keep this terminal window open while you work; closing it stops Tortoise.
+
+## Start working
+
+In your app, add an **OpenAI-compatible** provider with these settings:
+
+| Setting | Value |
+| :--- | :--- |
+| Base URL | `http://localhost:8089/v1` |
+| API key | anything, for example `tortoise` (it isn't checked) |
+| Model | `qwen4-35b-a3b-nvfp4` |
+
+Using the app on another computer? Replace `localhost` with your DGX Spark's network address.
+
+Tested with Kilo Code. Most apps that let you add an OpenAI-compatible provider should work.
+
+To check that it's running:
+
+```bash
+curl http://localhost:8089/v1/chat/completions -H "Content-Type: application/json" -d '{"model":"qwen4-35b-a3b-nvfp4","messages":[{"role":"user","content":"Say hello"}]}'
+```
+
+> **Privacy note:** by default, other devices on your network can reach Tortoise, and there is no password. To keep it on this machine only, start it with `HOST=127.0.0.1 tortoise-start`.
+
+## Something not working?
+
+| Problem | Fix |
+| :--- | :--- |
+| `tortoise-start: command not found` | Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` |
+| `hf: command not found` | Open a new terminal after step 2's `pip install`. Older versions use `huggingface-cli download` instead of `hf download` |
+| "Model not found" | The download isn't finished, or the model is in another folder: `MODEL_DIR=/your/folder tortoise-start` |
+| Out of memory | Allow fewer apps at once: `MAX_SLOTS=4 tortoise-start` |
+| Port 8089 already in use | `PORT=9000 tortoise-start`, then use port 9000 in your app |
+
+## How fast is it?
+
+On one DGX Spark (128 GB), Tortoise `v0.1.6`:
+
+| | |
+| :--- | :--- |
+| **One person coding** | about **96 tokens (word pieces) per second** |
+| **8 coding agents at once** | **176 tokens per second** in total |
+| **Reading a 32,000-token file** | about **8 seconds** |
+| **Accuracy** | **20 / 20** on SparkModelBench fidelity: the speed-ups don't make the model dumber |
+
+![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)
+
+Full results: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
+
+## For developers
+
+Tortoise (`qwen4-engine`) is a from-scratch **Rust + Blackwell (`sm_121` / `sm_120`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`**. It exposes the **OpenAI Responses API** (`POST /v1/responses`), **Chat Completions** (`POST /v1/chat/completions`), and `/v1/completions`. Features: native QSA sparse attention (up to 1M context, experimental), sub-millisecond prefix caching, DFlash2 / MTP speculative decoding, and CUDA-graphed continuous batching. No vLLM, SGLang, llama.cpp, PyTorch, or Candle dependencies.
+
+Official **SparkModelBench** 7-lane result ([PR #89](https://github.com/Enntity/sparkmodelbench/pull/89), 1× GB10): **`68.2`** composite, **20.0 / 20.0 fidelity** (`0.92455` NLL, `24/24` 2-hop needles up to 128K), **`10/12`** RigMark Quality.
 
 ![SparkModelBench 7-Lane Progression (NVIDIA GB10)](benchmarks/sparkmodelbench_progress_gb10.png)
 
-| Metric | `v0.1.6` Result |
-| :--- | :--- |
-| **Fidelity & Needles** | **`20.0 / 20.0`** (`0.92455` NLL, `0` non-finite, **`24/24`** 2-hop needles `16K–128K`) |
-| **Quality & Gates** | **`10/12`** RigMark Quality (`4/4` coding incl. Go `gofmt`) · **`15/15`** decode gates |
-| **Decode (Single Stream)** | **`90.4` code** · `63.0` prose · **`126.3` structured** tok/s |
-| **Concurrency (Code)** | C1 **`87.0`** (`95.9` stream) · C2 **`97.8`** · C4 **`127.1`** · **C8 `175.7`** tok/s |
-| **Long-Context Prefill** | **`4,028` tok/s** @ 32K · `3,968` @ 64K · `3,619` @ 128K · `3,446` @ 262K (**`3.62M`** replay) |
-| **Staggered C4** | **`36.09 s`** median wall · **`0.82 s`** max visible gap · `4/4` full streams |
+**Requirements:** Linux (`aarch64` / `x86_64`), Blackwell GPU (`sm_121` / `sm_120`), **CUDA 13.0+** (`libcudart`, `libcublas`, `libcublasLt`).
 
-![Throughput–Interactivity Curve (NVIDIA GB10)](benchmarks/throughput_interactivity_gb10.png)
+**`tortoise-start` settings** (environment variables): `MODEL_DIR`, `DRAFT_DIR`, `DRAFT_K` (default 3), `HOST` (default `0.0.0.0`), `PORT` (default 8089), `MAX_CONTEXT` (default 270336), `MAX_SLOTS` (default 8). Any extra arguments are passed to the engine; see `tortoise --help`. Without a draft model it uses native MTP-1.
 
-Full benchmark tables, version history, and methodology: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
+**Build from source** (`TORTOISE_CUDA_ARCH` defaults to `sm_121` on `aarch64` and `sm_120` on `x86_64`):
 
-## Quick Start
-
-> **Requirements:** Linux (`aarch64` / `x86_64`), Blackwell GPU (`sm_121` / `sm_120`), and **CUDA 13.0+** (`libcudart`, `libcublas`, `libcublasLt`).
-
-```bash
-# Install prebuilt binary (verifies SHA256SUMS.txt)
-curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
-
-# Start with v0.1.6 20/20-fidelity settings (auto-enables DFlash2 if DRAFT_DIR is set, else MTP-1)
-MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 DRAFT_DIR=/path/to/Qwen4-35B-A3B-Dflash2 ./start.sh
-```
-
-Build from source (`TORTOISE_CUDA_ARCH` defaults to `sm_121` on `aarch64` and `sm_120` on `x86_64`):
 ```bash
 cargo build --release
 ```
 
-## Release Verification
-
-GitHub Releases ship signed archives (`tortoise-linux-aarch64.tar.gz`, `tortoise-linux-x86_64.tar.gz`) with `SHA256SUMS.txt`, keyless Cosign signatures, and build provenance attestations:
+**Release verification.** GitHub Releases ship signed archives (`tortoise-linux-aarch64.tar.gz`, `tortoise-linux-x86_64.tar.gz`) with `SHA256SUMS.txt`, keyless Cosign signatures, and build provenance attestations:
 
 ```bash
 cosign verify-blob \
