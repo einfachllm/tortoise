@@ -1165,14 +1165,10 @@ __global__ void quantize_bf16_to_q2_group64_kernel(
 
 // Pass 1: 512 blocks x 8 warps. Each lane 0..31 owns 1 group of 64 elements (K=2048 -> 1 uint4 load!).
 // Writes (q2_logit - 1000.0f) to y and records top-2 candidate IDs per block into cand_ids[m * 1024 + blk*2 + {0,1}].
-__device__ __forceinline__ __nv_bfloat162 unpack_q2_pair_bf162(uint32_t nib) {
-    uint32_t q0 = nib & 3u;
-    uint32_t q1 = (nib >> 2) & 3u;
-    // q=0 -> 0xBFC0 (-1.5), q=1 -> 0xBF00 (-0.5), q=2 -> 0x3F00 (+0.5), q=3 -> 0x3FC0 (+1.5)
-    uint32_t b0 = (((~q0) & 2u) << 14) | (((q0 ^ (q0 >> 1)) & 1u) ? 0x3F00u : 0x3FC0u);
-    uint32_t b1 = (((~q1) & 2u) << 14) | (((q1 ^ (q1 >> 1)) & 1u) ? 0x3F00u : 0x3FC0u);
-    uint32_t packed = b0 | (b1 << 16);
-    return *reinterpret_cast<const __nv_bfloat162*>(&packed);
+__device__ __forceinline__ float2 unpack_q2_pair_f32(uint32_t nib) {
+    float w0 = (float)(nib & 3u) - 1.5f;
+    float w1 = (float)((nib >> 2) & 3u) - 1.5f;
+    return make_float2(w0, w1);
 }
 
 template<int M_VAL>
@@ -1219,32 +1215,32 @@ __global__ void q2_lmhead_screen_k2048_kernel(
         float sc = __bfloat162float(W_sc[(size_t)row * 32 + lane]);
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&qv);
 
-        __nv_bfloat162 acc[M_VAL];
+        float acc[M_VAL];
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) {
-            acc[m] = __float2bfloat162_rn(0.0f);
+            acc[m] = 0.0f;
         }
 
-        // Unpack each 4-bit nibble (2 weights) in registers (zero SMEM) and __hfma2 across all M_VAL tokens!
+        // Unpack each 4-bit nibble (2 weights) ONCE in FP32 and FMA across all M_VAL tokens (bit-exact FP32!)
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
             uint32_t bits = w32[w];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                __nv_bfloat162 w2 = unpack_q2_pair_bf162(bits);
+                float2 wf = unpack_q2_pair_f32(bits);
                 bits >>= 4;
                 int jj = w * 8 + j;
                 #pragma unroll
                 for (int m = 0; m < M_VAL; ++m) {
-                    acc[m] = __hfma2(w2, s_x[m][jj][lane], acc[m]);
+                    float2 xf = __bfloat1622float2(s_x[m][jj][lane]);
+                    acc[m] = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc[m]));
                 }
             }
         }
 
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) {
-            float2 f2 = __bfloat1622float2(acc[m]);
-            float val = warp_reduce_sum((f2.x + f2.y) * sc);
+            float val = warp_reduce_sum(acc[m] * sc);
             if (lane == 0) {
                 y[(size_t)m * N + row] = val - 1000.0f;
                 if (val > best_v0[m]) {
