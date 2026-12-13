@@ -26,6 +26,7 @@
 <script>
 const W = 1080, H = 1350;
 const C = { bg:'#0C0B0A', ink:'#F5F1EA', mute:'#8C857C', dim:'#4A4540', line:'#26221F', or:'#FF5B1A', or2:'#FF8A4C' };
+const STILL = new URLSearchParams(location.search).has('still');
 const MONO = `"JetBrains Mono","DejaVu Sans Mono",ui-monospace,monospace`;
 const SANS = `"Inter Display","Inter",system-ui,-apple-system,"Segoe UI",sans-serif`;
 
@@ -59,13 +60,13 @@ function chrome(t, dur, idx, foot) {
       <rect width="${W}" height="${H}" fill="url(#glow)"/>
       <g opacity="${Math.min(fadeIn, fadeOut)}">
       ${txt(90, 100, 'TORTOISE&#160;&#160;·&#160;&#160;QWEN4-35B-A3B-NVFP4&#160;&#160;·&#160;&#160;1× DGX SPARK', { font: MONO, size: 19, fill: C.mute, ls: 1.5 })}
-      ${txt(990, 100, `0${idx} <tspan fill="${C.dim}">/ 05</tspan>`, { font: MONO, size: 19, fill: C.or, anchor: 'end', ls: 1.5 })}`,
+      ${STILL ? '' : txt(990, 100, `0${idx} <tspan fill="${C.dim}">/ 05</tspan>`, { font: MONO, size: 19, fill: C.or, anchor: 'end', ls: 1.5 })}`,
     post: `
       <line x1="90" y1="1238" x2="990" y2="1238" stroke="${C.line}"/>
       ${txt(90, 1272, foot, { font: MONO, size: 15, fill: C.mute })}
       ${txt(90, 1304, 'github.com/einfachllm/tortoise', { font: MONO, size: 16, fill: C.ink, weight: 700 })}
       </g>
-      <rect x="0" y="${H - 6}" width="${W * clamp(t / dur)}" height="6" fill="${C.or}"/>`
+      ${STILL ? '' : `<rect x="0" y="${H - 6}" width="${W * clamp(t / dur)}" height="6" fill="${C.or}"/>`}`
   };
 }
 
