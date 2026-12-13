@@ -37,7 +37,7 @@ def render_png(svg: str, png_path: Path, width: int, height: int):
 
 
 def build_svg() -> str:
-    W, H = 1040, 560
+    W, H = 1040, 650
     # Versions and pillar scores (Quality/25, Fidelity/20, C4/20, Prefill/15, Decode/12, Concurrency/8)
     versions = [
         {
@@ -60,6 +60,13 @@ def build_svg() -> str:
             "total": 68.2,
             "pillars": [21.7, 20.0, 11.5, 9.0, 3.7, 2.4],
             "stats": "90.4 code · 126.3 struct · 10/12 Qual · 20.0/20 Fid · 36.1s C4 · 4,028 tok/s 32K",
+        },
+        {
+            "label": "v0.1.7",
+            "sub": "Adaptive DFlash2 + FP32 Q2 + Coalesced HC",
+            "total": 69.2,
+            "pillars": [21.3, 20.0, 11.6, 9.1, 4.6, 2.6],
+            "stats": "106.6 code · 178.5 struct · 10/12 Qual · 20.0/20 Fid · 35.1s C4 · 4,063 tok/s 32K",
         },
     ]
     pillar_names = ["Quality (25)", "Fidelity (20)", "Staggered C4 (20)", "Prefill (15)", "Decode (12)", "Concurrency (8)"]

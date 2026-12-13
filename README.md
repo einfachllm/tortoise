@@ -82,14 +82,14 @@ curl http://localhost:8089/v1/chat/completions -H "Content-Type: application/jso
 
 ## How fast is it?
 
-On one DGX Spark (128 GB), Tortoise `v0.1.6`:
+On one DGX Spark (128 GB), Tortoise `v0.1.7`:
 
 | | |
 | :--- | :--- |
-| **One person coding** | about **96 tokens (word pieces) per second** |
-| **8 coding agents at once** | **176 tokens per second** in total |
-| **Reading a 32,000-token file** | about **8 seconds** |
-| **Accuracy** | **20 / 20** on SparkModelBench fidelity: the speed-ups don't make the model dumber |
+| **One person coding** | about **107 tokens (word pieces) per second** (`179 tok/s` structured JSON) |
+| **8 coding agents at once** | **178 tokens per second** in total (`146 tok/s` at 4 agents) |
+| **Reading a 32,000-token file** | about **8 seconds** (`4,063 tok/s` cold, `0.03 s` cached) |
+| **Accuracy** | **20 / 20** on SparkModelBench fidelity (`10/12` coding quality, `24/24` 2-hop needles) |
 
 ![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)
 
@@ -99,7 +99,7 @@ Full results: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)
 
 Tortoise (`qwen4-engine`) is a from-scratch **Rust + Blackwell (`sm_121` / `sm_120`) CUDA** inference engine built exclusively for **`Qwen4-35B-A3B-NVFP4`**. It exposes the **OpenAI Responses API** (`POST /v1/responses`), **Chat Completions** (`POST /v1/chat/completions`), and `/v1/completions`. Features: native QSA sparse attention (up to 1M context, experimental), sub-millisecond prefix caching, DFlash2 / MTP speculative decoding, and CUDA-graphed continuous batching. No vLLM, SGLang, llama.cpp, PyTorch, or Candle dependencies.
 
-Official **SparkModelBench** 7-lane result ([PR #89](https://github.com/Enntity/sparkmodelbench/pull/89), 1× GB10): **`68.2`** composite, **20.0 / 20.0 fidelity** (`0.92455` NLL, `24/24` 2-hop needles up to 128K), **`10/12`** RigMark Quality.
+Official **SparkModelBench** 7-lane result (`v0.1.7`, 1× GB10): **`69.2`** composite (`+6.9` vs `v0.1.4`), **20.0 / 20.0 fidelity** (`0.92431` NLL, `24/24` 2-hop needles up to 128K), **`10/12`** RigMark Quality (`4/4` coding incl. Go `gofmt`), **`106.6` code / `72.9` prose / `178.5` structured tok/s**.
 
 ![SparkModelBench 7-Lane Progression (NVIDIA GB10)](benchmarks/sparkmodelbench_progress_gb10.png)
 

@@ -44,19 +44,19 @@ def build_ti_svg() -> str:
 
     # Official SparkModelBench RigMark Concurrency (code prompts, 256 out, median of 3 rounds)
     v016 = [
+        {"c": 1, "stream": 105.62, "agg": 93.05, "ttft": 0.31},
+        {"c": 2, "stream": 53.39, "agg": 97.44, "ttft": 0.37},
+        {"c": 4, "stream": 39.91, "agg": 145.69, "ttft": 0.70},
+        {"c": 8, "stream": 23.88, "agg": 177.52, "ttft": 0.86},
+    ]
+    v015 = [
         {"c": 1, "stream": 95.89, "agg": 87.04, "ttft": 0.29},
         {"c": 2, "stream": 55.79, "agg": 97.78, "ttft": 0.37},
         {"c": 4, "stream": 34.30, "agg": 127.08, "ttft": 0.67},
         {"c": 8, "stream": 23.53, "agg": 175.73, "ttft": 0.81},
     ]
-    v015 = [
-        {"c": 1, "stream": 84.69, "agg": 76.36, "ttft": 0.33},
-        {"c": 2, "stream": 50.27, "agg": 92.17, "ttft": 0.40},
-        {"c": 4, "stream": 33.04, "agg": 124.45, "ttft": 0.78},
-        {"c": 8, "stream": 21.90, "agg": 162.73, "ttft": 0.94},
-    ]
 
-    x_min, x_max = 0.0, 110.0
+    x_min, x_max = 0.0, 120.0
     y_min, y_max = 0.0, 200.0
 
     def sx(x: float) -> float:
@@ -153,7 +153,7 @@ def build_ti_svg() -> str:
         dx, dy, anchor = offsets_15[p["c"]]
         lines.append(
             f'<text x="{px + dx:.1f}" y="{py + dy:.1f}" text-anchor="{anchor}" class="pt-sub" fill="#64748b">'
-            f'v0.1.5 C={p["c"]}: {p["agg"]:.1f} / {p["stream"]:.1f}</text>'
+            f'v0.1.6 C={p["c"]}: {p["agg"]:.1f} / {p["stream"]:.1f}</text>'
         )
 
     # Legend box (top-right inside plot)
@@ -161,11 +161,11 @@ def build_ti_svg() -> str:
     lines.append(f'<rect x="{lx}" y="{ly}" width="352" height="64" rx="7" fill="#ffffff" fill-opacity="0.94" stroke="#cbd5e1" stroke-width="1"/>')
     lines.append(f'<line x1="{lx + 14}" y1="{ly + 22}" x2="{lx + 42}" y2="{ly + 22}" stroke="{c_v16}" stroke-width="3.2"/>')
     lines.append(f'<circle cx="{lx + 28}" cy="{ly + 22}" r="4.5" fill="{c_v16}"/>')
-    lines.append(f'<text x="{lx + 52}" y="{ly + 26}" class="legend" font-weight="600">v0.1.6 — DFlash2 (--draft-k 3) + FP8 TC + L2-HC</text>')
+    lines.append(f'<text x="{lx + 52}" y="{ly + 26}" class="legend" font-weight="600">v0.1.7 — Adaptive DFlash2 + FP32 Q2 + Coalesced HC</text>')
 
     lines.append(f'<line x1="{lx + 14}" y1="{ly + 46}" x2="{lx + 42}" y2="{ly + 46}" stroke="{c_v15}" stroke-width="2.4" stroke-dasharray="6,4"/>')
     lines.append(f'<circle cx="{lx + 28}" cy="{ly + 46}" r="4" fill="#ffffff" stroke="{c_v15}" stroke-width="2"/>')
-    lines.append(f'<text x="{lx + 52}" y="{ly + 50}" class="legend" fill="#475569">v0.1.5 — Native MTP-1 (--mtp 1) baseline</text>')
+    lines.append(f'<text x="{lx + 52}" y="{ly + 50}" class="legend" fill="#475569">v0.1.6 — Fixed DFlash2 (--draft-k 3) baseline</text>')
 
     lines.append(
         f'<text x="{ml}" y="{H - 8}" class="note">'
