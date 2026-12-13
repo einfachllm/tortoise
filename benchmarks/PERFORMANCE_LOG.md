@@ -6,11 +6,47 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| 2026-12-12 | `feat/qsa-sparse-indexer` (Tortoise, QSA Sparse + 1M ctx) | `29c4cf3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | **171.3 tok/s** (144.2 avg) | **73.9 tok/s** | **168.0 tok/s** (137.2 avg) | **0.78 s** (15.5× vs cold) |
+| 2026-12-12 | `v0.1.4` (`--mtp 1`, 8K prefill + FP4 TC fused MoE) | `1e2659e` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.3 tok/s *(86.8–92.4 real)* | **181.0 tok/s** (**156.0 avg**) | 69.2 tok/s | **172.3 tok/s** (**147.3 avg**) | **0.58 s** (14.4× vs 8.36 s cold) |
+| 2026-12-12 | `feat/qsa-sparse-indexer` (Tortoise, QSA Sparse + 1M ctx) | `29c4cf3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **75.7 tok/s** | 171.3 tok/s (144.2 avg) | **73.9 tok/s** | 168.0 tok/s (137.2 avg) | 0.78 s (15.5× vs cold) |
 | 2026-12-12 | `perf/decode-hc-smallm-moe` (Tortoise) | `30776b3` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 75.7 tok/s | 171.3 tok/s (144.2 avg) | 61.1 tok/s | 132.3 tok/s (107.7 avg) | 0.89 s (15.6× vs cold) |
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-12` — `v0.1.4` (commit `1e2659e`, 8K Prefill + Fused FP4 TC MoE + Zero-Prefill-Penalty MTP-1)
+
+### What Changed
+- **Prefill (`v0.1.3` + `v0.1.4`):** Cached cuBLASLt FP4 plans, fixed activation scale (`0.125`), fused `w_gate_up` FP4 TC MoE GEMM, fused gather/silu+NVFP4 quantize kernels, 4:1 mean-pooled QSA indexer scoring, `8192`-token default prefill chunks, and removed the `2048`-token prefill cap under `--mtp` / `--draft-dir`.
+- **Speculative Decode (`v0.1.4`):** CUDA-graphed `verify_block_k` for `T=2..=8`, configurable DFlash2 `--draft-k 3` (`T=4`), and `--mtp 1|2|3` with sub-chunked MTP K/V ingest.
+- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`, PR #82):** **`62.30` (#25 / 37)** — `86.8` code / `76.7` prose / `92.4` structured tok/s, `3,796–3,998` tok/s cold prefill (`8K–128K`, `3,433` @ `262K`), `24/24` 2-hop needles, `10/12` RigMark Quality, `35.26 s` staggered C4.
+
+### 1. Cold Baseline (`1K in / 256 out`, `depth=0`, `--no-cache`, `--mtp 1`)
+
+Raw output: [ti_curve_cold_1k_256.md](ti_curve_cold_1k_256.md)
+
+| Concurrency (`B`) | Per-Agent Decode (tok/s) | Aggregate Avg Decode (tok/s) | Peak Decode (tok/s) | Prefill Total (tok/s) | Avg TTFT (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 69.27 ± 0.01 | 69.27 ± 0.01 | 70.00 | 1,146.49 | 831 |
+| 2 | 47.95 ± 2.24 | **93.33 ± 6.76** | 97.00 | **1,468.84** | 1,181 |
+| 3 | 39.43 ± 2.71 | 106.54 ± 0.66 | 120.00 | **1,711.71** | **1,265** |
+| 4 | **33.68 ± 2.09** | **123.12 ± 4.29** | **136.33** | **1,946.99** | **1,365** |
+| 6 | **26.41 ± 1.85** | **142.98 ± 2.57** | **161.67** | **2,176.86** | **1,700** |
+| 8 | **22.00 ± 1.70** | **156.02 ± 4.13** | **181.00** | **2,314.08** | **2,029** |
+
+### 2. Coding-Agent Cached Prefix (`32K prefix + 1K delta / 256 out`, `depth=32768`, `--enable-prefix-caching`, `--mtp 1`)
+
+Raw output: [ti_curve_cached_32k_1k_256.md](ti_curve_cached_32k_1k_256.md)
+
+| Concurrency (`B`) | Per-Agent Decode (tok/s) | Aggregate Avg Decode (tok/s) | Peak Decode (tok/s) | Cached TTFT (ms) | Cold 32K TTFT (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 69.24 ± 0.14 | 69.24 ± 0.14 | 70.00 | **584** | **8,363** (`3,553 tok/s`) |
+| 2 | 43.36 ± 2.67 | 81.50 ± 1.13 | 88.00 | **871** | **14,506** |
+| 3 | 39.54 ± 2.17 | **109.18 ± 0.75** | 120.33 | **1,065** | **19,990** |
+| 4 | **33.02 ± 2.16** | **118.72 ± 1.66** | **133.67** | **1,360** | **25,235** |
+| 6 | **25.52 ± 1.90** | **136.00 ± 1.83** | **156.67** | **1,865** | **36,040** |
+| 8 | **21.09 ± 1.57** | **147.31 ± 0.43** | **172.33** | **2,171** | **47,275** |
 
 ---
 
