@@ -6,7 +6,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
-use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot, DFlash2Workspace, DFLASH_SLIDING_WINDOW};
+use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot, DFlash2Workspace, DFLASH_BLOCK_SIZE, DFLASH_SLIDING_WINDOW};
 use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, H, HC_DIM, PREFILL_CHUNK};
 use crate::mtp::{MtpCache, MtpModel, MtpSnapshot, MtpWorkspace};
 use crate::responses_api::{ResponseObject, ResponseStore, StoredResponse};
@@ -255,6 +255,15 @@ pub fn spawn_scheduler(
     let prefill_chunk_busy = config.prefill_chunk_busy.clamp(16, prefill_batch_tokens);
     let prefill_share = config.prefill_share.clamp(0.05, 1.0);
     let use_suffix = config.use_suffix;
+    let df_trim_thresh: f32 = std::env::var("TORTOISE_DFLASH_TRIM_THRESH")
+        .ok()
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.25);
+    let df_max_batch: usize = std::env::var("TORTOISE_DFLASH_MAX_BATCH")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 8);
     // Decode time earns prefill credit at this rate (share 0.5 -> 1 ms decode buys 1 ms prefill).
     let credit_rate = if prefill_share >= 1.0 { f64::INFINITY } else { prefill_share / (1.0 - prefill_share) };
     let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses)));
@@ -995,13 +1004,22 @@ pub fn spawn_scheduler(
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
-                    } else if a.use_dflash && dflash.as_ref().is_some_and(|&(_, blk_sz)| slot.cache.seq_len + blk_sz <= slot.cache.max_ctx) {
+                    } else if a.use_dflash && dflash.as_ref().is_some_and(|_| slot.cache.seq_len + 2 <= slot.cache.max_ctx) {
                         let (ref df, df_blk_sz) = dflash.as_ref().unwrap();
-                        let df_blk_sz = *df_blk_sz;
+                        let max_avail = slot.cache.max_ctx - slot.cache.seq_len;
+                        let draft_sz = if df_trim_thresh > 0.0 {
+                            DFLASH_BLOCK_SIZE.min(max_avail)
+                        } else {
+                            (*df_blk_sz).min(max_avail)
+                        };
                         let dws = df_ws.as_mut().unwrap();
                         let dc = slot.df_cache.as_mut().unwrap();
                         let anchor_pos = slot.cache.seq_len;
-                        let draft_blk = match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, df_blk_sz, Some(a.slot_idx)) {
+                        let draft_blk = match if df_trim_thresh > 0.0 {
+                            df.draft_block_adaptive(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, draft_sz, df_trim_thresh, Some(a.slot_idx))
+                        } else {
+                            df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, draft_sz, Some(a.slot_idx))
+                        } {
                             Ok(blk) => blk,
                             Err(e) => {
                                 error!("DFlash2 draft error: {:?}", e);
@@ -1009,6 +1027,7 @@ pub fn spawn_scheduler(
                                 continue;
                             }
                         };
+                        let actual_blk = draft_blk.len();
                         let (k, bonus, old_ple_prev) = if a.temperature <= 1e-5 {
                             let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), true) {
                                 Ok(v) => v,
@@ -1021,7 +1040,7 @@ pub fn spawn_scheduler(
                                 }
                             };
                             let mut k = 0usize;
-                            while k < df_blk_sz - 1 && verified[k] == draft_blk[k + 1] {
+                            while k < actual_blk - 1 && verified[k] == draft_blk[k + 1] {
                                 k += 1;
                             }
                             (k, verified[k], old_ple_prev)
@@ -1197,40 +1216,58 @@ pub fn spawn_scheduler(
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
                     }
-                } else if b <= 2
+                } else if b <= df_max_batch
                     && dflash.is_some()
                     && active.iter().all(|a| {
-                        let base_blk = dflash.as_ref().unwrap().1;
-                        let blk_sz = base_blk.min(4);
+                        let blk_sz = if b <= 4 { 4usize } else { 3usize };
                         a.use_dflash && slots[a.slot_idx].cache.seq_len + blk_sz <= slots[a.slot_idx].cache.max_ctx
                     })
                 {
-                    // Batched DFlash2 speculative decode for B = 2 (T <= 8, hits fused FP8 HC & small-M fast paths)!
-                    let (ref df, base_blk) = dflash.as_ref().unwrap();
-                    let blk_sz = (*base_blk).min(4);
-                    let dws = df_ws.as_mut().unwrap();
+                    // Batched DFlash2 speculative decode for B = 2..8: ONE batched draft pass + ONE batched verify!
+                    let (ref df, _) = dflash.as_ref().unwrap();
+                    let blk_sz = if b <= 4 { 4usize } else { 3usize };
                     let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
                     let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len).collect();
+                    let anchor_toks: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
                     let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
                     let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
-
-                    let mut drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
-                    let mut draft_ok = true;
-                    for (i, a) in active.iter().enumerate() {
-                        let dc = slots[a.slot_idx].df_cache.as_ref().unwrap();
-                        match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, start_positions[i], blk_sz, Some(a.slot_idx)) {
-                            Ok(blk) => drafts.push(blk),
-                            Err(e) => {
-                                error!("Batched DFlash2 draft error (slot {}): {:?}", a.slot_idx, e);
-                                draft_ok = false;
-                                break;
+                    let dws = df_ws.as_mut().unwrap();
+                    let drafts = if b == 2 {
+                        let mut v = Vec::with_capacity(2);
+                        let mut ok = true;
+                        for (i, a) in active.iter().enumerate() {
+                            let dc = slots[a.slot_idx].df_cache.as_ref().unwrap();
+                            match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, start_positions[i], blk_sz, Some(a.slot_idx)) {
+                                Ok(blk) => v.push(blk),
+                                Err(e) => {
+                                    error!("Batched DFlash2 draft error (slot {}): {:?}", a.slot_idx, e);
+                                    ok = false;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if !draft_ok {
-                        for a in &mut active { a.use_dflash = false; }
-                        continue;
-                    }
+                        if !ok {
+                            for a in &mut active { a.use_dflash = false; }
+                            continue;
+                        }
+                        v
+                    } else {
+                        let df_cache_refs: Vec<&DFlash2Cache> = slot_indices
+                            .iter()
+                            .map(|&idx| slots[idx].df_cache.as_ref().unwrap())
+                            .collect();
+                        match df.draft_batch(
+                            &model, &workspace.dequant_scratch, dws, &df_cache_refs,
+                            &anchor_toks, &start_positions, blk_sz,
+                        ) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                error!("Batched DFlash2 draft_batch error (B={}): {:?}", b, e);
+                                for a in &mut active { a.use_dflash = false; }
+                                continue;
+                            }
+                        }
+                    };
 
                     let mut cache_ptrs: Vec<*mut SessionCache> = slot_indices
                         .iter()
