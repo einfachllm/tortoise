@@ -31,17 +31,8 @@ Full benchmark tables, version history, and methodology: **[`benchmarks/PERFORMA
 # Install prebuilt binary (verifies SHA256SUMS.txt)
 curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
 
-# Run (v0.1.6 20/20-fidelity config with DFlash2; or replace --draft-dir/--draft-k with --mtp 1)
-qwen4-engine \
-  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
-  --draft-dir /path/to/Qwen4-35B-A3B-Dflash2 \
-  --draft-k 3 \
-  --dense-dtype fp8 \
-  --lm-head-dtype q2bf16 \
-  --hc-dtype fp8 \
-  --port 8089 \
-  --max-context 270336 \
-  --max-slots 8
+# Start with v0.1.6 20/20-fidelity settings (auto-enables DFlash2 if DRAFT_DIR is set, else MTP-1)
+MODEL_DIR=/path/to/Qwen4-35B-A3B-NVFP4 DRAFT_DIR=/path/to/Qwen4-35B-A3B-Dflash2 ./start.sh
 ```
 
 Build from source (`TORTOISE_CUDA_ARCH` defaults to `sm_121` on `aarch64` and `sm_120` on `x86_64`):
