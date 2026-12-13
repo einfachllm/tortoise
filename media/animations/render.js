@@ -27,7 +27,7 @@ const NAMES = ['01-decode-journey', '02-token-generation-day1-vs-today', '03-pre
   // 2x still PNG of each scene's final state
   const hi = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 2 });
   for (let s = 1; s <= NAMES.length; s++) {
-    await hi.goto(`file://${path.join(DIR, 'index.html')}?scene=${s}&render=1`);
+    await hi.goto(`file://${path.join(DIR, 'index.html')}?scene=${s}&render=1&still=1`);
     await hi.evaluate(() => renderAt(sceneDur - 0.5));
     await hi.screenshot({ path: path.join(DIR, `${NAMES[s - 1]}.png`) });
   }
