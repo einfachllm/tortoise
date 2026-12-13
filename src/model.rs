@@ -720,6 +720,8 @@ pub struct Workspace {
     pub moe_eg: DeviceBuf,         // [max_t, 512] bf16
     pub moe_eu: DeviceBuf,         // [max_t, 512] bf16
     pub moe_ed: DeviceBuf,         // [max_t, 2048] bf16
+    pub moe_ed_all: DeviceBuf,     // [(max_t * 8 + 256 * 31), 2048] bf16 (zero-scatter prefill MoE)
+    pub moe_inv_row: DeviceBuf,    // [max_t * 8] i32
     pub moe_acc_f32: DeviceBuf,    // [max_t, 2048] f32
     pub moe_group_buf: DeviceBuf,  // [1 + 64 + 64 + 512] i32 for small-T GPU expert grouping
     pub moe_tok_idx: DeviceBuf,    // [max_t] i32
@@ -809,6 +811,8 @@ impl Workspace {
             moe_eg: DeviceBuf::alloc(max_t * (2 * MOE_INTER) * 2)?, // fused [max_t, 1024] gate+up
             moe_eu: DeviceBuf::alloc(16)?,
             moe_ed: DeviceBuf::alloc(max_t * H * 2)?,
+            moe_ed_all: DeviceBuf::alloc((max_t * TOP_K + NUM_EXPERTS * 31) * H * 2)?,
+            moe_inv_row: DeviceBuf::alloc(max_t * TOP_K * 4)?,
             moe_acc_f32: DeviceBuf::alloc(max_t * H * 4)?,
             moe_group_buf: DeviceBuf::alloc(5121 * 4)?,
             moe_tok_idx: DeviceBuf::alloc(max_t * TOP_K * 4)?,
@@ -975,7 +979,7 @@ impl Qwen4Model {
                 _ => (None, None),
             };
             if let (Some(md_w), Some(mu_w)) = (md_bf16, mu_bf16) {
-                const HC_TILE: usize = 256;
+                const HC_TILE: usize = 512;
                 let mut off = 0usize;
                 while off < t {
                     let cur = (t - off).min(HC_TILE);
@@ -1068,37 +1072,36 @@ impl Qwen4Model {
         } else {
             // Native Blackwell sm_121 FP4 Tensor-Core Expert-Grouped Prefill MoE (fused gate+up!)
             let mut idx_host = vec![0i32; t * TOP_K];
-            let mut w_host = vec![0.0f32; t * TOP_K];
             let idx_b = unsafe { std::slice::from_raw_parts_mut(idx_host.as_mut_ptr() as *mut u8, t * TOP_K * 4) };
-            let w_b = unsafe { std::slice::from_raw_parts_mut(w_host.as_mut_ptr() as *mut u8, t * TOP_K * 4) };
             ws.topk_idx.copy_to_host(idx_b)?;
-            ws.topk_w.copy_to_host(w_b)?;
 
             let mut counts = [0usize; NUM_EXPERTS];
             for &e in &idx_host {
                 counts[e as usize] += 1;
             }
             let mut offsets = [0usize; NUM_EXPERTS + 1];
+            let mut pad_offsets = [0usize; NUM_EXPERTS + 1];
             for e in 0..NUM_EXPERTS {
                 offsets[e + 1] = offsets[e] + counts[e];
+                let pad_c = (counts[e] + 31) & !31;
+                pad_offsets[e + 1] = pad_offsets[e] + pad_c;
             }
             let mut cursors = offsets;
             let mut packed_tok = vec![0i32; t * TOP_K];
-            let mut packed_w = vec![0.0f32; t * TOP_K];
+            let mut inv_row = vec![0i32; t * TOP_K];
             for tok in 0..t {
                 for k in 0..TOP_K {
                     let e = idx_host[tok * TOP_K + k] as usize;
                     let pos = cursors[e];
                     cursors[e] += 1;
                     packed_tok[pos] = tok as i32;
-                    packed_w[pos] = w_host[tok * TOP_K + k];
+                    inv_row[tok * TOP_K + k] = (pad_offsets[e] + (pos - offsets[e])) as i32;
                 }
             }
             let pt_b = unsafe { std::slice::from_raw_parts(packed_tok.as_ptr() as *const u8, packed_tok.len() * 4) };
-            let pw_b = unsafe { std::slice::from_raw_parts(packed_w.as_ptr() as *const u8, packed_w.len() * 4) };
-            ws.moe_tok_idx.copy_from_host_async(pt_b)?;
-            ws.moe_tok_w.copy_from_host_async(pw_b)?;
-            ws.moe_acc_f32.zero()?;
+            let ir_b = unsafe { std::slice::from_raw_parts(inv_row.as_ptr() as *const u8, inv_row.len() * 4) };
+            ws.moe_tok_idx.copy_from_host(pt_b)?;
+            ws.moe_inv_row.copy_from_host(ir_b)?;
 
             let gs_swz_bytes = swizzled_scale_bytes(MOE_INTER, H / 16);
             let dw_bytes = H * (MOE_INTER / 2);
@@ -1107,6 +1110,12 @@ impl Qwen4Model {
             let scratch_base = ws.dequant_scratch.as_mut_u8_ptr();
             let act_fp4 = scratch_base;
             let act_sc = unsafe { scratch_base.add(8 * 1024 * 1024) };
+            let pre_fp4 = unsafe { scratch_base.add(16 * 1024 * 1024) };
+            let pre_sc = unsafe { scratch_base.add(24 * 1024 * 1024) };
+            // Pre-quantize all T tokens to NVFP4 ONCE per layer (instead of 8x across experts!)
+            unsafe {
+                launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4, pre_sc, ti, H as i32);
+            }
 
             for e in 0..NUM_EXPERTS {
                 let count = counts[e];
@@ -1115,10 +1124,10 @@ impl Qwen4Model {
                 let ci_pad = (ci + 31) & !31;
                 let off = offsets[e];
                 let tok_ptr = unsafe { ws.moe_tok_idx.as_i32_ptr().add(off) };
-                let w_ptr = unsafe { ws.moe_tok_w.as_f32_ptr().add(off) };
+                let ed_dst = unsafe { (ws.moe_ed_all.as_mut_ptr() as *mut u8).add(pad_offsets[e] * H * 2) as *mut c_void };
                 unsafe {
-                    // Fused gather + NVFP4 quantize (in-kernel tail zeroing, zero cudaMemsetAsync!)
-                    launch_moe_gather_quantize_nvfp4(ws.block_in.as_ptr(), tok_ptr, act_fp4, act_sc, ci, H as i32);
+                    // Fast gather + scale swizzle of pre-quantized NVFP4 rows (zero float math, zero memset!)
+                    launch_moe_gather_nvfp4_swizzle(pre_fp4, pre_sc, tok_ptr, act_fp4, act_sc, ci, H as i32);
                     // Single fused [ci_pad, 1024] gate+up Blackwell FP4 Tensor Core GEMM (32-aligned for 95%+ plan cache hits!)
                     let e1 = cublaslt_gemm_nvfp4_nt(
                         ci_pad, (2 * MOE_INTER) as i32, H as i32,
@@ -1141,20 +1150,20 @@ impl Qwen4Model {
                         act_fp4, act_sc,
                         layer.experts.w_down.as_u8_ptr().add(e * dw_bytes),
                         layer.experts.s_down_swz.as_u8_ptr().add(e * ds_swz_bytes),
-                        ws.moe_ed.as_mut_ptr(),
+                        ed_dst,
                     );
                     if e3 != 0 {
                         bail!("cublaslt_gemm_nvfp4_nt MoE down failed: {}", e3);
                     }
-                    launch_moe_scatter_add_f32_scaled(
-                        ws.moe_ed.as_ptr(), tok_ptr, w_ptr,
-                        layer.experts.s2_down.as_f32_ptr(), std::ptr::null(), e as i32,
-                        ws.moe_acc_f32.as_mut_f32_ptr(), ci, H as i32,
-                    );
                 }
             }
             unsafe {
-                launch_f32_to_bf16(ws.moe_acc_f32.as_f32_ptr(), ws.block_out.as_mut_ptr(), (t * H) as i32);
+                launch_moe_gather_reduce_bf16(
+                    ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
+                    ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                    layer.experts.s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
+                    ti, H as i32,
+                );
             }
         }
 
@@ -1288,13 +1297,24 @@ impl Qwen4Model {
                     for s in segs {
                         let LayerState::Gdn { ssm_state, .. } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
-                            launch_gdn_recurrent_bf16(
-                                bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
-                                bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
-                                bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
-                                gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
-                                ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM), s.len as i32,
-                            );
+                            if s.len >= 128 && ws.dequant_scratch.len_bytes() >= 58 * 1024 * 1024 {
+                                launch_gdn_chunked_wy_bf16(
+                                    bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
+                                    bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
+                                    bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
+                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM),
+                                    ws.dequant_scratch.as_mut_ptr(), s.len as i32,
+                                );
+                            } else {
+                                launch_gdn_recurrent_bf16(
+                                    bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
+                                    bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
+                                    bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
+                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM), s.len as i32,
+                                );
+                            }
                         }
                     }
                     if let Some(s0) = tr0 { sync()?; ms_gdn_rec += s0.elapsed().as_secs_f64() * 1000.0; }

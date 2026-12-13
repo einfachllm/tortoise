@@ -98,6 +98,10 @@ extern "C" {
         s2_gate_dev: *const f32, s2_up_dev: *const f32, act_s2_dev: *const f32,
         expert_idx: i32, n: i32,
     );
+    pub fn launch_moe_gather_reduce_bf16(
+        moe_ed_all: *const c_void, inv_row: *const i32, topk_idx: *const i32,
+        topk_w: *const f32, s2_down_dev: *const f32, out_bf16: *mut c_void, t: i32, h: i32,
+    );
     pub fn launch_moe_scatter_add_f32_scaled(
         src_bf16: *const c_void, token_indices: *const i32, weights: *const f32,
         s2_down_dev: *const f32, act_s2_dev: *const f32, expert_idx: i32,
@@ -320,6 +324,13 @@ extern "C" {
     );
     pub fn launch_logprob_targets_f32(
         logits: *const f32, targets: *const i32, out_lps: *mut f32, m: i32, vocab_size: i32,
+    );
+    pub fn launch_quantize_bf16_to_nvfp4_linear(
+        src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_lin: *mut u8, t: i32, k: i32,
+    );
+    pub fn launch_moe_gather_nvfp4_swizzle(
+        src_fp4: *const u8, src_scale: *const u8, tok_indices: *const i32,
+        dst_fp4: *mut u8, dst_scale_swizzled: *mut u8, m: i32, k: i32,
     );
     pub fn launch_moe_gather_quantize_nvfp4(
         src_bf16: *const c_void, tok_indices: *const i32,
