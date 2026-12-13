@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tortoise — benchmark animations</title>
+<meta name="claude:search" content="An animated poster player showing five looping benchmark scenes for an inference engine on a single desktop AI box: single-stream decode speed over four days, token generation on day one versus today across 1 to 8 agents, 32K prompt prefill time, a composite benchmark score and a current scoreboard. Dark background with orange accents and big counting numbers; buttons switch scenes and clicking pauses. Similar to social-media stat reels or motion infographics.">
+<style>
+  :root { --bg:#0C0B0A; --ink:#F5F1EA; --mute:#8C857C; --or:#FF5B1A; }
+  html,body { margin:0; height:100%; background:#050505; color:var(--ink);
+    font-family:"Inter Display","Inter",system-ui,-apple-system,"Segoe UI",sans-serif; }
+  body { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; }
+  #stage { width:1080px; height:1350px; transform-origin:top left; }
+  #wrap { position:relative; overflow:hidden; box-shadow:0 30px 80px rgba(0,0,0,.6); border-radius:10px; }
+  #ui { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; font:13px/1 "JetBrains Mono","DejaVu Sans Mono",ui-monospace,monospace; }
+  #ui button { background:#16140F; color:var(--ink); border:1px solid #2C2925; border-radius:999px; padding:9px 14px; cursor:pointer; font:inherit; letter-spacing:.04em; }
+  #ui button.on { background:var(--or); border-color:var(--or); color:#0C0B0A; }
+  body.render { display:block; background:var(--bg); }
+  body.render #ui { display:none; }
+  body.render #wrap { box-shadow:none; border-radius:0; }
+</style>
+</head>
+<body>
+<div id="wrap"><div id="stage"></div></div>
+<div id="ui"></div>
+<script>
+const W = 1080, H = 1350;
+const C = { bg:'#0C0B0A', ink:'#F5F1EA', mute:'#8C857C', dim:'#4A4540', line:'#26221F', or:'#FF5B1A', or2:'#FF8A4C' };
+const MONO = `"JetBrains Mono","DejaVu Sans Mono",ui-monospace,monospace`;
+const SANS = `"Inter Display","Inter",system-ui,-apple-system,"Segoe UI",sans-serif`;
+
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const eo = x => 1 - Math.pow(1 - x, 3);
+const eio = x => x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const back = x => { const c1 = 1.70158, c3 = c1 + 1; return x <= 0 ? 0 : 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); };
+const lerp = (a, b, x) => a + (b - a) * x;
+const f1 = v => v.toFixed(1);
+const fi = v => Math.round(v).toLocaleString('en-US');
+
+// ---------- shared pieces ----------
+function txt(x, y, s, o = {}) {
+  const a = Object.assign({ size: 32, fill: C.ink, weight: 400, anchor: 'start', font: SANS, op: 1, ls: 0, dy: 0 }, o);
+  return `<text x="${x}" y="${y + a.dy}" font-family='${a.font}' font-size="${a.size}" font-weight="${a.weight}" fill="${a.fill}" text-anchor="${a.anchor}" opacity="${a.op}" letter-spacing="${a.ls}" style="font-variant-numeric:tabular-nums">${s}</text>`;
+}
+function reveal(t, at, dur = .7) { const p = eo(seg(t, at, at + dur)); return { op: p, dy: (1 - p) * 26 }; }
+
+function chrome(t, dur, idx, foot) {
+  const fadeIn = seg(t, 0, .35), fadeOut = 1 - seg(t, dur - .35, dur);
+  return {
+    pre: `<rect width="${W}" height="${H}" fill="${C.bg}"/>
+      <defs>
+        <radialGradient id="glow" cx="88%" cy="6%" r="70%"><stop offset="0" stop-color="${C.or}" stop-opacity=".22"/><stop offset="1" stop-color="${C.or}" stop-opacity="0"/></radialGradient>
+        <pattern id="dots" width="30" height="30" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1.3" fill="#1D1A17"/></pattern>
+        <linearGradient id="area" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${C.or}" stop-opacity=".35"/><stop offset="1" stop-color="${C.or}" stop-opacity="0"/></linearGradient>
+        <filter id="blur"><feGaussianBlur stdDeviation="10"/></filter>
+      </defs>
+      <rect width="${W}" height="${H}" fill="url(#dots)"/>
+      <rect width="${W}" height="${H}" fill="url(#glow)"/>
+      <g opacity="${Math.min(fadeIn, fadeOut)}">
+      ${txt(90, 100, 'TORTOISE&#160;&#160;·&#160;&#160;QWEN4-35B-A3B-NVFP4&#160;&#160;·&#160;&#160;1× DGX SPARK', { font: MONO, size: 19, fill: C.mute, ls: 1.5 })}
+      ${txt(990, 100, `0${idx} <tspan fill="${C.dim}">/ 05</tspan>`, { font: MONO, size: 19, fill: C.or, anchor: 'end', ls: 1.5 })}`,
+    post: `
+      <line x1="90" y1="1238" x2="990" y2="1238" stroke="${C.line}"/>
+      ${txt(90, 1272, foot, { font: MONO, size: 15, fill: C.mute })}
+      ${txt(90, 1304, 'github.com/einfachllm/tortoise', { font: MONO, size: 16, fill: C.ink, weight: 700 })}
+      </g>
+      <rect x="0" y="${H - 6}" width="${W * clamp(t / dur)}" height="6" fill="${C.or}"/>`
+  };
+}
+
+function title(t, lines, y0 = 215, size = 92, gap = 100) {
+  return lines.map((ln, i) => {
+    const r = reveal(t, .15 + i * .14);
+    const spans = ln.map(([s, col]) => `<tspan fill="${col || C.ink}">${s}</tspan>`).join('');
+    return txt(86, y0 + i * gap, spans, { size, weight: 800, op: r.op, dy: r.dy, ls: -2.5 });
+  }).join('');
+}
+
+function stamp(t, at, x, y, big, small, rot = -6) {
+  const p = back(seg(t, at, at + .55)), op = seg(t, at, at + .15);
+  return `<g transform="translate(${x},${y}) rotate(${rot}) scale(${p})" opacity="${op}">
+    <rect x="-130" y="-62" width="260" height="124" rx="16" fill="${C.or}"/>
+    ${txt(0, 18, big, { size: 66, weight: 900, fill: C.bg, anchor: 'middle', ls: -2 })}
+    ${txt(0, 48, small, { size: 15, font: MONO, fill: C.bg, anchor: 'middle', ls: 1.5, weight: 700 })}
+  </g>`;
+}
+
+function tortoise(x, y, t, s = 1, col = C.or) {
+  const b = Math.sin(t * 22) * 3;
+  return `<g transform="translate(${x},${y}) scale(${s})">
+    <rect x="-30" y="${-4 + b * .4}" width="12" height="18" rx="5" fill="${col}" opacity=".85"/>
+    <rect x="16" y="${-4 - b * .4}" width="12" height="18" rx="5" fill="${col}" opacity=".85"/>
+    <circle cx="46" cy="-12" r="12" fill="${col}"/><circle cx="50" cy="-15" r="2.4" fill="${C.bg}"/>
+    <path d="M-44 4 A44 38 0 0 1 44 4 Z" fill="${col}"/>
+    <path d="M-22 4 L-14 -22 L14 -22 L22 4 M-14 -22 L0 -32 L14 -22 M-36 -10 L-14 -22 M36 -10 L14 -22" stroke="${C.bg}" stroke-width="3.2" fill="none" stroke-linejoin="round"/>
+    ${[0, 1, 2].map(i => `<line x1="${-60 - i * 16}" y1="${-18 + i * 12}" x2="${-82 - i * 16}" y2="${-18 + i * 12}" stroke="${col}" stroke-width="3" stroke-linecap="round" opacity="${.5 - i * .14}"/>`).join('')}
+  </g>`;
+}
+
+// ---------- scene 1: single-stream decode journey ----------
+const S1 = { dur: 8.5, foot: 'Dec 10–12: internal B=1 runs · Dec 13: v0.1.6 SparkModelBench (code lane 90.4)', render(t) {
+  const pts = [
+    { d: 'DEC 10', v: 60.3, l: 'first commit' },
+    { d: 'DEC 10', v: 69.6, l: 'FP4 tensor cores' },
+    { d: 'DEC 12', v: 75.7, l: 'fused HC kernels' },
+    { d: 'DEC 12', v: 93.6, l: 'MTP-1 spec. decode' },
+    { d: 'DEC 13', v: 126.3, l: 'v0.1.6 · DFlash2' },
+  ];
+  const x0 = 150, x1 = 930, yT = 600, yB = 1100, vMin = 40, vMax = 140;
+  const X = i => x0 + i * (x1 - x0) / (pts.length - 1);
+  const Y = v => yB - (v - vMin) / (vMax - vMin) * (yB - yT);
+  const P = pts.map((p, i) => [X(i), Y(p.v)]);
+  const L = [0]; for (let i = 1; i < P.length; i++) L.push(L[i - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]));
+  const prog = eio(seg(t, 1.2, 6.2)) * L[L.length - 1];
+  let k = 0; while (k < L.length - 2 && L[k + 1] < prog) k++;
+  const fr = clamp((prog - L[k]) / (L[k + 1] - L[k] || 1));
+  const head = [lerp(P[k][0], P[k + 1][0], fr), lerp(P[k][1], P[k + 1][1], fr)];
+  const headV = lerp(pts[k].v, pts[k + 1].v, fr);
+  const drawn = P.slice(0, k + 1).concat([head]);
+  const dPath = 'M' + drawn.map(p => p.join(',')).join(' L');
+  const area = dPath + ` L${head[0]},${yB} L${P[0][0]},${yB} Z`;
+  const showChart = seg(t, .6, 1.2);
+
+  let g = '';
+  [40, 60, 80, 100, 120, 140].forEach(v => {
+    g += `<line x1="${x0 - 40}" x2="${x1 + 40}" y1="${Y(v)}" y2="${Y(v)}" stroke="${C.line}" stroke-dasharray="${v === 40 ? '' : '3 7'}"/>`;
+    g += txt(x0 - 52, Y(v) + 6, v, { font: MONO, size: 16, fill: C.dim, anchor: 'end' });
+  });
+  let dots = '';
+  pts.forEach((p, i) => {
+    const reached = prog >= L[i] - .5;
+    const at = 1.2 + 5 * (L[i] / L[L.length - 1]);
+    const pp = back(seg(t, at - .05, at + .45));
+    const last = i === pts.length - 1;
+    const anchor = i === 0 ? 'start' : (last || i === 3) ? 'end' : 'middle';
+    const lx = i === 0 ? P[i][0] - 14 : last ? P[i][0] + 14 : i === 3 ? P[i][0] - 10 : P[i][0];
+    dots += `<circle cx="${P[i][0]}" cy="${P[i][1]}" r="${(last ? 13 : 9) * pp}" fill="${last ? C.or : C.bg}" stroke="${C.or}" stroke-width="4"/>`;
+    if (reached) {
+      const r = reveal(t, at, .5);
+      dots += txt(lx, P[i][1] - 60, f1(p.v), { size: last ? 44 : 34, weight: 800, anchor, op: r.op, dy: r.dy, fill: last ? C.or : C.ink });
+      dots += txt(lx, P[i][1] - 32, p.l.toUpperCase(), { size: 14, font: MONO, anchor, op: r.op, dy: r.dy, fill: C.mute, ls: 1 });
+    }
+    dots += txt(P[i][0], yB + 44, p.d, { size: 15, font: MONO, anchor: 'middle', fill: reached ? C.ink : C.dim, ls: 1.5 });
+  });
+  const counterOp = seg(t, .9, 1.3);
+  return `
+    ${title(t, [[['Single-stream decode.']], [['Day 1 → ', C.mute], ['day 4.', C.ink]]], 215, 80, 92)}
+    <g opacity="${counterOp}">
+      ${txt(84, 490, f1(prog > 0 ? headV : 60.3), { size: 168, weight: 900, fill: C.or, ls: -8 })}
+      ${txt(580, 490, 'tok/s', { size: 46, weight: 700, fill: C.ink })}
+      ${txt(582, 436, 'ONE STREAM · GB10', { size: 16, font: MONO, fill: C.mute, ls: 1.5 })}
+    </g>
+    <g opacity="${showChart}">${g}</g>
+    <path d="${area}" fill="url(#area)" opacity="${showChart}"/>
+    <path d="${dPath}" fill="none" stroke="${C.or}" stroke-width="12" opacity=".35" filter="url(#blur)"/>
+    <path d="${dPath}" fill="none" stroke="${C.or}" stroke-width="5" stroke-linejoin="round" stroke-linecap="round"/>
+    ${dots}
+    ${prog > 0 && prog < L[L.length - 1] ? `<circle cx="${head[0]}" cy="${head[1]}" r="18" fill="${C.or}" opacity=".3"/>` : ''}
+    ${stamp(t, 6.5, 360, 700, '2.1×', 'IN 4 DAYS', -7)}
+  `;
+}};
+
+// ---------- scene 2: token generation, day 1 vs today ----------
+const S2 = { dur: 9, foot: 'Dec 10: first commit · Dec 11: v0.1.1 llama-benchy 1K · Dec 13: v0.1.6 SparkModelBench code', render(t) {
+  const x0 = 150, x1 = 960, yT = 640, yB = 1100, XM = 110, YM = 200;
+  const X = v => x0 + v / XM * (x1 - x0), Y = v => yB - v / YM * (yB - yT);
+  const series = [
+    { name: 'DAY 1 · DEC 10', col: C.dim, w: 3, dash: '2 8', at: .9, d: 1.0,
+      pts: [[60.3, 60.3, 'B=1'], [19.2, 76.6, 'B=4']] },
+    { name: 'v0.1.1 · DEC 11', col: C.mute, w: 3, dash: '10 8', at: 1.6, d: 1.4,
+      pts: [[69.4, 69.4, 'B=1'], [46.5, 86.5, 'B=2'], [38.6, 103.2, 'B=3'], [33.1, 114.1, 'B=4'], [24.7, 130.4, 'B=6'], [19.7, 133.0, 'B=8']] },
+    { name: 'v0.1.6 · TODAY', col: C.or, w: 6, dash: '', at: 3.0, d: 1.8,
+      pts: [[95.9, 87.0, 'C=1'], [55.8, 97.8, 'C=2'], [34.3, 127.1, 'C=4'], [23.5, 175.7, 'C=8']] },
+  ];
+  const gop = seg(t, .5, .9);
+  let g = `<g opacity="${gop}">`;
+  for (let v = 0; v <= YM; v += 50) {
+    g += `<line x1="${x0}" x2="${x1}" y1="${Y(v)}" y2="${Y(v)}" stroke="${C.line}" stroke-dasharray="${v ? '3 7' : ''}"/>`;
+    g += txt(x0 - 16, Y(v) + 6, v, { font: MONO, size: 15, fill: C.dim, anchor: 'end' });
+  }
+  for (let v = 0; v <= 100; v += 20) g += txt(X(v), yB + 34, v, { font: MONO, size: 15, fill: C.dim, anchor: 'middle' });
+  g += txt(x1, yB + 66, 'TOK/S PER AGENT  →  FASTER FOR ONE AGENT', { font: MONO, size: 14, fill: C.mute, anchor: 'end', ls: 1 });
+  g += `<text transform="translate(${x0 - 70},${yT + 10}) rotate(-90)" font-family='${MONO}' font-size="14" fill="${C.mute}" text-anchor="end" letter-spacing="1">TOTAL TOK/S (ALL AGENTS)</text>`;
+  g += '</g>';
+  let lines = '';
+  series.forEach((sr, si) => {
+    const p = eio(seg(t, sr.at, sr.at + sr.d));
+    const P = sr.pts.map(q => [X(q[0]), Y(q[1])]);
+    const L = [0]; for (let i = 1; i < P.length; i++) L.push(L[i - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]));
+    const tot = L[L.length - 1], prog = p * tot;
+    let k = 0; while (k < L.length - 2 && L[k + 1] < prog) k++;
+    const fr = clamp((prog - L[k]) / (L[k + 1] - L[k] || 1));
+    const head = [lerp(P[k][0], P[k + 1][0], fr), lerp(P[k][1], P[k + 1][1], fr)];
+    const d = 'M' + P.slice(0, k + 1).concat([head]).map(q => q.join(',')).join(' L');
+    if (si === 2) {
+      lines += `<path d="${d} L${head[0]},${yB} L${P[0][0]},${yB} Z" fill="url(#area)" opacity=".8"/>`;
+      lines += `<path d="${d}" fill="none" stroke="${C.or}" stroke-width="14" opacity=".3" filter="url(#blur)"/>`;
+    }
+    if (p > 0) lines += `<path d="${d}" fill="none" stroke="${sr.col}" stroke-width="${sr.w}" stroke-dasharray="${sr.dash}" stroke-linecap="round" stroke-linejoin="round"/>`;
+    sr.pts.forEach((q, i) => {
+      const at = sr.at + sr.d * (L[i] / tot);
+      const pp = back(seg(t, at - .05, at + .4));
+      const last = si === 2;
+      lines += `<circle cx="${P[i][0]}" cy="${P[i][1]}" r="${(last ? 11 : 7) * pp}" fill="${last ? C.or : C.bg}" stroke="${sr.col}" stroke-width="3"/>`;
+      if (si === 2) {
+        const r = reveal(t, at, .45);
+        const lx = P[i][0] + [24, 18, 22, 22][i], anchor = i === 0 ? 'end' : 'start';
+        const ly = P[i][1] + [58, -48, -40, 4][i];
+        lines += `<g opacity="${r.op}" transform="translate(0,${r.dy})">
+          ${txt(lx, ly, `${q[2]} · ${f1(q[1])} <tspan font-size="18" font-weight="600" fill="${C.mute}">total</tspan>`, { size: 28, weight: 800, fill: C.or, anchor })}
+          ${txt(lx, ly + 26, `${f1(q[0])} TOK/S EACH`, { font: MONO, size: 14, fill: C.ink, anchor, ls: 1 })}
+        </g>`;
+      }
+    });
+    if (si === 0) {
+      const r = reveal(t, sr.at + sr.d, .4);
+      lines += `<g opacity="${r.op}">${txt(X(60.3), Y(60.3) + 34, 'DAY 1 · 60.3', { font: MONO, size: 14, fill: C.mute, anchor: 'middle', ls: 1 })}${txt(X(19.2) + 12, Y(76.6) + 30, 'DAY 1 · 4 AGENTS 76.6', { font: MONO, size: 14, fill: C.mute, anchor: 'start', ls: 1 })}</g>`;
+    }
+  });
+  // legend
+  let lg = '';
+  series.forEach((sr, i) => {
+    const r = reveal(t, sr.at - .2, .4);
+    const xx = 560, yy = 650 + i * 34;
+    lg += `<g opacity="${r.op}"><line x1="${xx}" x2="${xx + 44}" y1="${yy - 6}" y2="${yy - 6}" stroke="${sr.col}" stroke-width="${Math.min(sr.w, 5)}" stroke-dasharray="${sr.dash}" stroke-linecap="round"/>${txt(xx + 58, yy, sr.name, { font: MONO, size: 15, fill: i === 2 ? C.or : C.mute, ls: 1.2, weight: i === 2 ? 700 : 400 })}</g>`;
+  });
+  // stat row
+  const stats = [['1 AGENT · TOK/S', 60.3, 95.9], ['4 AGENTS · TOTAL TOK/S', 76.6, 127.1], ['8 AGENTS · TOTAL TOK/S', null, 175.7]];
+  let st = '';
+  stats.forEach((sv, i) => {
+    const a = 5.0 + i * .25, r = reveal(t, a, .5), c = eo(seg(t, a + .1, a + 1.3));
+    const xx = 90 + i * 310;
+    st += `<g opacity="${r.op}" transform="translate(0,${r.dy})">
+      ${txt(xx, 448, sv[0], { font: MONO, size: 15, fill: C.mute, ls: 1.5 })}
+      ${txt(xx, 520, f1(sv[2] * c), { size: 64, weight: 900, fill: C.or, ls: -2 })}
+      ${txt(xx, 556, sv[1] ? `from ${f1(sv[1])} tok/s · ${(sv[2] / sv[1]).toFixed(1)}×` : 'new since day 1', { size: 20, fill: C.ink })}
+    </g>`;
+  });
+  return `
+    ${title(t, [[['Token generation.']], [['Day 1 ', C.mute], ['vs ', C.dim], ['today.', C.or]]], 215, 92, 100)}
+    ${(() => { const r = reveal(t, .5); return txt(90, 372, 'One GB10. More agents → more total tokens.', { size: 30, fill: C.mute, op: r.op, dy: r.dy }); })()}
+    ${st}${g}${lines}${lg}
+  `;
+}};
+
+// ---------- scene 3: prefill ----------
+const S3 = { dur: 8.5, foot: 'Cold 32K prefill, B=1 · Dec 11: chat-api-bench-v1 (393e6f6) · Dec 13: v0.1.6 SparkModelBench', render(t) {
+  const SIMEND = 26.0;
+  const sec = eio(seg(t, 1.1, 6.0)) * SIMEND;
+  const grids = [
+    { label: 'DEC 11', speed: '1,289 tok/s', dur: 25.98, y: 560, col: C.mute },
+    { label: 'v0.1.6 · DEC 13', speed: '4,028 tok/s', dur: 32768 / 4028, y: 800, col: C.or },
+  ];
+  const cols = 64, rows = 8, cs = 11, gp = 3, gx = 92;
+  let g = '';
+  const gop = seg(t, .6, 1.0);
+  grids.forEach(gr => {
+    const frac = clamp(sec / gr.dur), filled = Math.floor(frac * cols * rows + 1e-6), done = frac >= 1;
+    g += `<g opacity="${gop}">`;
+    g += txt(90, gr.y - 26, `${gr.label} <tspan fill="${C.dim}">·</tspan> <tspan fill="${C.ink}">${gr.speed}</tspan>`, { font: MONO, size: 18, fill: gr.col, ls: 1.2 });
+    g += txt(990, gr.y - 22, done ? `✓ ${f1(gr.dur)} s` : `${f1(Math.min(sec, gr.dur))} s`, { size: 34, weight: 800, anchor: 'end', fill: done ? gr.col : C.ink });
+    for (let i = 0; i < cols * rows; i++) {
+      const c = Math.floor(i / rows), r = i % rows; // fill column by column
+      const on = i < filled;
+      const edge = on && i >= filled - rows && !done;
+      g += `<rect x="${gx + c * (cs + gp)}" y="${gr.y + r * (cs + gp)}" width="${cs}" height="${cs}" rx="2" fill="${on ? (edge ? C.ink : gr.col) : '#1A1815'}"/>`;
+    }
+    g += txt(90, gr.y + rows * (cs + gp) + 30, `${fi(Math.min(frac, 1) * 32768)} / 32,768 TOKENS`, { font: MONO, size: 15, fill: C.dim, ls: 1 });
+    g += `</g>`;
+  });
+  const st = [['3.1×', 'COLD PREFILL THROUGHPUT'], ['0.03 s', 'CACHED 32K REPLAY'], ['1M', 'MAX CONTEXT (QSA)']];
+  let s = '';
+  st.forEach((x, i) => {
+    const r = reveal(t, 6.2 + i * .18, .5);
+    const xx = 90 + i * 310;
+    s += `<g opacity="${r.op}" transform="translate(0,${r.dy})">
+      <line x1="${xx}" x2="${xx + 270}" y1="1060" y2="1060" stroke="${i === 0 ? C.or : C.line}" stroke-width="3"/>
+      ${txt(xx, 1140, x[0], { size: 72, weight: 900, fill: i === 0 ? C.or : C.ink, ls: -2 })}
+      ${txt(xx, 1180, x[1], { font: MONO, size: 14, fill: C.mute, ls: 1.2 })}
+    </g>`;
+  });
+  return `
+    ${title(t, [[['32K-token prompt.']], [['26 s', C.mute], [' → ', C.dim], ['8 s.', C.or]]], 215, 92, 100)}
+    ${(() => { const r = reveal(t, .5); return txt(90, 380, 'Cold prefill on one GB10. Each square = 64 tokens.', { size: 30, fill: C.mute, op: r.op, dy: r.dy }); })()}
+    ${g}${s}
+  `;
+}};
+
+// ---------- scene 4: SparkModelBench ----------
+const S4 = { dur: 8.5, foot: 'SparkModelBench tp1-128gb (PR #89) · pillar max: Q25 · F20 · C4 20 · P15 · D12 · C8', render(t) {
+  const names = ['Quality', 'Fidelity', 'Staggered C4', 'Prefill', 'Decode', 'Concurrency'];
+  const cols = ['#FF5B1A', '#FF8A4C', '#FFBE97', '#F5F1EA', '#A39B91', '#5E5852'];
+  const vers = [
+    { v: 'v0.1.4', d: 'DEC 12', total: 62.3, p: [21.7, 13.5, 12.1, 9.0, 3.5, 2.5] },
+    { v: 'v0.1.5', d: 'DEC 13', total: 64.3, p: [18.3, 20.0, 11.5, 8.8, 3.4, 2.3] },
+    { v: 'v0.1.6', d: 'DEC 13', total: 68.2, p: [21.7, 20.0, 11.5, 9.0, 3.7, 2.4] },
+  ];
+  const x0 = 90, sc = 9.0, bh = 84;
+  let g = '';
+  vers.forEach((vr, i) => {
+    const y = 540 + i * 160;
+    const a = .9 + i * 1.05, gp = eio(seg(t, a, a + 1.5));
+    const r = reveal(t, a - .2, .5);
+    const last = i === 2;
+    g += `<g opacity="${r.op}">`;
+    g += txt(90, y - 18, `${vr.v} <tspan fill="${C.dim}">· ${vr.d}</tspan>`, { font: MONO, size: 18, fill: last ? C.or : C.ink, ls: 1.5, weight: 700 });
+    g += `<rect x="${x0}" y="${y}" width="${100 * sc}" height="${bh}" rx="8" fill="#16140F"/>`;
+    let acc = 0, budget = vr.total * gp;
+    vr.p.forEach((v, j) => {
+      const w = clamp(budget - acc, 0, v);
+      if (w > 0) g += `<rect x="${x0 + acc * sc}" y="${y}" width="${w * sc}" height="${bh}" fill="${cols[j]}" stroke="${C.bg}" stroke-width="2"/>`;
+      acc += v;
+    });
+    const tx = x0 + vr.total * gp * sc + 22;
+    g += txt(tx, y + 62, f1(vr.total * gp), { size: 60, weight: 900, fill: last ? C.or : C.ink, ls: -2 });
+    g += `</g>`;
+  });
+  // fidelity callout on v0.1.4 -> v0.1.5
+  const co = reveal(t, 4.9, .5);
+  const fx = x0 + 21.7 * sc + 10 * sc;
+  g += `<g opacity="${co.op}">
+    <path d="M${fx} ${540 + 320 + bh + 8} L${fx} ${1050}" stroke="${C.or2}" stroke-width="2" stroke-dasharray="4 5"/>
+  </g>`;
+  // legend
+  let lg = '';
+  names.forEach((n, j) => {
+    const r = reveal(t, 5.2 + j * .06, .4);
+    const xx = 90 + (j % 3) * 300, yy = 1118 + Math.floor(j / 3) * 46;
+    lg += `<g opacity="${r.op}"><rect x="${xx}" y="${yy - 16}" width="18" height="18" rx="3" fill="${cols[j]}"/>${txt(xx + 30, yy, n.toUpperCase(), { font: MONO, size: 16, fill: C.mute, ls: 1 })}</g>`;
+  });
+  const fr = reveal(t, 4.9, .5);
+  return `
+    ${title(t, [[['SparkModelBench']], [['62.3', C.mute], [' → ', C.dim], ['68.2', C.or]]], 215, 92, 100)}
+    ${(() => { const r = reveal(t, .5); return txt(90, 380, 'Official 7-lane composite, 0–100, one DGX Spark.', { size: 30, fill: C.mute, op: r.op, dy: r.dy }); })()}
+    ${g}
+    <g opacity="${fr.op}" transform="translate(0,${fr.dy})">${txt(fx + 18, 1040, 'Fidelity 13.5 → <tspan fill="' + C.or + '" font-weight="800">20 / 20</tspan>', { size: 26, fill: C.ink })}</g>
+    ${lg}
+    ${stamp(t, 6.4, 860, 455, '+5.9', 'POINTS IN 2 DAYS', -6)}
+  `;
+}};
+
+// ---------- scene 5: today's scoreboard ----------
+const S5 = { dur: 8, foot: 'Tortoise v0.1.6 (f9d09c8) · SparkModelBench PR #89 · 1× NVIDIA GB10 128 GB', render(t) {
+  const tiles = [
+    { v: 126.3, d: 1, u: 'tok/s', l: 'DECODE · STRUCTURED', hero: true },
+    { v: 90.4, d: 1, u: 'tok/s', l: 'DECODE · CODE' },
+    { v: 175.7, d: 1, u: 'tok/s', l: '8 STREAMS · AGGREGATE' },
+    { v: 4028, d: 0, u: 'tok/s', l: 'COLD PREFILL @ 32K' },
+    { v: 20, d: 0, u: '/ 20', l: 'FIDELITY · 24/24 NEEDLES' },
+    { v: 68.2, d: 1, u: '/ 100', l: 'SPARKMODELBENCH', hero: true },
+  ];
+  let g = '';
+  tiles.forEach((tl, i) => {
+    const x = 90 + (i % 2) * 465, y = 440 + Math.floor(i / 2) * 235, w = 435, h = 205;
+    const a = .8 + i * .22, r = reveal(t, a, .55), cnt = eo(seg(t, a + .1, a + 1.5));
+    const val = tl.v * cnt;
+    const s = tl.d ? f1(val) : fi(val);
+    g += `<g opacity="${r.op}" transform="translate(0,${r.dy})">
+      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="18" fill="${tl.hero ? 'rgba(255,91,26,.08)' : '#121110'}" stroke="${tl.hero ? C.or : C.line}" stroke-width="${tl.hero ? 2 : 1.5}"/>
+      ${txt(x + 30, y + 48, tl.l, { font: MONO, size: 16, fill: tl.hero ? C.or : C.mute, ls: 1.4 })}
+      ${txt(x + 26, y + 160, `${s}<tspan font-size="30" font-weight="600" fill="${C.mute}" letter-spacing="0"> ${tl.u}</tspan>`, { size: 96, weight: 900, fill: tl.hero ? C.or : C.ink, ls: -3 })}
+    </g>`;
+  });
+  const rr = reveal(t, 2.6, .6);
+  return `
+    ${title(t, [[['Where it stands']], [['today.', C.or]]], 215, 92, 100)}
+    ${(() => { const r = reveal(t, .5); return txt(90, 380, 'Tortoise v0.1.6 · Qwen4-35B-A3B · Dec 13, 2026', { size: 30, fill: C.mute, op: r.op, dy: r.dy }); })()}
+    ${g}
+    <g opacity="${rr.op}">${txt(540, 1190, 'RUST + CUDA&#160;&#160;·&#160;&#160;NO PYTORCH&#160;&#160;·&#160;&#160;NO VLLM&#160;&#160;·&#160;&#160;1M CONTEXT', { font: MONO, size: 17, fill: C.ink, anchor: 'middle', ls: 2 })}</g>
+  `;
+}};
+
+const SCENES = [S1, S2, S3, S4, S5];
+const stage = document.getElementById('stage');
+
+function draw(i, t) {
+  const S = SCENES[i];
+  const ch = chrome(t, S.dur, i + 1, S.foot);
+  stage.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${ch.pre}${S.render(t)}${ch.post}</svg>`;
+}
+
+// render mode for frame export: ?scene=N&render=1 then window.renderAt(t)
+const q = new URLSearchParams(location.search);
+if (q.get('render')) {
+  document.body.classList.add('render');
+  const si = (+q.get('scene') || 1) - 1;
+  window.sceneDur = SCENES[si].dur;
+  window.renderAt = t => draw(si, t);
+  draw(si, 0);
+} else {
+  const wrap = document.getElementById('wrap'), ui = document.getElementById('ui');
+  const fit = () => {
+    const s = Math.min((innerWidth - 24) / W, (innerHeight - 80) / H, 1);
+    stage.style.transform = `scale(${s})`;
+    wrap.style.width = W * s + 'px'; wrap.style.height = H * s + 'px';
+  };
+  addEventListener('resize', fit); fit();
+  let cur = 0, start = performance.now(), all = true, paused = false, pausedAt = 0;
+  const labels = ['01 Decode', '02 Day 1 vs today', '03 Prefill', '04 SparkModelBench', '05 Today', '▶ Play all'];
+  const btns = labels.map((l, i) => { const b = document.createElement('button'); b.textContent = l; ui.appendChild(b);
+    b.onclick = () => { if (i === 5) { all = true; cur = 0; } else { all = false; cur = i; } start = performance.now(); paused = false; mark(); }; return b; });
+  const mark = () => btns.forEach((b, i) => b.classList.toggle('on', all ? i === 5 : i === cur));
+  wrap.onclick = () => { paused = !paused; if (paused) pausedAt = performance.now(); else start += performance.now() - pausedAt; };
+  mark();
+  (function loop(now) {
+    if (!paused) {
+      let t = (now - start) / 1000;
+      if (t > SCENES[cur].dur + .4) { if (all) cur = (cur + 1) % SCENES.length; start = now; t = 0; mark(); }
+      draw(cur, Math.min(t, SCENES[cur].dur));
+    }
+    requestAnimationFrame(loop);
+  })(performance.now());
+}
+</script>
+</body>
+</html>
