@@ -23,6 +23,7 @@ tortoise-start
 | | Qwen4-35B-A3B (default) | Qwen3.8-Flash-Next |
 | :--- | :--- | :--- |
 | **Memory** | ~46 GiB GPU RAM | ~86 GiB GPU RAM |
+| **Context (default)** | 270,336 tokens (~264K) | 65,536 tokens (64K) |
 | **Load time** | ~20 s | ~70 s |
 | **Speed** | ~111–170 tok/s | ~36–43 tok/s |
 
