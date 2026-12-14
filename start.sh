@@ -153,6 +153,9 @@ if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
   MAX_SLOTS="${MAX_SLOTS:-4}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-fp8}"
   SPEC_ARGS=(--mtp "${MTP:-3}")
+  if [[ "${SUFFIX:-1}" != "0" ]]; then
+    SPEC_ARGS+=(--suffix)
+  fi
   EXTRA_ARGS=()
   if [[ -n "${EXPERT_CACHE_GB:-}" ]]; then
     EXTRA_ARGS+=(--expert-cache-gb "$EXPERT_CACHE_GB")
