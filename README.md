@@ -36,7 +36,7 @@ Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
 | **`Qwen4-35B-A3B-NVFP4`** *(default)* | ~47 GB | ~46 GiB | ~20 s | **~114 / 170 / 284 tok/s** *(DFlash2 + Suffix: code / struct / edit)* · **245 tok/s** @ C8 | Everyday fast coding & multi-agent workflows |
 | **`Qwen3.8-Flash-Next-NVFP4`** | ~136 GB | ~86 GiB *(full resident)* | ~70 s | **~36–43 tok/s** *(native MTP-3 + Suffix)* | Larger 48-layer / 512-expert model on 1 Spark |
 
-> **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
+> **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. When plenty of RAM is available (such as `Qwen4-35B-A3B` on a 128 GB Spark), Tortoise automatically pre-warms the `19 GiB` PLE shards into Linux page cache at load time (`TORTOISE_PLE_WARM=0` to disable) to eliminate random NVMe page faults during decode. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
 
 ## Setup
 
