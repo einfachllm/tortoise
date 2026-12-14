@@ -303,6 +303,32 @@ impl Qwen4Model {
         let num_layers = config.num_layers;
         let num_experts = config.num_experts;
         let exp_layout = config.expert_layout();
+        // Reusable host staging buffers for parallel multi-threaded NVMe/mmap expert packing
+        // (replaces ~147K synchronous single-threaded cudaMemcpy calls with 4 bulk copies/layer).
+        let mut host_w_gu = if ssd_expert_cache.is_none() {
+            vec![0u8; num_experts * 2 * exp_layout.gate_w_bytes]
+        } else {
+            Vec::new()
+        };
+        let mut host_s_gu = if ssd_expert_cache.is_none() {
+            vec![0u8; num_experts * 2 * exp_layout.gate_s_bytes]
+        } else {
+            Vec::new()
+        };
+        let mut host_w_dn = if ssd_expert_cache.is_none() {
+            vec![0u8; num_experts * exp_layout.down_w_bytes]
+        } else {
+            Vec::new()
+        };
+        let mut host_s_dn = if ssd_expert_cache.is_none() {
+            vec![0u8; num_experts * exp_layout.down_s_bytes]
+        } else {
+            Vec::new()
+        };
+        let load_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(12))
+            .unwrap_or(8)
+            .max(1);
         let mut layers = Vec::with_capacity(num_layers);
         for l in 0..num_layers {
             let p = format!("model.language_model.layers.{}", l);
@@ -358,20 +384,71 @@ impl Qwen4Model {
                 let mut s2_u_host = vec![0.0f32; num_experts];
                 let mut s2_d_host = vec![0.0f32; num_experts];
 
+                // Parallel multi-threaded staging from mmap'd safetensors into contiguous host buffers
+                let chunk_e = (num_experts + load_threads - 1) / load_threads;
+                let st_ref = &st;
+                let p_ref = p.as_str();
+                let mut w_gu_chunks = host_w_gu.chunks_mut(chunk_e * 2 * gw_bytes);
+                let mut s_gu_chunks = host_s_gu.chunks_mut(chunk_e * 2 * gs_bytes);
+                let mut w_dn_chunks = host_w_dn.chunks_mut(chunk_e * dw_bytes);
+                let mut s_dn_chunks = host_s_dn.chunks_mut(chunk_e * ds_bytes);
+                let mut s2_g_chunks = s2_g_host.chunks_mut(chunk_e);
+                let mut s2_u_chunks = s2_u_host.chunks_mut(chunk_e);
+                let mut s2_d_chunks = s2_d_host.chunks_mut(chunk_e);
+
+                let pack_res: Result<()> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    let mut e_start = 0usize;
+                    while let (
+                        Some(w_gu_c), Some(s_gu_c), Some(w_dn_c), Some(s_dn_c),
+                        Some(s2_g_c), Some(s2_u_c), Some(s2_d_c),
+                    ) = (
+                        w_gu_chunks.next(), s_gu_chunks.next(), w_dn_chunks.next(), s_dn_chunks.next(),
+                        s2_g_chunks.next(), s2_u_chunks.next(), s2_d_chunks.next(),
+                    ) {
+                        let e0 = e_start;
+                        let count = s2_g_c.len();
+                        e_start += count;
+                        handles.push(scope.spawn(move || -> Result<()> {
+                            for local_e in 0..count {
+                                let e = e0 + local_e;
+                                let ep = format!("{}.mlp.experts.{}", p_ref, e);
+                                let gw = st_ref.get_bytes(&format!("{}.gate_proj.weight", ep))?.0;
+                                let gs = st_ref.get_bytes(&format!("{}.gate_proj.weight_scale", ep))?.0;
+                                s2_g_c[local_e] = st_ref.read_f32_scalar(&format!("{}.gate_proj.weight_scale_2", ep))?;
+
+                                let uw = st_ref.get_bytes(&format!("{}.up_proj.weight", ep))?.0;
+                                let us = st_ref.get_bytes(&format!("{}.up_proj.weight_scale", ep))?.0;
+                                s2_u_c[local_e] = st_ref.read_f32_scalar(&format!("{}.up_proj.weight_scale_2", ep))?;
+
+                                let dw = st_ref.get_bytes(&format!("{}.down_proj.weight", ep))?.0;
+                                let ds = st_ref.get_bytes(&format!("{}.down_proj.weight_scale", ep))?.0;
+                                s2_d_c[local_e] = st_ref.read_f32_scalar(&format!("{}.down_proj.weight_scale_2", ep))?;
+
+                                w_gu_c[(2 * local_e) * gw_bytes..(2 * local_e + 1) * gw_bytes].copy_from_slice(gw);
+                                w_gu_c[(2 * local_e + 1) * gw_bytes..(2 * local_e + 2) * gw_bytes].copy_from_slice(uw);
+                                s_gu_c[(2 * local_e) * gs_bytes..(2 * local_e + 1) * gs_bytes].copy_from_slice(gs);
+                                s_gu_c[(2 * local_e + 1) * gs_bytes..(2 * local_e + 2) * gs_bytes].copy_from_slice(us);
+                                w_dn_c[local_e * dw_bytes..(local_e + 1) * dw_bytes].copy_from_slice(dw);
+                                s_dn_c[local_e * ds_bytes..(local_e + 1) * ds_bytes].copy_from_slice(ds);
+                            }
+                            Ok(())
+                        }));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| anyhow::anyhow!("expert loader thread panicked"))??;
+                    }
+                    Ok(())
+                });
+                pack_res?;
+
+                // 4 bulk H2D transfers per layer instead of 6 * num_experts individual copies
+                w_gate_up.copy_from_host(&host_w_gu)?;
+                s_gate_up.copy_from_host(&host_s_gu)?;
+                w_down.copy_from_host(&host_w_dn)?;
+                s_down.copy_from_host(&host_s_dn)?;
+
                 for e in 0..num_experts {
-                    let ep = format!("{}.mlp.experts.{}", p, e);
-                    w_gate_up.copy_from_host_offset((2 * e) * gw_bytes, st.get_bytes(&format!("{}.gate_proj.weight", ep))?.0)?;
-                    s_gate_up.copy_from_host_offset((2 * e) * gs_bytes, st.get_bytes(&format!("{}.gate_proj.weight_scale", ep))?.0)?;
-                    s2_g_host[e] = st.read_f32_scalar(&format!("{}.gate_proj.weight_scale_2", ep))?;
-
-                    w_gate_up.copy_from_host_offset((2 * e + 1) * gw_bytes, st.get_bytes(&format!("{}.up_proj.weight", ep))?.0)?;
-                    s_gate_up.copy_from_host_offset((2 * e + 1) * gs_bytes, st.get_bytes(&format!("{}.up_proj.weight_scale", ep))?.0)?;
-                    s2_u_host[e] = st.read_f32_scalar(&format!("{}.up_proj.weight_scale_2", ep))?;
-
-                    w_down.copy_from_host_offset(e * dw_bytes, st.get_bytes(&format!("{}.down_proj.weight", ep))?.0)?;
-                    s_down.copy_from_host_offset(e * ds_bytes, st.get_bytes(&format!("{}.down_proj.weight_scale", ep))?.0)?;
-                    s2_d_host[e] = st.read_f32_scalar(&format!("{}.down_proj.weight_scale_2", ep))?;
-
                     unsafe {
                         launch_swizzle_fp8_scales(
                             s_gate_up.as_u8_ptr().add((2 * e) * gs_bytes),
