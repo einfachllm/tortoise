@@ -7,6 +7,28 @@
 - **Supported hardware:** **NVIDIA DGX Spark** (Linux `aarch64`, `sm_121`) or a **Linux `x86_64` PC** with a large-memory Blackwell GPU such as an RTX PRO 6000 (`sm_120`). **
 - **Supported models:** One `tortoise` binary runs both **`Qwen4-35B-A3B-NVFP4`** and **`Qwen3.8-Flash-Next-NVFP4`** (auto-detected from `config.json`), exposing an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`) that works out of the box with coding tools and chat apps.
 
+## Quick Start
+
+```bash
+# 1. Install
+curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
+
+# 2. Download the default model (~47 GB)
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
+
+# 3. Start
+tortoise-start
+```
+
+| | Qwen4-35B-A3B (default) | Qwen3.8-Flash-Next |
+| :--- | :--- | :--- |
+| **Memory** | ~46 GiB GPU RAM | ~86 GiB GPU RAM |
+| **Context (default)** | 270,336 tokens (~264K) | 65,536 tokens (64K) |
+| **Load time** | ~20 s | ~70 s |
+| **Speed** | ~111–170 tok/s | ~36–43 tok/s |
+
+Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
+
 ## Supported Models (1× DGX Spark 128 GB)
 
 | Model | Disk | GPU RAM | Load Time | Speed (`B=1` code / struct) | Best For |
