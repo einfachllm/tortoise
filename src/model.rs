@@ -1836,6 +1836,15 @@ impl Qwen4Model {
                                     bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
                                     s.len as i32, gdn_k_heads as i32, gdn_v_heads as i32,
                                 );
+                            } else if s.len >= 128 && gdn_k_heads == 16 && gdn_v_heads == 32 && ws.dequant_scratch.len_bytes() >= 58 * 1024 * 1024 {
+                                launch_gdn_chunked_wy_bf16(
+                                    bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
+                                    bf16_row(&ws.a_buf, s.row, gdn_v_heads),
+                                    bf16_row(&ws.b_buf, s.row, gdn_v_heads),
+                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
+                                    ws.dequant_scratch.as_mut_ptr(), s.len as i32,
+                                );
                             } else {
                                 launch_gdn_recurrent_bf16(
                                     bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
