@@ -4,7 +4,8 @@ use rand::Rng;
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use tracing::info;
 
 use crate::config::ModelConfig;
@@ -88,6 +89,178 @@ fn build_fp8_e4m3_lut() -> [f32; 256] {
     lut
 }
 
+fn build_fp8_e4m3_bf16_lut(scale: f32) -> [u16; 256] {
+    let f32_lut = build_fp8_e4m3_lut();
+    let mut out = [0u16; 256];
+    for b in 0..256usize {
+        out[b] = bf16::from_f32(f32_lut[b] * scale).to_bits();
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct PleGatherJob {
+    st: usize,       // *const ShardedSafeTensors
+    ple: usize,      // *const PleWeights
+    mixes: usize,    // *const (i64, i64)
+    out_bf16: usize, // *mut u16
+    t_len: usize,
+    h_dim: usize,
+}
+
+struct PlePoolShared {
+    state: Mutex<(u64, bool, Option<PleGatherJob>)>, // (generation, shutdown, job)
+    cv_work: Condvar,
+    done_count: AtomicUsize,
+}
+
+/// Persistent lightweight worker pool for parallel NVMe mmap PLE n-gram gathers
+/// (achieves NVMe Queue Depth ~16 on random 4 KiB page faults with ~10 us wakeup).
+pub struct PleWorkerPool {
+    num_threads: usize, // total threads including caller (1 + workers.len())
+    shared: Arc<PlePoolShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl PleWorkerPool {
+    fn new(num_threads: usize) -> Self {
+        let num_threads = num_threads.max(1);
+        let shared = Arc::new(PlePoolShared {
+            state: Mutex::new((0, false, None)),
+            cv_work: Condvar::new(),
+            done_count: AtomicUsize::new(0),
+        });
+        let mut workers = Vec::with_capacity(num_threads.saturating_sub(1));
+        for tid in 1..num_threads {
+            let shared_w = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name(format!("ple-io-{}", tid))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let job = {
+                            let mut guard = shared_w.state.lock().unwrap();
+                            while guard.0 == seen_gen && !guard.1 {
+                                guard = shared_w.cv_work.wait(guard).unwrap();
+                            }
+                            if guard.1 {
+                                break;
+                            }
+                            seen_gen = guard.0;
+                            guard.2.unwrap()
+                        };
+                        unsafe {
+                            Self::run_slice(job, tid, num_threads);
+                        }
+                        shared_w.done_count.fetch_add(1, Ordering::Release);
+                    }
+                })
+                .expect("failed to spawn PLE I/O worker");
+            workers.push(handle);
+        }
+        Self {
+            num_threads,
+            shared,
+            workers,
+        }
+    }
+
+    #[inline]
+    unsafe fn run_slice(job: PleGatherJob, tid: usize, num_threads: usize) {
+        let st = &*(job.st as *const ShardedSafeTensors);
+        let ple = &*(job.ple as *const PleWeights);
+        let mixes = std::slice::from_raw_parts(job.mixes as *const (i64, i64), job.t_len);
+        let out_ptr = job.out_bf16 as *mut u16;
+        let shard_rows = ple.shard_rows;
+        let head_dim = ple.head_dim;
+        let sizes = &ple.head_vocab_sizes;
+        let offs = &ple.head_offsets;
+        let lut = &ple.fp8_bf16_lut;
+        let total_tasks = job.t_len * 16;
+
+        let mut task = tid;
+        while task < total_tasks {
+            let ti = task >> 4;
+            let h = task & 15;
+            let (mix2, mix3) = mixes[ti];
+            let mixed = if h < 8 { mix2 } else { mix3 };
+            let rem = mixed.rem_euclid(sizes[h]);
+            let global_row = (rem + offs[h]) as usize;
+            let shard_id = global_row / shard_rows;
+            let local_row = global_row % shard_rows;
+            let shard = st.get_slice_by_loc(ple.shard_locs[shard_id]);
+            let row_bytes = &shard[local_row * head_dim..(local_row + 1) * head_dim];
+            let dst_h = std::slice::from_raw_parts_mut(
+                out_ptr.add(ti * job.h_dim + h * head_dim),
+                head_dim,
+            );
+            for d in 0..head_dim {
+                dst_h[d] = lut[row_bytes[d] as usize];
+            }
+            task += num_threads;
+        }
+    }
+
+    fn execute(
+        &self,
+        st: &ShardedSafeTensors,
+        ple: &PleWeights,
+        mixes: &[(i64, i64)],
+        out_bf16: &mut [u16],
+        h_dim: usize,
+    ) {
+        let job = PleGatherJob {
+            st: st as *const ShardedSafeTensors as usize,
+            ple: ple as *const PleWeights as usize,
+            mixes: mixes.as_ptr() as usize,
+            out_bf16: out_bf16.as_mut_ptr() as usize,
+            t_len: mixes.len(),
+            h_dim,
+        };
+        let n_workers = self.workers.len();
+        if n_workers == 0 {
+            unsafe {
+                Self::run_slice(job, 0, 1);
+            }
+            return;
+        }
+        self.shared.done_count.store(0, Ordering::Release);
+        {
+            let mut guard = self.shared.state.lock().unwrap();
+            guard.0 = guard.0.wrapping_add(1);
+            guard.2 = Some(job);
+            self.shared.cv_work.notify_all();
+        }
+        // Calling thread executes slice 0 immediately.
+        unsafe {
+            Self::run_slice(job, 0, self.num_threads);
+        }
+        // Spin briefly, then yield while waiting for NVMe page faults on workers to complete.
+        let mut spins = 0u32;
+        while self.shared.done_count.load(Ordering::Acquire) < n_workers {
+            if spins < 256 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+impl Drop for PleWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.shared.state.lock().unwrap();
+            guard.1 = true;
+            self.shared.cv_work.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 // ============================================================================
 // Model Weights
 // ============================================================================
@@ -107,8 +280,9 @@ pub struct PleWeights {
     pub head_vocab_sizes: [i64; 16],
     pub head_offsets: [i64; 16],
     pub ngram_scale: f32,
-    pub fp8_lut: [f32; 256],
+    pub fp8_bf16_lut: [u16; 256],
     pub shard_locs: [(usize, usize, usize); PLE_NGRAM_SHARDS],
+    pub pool: PleWorkerPool,
     pub key_proj: LinearWeight,     // [hc_dim, h]
     pub value_proj: LinearWeight,   // [h, h]
     pub norm_key: DeviceBuf,        // [hc_dim] bf16
@@ -260,7 +434,11 @@ impl Qwen4Model {
         for s in 0..PLE_NGRAM_SHARDS {
             let name = format!("{}.ple_embedding.ngram_embedding.shard_{}.weight", ple_p, s);
             shard_locs[s] = st.get_tensor_loc(&name)?;
+            let _ = st.advise_random(shard_locs[s]);
         }
+        let ple_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(16))
+            .unwrap_or(8);
         let ple = PleWeights {
             layer_idx: ple_layer_idx,
             shard_rows: ple_shard_rows,
@@ -269,8 +447,9 @@ impl Qwen4Model {
             head_vocab_sizes: sizes_v.try_into().map_err(|_| anyhow::anyhow!("bad head_vocab_sizes"))?,
             head_offsets: offs_v.try_into().map_err(|_| anyhow::anyhow!("bad head_offsets"))?,
             ngram_scale,
-            fp8_lut: build_fp8_e4m3_lut(),
+            fp8_bf16_lut: build_fp8_e4m3_bf16_lut(ngram_scale),
             shard_locs,
+            pool: PleWorkerPool::new(ple_threads),
             key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_sched.for_ple())?,
             value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_sched.for_ple())?,
             norm_key: st.upload_device_bf16(&format!("{}.norm_key.weight", ple_p))?,
@@ -278,7 +457,10 @@ impl Qwen4Model {
             norm_conv: st.upload_device_bf16(&format!("{}.norm_conv.weight", ple_p))?,
             conv1d_w: st.upload_device_bf16(&format!("{}.conv1d.weight", ple_p))?,
         };
-        info!("Loaded PLE layer {} metadata (128 FP8 shards, {} rows x {} head_dim, zero-copy mmap'd!)", ple_layer_idx, ple_shard_rows, ple_head_dim);
+        info!(
+            "Loaded PLE layer {} metadata (128 FP8 shards, {} rows x {} head_dim, zero-copy MADV_RANDOM mmap, {} I/O threads!)",
+            ple_layer_idx, ple_shard_rows, ple_head_dim, ple_threads
+        );
 
         // Optional SSD-backed global MoE expert slot pool
         let ssd_expert_cache = match expert_storage {
@@ -509,23 +691,24 @@ impl Qwen4Model {
         })
     }
 
-    /// Zero-copy CPU mmap gather of 16 FP8 n-gram embeddings per token -> `[T, H]` BF16 host buffer.
+    /// Zero-copy parallel CPU mmap gather of 16 FP8 n-gram embeddings per token -> `[T, H]` BF16 host buffer.
     pub fn compute_ple_embeddings_into(&self, tokens: &[i32], ple_prev_tokens: &mut [i32; 2], out_bytes: &mut Vec<u8>) {
         let t_len = tokens.len();
+        if t_len == 0 {
+            return;
+        }
+        let prof_ple = (t_len >= 16 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some())
+            || std::env::var_os("TORTOISE_PROFILE_PLE").is_some();
+        let t0 = if prof_ple { Some(std::time::Instant::now()) } else { None };
+
         let h_dim = self.config.hidden_size;
-        let shard_rows = self.ple.shard_rows;
-        let head_dim = self.ple.head_dim;
         out_bytes.resize(t_len * h_dim * 2, 0);
         let out_bf16 = unsafe { std::slice::from_raw_parts_mut(out_bytes.as_mut_ptr() as *mut u16, t_len * h_dim) };
 
         let mult = self.ple.layer_multipliers;
-        let sizes = self.ple.head_vocab_sizes;
-        let offs = self.ple.head_offsets;
-        let scale = self.ple.ngram_scale;
-        let lut = &self.ple.fp8_lut;
         let eos = ENDOFTEXT_ID as i64;
 
-        // Fast zero-allocation path for T=1 decode!
+        // Fast zero-allocation path for T=1 decode (parallel across 16 heads for NVMe QD=16 on cold misses).
         if t_len == 1 {
             let p0 = ple_prev_tokens[0] as i64;
             let p1 = ple_prev_tokens[1] as i64;
@@ -539,19 +722,10 @@ impl Qwen4Model {
             let m0 = s0.wrapping_mul(mult[0]);
             let mix2 = m0 ^ s1.wrapping_mul(mult[1]);
             let mix3 = mix2 ^ s2.wrapping_mul(mult[2]);
-
-            for h in 0..16usize {
-                let mixed = if h < 8 { mix2 } else { mix3 };
-                let rem = mixed.rem_euclid(sizes[h]);
-                let global_row = (rem + offs[h]) as usize;
-                let shard_id = global_row / shard_rows;
-                let local_row = global_row % shard_rows;
-                let shard = self.safetensors.get_slice_by_loc(self.ple.shard_locs[shard_id]);
-                let row_bytes = &shard[local_row * head_dim..(local_row + 1) * head_dim];
-                let dst_h = &mut out_bf16[h * head_dim..(h + 1) * head_dim];
-                for d in 0..head_dim {
-                    dst_h[d] = bf16::from_f32(lut[row_bytes[d] as usize] * scale).to_bits();
-                }
+            let mixes = [(mix2, mix3)];
+            self.ple.pool.execute(&self.safetensors, &self.ple, &mixes, out_bf16, h_dim);
+            if let Some(s) = t0 {
+                info!("PLE_GATHER T=1 elapsed={:.3}ms", s.elapsed().as_secs_f64() * 1000.0);
             }
             return;
         }
@@ -575,6 +749,7 @@ impl Qwen4Model {
             }
         }
 
+        let mut mixes = Vec::with_capacity(t_len);
         for ti in 0..t_len {
             let pos = ti + 2;
             let pos_in_seg = pos - seg_start[pos];
@@ -585,21 +760,12 @@ impl Qwen4Model {
             let m0 = s0.wrapping_mul(mult[0]);
             let mix2 = m0 ^ s1.wrapping_mul(mult[1]);
             let mix3 = mix2 ^ s2.wrapping_mul(mult[2]);
+            mixes.push((mix2, mix3));
+        }
 
-            let dst_row = &mut out_bf16[ti * h_dim..(ti + 1) * h_dim];
-            for h in 0..16usize {
-                let mixed = if h < 8 { mix2 } else { mix3 };
-                let rem = mixed.rem_euclid(sizes[h]);
-                let global_row = (rem + offs[h]) as usize;
-                let shard_id = global_row / shard_rows;
-                let local_row = global_row % shard_rows;
-                let shard = self.safetensors.get_slice_by_loc(self.ple.shard_locs[shard_id]);
-                let row_bytes = &shard[local_row * head_dim..(local_row + 1) * head_dim];
-                let dst_h = &mut dst_row[h * head_dim..(h + 1) * head_dim];
-                for d in 0..head_dim {
-                    dst_h[d] = bf16::from_f32(lut[row_bytes[d] as usize] * scale).to_bits();
-                }
-            }
+        self.ple.pool.execute(&self.safetensors, &self.ple, &mixes, out_bf16, h_dim);
+        if let Some(s) = t0 {
+            info!("PLE_GATHER T={} elapsed={:.2}ms", t_len, s.elapsed().as_secs_f64() * 1000.0);
         }
     }
 }
