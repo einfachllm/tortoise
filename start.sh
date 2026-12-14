@@ -169,6 +169,9 @@ else
   if [[ -f "$DRAFT_DIR/config.json" ]]; then
     SPEC_ARGS=(--draft-dir "$DRAFT_DIR" --draft-k "${DRAFT_K:-3}")
   fi
+  if [[ "${SUFFIX:-1}" != "0" ]]; then
+    SPEC_ARGS+=(--suffix)
+  fi
   EXTRA_ARGS=()
 fi
 
