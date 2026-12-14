@@ -262,8 +262,12 @@ pub fn spawn_scheduler(
     let df_max_batch: usize = std::env::var("TORTOISE_DFLASH_MAX_BATCH")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(2)
+        .unwrap_or(8)
         .clamp(1, 8);
+    let df_batch_blk_override: Option<usize> = std::env::var("TORTOISE_DFLASH_BATCH_BLK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(2, 8));
     // Decode time earns prefill credit at this rate (share 0.5 -> 1 ms decode buys 1 ms prefill).
     let credit_rate = if prefill_share >= 1.0 { f64::INFINITY } else { prefill_share / (1.0 - prefill_share) };
     let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses)));
@@ -1219,13 +1223,13 @@ pub fn spawn_scheduler(
                 } else if b <= df_max_batch
                     && dflash.is_some()
                     && active.iter().all(|a| {
-                        let blk_sz = if b <= 4 { 4usize } else { 3usize };
-                        a.use_dflash && slots[a.slot_idx].cache.seq_len + blk_sz <= slots[a.slot_idx].cache.max_ctx
+                        let blk_sz = df_batch_blk_override.unwrap_or_else(|| if b <= 4 { 4usize } else { 3usize }).min(32 / b);
+                        blk_sz >= 2 && a.use_dflash && slots[a.slot_idx].cache.seq_len + blk_sz <= slots[a.slot_idx].cache.max_ctx
                     })
                 {
                     // Batched DFlash2 speculative decode for B = 2..8: ONE batched draft pass + ONE batched verify!
                     let (ref df, _) = dflash.as_ref().unwrap();
-                    let blk_sz = if b <= 4 { 4usize } else { 3usize };
+                    let blk_sz = df_batch_blk_override.unwrap_or_else(|| if b <= 4 { 4usize } else { 3usize }).min(32 / b);
                     let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
                     let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len).collect();
                     let anchor_toks: Vec<i32> = active.iter().map(|a| a.next_tok).collect();

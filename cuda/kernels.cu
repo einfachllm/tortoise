@@ -2584,7 +2584,9 @@ __global__ void gdn_recurrent_bf16_kernel(
     const __nv_bfloat16* __restrict__ b_in,  // [T, 32]
     const __nv_bfloat16* __restrict__ a_log, // [32]
     const __nv_bfloat16* __restrict__ dt_bias, // [32]
-    __half* __restrict__ ssm_state,          // [32, 128, 128] fp16 (halves DRAM traffic!)
+    const __half* __restrict__ ssm_in,       // [32, 128, 128] fp16 input state
+    __half* __restrict__ ssm_out,            // [32, 128, 128] fp16 output state (may alias ssm_in)
+    __half* __restrict__ ssm_backup,         // optional [32, 128, 128] fp16 pre-step backup
     __nv_bfloat16* __restrict__ out,         // [T, 4096]
     int T
 ) {
@@ -2605,11 +2607,15 @@ __global__ void gdn_recurrent_bf16_kernel(
     float dt_b = __bfloat162float(dt_bias[hv]);
 
     // Load S[hv][k_base..k_base+31][v_col] ONCE into FP32 registers!
-    __half* s_head = ssm_state + (size_t)hv * 128 * 128;
+    const __half* s_in_head = ssm_in + (size_t)hv * 128 * 128;
+    __half* s_out_head = ssm_out + (size_t)hv * 128 * 128;
+    __half* s_bkp_head = ssm_backup ? (ssm_backup + (size_t)hv * 128 * 128) : nullptr;
     float s_reg[32];
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        s_reg[r] = __half2float(s_head[(k_base + r) * 128 + v_col]);
+        __half hval = s_in_head[(k_base + r) * 128 + v_col];
+        if (s_bkp_head) s_bkp_head[(k_base + r) * 128 + v_col] = hval;
+        s_reg[r] = __half2float(hval);
     }
 
     const float q_scale = rsqrtf(128.0f);
@@ -2673,7 +2679,7 @@ __global__ void gdn_recurrent_bf16_kernel(
     // Store updated state back to DRAM ONCE as FP16!
     #pragma unroll
     for (int r = 0; r < 32; ++r) {
-        s_head[(k_base + r) * 128 + v_col] = __float2half(s_reg[r]);
+        s_out_head[(k_base + r) * 128 + v_col] = __float2half(s_reg[r]);
     }
 }
 
@@ -5086,7 +5092,23 @@ void launch_gdn_recurrent_bf16(
     dim3 grid(4, 32);
     gdn_recurrent_bf16_kernel<<<grid, 128, 0, g_stream>>>(
         (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a_in, (const __nv_bfloat16*)b_in,
-        (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias, (__half*)ssm_state_fp16, (__nv_bfloat16*)out, T
+        (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias,
+        (const __half*)ssm_state_fp16, (__half*)ssm_state_fp16, nullptr,
+        (__nv_bfloat16*)out, T
+    );
+}
+
+void launch_gdn_recurrent_bf16_io(
+    const void* qkv, const void* a_in, const void* b_in,
+    const void* a_log, const void* dt_bias,
+    const void* ssm_in_fp16, void* ssm_out_fp16, void* ssm_backup_fp16, void* out, int T
+) {
+    dim3 grid(4, 32);
+    gdn_recurrent_bf16_kernel<<<grid, 128, 0, g_stream>>>(
+        (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a_in, (const __nv_bfloat16*)b_in,
+        (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias,
+        (const __half*)ssm_in_fp16, (__half*)ssm_out_fp16, (__half*)ssm_backup_fp16,
+        (__nv_bfloat16*)out, T
     );
 }
 

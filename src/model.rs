@@ -1218,7 +1218,7 @@ impl Qwen4Model {
 
         let mut gdn_idx = 0usize;
         let prof = (t >= 512 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some())
-            || (t <= 8 && segs[0].d_pos.is_null() && std::env::var_os("TORTOISE_PROFILE_SMALL").is_some());
+            || (t <= 32 && segs[0].d_pos.is_null() && std::env::var_os("TORTOISE_PROFILE_SMALL").is_some());
         let (mut ms_hc, mut ms_gdn_proj, mut ms_gdn_rec, mut ms_qsa_proj, mut ms_qsa_attn, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
         for l in 0..NUM_LAYERS {
@@ -1294,16 +1294,28 @@ impl Qwen4Model {
                     }
                     if let Some(s0) = tp0 { sync()?; ms_gdn_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                     let tr0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    for s in segs {
+                    for (seg_i, s) in segs.iter().enumerate() {
                         let LayerState::Gdn { ssm_state, .. } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
-                            launch_gdn_recurrent_bf16(
-                                bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
-                                bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
-                                bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
-                                gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
-                                ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM), s.len as i32,
-                            );
+                            if record_rollback && segs.len() > 1 {
+                                launch_gdn_recurrent_bf16_io(
+                                    bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
+                                    bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
+                                    bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
+                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                    ssm_state.as_ptr(), ssm_state.as_mut_ptr(),
+                                    ws.batch_gdn_ssm_backup[seg_i][gdn_idx].as_mut_ptr(),
+                                    bf16_row(&ws.gdn_out, s.row, GDN_V_DIM), s.len as i32,
+                                );
+                            } else {
+                                launch_gdn_recurrent_bf16(
+                                    bf16_row(&ws.qkv_conv, s.row, GDN_QKV_DIM),
+                                    bf16_row(&ws.a_buf, s.row, GDN_V_HEADS),
+                                    bf16_row(&ws.b_buf, s.row, GDN_V_HEADS),
+                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, GDN_V_DIM), s.len as i32,
+                                );
+                            }
                         }
                     }
                     if let Some(s0) = tr0 { sync()?; ms_gdn_rec += s0.elapsed().as_secs_f64() * 1000.0; }
@@ -1649,9 +1661,9 @@ impl Qwen4Model {
             ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
             let mut gdn_idx = 0usize;
             for l in &caches[i].layers {
-                if let LayerState::Gdn { conv_state, ssm_state } = l {
+                if let LayerState::Gdn { conv_state, .. } = l {
                     ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                    ws.batch_gdn_ssm_backup[i][gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
+                    // ssm_state backup is fused into launch_gdn_recurrent_bf16_io (zero extra DRAM reads / cudaMemcpy!)
                     gdn_idx += 1;
                 }
             }
@@ -1849,9 +1861,9 @@ impl Qwen4Model {
             ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
             let mut gdn_idx = 0usize;
             for l in &caches[i].layers {
-                if let LayerState::Gdn { conv_state, ssm_state } = l {
+                if let LayerState::Gdn { conv_state, .. } = l {
                     ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                    ws.batch_gdn_ssm_backup[i][gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
+                    // ssm_state backup is fused into launch_gdn_recurrent_bf16_io (zero extra DRAM reads / cudaMemcpy!)
                     gdn_idx += 1;
                 }
             }
@@ -2021,14 +2033,19 @@ impl Qwen4Model {
         for l in 0..NUM_LAYERS {
             if let (AttnBlockWeights::Gdn(gdn), LayerState::Gdn { conv_state, ssm_state }) = (&self.layers[l].attn, &cache.layers[l]) {
                 conv_state.copy_from_raw_device(ws.batch_gdn_conv_backup[slot_in_batch][gdn_idx].as_ptr(), conv_state.len_bytes())?;
-                ssm_state.copy_from_raw_device(ws.batch_gdn_ssm_backup[slot_in_batch][gdn_idx].as_ptr(), ssm_state.len_bytes())?;
                 let qkv_in = unsafe { (ws.gdn_qkv_in_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_QKV_DIM * 2) as *const c_void };
                 let qkv_conv = unsafe { (ws.gdn_qkv_conv_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_QKV_DIM * 2) as *const c_void };
                 let a_in = unsafe { (ws.gdn_a_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_V_HEADS * 2) as *const c_void };
                 let b_in = unsafe { (ws.gdn_b_hist[gdn_idx].as_ptr() as *const u8).add(row * GDN_V_HEADS * 2) as *const c_void };
                 unsafe {
                     launch_causal_conv1d_silu_bf16(qkv_in, gdn.conv1d_w.as_ptr(), conv_state.as_mut_ptr(), ws.qkv_conv.as_mut_ptr(), n_accept as i32, GDN_QKV_DIM as i32);
-                    launch_gdn_recurrent_bf16(qkv_conv, a_in, b_in, gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(), ssm_state.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), n_accept as i32);
+                    // Read pre-step backup directly and write replayed state to ssm_state (zero restore cudaMemcpy!)
+                    launch_gdn_recurrent_bf16_io(
+                        qkv_conv, a_in, b_in, gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                        ws.batch_gdn_ssm_backup[slot_in_batch][gdn_idx].as_ptr(),
+                        ssm_state.as_mut_ptr(), std::ptr::null_mut(),
+                        ws.gdn_out.as_mut_ptr(), n_accept as i32,
+                    );
                 }
                 gdn_idx += 1;
             }
