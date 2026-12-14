@@ -93,32 +93,6 @@ curl http://localhost:8089/v1/models
 ![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)
 
 Full benchmark history: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
-
-## For Developers
-
-Tortoise (`qwen4-engine`) is a from-scratch **Rust + Blackwell (`sm_121` / `sm_120`) CUDA** inference engine with zero Python/PyTorch/vLLM/SGLang/llama.cpp dependencies. Architecture parameters are loaded dynamically from `config.json` (`src/config.rs`), supporting both `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` (`qwen4_exp`), native QSA sparse attention, Gated DeltaNet, zero-copy `mmap`'d PLE embeddings, optional SSD-tiered MoE (`--expert-cache-gb`), DFlash2, and native BF16/FP8 MTP speculative decoding.
-
-**Requirements:** Linux (`aarch64` / `x86_64`), Blackwell GPU (`sm_121` / `sm_120`), **CUDA 13.0+** (`libcudart`, `libcublas`, `libcublasLt`).
-
-**Build from source:**
-
-```bash
-cargo build --release
-```
-
-**Environment overrides for `tortoise-start`:** `MODEL` (`qwen4` | `flash-next`), `MODEL_DIR`, `DRAFT_DIR`, `DRAFT_K`, `MTP`, `EXPERT_CACHE_GB`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`. Any extra CLI args pass straight to `tortoise --help`.
-
-**Release verification:** GitHub Releases ship signed archives with `SHA256SUMS.txt` and keyless Cosign bundles:
-
-```bash
-cosign verify-blob \
-  --bundle SHA256SUMS.txt.sigstore.json \
-  --certificate-identity-regexp "^https://github.com/einfachllm/tortoise/.github/workflows/release.yml@" \
-  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  SHA256SUMS.txt
-sha256sum -c SHA256SUMS.txt --ignore-missing
-```
-
 ## License
 
 [Apache License 2.0](LICENSE)
