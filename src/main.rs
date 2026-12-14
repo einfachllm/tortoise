@@ -202,7 +202,13 @@ async fn main() -> Result<()> {
         },
     )?;
 
-    let state = Arc::new(AppState { scheduler, tokenizer });
+    let model_name = args
+        .model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "qwen4-35b-a3b-nvfp4".to_string());
+    let state = Arc::new(AppState { scheduler, tokenizer, model_name });
     let app = build_router(state);
 
     let addr = format!("{}:{}", args.host, args.port);

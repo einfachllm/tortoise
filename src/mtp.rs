@@ -251,22 +251,63 @@ impl MtpModel {
             let w_down = DeviceBuf::alloc(num_e * dw_bytes)?;
             let s_down = DeviceBuf::alloc(num_e * ds_bytes)?;
 
-            for e in 0..num_e {
-                let ep = format!("{}.mlp.experts.{}", p, e);
-                let (gw, _) = st.get_bytes(&format!("{}.gate_proj.weight", ep))?;
-                let (gs, _) = st.get_bytes(&format!("{}.gate_proj.weight_scale_inv", ep))?;
-                let (uw, _) = st.get_bytes(&format!("{}.up_proj.weight", ep))?;
-                let (us, _) = st.get_bytes(&format!("{}.up_proj.weight_scale_inv", ep))?;
-                let (dw, _) = st.get_bytes(&format!("{}.down_proj.weight", ep))?;
-                let (ds, _) = st.get_bytes(&format!("{}.down_proj.weight_scale_inv", ep))?;
+            let mut host_w_gu = vec![0u8; num_e * 2 * gw_bytes];
+            let mut host_s_gu = vec![0u8; num_e * 2 * gs_bytes];
+            let mut host_w_dn = vec![0u8; num_e * dw_bytes];
+            let mut host_s_dn = vec![0u8; num_e * ds_bytes];
 
-                w_gate_up.copy_from_host_offset((e * 2) * gw_bytes, gw)?;
-                w_gate_up.copy_from_host_offset((e * 2 + 1) * gw_bytes, uw)?;
-                s_gate_up.copy_from_host_offset((e * 2) * gs_bytes, gs)?;
-                s_gate_up.copy_from_host_offset((e * 2 + 1) * gs_bytes, us)?;
-                w_down.copy_from_host_offset(e * dw_bytes, dw)?;
-                s_down.copy_from_host_offset(e * ds_bytes, ds)?;
-            }
+            let load_threads = std::thread::available_parallelism()
+                .map(|n| n.get().min(12))
+                .unwrap_or(8)
+                .max(1);
+            let chunk_e = (num_e + load_threads - 1) / load_threads;
+            let st_ref = &st;
+            let mut w_gu_chunks = host_w_gu.chunks_mut(chunk_e * 2 * gw_bytes);
+            let mut s_gu_chunks = host_s_gu.chunks_mut(chunk_e * 2 * gs_bytes);
+            let mut w_dn_chunks = host_w_dn.chunks_mut(chunk_e * dw_bytes);
+            let mut s_dn_chunks = host_s_dn.chunks_mut(chunk_e * ds_bytes);
+
+            let pack_res: Result<()> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut e_start = 0usize;
+                while let (Some(w_gu_c), Some(s_gu_c), Some(w_dn_c), Some(s_dn_c)) = (
+                    w_gu_chunks.next(), s_gu_chunks.next(), w_dn_chunks.next(), s_dn_chunks.next(),
+                ) {
+                    let e0 = e_start;
+                    let count = w_dn_c.len() / dw_bytes;
+                    e_start += count;
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        for local_e in 0..count {
+                            let e = e0 + local_e;
+                            let ep = format!("{}.mlp.experts.{}", p, e);
+                            let (gw, _) = st_ref.get_bytes(&format!("{}.gate_proj.weight", ep))?;
+                            let (gs, _) = st_ref.get_bytes(&format!("{}.gate_proj.weight_scale_inv", ep))?;
+                            let (uw, _) = st_ref.get_bytes(&format!("{}.up_proj.weight", ep))?;
+                            let (us, _) = st_ref.get_bytes(&format!("{}.up_proj.weight_scale_inv", ep))?;
+                            let (dw, _) = st_ref.get_bytes(&format!("{}.down_proj.weight", ep))?;
+                            let (ds, _) = st_ref.get_bytes(&format!("{}.down_proj.weight_scale_inv", ep))?;
+
+                            w_gu_c[(2 * local_e) * gw_bytes..(2 * local_e + 1) * gw_bytes].copy_from_slice(gw);
+                            w_gu_c[(2 * local_e + 1) * gw_bytes..(2 * local_e + 2) * gw_bytes].copy_from_slice(uw);
+                            s_gu_c[(2 * local_e) * gs_bytes..(2 * local_e + 1) * gs_bytes].copy_from_slice(gs);
+                            s_gu_c[(2 * local_e + 1) * gs_bytes..(2 * local_e + 2) * gs_bytes].copy_from_slice(us);
+                            w_dn_c[local_e * dw_bytes..(local_e + 1) * dw_bytes].copy_from_slice(dw);
+                            s_dn_c[local_e * ds_bytes..(local_e + 1) * ds_bytes].copy_from_slice(ds);
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join().map_err(|_| anyhow::anyhow!("MTP expert loader thread panicked"))??;
+                }
+                Ok(())
+            });
+            pack_res?;
+
+            w_gate_up.copy_from_host(&host_w_gu)?;
+            s_gate_up.copy_from_host(&host_s_gu)?;
+            w_down.copy_from_host(&host_w_dn)?;
+            s_down.copy_from_host(&host_s_dn)?;
             MtpExperts::Fp8Block128 { w_gate_up, s_gate_up, w_down, s_down }
         };
 
