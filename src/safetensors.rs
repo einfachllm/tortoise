@@ -239,6 +239,14 @@ impl ShardedSafeTensors {
         &self.shards[loc.0].mmap[loc.1..loc.2]
     }
 
+    /// Advise the OS kernel that access to this tensor's mmap range is random (`MADV_RANDOM`),
+    /// disabling 128 KiB readahead amplification on small random NVMe reads (e.g. PLE n-gram rows).
+    pub fn advise_random(&self, loc: (usize, usize, usize)) -> std::io::Result<()> {
+        self.shards[loc.0]
+            .mmap
+            .advise_range(memmap2::Advice::Random, loc.1, loc.2 - loc.1)
+    }
+
     pub fn upload_device(&self, name: &str) -> Result<DeviceBuf> {
         let (bytes, _) = self.get_bytes(name)?;
         DeviceBuf::from_bytes(bytes)

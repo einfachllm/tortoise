@@ -34,9 +34,9 @@ Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
 | Model | Disk | GPU RAM | Load Time | Speed (`B=1` code / struct) | Best For |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | **`Qwen4-35B-A3B-NVFP4`** *(default)* | ~47 GB | ~46 GiB | ~20 s | **~111 / 170 tok/s** *(DFlash2)* · **245 tok/s** @ C8 | Everyday fast coding & multi-agent workflows |
-| **`Qwen3.8-Flash-Next-NVFP4`** | ~136 GB | ~86 GiB *(full resident)* | ~70 s | **~36 / 43 tok/s** *(native MTP-3)* | Larger 48-layer / 512-expert model on 1 Spark |
+| **`Qwen3.8-Flash-Next-NVFP4`** | ~136 GB | ~86 GiB *(full resident)* | ~70 s | **~36–43 tok/s** *(native MTP-3 + Suffix)* | Larger 48-layer / 512-expert model on 1 Spark |
 
-> **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `mmap`'d on NVMe, so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
+> **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
 
 ## Setup
 
@@ -72,7 +72,7 @@ Run in a terminal, it asks which model to start (Enter = the default) and offers
 # Start Qwen4-35B-A3B directly:
 MODEL=qwen4 tortoise-start
 
-# Start Qwen3.8-Flash-Next directly (full resident + native MTP-3):
+# Start Qwen3.8-Flash-Next directly (full resident + native MTP-3 + Suffix):
 MODEL=flash-next tortoise-start
 ```
 
