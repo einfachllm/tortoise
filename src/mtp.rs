@@ -294,7 +294,7 @@ impl MtpModel {
                     self.q_norm.as_ptr(), self.k_norm.as_ptr(),
                     cache.k_cache.as_mut_u8_ptr(), cache.v_cache.as_mut_u8_ptr(),
                     cache.k_scale.as_mut_f32_ptr(), cache.v_scale.as_mut_f32_ptr(),
-                    ti, start_pos as i32, std::ptr::null(), RMS_EPS, ROPE_THETA,
+                    ti, QSA_Q_HEADS as i32, start_pos as i32, std::ptr::null(), RMS_EPS, ROPE_THETA,
                 );
             }
             cache.seq_len = start_pos + t;
@@ -308,13 +308,13 @@ impl MtpModel {
                 self.q_norm.as_ptr(), self.k_norm.as_ptr(),
                 cache.k_cache.as_mut_u8_ptr(), cache.v_cache.as_mut_u8_ptr(),
                 cache.k_scale.as_mut_f32_ptr(), cache.v_scale.as_mut_f32_ptr(),
-                ti, start_pos as i32, std::ptr::null(), RMS_EPS, ROPE_THETA,
+                ti, QSA_Q_HEADS as i32, start_pos as i32, std::ptr::null(), RMS_EPS, ROPE_THETA,
             );
             launch_qsa_attention_fp8(
                 ws.q_buf.as_ptr(),
                 cache.k_cache.as_u8_ptr(), cache.v_cache.as_u8_ptr(),
                 cache.k_scale.as_f32_ptr(), cache.v_scale.as_f32_ptr(),
-                ws.attn_out.as_mut_ptr(), ti, start_pos as i32, std::ptr::null(),
+                ws.attn_out.as_mut_ptr(), ti, QSA_Q_HEADS as i32, start_pos as i32, std::ptr::null(),
             );
             launch_sigmoid_gate_mul_bf16(ws.attn_out.as_mut_ptr(), ws.q_gate.as_ptr(), (t * QSA_Q_DIM) as i32);
         }
