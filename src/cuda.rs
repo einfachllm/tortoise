@@ -164,6 +164,12 @@ extern "C" {
         a_log: *const c_void, dt_bias: *const c_void,
         ssm_state_fp16: *mut c_void, out: *mut c_void, t: i32,
     );
+    pub fn launch_gdn_recurrent_bf16_io(
+        qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
+        a_log: *const c_void, dt_bias: *const c_void,
+        ssm_in_fp16: *const c_void, ssm_out_fp16: *mut c_void, ssm_backup_fp16: *mut c_void,
+        out: *mut c_void, t: i32,
+    );
     pub fn launch_rmsnorm_gated_sigmoid_bf16(
         x: *const c_void, z: *const c_void, weight: *const c_void, out: *mut c_void,
         t: i32, num_heads: i32, head_dim: i32, eps: f32,
@@ -541,7 +547,10 @@ impl CublasHandle {
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
             LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
             LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
-                if out_f32 && *k == 2048 && (1..=32).contains(&m) {
+                // Q2 screen + BF16 rescore is optimal for M=1..8 (single pass over 127 MB Q2 weights).
+                // For M>8 (batched DFlash2 verify at T=12..32), a single cuBLAS BF16 Tensor-Core GEMM
+                // reads the 1.0 GB BF16 LM-head once (~4 ms) vs 12-18 ms for chunked Q2 passes.
+                if out_f32 && *k == 2048 && (1..=8).contains(&m) {
                     let mut off = 0i32;
                     while off < m {
                         let chunk = (m - off).min(8);
