@@ -1,6 +1,8 @@
 mod chat_completions;
+mod config;
 mod cuda;
 mod dflash2;
+mod expert_cache;
 mod model;
 mod mtp;
 mod responses_api;
@@ -16,7 +18,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
 
+use crate::config::ModelConfig;
 use crate::dflash2::DFlash2Model;
+use crate::expert_cache::{ExpertStorageMode, SsdExpertCache};
 use crate::model::Qwen4Model;
 use crate::mtp::MtpModel;
 use crate::responses_api::{build_router, AppState};
@@ -73,6 +77,13 @@ struct Args {
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
     #[arg(long)]
     selftest_prefill: bool,
+    /// Optional GPU/RAM budget in GiB for hot MoE experts; remaining cold experts stream from NVMe SSD.
+    /// Omit to keep all routed experts resident in memory.
+    #[arg(long)]
+    expert_cache_gb: Option<f64>,
+    /// Parse config.json and print architecture + MoE memory/SSD cache plan, then exit without loading weights.
+    #[arg(long)]
+    print_config: bool,
 }
 
 #[tokio::main]
@@ -85,11 +96,81 @@ async fn main() -> Result<()> {
     info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
     info!("Model directory: {:?}", args.model_dir);
 
+    let cfg = ModelConfig::from_model_dir(&args.model_dir).unwrap_or_else(|_| ModelConfig::qwen4_35b_a3b());
+    let expert_mode = match args.expert_cache_gb {
+        Some(gb) if gb > 0.0 => ExpertStorageMode::SsdTiered {
+            cache_budget_bytes: (gb * 1024.0 * 1024.0 * 1024.0) as usize,
+        },
+        _ => ExpertStorageMode::Resident,
+    };
+    if args.print_config {
+        let layout = cfg.expert_layout();
+        let total_gib = cfg.total_resident_expert_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        let active_mib = cfg.active_expert_bytes_per_token() as f64 / (1024.0 * 1024.0);
+        println!("model_type: {}", cfg.model_type);
+        println!(
+            "layers: {} ({} GDN + {} QSA), H={}, HC={}x{} (lowrank={}), vocab={}",
+            cfg.num_layers,
+            cfg.num_gdn_layers(),
+            cfg.num_full_attn_layers(),
+            cfg.hidden_size,
+            cfg.hc_count,
+            cfg.hidden_size,
+            cfg.hc_lowrank,
+            cfg.vocab_size
+        );
+        println!(
+            "GDN: k_heads={} v_heads={} head_dim={} qkv_dim={} v_dim={}",
+            cfg.gdn_k_heads, cfg.gdn_v_heads, cfg.gdn_key_head_dim, cfg.gdn_qkv_dim(), cfg.gdn_v_dim()
+        );
+        println!(
+            "QSA: q_heads={} kv_heads={} head_dim={} budget={} compress={}",
+            cfg.qsa_q_heads, cfg.qsa_kv_heads, cfg.qsa_head_dim, cfg.qsa_idx_budget, cfg.qsa_idx_compress_ratio
+        );
+        println!(
+            "MoE: experts={} top_k={} inter={} shared_inter={} (per_expert_slot={:.2} MiB, all_resident={:.2} GiB, active/tok={:.1} MiB)",
+            cfg.num_experts,
+            cfg.top_k,
+            cfg.moe_inter,
+            cfg.shared_inter,
+            layout.total_slot_bytes() as f64 / (1024.0 * 1024.0),
+            total_gib,
+            active_mib
+        );
+        println!(
+            "PLE: layer_idx={:?} embed_dim={} head_dim={} shards={} dtype={:?}",
+            cfg.ple_layer_idx(),
+            cfg.ple_embed_dim,
+            cfg.ple_head_dim(),
+            cfg.ple_ngram_shards,
+            cfg.ple_embedding_dtype
+        );
+        match expert_mode {
+            ExpertStorageMode::Resident => println!("expert_storage: Resident (all {} experts in VRAM/RAM)", cfg.total_routed_experts()),
+            ExpertStorageMode::SsdTiered { cache_budget_bytes } => {
+                struct DummySink;
+                impl crate::expert_cache::ExpertSlotSink for DummySink {
+                    fn upload_slot(&mut self, _: usize, _: &crate::expert_cache::ExpertDiskEntry, _: &crate::expert_cache::StagedExpertPayload) -> Result<()> { Ok(()) }
+                }
+                let slots = SsdExpertCache::<DummySink>::slots_for_budget(&cfg, cache_budget_bytes);
+                let pct = 100.0 * (slots as f64) / (cfg.total_routed_experts() as f64);
+                println!(
+                    "expert_storage: SsdTiered (budget={:.2} GiB -> {} / {} hot expert slots [{:.1}% resident], cold tail on SSD)",
+                    cache_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    slots,
+                    cfg.total_routed_experts(),
+                    pct
+                );
+            }
+        }
+        return Ok(());
+    }
+
     let dense_sched = DenseSchedule::parse(&args.dense_dtype)?;
     let lm_head_dtype = LinearDtype::parse(&args.lm_head_dtype)?;
     let hc_dtype = LinearDtype::parse(&args.hc_dtype)?;
     let tokenizer = Arc::new(Qwen4Tokenizer::load(&args.model_dir)?);
-    let model = Qwen4Model::load_with_dtypes(&args.model_dir, dense_sched, lm_head_dtype, hc_dtype)?;
+    let model = Qwen4Model::load_with_options(&args.model_dir, dense_sched, lm_head_dtype, hc_dtype, expert_mode)?;
     if args.selftest_prefill {
         return selftest::run(&model, &tokenizer);
     }

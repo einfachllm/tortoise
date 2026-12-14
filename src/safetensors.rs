@@ -23,6 +23,7 @@ struct SafetensorsIndex {
 }
 
 struct Shard {
+    path: std::path::PathBuf,
     mmap: Mmap,
     data_start: usize,
     tensors: FxHashMap<String, TensorMeta>,
@@ -169,6 +170,7 @@ impl ShardedSafeTensors {
                 }
             }
             shards.push(Shard {
+                path,
                 mmap,
                 data_start,
                 tensors,
@@ -215,6 +217,23 @@ impl ShardedSafeTensors {
         Ok((sid, shard.data_start + meta.data_offsets[0], shard.data_start + meta.data_offsets[1]))
     }
 
+    /// Return the ordered list of shard file paths (indexed by `shard_id`).
+    #[allow(dead_code)]
+    pub fn shard_paths(&self) -> Vec<std::path::PathBuf> {
+        self.shards.iter().map(|s| s.path.clone()).collect()
+    }
+
+    /// Optional lookup returning `(shard_id, file_offset, byte_len)` for SSD expert indexing.
+    #[allow(dead_code)]
+    pub fn try_get_disk_slice(&self, name: &str) -> Option<(usize, u64, usize)> {
+        let &sid = self.tensor_to_shard.get(name)?;
+        let shard = &self.shards[sid];
+        let meta = shard.tensors.get(name)?;
+        let start = shard.data_start + meta.data_offsets[0];
+        let end = shard.data_start + meta.data_offsets[1];
+        Some((sid, start as u64, end - start))
+    }
+
     #[inline]
     pub fn get_slice_by_loc(&self, loc: (usize, usize, usize)) -> &[u8] {
         &self.shards[loc.0].mmap[loc.1..loc.2]
@@ -223,6 +242,24 @@ impl ShardedSafeTensors {
     pub fn upload_device(&self, name: &str) -> Result<DeviceBuf> {
         let (bytes, _) = self.get_bytes(name)?;
         DeviceBuf::from_bytes(bytes)
+    }
+
+    /// Upload a tensor as BF16 on GPU, automatically converting F32 tensors to BF16 if needed.
+    pub fn upload_device_bf16(&self, name: &str) -> Result<DeviceBuf> {
+        let (bytes, meta) = self.get_bytes(name)?;
+        if meta.dtype == "BF16" {
+            DeviceBuf::from_bytes(bytes)
+        } else if meta.dtype == "F32" {
+            let n = bytes.len() / 4;
+            let mut out = Vec::with_capacity(n * 2);
+            for chunk in bytes.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out.extend_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+            }
+            DeviceBuf::from_bytes(&out)
+        } else {
+            bail!("upload_device_bf16 expects BF16 or F32 tensor, got {} for {}", meta.dtype, name);
+        }
     }
 
     pub fn upload_device_fp8(&self, name: &str) -> Result<Fp8Weight> {

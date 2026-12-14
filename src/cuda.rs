@@ -100,7 +100,7 @@ extern "C" {
     );
     pub fn launch_moe_gather_reduce_bf16(
         moe_ed_all: *const c_void, inv_row: *const i32, topk_idx: *const i32,
-        topk_w: *const f32, s2_down_dev: *const f32, out_bf16: *mut c_void, t: i32, h: i32,
+        topk_w: *const f32, s2_down_dev: *const f32, out_bf16: *mut c_void, t: i32, h: i32, top_k: i32,
     );
     pub fn launch_moe_scatter_add_f32_scaled(
         src_bf16: *const c_void, token_indices: *const i32, weights: *const f32,
@@ -162,13 +162,13 @@ extern "C" {
     pub fn launch_gdn_recurrent_bf16(
         qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
         a_log: *const c_void, dt_bias: *const c_void,
-        ssm_state_fp16: *mut c_void, out: *mut c_void, t: i32,
+        ssm_state_fp16: *mut c_void, out: *mut c_void, t: i32, k_heads: i32, v_heads: i32,
     );
     pub fn launch_gdn_recurrent_bf16_io(
         qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
         a_log: *const c_void, dt_bias: *const c_void,
         ssm_in_fp16: *const c_void, ssm_out_fp16: *mut c_void, ssm_backup_fp16: *mut c_void,
-        out: *mut c_void, t: i32,
+        out: *mut c_void, t: i32, k_heads: i32, v_heads: i32,
     );
     pub fn launch_rmsnorm_gated_sigmoid_bf16(
         x: *const c_void, z: *const c_void, weight: *const c_void, out: *mut c_void,
@@ -184,12 +184,12 @@ extern "C" {
         q_norm_w: *const c_void, k_norm_w: *const c_void,
         k_cache_fp8: *mut u8, v_cache_fp8: *mut u8,
         k_scale: *mut f32, v_scale: *mut f32,
-        t: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
+        t: i32, num_q_heads: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
     );
     pub fn launch_qsa_attention_fp8(
         q: *const c_void, k_cache_fp8: *const u8, v_cache_fp8: *const u8,
         k_scale: *const f32, v_scale: *const f32,
-        out: *mut c_void, t: i32, start_pos: i32, d_pos: *const i32,
+        out: *mut c_void, t: i32, num_q_heads: i32, start_pos: i32, d_pos: *const i32,
     );
     pub fn launch_sigmoid_gate_mul_bf16(x: *mut c_void, gate: *const c_void, n: i32);
 
@@ -287,20 +287,20 @@ extern "C" {
     pub fn launch_gdn_recurrent_batched_slots_bf16(
         qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
         a_log: *const c_void, dt_bias: *const c_void,
-        ssm_states_fp16: *const *mut c_void, out: *mut c_void, b: i32,
+        ssm_states_fp16: *const *mut c_void, out: *mut c_void, b: i32, k_heads: i32, v_heads: i32,
     );
     pub fn launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
         q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
         q_norm_w: *const c_void, k_norm_w: *const c_void,
         k_caches_fp8: *const *mut c_void, v_caches_fp8: *const *mut c_void,
         k_scales: *const *mut f32, v_scales: *const *mut f32,
-        b: i32, d_positions: *const i32, eps: f32, rope_theta: f32,
+        b: i32, num_q_heads: i32, d_positions: *const i32, eps: f32, rope_theta: f32,
     );
     pub fn launch_qsa_attention_batched_slots_fp8(
         q: *const c_void,
         k_caches_fp8: *const *mut c_void, v_caches_fp8: *const *mut c_void,
         k_scales: *const *mut f32, v_scales: *const *mut f32,
-        out: *mut c_void, b: i32, d_positions: *const i32,
+        out: *mut c_void, b: i32, num_q_heads: i32, d_positions: *const i32,
     );
     pub fn launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
         qk_bf16: *const c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
@@ -318,7 +318,7 @@ extern "C" {
         k_scale: *const f32, v_scale: *const f32,
         idx_k_cache: *const u8, idx_k_scale: *const f32,
         idx_scores: *mut f32, idx_top_blocks: *mut i32, max_blocks: i32,
-        out: *mut c_void, t: i32, start_pos: i32, d_pos: *const i32,
+        out: *mut c_void, t: i32, num_q_heads: i32, start_pos: i32, d_pos: *const i32,
     );
     pub fn launch_qsa_attention_sparse_batched_slots_fp8(
         q: *const c_void, q_idx: *const c_void,
@@ -326,7 +326,7 @@ extern "C" {
         k_scales: *const *mut f32, v_scales: *const *mut f32,
         idx_kc_ptrs: *const *mut c_void, idx_ks_ptrs: *const *mut f32,
         idx_scores_batched: *mut f32, idx_top_blocks_batched: *mut i32, max_blocks: i32,
-        out: *mut c_void, b: i32, d_positions: *const i32,
+        out: *mut c_void, b: i32, num_q_heads: i32, d_positions: *const i32,
     );
     pub fn launch_logprob_targets_f32(
         logits: *const f32, targets: *const i32, out_lps: *mut f32, m: i32, vocab_size: i32,
@@ -421,6 +421,13 @@ unsafe impl Sync for DeviceBuf {}
 pub fn memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> Result<()> {
     let err = unsafe { cuda_memcpy_d2d(dst, src, bytes) };
     if err != 0 { bail!("cudaMemcpy D2D (raw) failed: {}", err); }
+    Ok(())
+}
+
+/// Host-to-device copy into a raw device pointer (e.g. an expert cache slot offset).
+pub fn memcpy_h2d_raw(dst: *mut c_void, src: *const c_void, bytes: usize) -> Result<()> {
+    let err = unsafe { cuda_memcpy_h2d(dst, src, bytes) };
+    if err != 0 { bail!("cudaMemcpy H2D (raw) failed: {}", err); }
     Ok(())
 }
 

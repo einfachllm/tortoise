@@ -99,13 +99,13 @@ pub fn run(model: &Qwen4Model, tokenizer: &Qwen4Tokenizer) -> Result<()> {
     crate::cuda::init_device(0)?;
     let prompts = build_prompts(tokenizer);
     let n = prompts.len();
-    let mut ws = Workspace::new(2 * PREFILL_CHUNK, 4096)?;
+    let mut ws = Workspace::new(&model.config, 2 * PREFILL_CHUNK, 4096)?;
 
     // A) Sequential reference (slots 0..n)
     let mut ref_logits = Vec::new();
     let mut ref_tokens = Vec::new();
     for (i, p) in prompts.iter().enumerate() {
-        let mut cache = SessionCache::new(SELFTEST_CTX)?;
+        let mut cache = SessionCache::new(&model.config, SELFTEST_CTX)?;
         let mut off = 0;
         while off < p.len() {
             let end = (off + PREFILL_CHUNK).min(p.len());
@@ -118,7 +118,7 @@ pub fn run(model: &Qwen4Model, tokenizer: &Qwen4Tokenizer) -> Result<()> {
     }
 
     // B) Batched (slots n..2n, distinct from A because decode graphs are captured per slot)
-    let mut caches: Vec<SessionCache> = (0..n).map(|_| SessionCache::new(SELFTEST_CTX)).collect::<Result<_>>()?;
+    let mut caches: Vec<SessionCache> = (0..n).map(|_| SessionCache::new(&model.config, SELFTEST_CTX)).collect::<Result<_>>()?;
     let mut offs = vec![0usize; n];
     let mut bat_logits: Vec<Option<Vec<f32>>> = vec![None; n];
     let mut bat_first: Vec<Option<i32>> = vec![None; n];

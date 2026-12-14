@@ -135,7 +135,7 @@ void launch_causal_conv1d_silu_bf16(
 void launch_gdn_recurrent_bf16(
     const void* qkv, const void* a_in, const void* b_in,
     const void* a_log, const void* dt_bias,
-    void* ssm_state_fp16, void* out, int T
+    void* ssm_state_fp16, void* out, int T, int k_heads, int v_heads
 );
 void launch_rmsnorm_gated_sigmoid_bf16(
     const void* x, const void* z, const void* weight, void* out,
@@ -151,13 +151,13 @@ void launch_qsa_qk_norm_rope_cache_fp8(
     const void* q_norm_w, const void* k_norm_w,
     uint8_t* k_cache_fp8, uint8_t* v_cache_fp8,
     float* k_scale, float* v_scale,
-    int T, int start_pos, const int32_t* d_pos, float eps, float rope_theta
+    int T, int num_q_heads, int start_pos, const int32_t* d_pos, float eps, float rope_theta
 );
 void launch_qsa_attention_fp8(
     const void* q,
     const uint8_t* k_cache_fp8, const uint8_t* v_cache_fp8,
     const float* k_scale, const float* v_scale,
-    void* out, int T, int start_pos, const int32_t* d_pos
+    void* out, int T, int num_q_heads, int start_pos, const int32_t* d_pos
 );
 void launch_sigmoid_gate_mul_bf16(void* x, const void* gate, int n);
 
@@ -266,20 +266,20 @@ void launch_causal_conv1d_silu_batched_slots_bf16(
 void launch_gdn_recurrent_batched_slots_bf16(
     const void* qkv, const void* a_in, const void* b_in,
     const void* a_log, const void* dt_bias,
-    void* const* ssm_states_fp16, void* out, int B
+    void* const* ssm_states_fp16, void* out, int B, int k_heads, int v_heads
 );
 void launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
     void* q, const void* k_in, const void* v_in,
     const void* q_norm_w, const void* k_norm_w,
     void* const* k_caches_fp8, void* const* v_caches_fp8,
     float* const* k_scales, float* const* v_scales,
-    int B, const int32_t* d_positions, float eps, float rope_theta
+    int B, int num_q_heads, const int32_t* d_positions, float eps, float rope_theta
 );
 void launch_qsa_attention_batched_slots_fp8(
     const void* q,
     void* const* k_caches_fp8, void* const* v_caches_fp8,
     float* const* k_scales, float* const* v_scales,
-    void* out, int B, const int32_t* d_positions
+    void* out, int B, int num_q_heads, const int32_t* d_positions
 );
 void launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
     const void* qk_bf16, const void* q_norm_w, const void* k_norm_w,
@@ -297,7 +297,7 @@ void launch_qsa_attention_sparse_fp8(
     const float* k_scale, const float* v_scale,
     const uint8_t* idx_k_cache, const float* idx_k_scale,
     float* idx_scores, int32_t* idx_top_blocks, int max_blocks,
-    void* out, int T, int start_pos, const int32_t* d_pos
+    void* out, int T, int num_q_heads, int start_pos, const int32_t* d_pos
 );
 void launch_qsa_attention_sparse_batched_slots_fp8(
     const void* q, const void* q_idx,
@@ -305,7 +305,7 @@ void launch_qsa_attention_sparse_batched_slots_fp8(
     float* const* k_scales, float* const* v_scales,
     void* const* idx_kc_ptrs, float* const* idx_ks_ptrs,
     float* idx_scores_batched, int32_t* idx_top_blocks_batched, int max_blocks,
-    void* out, int B, const int32_t* d_positions
+    void* out, int B, int num_q_heads, const int32_t* d_positions
 );
 void launch_logprob_targets_f32(
     const float* logits, const int32_t* targets, float* out_lps, int M, int vocab_size

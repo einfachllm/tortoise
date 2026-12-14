@@ -274,7 +274,7 @@ pub fn spawn_scheduler(
     let store_bg = store.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
 
-    let mut workspace = Workspace::new(prefill_batch_tokens, max_context)?;
+    let mut workspace = Workspace::new(&model.config, prefill_batch_tokens, max_context)?;
     let mut df_ws = if let Some((ref df, _)) = dflash {
         Some(DFlash2Workspace::new(prefill_batch_tokens, df.hot_vocab)?)
     } else {
@@ -288,7 +288,7 @@ pub fn spawn_scheduler(
     let mut slots = Vec::with_capacity(max_slots);
     for _ in 0..max_slots {
         slots.push(GpuSlot {
-            cache: SessionCache::new(max_context)?,
+            cache: SessionCache::new(&model.config, max_context)?,
             df_cache: if dflash.is_some() { Some(DFlash2Cache::new()?) } else { None },
             mtp_cache: if mtp.is_some() { Some(MtpCache::new(max_context)?) } else { None },
             sam: SuffixAutomaton::new(if use_suffix { 65536 } else { 16 }),
