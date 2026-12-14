@@ -231,6 +231,14 @@ extern "C" {
         inter: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
         w_down: *const c_void, out: *mut c_void, t: i32, top_k: i32, h: i32, inter_dim: i32,
     );
+    pub fn launch_moe_fp8_blk128_gate_up_silu(
+        x: *const c_void, topk_indices: *const i32, w_gate_up: *const u8, s_gate_up: *const c_void,
+        out_inter: *mut c_void, t: i32, top_k: i32, h: i32, inter_dim: i32,
+    );
+    pub fn launch_moe_fp8_blk128_down_reduce(
+        inter: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
+        w_down: *const u8, s_down: *const c_void, out: *mut c_void, t: i32, top_k: i32, h: i32, inter_dim: i32,
+    );
     pub fn launch_dequant_nvfp4_expert_to_bf16(
         w_u8: *const u8, scale_fp8: *const u8, s2_f32: *const f32,
         dst_bf16: *mut c_void, expert_idx: i32, rows: i32, cols: i32,

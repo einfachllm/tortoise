@@ -5487,6 +5487,156 @@ void launch_moe_bf16_down_reduce(
     );
 }
 
+// ============================================================================
+// FP8 E4M3 Block-128x128 MTP MoE Kernels (Qwen3.8-Flash-Next native MTP)
+// ============================================================================
+__global__ void moe_fp8_blk128_gate_up_silu_kernel(
+    const __nv_bfloat16* __restrict__ x,          // [T, H]
+    const int32_t* __restrict__ topk_indices,     // [T, top_k]
+    const uint8_t* __restrict__ w_gate_up,        // [E, 2 * inter_dim, H] fp8 e4m3
+    const __nv_bfloat16* __restrict__ s_gate_up,  // [E, 2 * (inter_dim/128), H/128] bf16
+    __nv_bfloat16* __restrict__ out_inter,        // [T * top_k, inter_dim]
+    int top_k, int H, int inter_dim
+) {
+    __shared__ __nv_bfloat162 s_x[2048]; // up to H=4096 -> 8 KB
+    int tk = blockIdx.y;
+    int t = tk / top_k;
+    int expert = topk_indices[tk];
+
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x + (size_t)t * H);
+    int half_H = H >> 1;
+    for (int i = threadIdx.x; i < half_H; i += blockDim.x) {
+        s_x[i] = x2[i];
+    }
+    __syncthreads();
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + wid;
+    if (row >= inter_dim) return;
+
+    int row_blks = inter_dim >> 7;
+    int k_blks = H >> 7;
+    int rb = row >> 7;
+
+    size_t exp_w_base = (size_t)expert * (size_t)(2 * inter_dim) * (size_t)H;
+    const uint4* wg_u4 = reinterpret_cast<const uint4*>(w_gate_up + exp_w_base + (size_t)row * H);
+    const uint4* wu_u4 = reinterpret_cast<const uint4*>(w_gate_up + exp_w_base + (size_t)(inter_dim + row) * H);
+
+    size_t exp_s_base = (size_t)expert * (size_t)(2 * row_blks) * (size_t)k_blks;
+    const __nv_bfloat16* sg_row = s_gate_up + exp_s_base + (size_t)rb * k_blks;
+    const __nv_bfloat16* su_row = s_gate_up + exp_s_base + (size_t)(row_blks + rb) * k_blks;
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    int num_u4 = H >> 4; // 16 fp8 weights per uint4
+    for (int q = lane; q < num_u4; q += 32) {
+        uint4 wg = wg_u4[q];
+        uint4 wu = wu_u4[q];
+        const uint8_t* bg = reinterpret_cast<const uint8_t*>(&wg);
+        const uint8_t* bu = reinterpret_cast<const uint8_t*>(&wu);
+        const __nv_bfloat162* xb = s_x + (q << 3); // 8 bf162 = 16 elements
+        int kb = q >> 3; // 128-element K-block
+        float sc_g = __bfloat162float(sg_row[kb]);
+        float sc_u = __bfloat162float(su_row[kb]);
+        float dg = 0.0f, du = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float2 xv = __bfloat1622float2(xb[j]);
+            dg = fmaf(fp8_e4m3_to_f32(bg[2 * j]), xv.x, fmaf(fp8_e4m3_to_f32(bg[2 * j + 1]), xv.y, dg));
+            du = fmaf(fp8_e4m3_to_f32(bu[2 * j]), xv.x, fmaf(fp8_e4m3_to_f32(bu[2 * j + 1]), xv.y, du));
+        }
+        acc_g = fmaf(dg, sc_g, acc_g);
+        acc_u = fmaf(du, sc_u, acc_u);
+    }
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        float silu = acc_g / (1.0f + expf(-acc_g));
+        out_inter[(size_t)tk * inter_dim + row] = __float2bfloat16(silu * acc_u);
+    }
+}
+
+__global__ void moe_fp8_blk128_down_reduce_kernel(
+    const __nv_bfloat16* __restrict__ inter,      // [T * top_k, inter_dim]
+    const int32_t* __restrict__ topk_indices,     // [T, top_k]
+    const float* __restrict__ topk_weights,       // [T, top_k]
+    const uint8_t* __restrict__ w_down,           // [E, H, inter_dim] fp8 e4m3
+    const __nv_bfloat16* __restrict__ s_down,     // [E, H/128, inter_dim/128] bf16
+    __nv_bfloat16* __restrict__ out,              // [T, H]
+    int top_k, int H, int inter_dim
+) {
+    __shared__ __nv_bfloat162 s_inter[16][512]; // up to top_k=16, inter_dim=1024 -> 32 KB
+    int t = blockIdx.y;
+    int half_I = inter_dim >> 1;
+    int total_f2 = top_k * half_I;
+    const __nv_bfloat162* src = reinterpret_cast<const __nv_bfloat162*>(inter + (size_t)t * top_k * inter_dim);
+    for (int i = threadIdx.x; i < total_f2; i += blockDim.x) {
+        int k = i / half_I;
+        int c = i % half_I;
+        s_inter[k][c] = src[i];
+    }
+    __syncthreads();
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + wid;
+    if (row >= H) return;
+
+    int row_blks = H >> 7;
+    int k_blks = inter_dim >> 7;
+    int rb = row >> 7;
+    int num_u4 = inter_dim >> 4; // 16 fp8 weights per uint4
+
+    float lane_acc = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        int expert = topk_indices[(size_t)t * top_k + k];
+        float rw = topk_weights[(size_t)t * top_k + k];
+        const uint4* wd_u4 = reinterpret_cast<const uint4*>(w_down + ((size_t)expert * H + row) * inter_dim);
+        const __nv_bfloat16* sd_row = s_down + ((size_t)expert * row_blks + rb) * k_blks;
+        float dot = 0.0f;
+        for (int q = lane; q < num_u4; q += 32) {
+            uint4 wd = wd_u4[q];
+            const uint8_t* bd = reinterpret_cast<const uint8_t*>(&wd);
+            const __nv_bfloat162* xb = s_inter[k] + (q << 3);
+            float sc_d = __bfloat162float(sd_row[q >> 3]);
+            float dd = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 xv = __bfloat1622float2(xb[j]);
+                dd = fmaf(fp8_e4m3_to_f32(bd[2 * j]), xv.x, fmaf(fp8_e4m3_to_f32(bd[2 * j + 1]), xv.y, dd));
+            }
+            dot = fmaf(dd, sc_d, dot);
+        }
+        lane_acc = fmaf(dot, rw, lane_acc);
+    }
+    float total_acc = warp_reduce_sum(lane_acc);
+    if (lane == 0) {
+        out[(size_t)t * H + row] = __float2bfloat16(total_acc);
+    }
+}
+
+void launch_moe_fp8_blk128_gate_up_silu(
+    const void* x, const int32_t* topk_indices, const uint8_t* w_gate_up, const void* s_gate_up,
+    void* out_inter, int T, int top_k, int H, int inter_dim
+) {
+    dim3 grid((inter_dim + 3) / 4, T * top_k);
+    moe_fp8_blk128_gate_up_silu_kernel<<<grid, 128, 0, g_stream>>>(
+        (const __nv_bfloat16*)x, topk_indices, w_gate_up, (const __nv_bfloat16*)s_gate_up,
+        (__nv_bfloat16*)out_inter, top_k, H, inter_dim
+    );
+}
+
+void launch_moe_fp8_blk128_down_reduce(
+    const void* inter, const int32_t* topk_indices, const float* topk_weights,
+    const uint8_t* w_down, const void* s_down, void* out, int T, int top_k, int H, int inter_dim
+) {
+    dim3 grid((H + 3) / 4, T);
+    moe_fp8_blk128_down_reduce_kernel<<<grid, 128, 0, g_stream>>>(
+        (const __nv_bfloat16*)inter, topk_indices, topk_weights, w_down, (const __nv_bfloat16*)s_down,
+        (__nv_bfloat16*)out, top_k, H, inter_dim
+    );
+}
+
 void launch_dequant_nvfp4_expert_to_bf16(
     const uint8_t* w_u8, const uint8_t* scale_fp8, const float* s2_f32,
     void* dst_bf16, int expert_idx, int rows, int cols
