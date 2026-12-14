@@ -3453,6 +3453,19 @@ __global__ void qsa_flash_prefill_fp8_kernel(
     }
 }
 
+__device__ __forceinline__ void mma_m16n8k16_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
 __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -3922,8 +3935,8 @@ __global__ void qsa_flash_prefill_fp8_gqa8_tc_kernel(
 }
 
 // ============================================================================
-// Chunked WY-Form BF16 Tensor-Core Gated DeltaNet Prefill (BT=64, D=128)
-// 100% mathematically equivalent to gdn_recurrent_bf16_kernel, 5-8x faster!
+// Chunked WY-Form FP16 Tensor-Core (10-bit mantissa, FP32 acc) Gated DeltaNet Prefill (BT=64, D=128)
+// 8x higher mantissa precision than BF16 TC, same 2-byte SMEM & TC throughput!
 // ============================================================================
 __global__ void gdn_chunk_wy_prep_kernel(
     const __nv_bfloat16* __restrict__ qkv,     // [T, 8192]
@@ -3931,22 +3944,21 @@ __global__ void gdn_chunk_wy_prep_kernel(
     const __nv_bfloat16* __restrict__ b_in,    // [T, 32]
     const __nv_bfloat16* __restrict__ a_log,   // [32]
     const __nv_bfloat16* __restrict__ dt_bias, // [32]
-    __nv_bfloat16* __restrict__ W_out,         // [num_chunks, 32, 64, 128]
-    __nv_bfloat16* __restrict__ U_out,         // [num_chunks, 32, 64, 128]
-    __nv_bfloat16* __restrict__ Qs_out,        // [num_chunks, 32, 64, 128]
-    __nv_bfloat16* __restrict__ Ks_out,        // [num_chunks, 32, 64, 128]
-    __nv_bfloat16* __restrict__ L_out,         // [num_chunks, 32, 64, 64]
+    __half* __restrict__ W_out,                // [num_chunks, 32, 64, 128] fp16
+    __half* __restrict__ U_out,                // [num_chunks, 32, 64, 128] fp16
+    __half* __restrict__ Qs_out,               // [num_chunks, 32, 64, 128] fp16
+    __half* __restrict__ Ks_out,               // [num_chunks, 32, 64, 128] fp16
+    __half* __restrict__ L_out,                // [num_chunks, 32, 64, 64]  fp16
     float* __restrict__ Glast_out,             // [num_chunks, 32]
     int t_offset
 ) {
     extern __shared__ char smem_raw[];
-    __nv_bfloat16* s_k  = reinterpret_cast<__nv_bfloat16*>(smem_raw);                    // [64][132] = 16,896 B
-    __nv_bfloat16* s_q  = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16896);            // [64][132] = 16,896 B
-    float* s_A          = reinterpret_cast<float*>(smem_raw + 33792);                    // [64][64]  = 16,384 B
-    __nv_bfloat16* s_Ab = reinterpret_cast<__nv_bfloat16*>(smem_raw + 50176);            // [64][68]  =  8,704 B
-    float* s_g          = reinterpret_cast<float*>(smem_raw + 58880);                    // [64]
-    float* s_beta       = reinterpret_cast<float*>(smem_raw + 59136);                    // [64]
-    float* s_red        = reinterpret_cast<float*>(smem_raw + 59392);                    // [4]
+    __half* s_k  = reinterpret_cast<__half*>(smem_raw);                    // [64][132] = 16,896 B
+    __half* s_q  = reinterpret_cast<__half*>(smem_raw + 16896);            // [64][132] = 16,896 B
+    float* s_A   = reinterpret_cast<float*>(smem_raw + 33792);             // [64][64]  = 16,384 B
+    __half* s_Ab = reinterpret_cast<__half*>(smem_raw + 50176);            // [64][68]  =  8,704 B
+    float* s_g   = reinterpret_cast<float*>(smem_raw + 58880);             // [64]
+    float* s_beta= reinterpret_cast<float*>(smem_raw + 59136);             // [64]
 
     int c = blockIdx.x;
     int hv = blockIdx.y;
@@ -3984,8 +3996,8 @@ __global__ void gdn_chunk_wy_prep_kernel(
 
     // 2. Load & L2-normalize Q and K for all 64 tokens (1 warp per token, uint2 loads, ZERO barriers!)
     size_t ch_off_128 = ((size_t)c * 32 + hv) * (64 * 128);
-    __nv_bfloat16* Qs_dst = Qs_out + ch_off_128;
-    __nv_bfloat16* Ks_dst = Ks_out + ch_off_128;
+    __half* Qs_dst = Qs_out + ch_off_128;
+    __half* Ks_dst = Ks_out + ch_off_128;
     for (int t = wid; t < 64; t += 4) {
         const __nv_bfloat16* qkv_t = qkv + (size_t)(t0 + t) * 8192;
         uint2 qv2 = *reinterpret_cast<const uint2*>(qkv_t + hk * 128 + lane * 4);
@@ -4000,15 +4012,15 @@ __global__ void gdn_chunk_wy_prep_kernel(
         float k_inv = rsqrtf(ksq + 1e-6f);
         float qn0 = qf0.x * q_inv, qn1 = qf0.y * q_inv, qn2 = qf1.x * q_inv, qn3 = qf1.y * q_inv;
         float kn0 = kf0.x * k_inv, kn1 = kf0.y * k_inv, kn2 = kf1.x * k_inv, kn3 = kf1.y * k_inv;
-        __nv_bfloat162 qs_p[2] = { __floats2bfloat162_rn(qn0, qn1), __floats2bfloat162_rn(qn2, qn3) };
-        __nv_bfloat162 ks_p[2] = { __floats2bfloat162_rn(kn0, kn1), __floats2bfloat162_rn(kn2, kn3) };
+        __half2 qs_p[2] = { __floats2half2_rn(qn0, qn1), __floats2half2_rn(qn2, qn3) };
+        __half2 ks_p[2] = { __floats2half2_rn(kn0, kn1), __floats2half2_rn(kn2, kn3) };
         *reinterpret_cast<uint2*>(s_q + t * 132 + lane * 4) = *reinterpret_cast<const uint2*>(qs_p);
         *reinterpret_cast<uint2*>(s_k + t * 132 + lane * 4) = *reinterpret_cast<const uint2*>(ks_p);
         float gt = s_g[t];
         float eq = expf(gt);
         float ek = expf(g_last - gt);
-        __nv_bfloat162 qse[2] = { __floats2bfloat162_rn(qn0 * eq, qn1 * eq), __floats2bfloat162_rn(qn2 * eq, qn3 * eq) };
-        __nv_bfloat162 kse[2] = { __floats2bfloat162_rn(kn0 * ek, kn1 * ek), __floats2bfloat162_rn(kn2 * ek, kn3 * ek) };
+        __half2 qse[2] = { __floats2half2_rn(qn0 * eq, qn1 * eq), __floats2half2_rn(qn2 * eq, qn3 * eq) };
+        __half2 kse[2] = { __floats2half2_rn(kn0 * ek, kn1 * ek), __floats2half2_rn(kn2 * ek, kn3 * ek) };
         *reinterpret_cast<uint2*>(Qs_dst + t * 128 + lane * 4) = *reinterpret_cast<const uint2*>(qse);
         *reinterpret_cast<uint2*>(Ks_dst + t * 128 + lane * 4) = *reinterpret_cast<const uint2*>(kse);
     }
@@ -4033,7 +4045,7 @@ __global__ void gdn_chunk_wy_prep_kernel(
                 int kn = nt * 8 + gid;
                 uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_k + kn * 132 + k + ltid * 2);
                 uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_k + kn * 132 + k + 8 + ltid * 2);
-                mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
+                mma_m16n8k16_f16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
             }
         }
         #pragma unroll
@@ -4063,10 +4075,10 @@ __global__ void gdn_chunk_wy_prep_kernel(
                 int kn = nt * 8 + gid;
                 uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_k + kn * 132 + k + ltid * 2);
                 uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_k + kn * 132 + k + 8 + ltid * 2);
-                mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
+                mma_m16n8k16_f16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
             }
         }
-        __nv_bfloat16* L_dst = L_out + ((size_t)c * 32 + hv) * (64 * 64);
+        __half* L_dst = L_out + ((size_t)c * 32 + hv) * (64 * 64);
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
             int c0 = nt * 8 + ltid * 2;
@@ -4076,8 +4088,8 @@ __global__ void gdn_chunk_wy_prep_kernel(
             float v01 = (c1 <= r0) ? (expf(gr0 - gc1) * d[nt][1]) : 0.0f;
             float v10 = (c0 <= r1) ? (expf(gr1 - gc0) * d[nt][2]) : 0.0f;
             float v11 = (c1 <= r1) ? (expf(gr1 - gc1) * d[nt][3]) : 0.0f;
-            *reinterpret_cast<__nv_bfloat162*>(L_dst + r0 * 64 + c0) = __floats2bfloat162_rn(v00, v01);
-            *reinterpret_cast<__nv_bfloat162*>(L_dst + r1 * 64 + c0) = __floats2bfloat162_rn(v10, v11);
+            *reinterpret_cast<__half2*>(L_dst + r0 * 64 + c0) = __floats2half2_rn(v00, v01);
+            *reinterpret_cast<__half2*>(L_dst + r1 * 64 + c0) = __floats2half2_rn(v10, v11);
         }
     }
     __syncthreads();
@@ -4096,21 +4108,21 @@ __global__ void gdn_chunk_wy_prep_kernel(
         if (tid < i) s_A[i * 64 + tid] = a_val;
         __syncthreads();
     }
-    // Copy A to s_Ab [64][68] as BF16
+    // Copy A to s_Ab [64][68] as FP16 (10-bit mantissa)
     for (int idx = tid; idx < 64 * 64; idx += 128) {
         int i = idx >> 6, j = idx & 63;
-        s_Ab[i * 68 + j] = __float2bfloat16(s_A[idx]);
+        s_Ab[i * 68 + j] = __float2half(s_A[idx]);
     }
     __syncthreads();
 
     // 6. Build K_b^T [128][68] in s_q (reused!) where K_b^T[d, j] = beta[j]*exp(G[j])*k[j, d], then W = A @ K_b
     for (int j = 0; j < 64; ++j) {
         float sc = s_beta[j] * expf(s_g[j]);
-        s_q[tid * 68 + j] = __float2bfloat16(__bfloat162float(s_k[j * 132 + tid]) * sc);
+        s_q[tid * 68 + j] = __float2half(__half2float(s_k[j * 132 + tid]) * sc);
     }
     __syncthreads();
     {
-        __nv_bfloat16* W_dst = W_out + ch_off_128;
+        __half* W_dst = W_out + ch_off_128;
         #pragma unroll
         for (int blk = 0; blk < 2; ++blk) { // 2 x 64 = 128 cols
             float d[8][4];
@@ -4126,14 +4138,14 @@ __global__ void gdn_chunk_wy_prep_kernel(
                     int dn = blk * 64 + nt * 8 + gid;
                     uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_q + dn * 68 + k + ltid * 2);
                     uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_q + dn * 68 + k + 8 + ltid * 2);
-                    mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
+                    mma_m16n8k16_f16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
                 }
             }
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 int c0 = blk * 64 + nt * 8 + ltid * 2;
-                *reinterpret_cast<__nv_bfloat162*>(W_dst + r0 * 128 + c0) = __floats2bfloat162_rn(d[nt][0], d[nt][1]);
-                *reinterpret_cast<__nv_bfloat162*>(W_dst + r1 * 128 + c0) = __floats2bfloat162_rn(d[nt][2], d[nt][3]);
+                *reinterpret_cast<__half2*>(W_dst + r0 * 128 + c0) = __floats2half2_rn(d[nt][0], d[nt][1]);
+                *reinterpret_cast<__half2*>(W_dst + r1 * 128 + c0) = __floats2half2_rn(d[nt][2], d[nt][3]);
             }
         }
     }
@@ -4143,11 +4155,11 @@ __global__ void gdn_chunk_wy_prep_kernel(
     for (int j = 0; j < 64; ++j) {
         float bv = s_beta[j];
         float vv = __bfloat162float(qkv[(size_t)(t0 + j) * 8192 + 4096 + hv * 128 + tid]);
-        s_q[tid * 68 + j] = __float2bfloat16(vv * bv);
+        s_q[tid * 68 + j] = __float2half(vv * bv);
     }
     __syncthreads();
     {
-        __nv_bfloat16* U_dst = U_out + ch_off_128;
+        __half* U_dst = U_out + ch_off_128;
         #pragma unroll
         for (int blk = 0; blk < 2; ++blk) {
             float d[8][4];
@@ -4163,37 +4175,37 @@ __global__ void gdn_chunk_wy_prep_kernel(
                     int dn = blk * 64 + nt * 8 + gid;
                     uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_q + dn * 68 + k + ltid * 2);
                     uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_q + dn * 68 + k + 8 + ltid * 2);
-                    mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
+                    mma_m16n8k16_f16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
                 }
             }
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 int c0 = blk * 64 + nt * 8 + ltid * 2;
-                *reinterpret_cast<__nv_bfloat162*>(U_dst + r0 * 128 + c0) = __floats2bfloat162_rn(d[nt][0], d[nt][1]);
-                *reinterpret_cast<__nv_bfloat162*>(U_dst + r1 * 128 + c0) = __floats2bfloat162_rn(d[nt][2], d[nt][3]);
+                *reinterpret_cast<__half2*>(U_dst + r0 * 128 + c0) = __floats2half2_rn(d[nt][0], d[nt][1]);
+                *reinterpret_cast<__half2*>(U_dst + r1 * 128 + c0) = __floats2half2_rn(d[nt][2], d[nt][3]);
             }
         }
     }
 }
 
-// Kernel 2: Inter-chunk Tensor-Core state recurrence + output!
+// Kernel 2: Inter-chunk FP16 Tensor-Core state recurrence + output!
 // Grid: (4 v_tiles, 32 v_heads) = 128 CTAs; Block: 128 threads (4 warps); SMEM = 47,104 B (<48 KB -> 2 CTAs/SM!).
 __global__ void gdn_chunk_inter_tc_kernel(
-    const __nv_bfloat16* __restrict__ W_in,     // [num_chunks, 32, 64, 128]
-    const __nv_bfloat16* __restrict__ U_in,     // [num_chunks, 32, 64, 128]
-    const __nv_bfloat16* __restrict__ Qs_in,    // [num_chunks, 32, 64, 128]
-    const __nv_bfloat16* __restrict__ Ks_in,    // [num_chunks, 32, 64, 128]
-    const __nv_bfloat16* __restrict__ L_in,     // [num_chunks, 32, 64, 64]
-    const float* __restrict__ Glast_in,         // [num_chunks, 32]
-    __half* __restrict__ ssm_state,             // [32, 128, 128] fp16
-    __nv_bfloat16* __restrict__ out,            // [T, 4096]
+    const __half* __restrict__ W_in,     // [num_chunks, 32, 64, 128] fp16
+    const __half* __restrict__ U_in,     // [num_chunks, 32, 64, 128] fp16
+    const __half* __restrict__ Qs_in,    // [num_chunks, 32, 64, 128] fp16
+    const __half* __restrict__ Ks_in,    // [num_chunks, 32, 64, 128] fp16
+    const __half* __restrict__ L_in,     // [num_chunks, 32, 64, 64]  fp16
+    const float* __restrict__ Glast_in,  // [num_chunks, 32]
+    __half* __restrict__ ssm_state,      // [32, 128, 128] fp16
+    __nv_bfloat16* __restrict__ out,     // [T, 4096]
     int num_chunks, int t_offset
 ) {
     extern __shared__ char smem_raw[];
-    float* s_S              = reinterpret_cast<float*>(smem_raw);                    // [32][132] = 16,896 B (S^T[v, k])
-    __nv_bfloat16* s_Sb     = reinterpret_cast<__nv_bfloat16*>(smem_raw + 16896);    // [32][132] =  8,448 B (BF16 S^T)
-    __nv_bfloat16* s_Unew_T = reinterpret_cast<__nv_bfloat16*>(smem_raw + 25344);    // [32][68]  =  4,352 B (U_new^T[v, t])
-    __nv_bfloat16* s_tmp    = reinterpret_cast<__nv_bfloat16*>(smem_raw + 29696);    // 17,408 B ([64][132] or [128][68])
+    float* s_S         = reinterpret_cast<float*>(smem_raw);             // [32][132] = 16,896 B (S^T[v, k])
+    __half* s_Sb       = reinterpret_cast<__half*>(smem_raw + 16896);    // [32][132] =  8,448 B (FP16 S^T)
+    __half* s_Unew_T   = reinterpret_cast<__half*>(smem_raw + 25344);    // [32][68]  =  4,352 B (FP16 U_new^T[v, t])
+    __half* s_tmp      = reinterpret_cast<__half*>(smem_raw + 29696);    // 17,408 B ([64][132] or [128][68])
 
     int v_tile = blockIdx.x; // 0..3
     int hv = blockIdx.y;     // 0..31
@@ -4219,10 +4231,10 @@ __global__ void gdn_chunk_inter_tc_kernel(
         size_t ch_off_128 = ((size_t)c * 32 + hv) * (64 * 128);
         size_t ch_off_64  = ((size_t)c * 32 + hv) * (64 * 64);
 
-        // Convert s_S -> s_Sb ([32][128]) and load W[c, hv] -> s_tmp ([64][128], uint4 vectorized!)
+        // Convert s_S -> s_Sb ([32][128] FP16) and load W[c, hv] -> s_tmp ([64][128])
         for (int idx = tid; idx < 32 * 128; idx += 128) {
             int i = idx >> 7, j = idx & 127;
-            s_Sb[i * 132 + j] = __float2bfloat16(s_S[i * 132 + j]);
+            s_Sb[i * 132 + j] = __float2half(s_S[i * 132 + j]);
         }
         const uint2* W_u2 = reinterpret_cast<const uint2*>(W_in + ch_off_128);
         for (int idx = tid; idx < 64 * 32; idx += 128) {
@@ -4246,22 +4258,22 @@ __global__ void gdn_chunk_inter_tc_kernel(
                     int vn = nt * 8 + gid;
                     uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_Sb + vn * 132 + k + ltid * 2);
                     uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_Sb + vn * 132 + k + 8 + ltid * 2);
-                    mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
+                    mma_m16n8k16_f16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
                 }
             }
-            const __nv_bfloat16* U_ptr = U_in + ch_off_128;
+            const __half* U_ptr = U_in + ch_off_128;
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 int v0 = nt * 8 + ltid * 2;
                 int v1 = v0 + 1;
-                float u00 = __bfloat162float(U_ptr[r0 * 128 + v_base + v0]) - d[nt][0];
-                float u01 = __bfloat162float(U_ptr[r0 * 128 + v_base + v1]) - d[nt][1];
-                float u10 = __bfloat162float(U_ptr[r1 * 128 + v_base + v0]) - d[nt][2];
-                float u11 = __bfloat162float(U_ptr[r1 * 128 + v_base + v1]) - d[nt][3];
-                s_Unew_T[v0 * 68 + r0] = __float2bfloat16(u00);
-                s_Unew_T[v1 * 68 + r0] = __float2bfloat16(u01);
-                s_Unew_T[v0 * 68 + r1] = __float2bfloat16(u10);
-                s_Unew_T[v1 * 68 + r1] = __float2bfloat16(u11);
+                float u00 = __half2float(U_ptr[r0 * 128 + v_base + v0]) - d[nt][0];
+                float u01 = __half2float(U_ptr[r0 * 128 + v_base + v1]) - d[nt][1];
+                float u10 = __half2float(U_ptr[r1 * 128 + v_base + v0]) - d[nt][2];
+                float u11 = __half2float(U_ptr[r1 * 128 + v_base + v1]) - d[nt][3];
+                s_Unew_T[v0 * 68 + r0] = __float2half(u00);
+                s_Unew_T[v1 * 68 + r0] = __float2half(u01);
+                s_Unew_T[v0 * 68 + r1] = __float2half(u10);
+                s_Unew_T[v1 * 68 + r1] = __float2half(u11);
             }
         }
         __syncthreads();
@@ -4287,7 +4299,7 @@ __global__ void gdn_chunk_inter_tc_kernel(
                 int vn = nt * 8 + gid;
                 uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_Sb + vn * 132 + k + ltid * 2);
                 uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_Sb + vn * 132 + k + 8 + ltid * 2);
-                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], a0, a1, a2, a3, b0, b1);
+                mma_m16n8k16_f16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], a0, a1, a2, a3, b0, b1);
             }
         }
         __syncthreads();
@@ -4308,7 +4320,7 @@ __global__ void gdn_chunk_inter_tc_kernel(
                 int vn = nt * 8 + gid;
                 uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_Unew_T + vn * 68 + k + ltid * 2);
                 uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_Unew_T + vn * 68 + k + 8 + ltid * 2);
-                mma_m16n8k16_bf16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], a0, a1, a2, a3, b0, b1);
+                mma_m16n8k16_f16(o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3], a0, a1, a2, a3, b0, b1);
             }
         }
         int t_chunk = t_offset + c * 64;
@@ -4323,8 +4335,7 @@ __global__ void gdn_chunk_inter_tc_kernel(
         __syncthreads();
 
         // 3. State update: S^T[32, 128] = Glast * S^T + U_new^T[32, 64] @ Ks[64, 128]
-        // All 4 warps work in parallel: v_warp = wid & 1 (rows 0..15 / 16..31), blk = wid >> 1 (cols 0..63 / 64..127)!
-        const __nv_bfloat16* Ks_ptr = Ks_in + ch_off_128;
+        const __half* Ks_ptr = Ks_in + ch_off_128;
         for (int idx = tid; idx < 64 * 128; idx += 128) {
             int t = idx >> 7, k = idx & 127;
             s_tmp[k * 68 + t] = Ks_ptr[idx];
@@ -4348,7 +4359,7 @@ __global__ void gdn_chunk_inter_tc_kernel(
                     int kn = blk * 64 + nt * 8 + gid;
                     uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_tmp + kn * 68 + k + ltid * 2);
                     uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_tmp + kn * 68 + k + 8 + ltid * 2);
-                    mma_m16n8k16_bf16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
+                    mma_m16n8k16_f16(d[nt][0], d[nt][1], d[nt][2], d[nt][3], a0, a1, a2, a3, b0, b1);
                 }
             }
             #pragma unroll
@@ -5611,11 +5622,11 @@ void launch_gdn_chunked_wy_bf16(
     uint8_t* base = (uint8_t*)scratch;
     size_t sz_128 = (size_t)MAX_TILE_CHUNKS * 32 * 64 * 128 * 2;
     size_t sz_64  = (size_t)MAX_TILE_CHUNKS * 32 * 64 * 64 * 2;
-    __nv_bfloat16* W_buf  = (__nv_bfloat16*)(base + 0 * sz_128);
-    __nv_bfloat16* U_buf  = (__nv_bfloat16*)(base + 1 * sz_128);
-    __nv_bfloat16* Qs_buf = (__nv_bfloat16*)(base + 2 * sz_128);
-    __nv_bfloat16* Ks_buf = (__nv_bfloat16*)(base + 3 * sz_128);
-    __nv_bfloat16* L_buf  = (__nv_bfloat16*)(base + 4 * sz_128);
+    __half* W_buf  = (__half*)(base + 0 * sz_128);
+    __half* U_buf  = (__half*)(base + 1 * sz_128);
+    __half* Qs_buf = (__half*)(base + 2 * sz_128);
+    __half* Ks_buf = (__half*)(base + 3 * sz_128);
+    __half* L_buf  = (__half*)(base + 4 * sz_128);
     float* Glast_buf      = (float*)(base + 4 * sz_128 + sz_64);
 
     int total_chunks = T >> 6;
