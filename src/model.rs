@@ -28,6 +28,7 @@ pub const HC_LOWRANK: usize = 256;
 pub const NUM_LAYERS: usize = 40;
 pub const VOCAB_SIZE: usize = 248320;
 pub const MAX_BATCH_VERIFY_T: usize = 32;
+pub const MAX_VERIFY_K: usize = 16;
 pub const RMS_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10_000_000.0;
 
@@ -1058,6 +1059,12 @@ pub struct Workspace {
     pub moe_eu: DeviceBuf,         // [max_t, 512] bf16
     pub moe_ed: DeviceBuf,         // [max_t, 2048] bf16
     pub moe_ed_all: DeviceBuf,     // [(max_t * 8 + 256 * 31), 2048] bf16 (zero-scatter prefill MoE)
+    pub moe_prefill_act_fp4: DeviceBuf,
+    pub moe_prefill_act_sc: DeviceBuf,
+    pub moe_prefill_eg: DeviceBuf,
+    pub moe_prefill_inter_fp4: DeviceBuf,
+    pub moe_prefill_inter_sc: DeviceBuf,
+    pub moe_prefill_meta: DeviceBuf, // [num_experts * 5] i32: {tok_off, count, pad_off, sc_row_off, slot}
     pub moe_inv_row: DeviceBuf,    // [max_t * 8] i32
     pub moe_acc_f32: DeviceBuf,    // [max_t, 2048] f32
     pub moe_group_buf: DeviceBuf,  // [1 + 64 + 64 + 512] i32 for small-T GPU expert grouping
@@ -1124,7 +1131,7 @@ impl Workspace {
             batch_ptrs_dev: DeviceBuf::alloc((1 + num_layers * 7) * 8 * 8)?,
             decode_graphs: (0..8).map(|_| None).collect(),
             batch_decode_graphs: (0..9).map(|_| None).collect(),
-            verify_graphs: (0..8).map(|_| (0..=DFLASH_BLOCK_SIZE).map(|_| None).collect()).collect(),
+            verify_graphs: (0..8).map(|_| (0..=MAX_VERIFY_K).map(|_| None).collect()).collect(),
             ple_host_buf: Vec::with_capacity(max_t * h * 2),
 
             hyper: DeviceBuf::alloc(max_t * hc_dim * 2)?,
@@ -1172,6 +1179,12 @@ impl Workspace {
             moe_eu: DeviceBuf::alloc(16)?,
             moe_ed: DeviceBuf::alloc(max_t * h * 2)?,
             moe_ed_all: DeviceBuf::alloc((max_t * top_k + num_experts * 31) * h * 2)?,
+            moe_prefill_act_fp4: DeviceBuf::alloc((max_t * top_k + num_experts * 31) * (h / 2))?,
+            moe_prefill_act_sc: DeviceBuf::alloc((max_t * top_k + num_experts * 127) * ((((h / 16) + 3) / 4) * 4))?,
+            moe_prefill_eg: DeviceBuf::alloc((max_t * top_k + num_experts * 31) * (2 * moe_inter) * 2)?,
+            moe_prefill_inter_fp4: DeviceBuf::alloc((max_t * top_k + num_experts * 31) * (moe_inter / 2))?,
+            moe_prefill_inter_sc: DeviceBuf::alloc((max_t * top_k + num_experts * 127) * ((((moe_inter / 16) + 3) / 4) * 4))?,
+            moe_prefill_meta: DeviceBuf::alloc(num_experts * 5 * 4)?,
             moe_inv_row: DeviceBuf::alloc(max_t * top_k * 4)?,
             moe_acc_f32: DeviceBuf::alloc(max_t * h * 4)?,
             moe_group_buf: DeviceBuf::alloc(moe_group_buf_elems.max(5121) * 4)?,
@@ -1489,15 +1502,22 @@ impl Qwen4Model {
             let ds_swz_bytes = layout.down_s_swz_bytes;
 
             let scratch_base = ws.dequant_scratch.as_mut_u8_ptr();
-            let act_fp4 = scratch_base;
-            let act_sc = unsafe { scratch_base.add(8 * 1024 * 1024) };
-            let pre_fp4 = unsafe { scratch_base.add(16 * 1024 * 1024) };
-            let pre_sc = unsafe { scratch_base.add(24 * 1024 * 1024) };
+            let pre_fp4 = scratch_base;
+            let pre_fp4_bytes = ((t * (h / 2)) + 255) & !255;
+            let pre_sc = unsafe { scratch_base.add(pre_fp4_bytes) };
             // Pre-quantize all T tokens to NVFP4 ONCE per layer (instead of top_k x across experts!)
             unsafe {
                 launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4, pre_sc, ti, h as i32);
             }
 
+            // Build batched active-expert metadata: {tok_off, count, pad_off, sc_row_off, slot}
+            let mut slots_host: Vec<i32> = Vec::with_capacity(num_experts);
+            let mut ci_pads_host: Vec<i32> = Vec::with_capacity(num_experts);
+            let mut pad_offs_host: Vec<i32> = Vec::with_capacity(num_experts);
+            let mut sc_row_offs_host: Vec<i32> = Vec::with_capacity(num_experts);
+            let mut meta_host: Vec<i32> = Vec::with_capacity(num_experts * 5);
+            let mut sc_row_cursor = 0usize;
+            let mut max_m_pad = 0usize;
             for e in 0..num_experts {
                 let count = counts[e];
                 if count == 0 { continue; }
@@ -1505,40 +1525,74 @@ impl Qwen4Model {
                     Some(map) => map[&e],
                     None => e,
                 };
-                let ci = count as i32;
-                let ci_pad = (ci + 31) & !31;
-                let off = offsets[e];
-                let tok_ptr = unsafe { ws.moe_tok_idx.as_i32_ptr().add(off) };
-                let ed_dst = unsafe { (ws.moe_ed_all.as_mut_ptr() as *mut u8).add(pad_offsets[e] * h * 2) as *mut c_void };
+                let ci_pad = (count + 31) & !31;
+                let m_tiles_128 = ((ci_pad + 127) >> 7) << 7;
+                if ci_pad > max_m_pad { max_m_pad = ci_pad; }
+                meta_host.push(offsets[e] as i32);
+                meta_host.push(count as i32);
+                meta_host.push(pad_offsets[e] as i32);
+                meta_host.push(sc_row_cursor as i32);
+                meta_host.push(slot as i32);
+                slots_host.push(slot as i32);
+                ci_pads_host.push(ci_pad as i32);
+                pad_offs_host.push(pad_offsets[e] as i32);
+                sc_row_offs_host.push(sc_row_cursor as i32);
+                sc_row_cursor += m_tiles_128;
+            }
+            let num_active = slots_host.len();
+            if num_active > 0 {
+                let meta_b = unsafe { std::slice::from_raw_parts(meta_host.as_ptr() as *const u8, meta_host.len() * 4) };
+                ws.moe_prefill_meta.copy_from_host_async(meta_b)?;
+
+                let h_sc_stride = (((h / 16) + 3) / 4) * 4;
+                let i_sc_stride = (((moe_inter / 16) + 3) / 4) * 4;
+                let act_fp4_all = ws.moe_prefill_act_fp4.as_mut_u8_ptr();
+                let act_sc_all = ws.moe_prefill_act_sc.as_mut_u8_ptr();
+                let eg_all = ws.moe_prefill_eg.as_mut_ptr();
+                let inter_fp4_all = ws.moe_prefill_inter_fp4.as_mut_u8_ptr();
+                let inter_sc_all = ws.moe_prefill_inter_sc.as_mut_u8_ptr();
+
                 unsafe {
-                    // Fast gather + scale swizzle of pre-quantized NVFP4 rows (zero float math, zero memset!)
-                    launch_moe_gather_nvfp4_swizzle(pre_fp4, pre_sc, tok_ptr, act_fp4, act_sc, ci, h as i32);
-                    // Single fused [ci_pad, 2*moe_inter] gate+up Blackwell FP4 Tensor Core GEMM (32-aligned for 95%+ plan cache hits!)
-                    let e1 = cublaslt_gemm_nvfp4_nt(
-                        ci_pad, (2 * moe_inter) as i32, h as i32,
-                        act_fp4, act_sc,
-                        w_gate_up.as_u8_ptr().add(slot * 2 * gw_bytes),
-                        s_gate_up_swz.as_u8_ptr().add(slot * 2 * gs_swz_bytes),
-                        ws.moe_eg.as_mut_ptr(),
+                    // 1) Single batched gather + scale swizzle across ALL active experts!
+                    launch_moe_gather_nvfp4_swizzle_batched(
+                        pre_fp4, pre_sc, ws.moe_tok_idx.as_i32_ptr(),
+                        ws.moe_prefill_meta.as_i32_ptr(),
+                        act_fp4_all, act_sc_all,
+                        num_active as i32, max_m_pad as i32, h as i32,
+                    );
+                    // 2) Gate+Up Blackwell FP4 Tensor Core GEMMs overlapped across 4 CUDA streams!
+                    let e1 = cublaslt_gemm_nvfp4_nt_moe_multi(
+                        num_active as i32, (2 * moe_inter) as i32, h as i32,
+                        slots_host.as_ptr(), ci_pads_host.as_ptr(),
+                        pad_offs_host.as_ptr(), sc_row_offs_host.as_ptr(),
+                        act_fp4_all, act_sc_all, h_sc_stride,
+                        w_gate_up.as_u8_ptr(), 2 * gw_bytes,
+                        s_gate_up_swz.as_u8_ptr(), 2 * gs_swz_bytes,
+                        eg_all,
                     );
                     if e1 != 0 {
-                        bail!("cublaslt_gemm_nvfp4_nt MoE gate_up failed: {}", e1);
+                        bail!("cublaslt_gemm_nvfp4_nt_moe_multi MoE gate_up failed: {}", e1);
                     }
-                    // Fused SiLU(gate)*up + NVFP4 quantize for down_proj (zero cudaMemsetAsync!)
-                    launch_moe_silu_mul_quantize_nvfp4(
-                        ws.moe_eg.as_ptr(),
+                    // 3) Single batched SiLU(gate)*up + NVFP4 quantize across ALL active experts!
+                    launch_moe_silu_mul_quantize_nvfp4_batched(
+                        eg_all as *const c_void,
                         s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
-                        slot as i32, act_fp4, act_sc, ci, moe_inter as i32,
+                        ws.moe_prefill_meta.as_i32_ptr(),
+                        inter_fp4_all, inter_sc_all,
+                        num_active as i32, max_m_pad as i32, moe_inter as i32,
                     );
-                    let e3 = cublaslt_gemm_nvfp4_nt(
-                        ci_pad, h as i32, moe_inter as i32,
-                        act_fp4, act_sc,
-                        w_down.as_u8_ptr().add(slot * dw_bytes),
-                        s_down_swz.as_u8_ptr().add(slot * ds_swz_bytes),
-                        ed_dst,
+                    // 4) Down Blackwell FP4 Tensor Core GEMMs overlapped across 4 CUDA streams!
+                    let e3 = cublaslt_gemm_nvfp4_nt_moe_multi(
+                        num_active as i32, h as i32, moe_inter as i32,
+                        slots_host.as_ptr(), ci_pads_host.as_ptr(),
+                        pad_offs_host.as_ptr(), sc_row_offs_host.as_ptr(),
+                        inter_fp4_all, inter_sc_all, i_sc_stride,
+                        w_down.as_u8_ptr(), dw_bytes,
+                        s_down_swz.as_u8_ptr(), ds_swz_bytes,
+                        ws.moe_ed_all.as_mut_ptr(),
                     );
                     if e3 != 0 {
-                        bail!("cublaslt_gemm_nvfp4_nt MoE down failed: {}", e3);
+                        bail!("cublaslt_gemm_nvfp4_nt_moe_multi MoE down failed: {}", e3);
                     }
                 }
             }
@@ -1830,7 +1884,7 @@ impl Qwen4Model {
                                 k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
                                 s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
                             );
-                            let need_idx_q = !dense_qsa && (s.len <= 8 || (s.start_pos + s.len > 2048));
+                            let need_idx_q = !dense_qsa && (s.len <= MAX_VERIFY_K || !s.d_pos.is_null() || (s.start_pos + s.len > 2048));
                             launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
                                 bf16_row(&ws.idx_qk_buf, s.row, qsa_idx_qk_dim),
                                 qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
@@ -2551,7 +2605,7 @@ impl Qwen4Model {
         record_taps: bool,
     ) -> Result<(Vec<i32>, [i32; 2])> {
         let k_blk = draft_block.len();
-        if k_blk == 0 || k_blk > DFLASH_BLOCK_SIZE {
+        if k_blk == 0 || k_blk > MAX_VERIFY_K {
             bail!("Invalid verify_block_k size {}", k_blk);
         }
         let start_pos = cache.seq_len;
@@ -2565,7 +2619,7 @@ impl Qwen4Model {
         let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
-        if let Some(slot_idx) = graph_slot.filter(|&s| !self.uses_ssd_experts() && s < ws.verify_graphs.len() && k_blk <= DFLASH_BLOCK_SIZE) {
+        if let Some(slot_idx) = graph_slot.filter(|&s| !self.uses_ssd_experts() && s < ws.verify_graphs.len() && k_blk <= MAX_VERIFY_K) {
             let pos_i32 = start_pos as i32;
             ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
             if ws.verify_graphs[slot_idx][k_blk].is_none() {

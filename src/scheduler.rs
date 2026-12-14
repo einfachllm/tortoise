@@ -907,9 +907,15 @@ pub fn spawn_scheduler(
                 if b == 1 {
                     let a = &mut active[0];
                     let slot = &mut slots[a.slot_idx];
-                    let sam_min_match = if a.use_mtp { 5 } else { 3 };
-                    let sam_proposal = if use_suffix && a.temperature <= 1e-5 && !a.use_dflash {
-                        slot.sam.draft(sam_min_match, 7).filter(|(_, toks)| slot.cache.seq_len + 1 + toks.len() <= slot.cache.max_ctx)
+                    let sam_min_match = if a.use_dflash { 6 } else if a.use_mtp { 5 } else { 3 };
+                    let sam_proposal = if use_suffix && a.temperature <= 1e-5 {
+                        slot.sam.draft(sam_min_match, 15).map(|(mlen, mut toks)| {
+                            // Stay on fast Q2 LM-head (T<=8) for medium matches (6..7); unlock T=16 for long copy/edit spans (mlen>=8)!
+                            if a.use_dflash && mlen < 8 && toks.len() > 7 {
+                                toks.truncate(7);
+                            }
+                            (mlen, toks)
+                        }).filter(|(_, toks)| slot.cache.seq_len + 1 + toks.len() <= slot.cache.max_ctx)
                     } else {
                         None
                     };
@@ -919,7 +925,7 @@ pub fn spawn_scheduler(
                         draft_blk.push(a.next_tok);
                         draft_blk.extend_from_slice(&sam_toks);
                         let k_draft = sam_toks.len();
-                        let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), false) {
+                        let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), a.use_dflash) {
                             Ok(v) => v,
                             Err(e) => {
                                 error!("Suffix verify error: {:?}", e);
@@ -939,6 +945,11 @@ pub fn spawn_scheduler(
                         a.sam_acc_total += n_accept;
 
                         let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
+                        if a.use_dflash {
+                            if let (Some((ref df, _)), Some(ref mut dws), Some(ref mut dc)) = (&dflash, &mut df_ws, &mut slot.df_cache) {
+                                let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, workspace.dflash_taps.as_ptr(), n_accept, anchor_pos);
+                            }
+                        }
 
                         let mut done = false;
                         let mut hit_eos = false;
@@ -1072,6 +1083,7 @@ pub fn spawn_scheduler(
                         let mut hit_eos = false;
                         for idx in 0..k {
                             let tok = draft_blk[idx + 1];
+                            if use_suffix { slot.sam.push(tok); }
                             a.output_tokens += 1;
                             let _ = a.token_tx.send(JobEvent::Token(tok));
                             let is_eos = !a.ignore_eos && (tok == IM_END_ID || tok == ENDOFTEXT_ID);
@@ -1082,6 +1094,7 @@ pub fn spawn_scheduler(
                             }
                         }
                         if !done {
+                            if use_suffix { slot.sam.push(bonus); }
                             a.output_tokens += 1;
                             a.next_tok = bonus;
                             let _ = a.token_tx.send(JobEvent::Token(bonus));
@@ -1093,8 +1106,12 @@ pub fn spawn_scheduler(
                         }
                         if done {
                             let a = active.remove(0);
-                            if a.df_steps > 0 {
-                                info!("dflash2_stats resp={} steps={} avg_accept={:.2}/{}", a.resp_id, a.df_steps, a.df_acc_total as f64 / a.df_steps as f64, df_blk_sz);
+                            if a.df_steps > 0 || a.sam_steps > 0 {
+                                info!("dflash2_stats resp={} df_steps={} df_avg={:.2}/{} sam_steps={} sam_avg={:.2}",
+                                    a.resp_id, a.df_steps,
+                                    if a.df_steps > 0 { a.df_acc_total as f64 / a.df_steps as f64 } else { 0.0 },
+                                    df_blk_sz, a.sam_steps,
+                                    if a.sam_steps > 0 { a.sam_acc_total as f64 / a.sam_steps as f64 } else { 0.0 });
                             }
                             if hit_eos && a.store {
                                 let _ = model.forward_chunk(&mut workspace, &mut slot.cache, a.slot_idx, &[IM_END_ID], false, false);
