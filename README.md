@@ -4,7 +4,7 @@
 
 **Your own fast local AI coding assistant on NVIDIA Blackwell GPUs.** No cloud, no subscription, and your code never leaves your machine.
 
-- **Supported hardware:** **NVIDIA DGX Spark** (Linux `aarch64`, `sm_121`) or a **Linux `x86_64` PC** with a large-memory Blackwell GPU such as an RTX PRO 6000 (`sm_120`). *(No native Windows binary — on Windows, run inside **WSL2**.)*
+- **Supported hardware:** **NVIDIA DGX Spark** (Linux `aarch64`, `sm_121`) or a **Linux `x86_64` PC** with a large-memory Blackwell GPU such as an RTX PRO 6000 (`sm_120`). **
 - **Supported models:** One `tortoise` binary runs both **`Qwen4-35B-A3B-NVFP4`** and **`Qwen3.8-Flash-Next-NVFP4`** (auto-detected from `config.json`), exposing an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`) that works out of the box with coding tools and chat apps.
 
 ## Supported Models (1× DGX Spark 128 GB)
