@@ -355,10 +355,14 @@ impl ShardedSafeTensors {
 
     pub fn read_f32_scalar(&self, name: &str) -> Result<f32> {
         let (bytes, meta) = self.get_bytes(name)?;
-        if meta.dtype != "F32" || bytes.len() < 4 {
-            bail!("Expected F32 scalar for {}, got {} ({}B)", name, meta.dtype, bytes.len());
+        match meta.dtype.as_str() {
+            "F32" if bytes.len() >= 4 => Ok(f32::from_le_bytes(bytes[0..4].try_into().unwrap())),
+            "BF16" if bytes.len() >= 2 => {
+                let bits = u16::from_le_bytes(bytes[0..2].try_into().unwrap()) as u32;
+                Ok(f32::from_bits(bits << 16))
+            }
+            _ => bail!("Expected F32/BF16 scalar for {}, got {} ({}B)", name, meta.dtype, bytes.len()),
         }
-        Ok(f32::from_le_bytes(bytes[0..4].try_into().unwrap()))
     }
 
     pub fn read_i64_vec(&self, name: &str) -> Result<Vec<i64>> {
