@@ -16,7 +16,7 @@
 
 > **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `mmap`'d on NVMe, so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
 
-## Setup in 3 Steps
+## Setup
 
 ### 1. Install Tortoise
 
@@ -24,39 +24,51 @@
 curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
 ```
 
-If it asks you to add `~/.local/bin` to your `PATH`, open a new terminal.
+At the end the installer asks **"Set up a model and start Tortoise now?"** — press Enter and it walks you through the rest:
 
-### 2. Download a Model
+```text
+Which model do you want to start?
+  1) Qwen4-35B-A3B       fast, recommended  ~47 GB   [not downloaded]
+  2) Qwen3.8-Flash-Next  larger model       ~136 GB  [not downloaded]
+  q) Quit
+Choice [1]:
+Qwen4-35B-A3B is not downloaded yet. Download the weights now (~47 GB)? [Y/n]
+Also download DFlash2 (recommended — makes answers 2x faster)? [Y/n]
+```
 
-Install the Hugging Face CLI first:
+It installs the Hugging Face CLI if needed, downloads into `~/models/` (change with `MODELS_DIR=/big/disk`), and starts the server. Before loading, it prints the Base URL, API key and model name to put into your app; Tortoise is ready when you see a line with `listening on`. An interrupted download resumes the next time you run it. If it asks you to add `~/.local/bin` to your `PATH`, open a new terminal.
+
+### 2. Start Tortoise (any time later)
+
+```bash
+tortoise-start
+```
+
+Run in a terminal, it asks which model to start (Enter = the default) and offers to download any model you don't have yet. To skip the questions:
+
+```bash
+# Start Qwen4-35B-A3B directly:
+MODEL=qwen4 tortoise-start
+
+# Start Qwen3.8-Flash-Next directly (full resident + native MTP-3):
+MODEL=flash-next tortoise-start
+```
+
+`MODEL=…`, `MODEL_DIR=…`, or `TORTOISE_NO_PROMPT=1` (for scripts/systemd) never prompt.
+
+<details>
+<summary>Prefer to download models manually?</summary>
 
 ```bash
 pip install -U huggingface_hub
-```
-
-**Option A — `Qwen4-35B-A3B` (recommended, fastest, ~47 GB):**
-
-```bash
+# Qwen4-35B-A3B (~47 GB) + optional DFlash2 drafter:
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
-# Optional DFlash2 drafter (makes answers ~2x faster):
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
-```
-
-**Option B — `Qwen3.8-Flash-Next` (larger model, ~136 GB, built-in MTP):**
-
-```bash
+# Qwen3.8-Flash-Next (~136 GB):
 hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4
 ```
 
-### 3. Start Tortoise
-
-```bash
-# Start Qwen4-35B-A3B (default):
-tortoise-start
-
-# Or start Qwen3.8-Flash-Next (full resident + native MTP-3):
-MODEL=flash-next tortoise-start
-```
+</details>
 
 Keep that terminal open while you work. To keep Tortoise local-only (not reachable on your LAN), prefix with `HOST=127.0.0.1`.
 
@@ -81,7 +93,7 @@ curl http://localhost:8089/v1/models
 | Problem | Fix |
 | :--- | :--- |
 | `tortoise-start: command not found` | Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` |
-| "Model not found" | Download isn't finished, or pass `MODEL_DIR=/your/folder tortoise-start` |
+| "Model not found" | Run `tortoise-start` in a terminal to download it, or pass `MODEL_DIR=/your/folder tortoise-start` |
 | Out of memory | Use fewer slots (`MAX_SLOTS=2 tortoise-start`), or for Flash-Next enable SSD expert tiering (`EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start`) |
 | Port 8089 already in use | `PORT=9000 tortoise-start` |
 
