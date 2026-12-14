@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4-engine"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "axum",

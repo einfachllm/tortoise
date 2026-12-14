@@ -435,7 +435,6 @@ impl Qwen4Model {
         for s in 0..PLE_NGRAM_SHARDS {
             let name = format!("{}.ple_embedding.ngram_embedding.shard_{}.weight", ple_p, s);
             shard_locs[s] = st.get_tensor_loc(&name)?;
-            let _ = st.advise_random(shard_locs[s]);
         }
         let ple_threads = std::thread::available_parallelism()
             .map(|n| n.get().min(16))
@@ -678,6 +677,64 @@ impl Qwen4Model {
             }
         }
         sync()?;
+        // Auto-prewarm PLE FP8 n-gram shards into Linux page cache when plenty of RAM is free
+        // (eliminates 3-19 ms/step random 4 KiB NVMe page faults during speculative decode!).
+        let ple_total_bytes: usize = ple.shard_locs.iter().map(|loc| loc.2 - loc.1).sum();
+        let mem_avail_bytes: usize = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|line| {
+                    let rest = line.strip_prefix("MemAvailable:")?;
+                    let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+                    Some(kb.saturating_mul(1024))
+                })
+            })
+            .unwrap_or(0);
+        let warm_env = std::env::var("TORTOISE_PLE_WARM").ok();
+        let should_warm = match warm_env.as_deref() {
+            Some("0") | Some("false") | Some("FALSE") => false,
+            Some("1") | Some("true") | Some("TRUE") => true,
+            _ => ssd_expert_cache.is_none()
+                && mem_avail_bytes >= ple_total_bytes.saturating_add(24usize * 1024 * 1024 * 1024),
+        };
+        if should_warm && ple_total_bytes > 0 {
+            let t_warm = std::time::Instant::now();
+            let n_threads = 8usize;
+            let st_ref = &st;
+            let locs = &ple.shard_locs;
+            std::thread::scope(|scope| {
+                for tid in 0..n_threads {
+                    scope.spawn(move || {
+                        let mut acc = 0u8;
+                        let mut s = tid;
+                        while s < PLE_NGRAM_SHARDS {
+                            let loc = locs[s];
+                            let _ = st_ref.advise_willneed(loc);
+                            let slice = st_ref.get_slice_by_loc(loc);
+                            let mut off = 0usize;
+                            while off < slice.len() {
+                                acc ^= slice[off];
+                                off += 4096;
+                            }
+                            s += n_threads;
+                        }
+                        std::hint::black_box(acc);
+                    });
+                }
+            });
+            let dt = t_warm.elapsed().as_secs_f64();
+            info!(
+                "Pre-warmed {:.2} GiB PLE n-gram shards into RAM page cache in {:.2} s ({:.2} GB/s, MemAvailable was {:.1} GiB)",
+                ple_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                dt,
+                if dt > 0.0 { (ple_total_bytes as f64 / 1e9) / dt } else { 0.0 },
+                mem_avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        } else {
+            for &loc in &ple.shard_locs {
+                let _ = st.advise_random(loc);
+            }
+        }
         info!("{} loaded successfully (storage={:?}, dense={:?}, lm_head={:?}, hc={:?})", config.model_type, expert_storage, dense_sched, lm_head_dtype, hc_dtype);
         Ok(Self {
             config,
@@ -1835,15 +1892,6 @@ impl Qwen4Model {
                                     ws.batch_gdn_ssm_backup[seg_i][gdn_idx].as_mut_ptr(),
                                     bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
                                     s.len as i32, gdn_k_heads as i32, gdn_v_heads as i32,
-                                );
-                            } else if s.len >= 128 && gdn_k_heads == 16 && gdn_v_heads == 32 && ws.dequant_scratch.len_bytes() >= 58 * 1024 * 1024 {
-                                launch_gdn_chunked_wy_bf16(
-                                    bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
-                                    bf16_row(&ws.a_buf, s.row, gdn_v_heads),
-                                    bf16_row(&ws.b_buf, s.row, gdn_v_heads),
-                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
-                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
-                                    ws.dequant_scratch.as_mut_ptr(), s.len as i32,
                                 );
                             } else {
                                 launch_gdn_recurrent_bf16(
