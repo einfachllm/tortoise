@@ -280,8 +280,9 @@ pub fn spawn_scheduler(
     } else {
         None
     };
+    let hc_dim = model.config.hc_dim();
     let mtp_ws = if mtp.is_some() {
-        Some(MtpWorkspace::new(PREFILL_CHUNK)?)
+        Some(MtpWorkspace::new(&model.config, PREFILL_CHUNK)?)
     } else {
         None
     };
@@ -290,7 +291,7 @@ pub fn spawn_scheduler(
         slots.push(GpuSlot {
             cache: SessionCache::new(&model.config, max_context)?,
             df_cache: if dflash.is_some() { Some(DFlash2Cache::new()?) } else { None },
-            mtp_cache: if mtp.is_some() { Some(MtpCache::new(max_context)?) } else { None },
+            mtp_cache: if mtp.is_some() { Some(MtpCache::new(&model.config, max_context)?) } else { None },
             sam: SuffixAutomaton::new(if use_suffix { 65536 } else { 16 }),
             busy: false,
             resident_resp_id: None,
@@ -606,7 +607,7 @@ pub fn spawn_scheduler(
                                     let mut sub = 0usize;
                                     while sub < n - 1 {
                                         let step = (n - 1 - sub).min(PREFILL_CHUNK);
-                                        let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add(sub * HC_DIM * 2) as *const std::ffi::c_void };
+                                        let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add(sub * hc_dim * 2) as *const std::ffi::c_void };
                                         if m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], chunk_start + sub, false).is_err() {
                                             ok = false;
                                             break;
@@ -615,8 +616,8 @@ pub fn spawn_scheduler(
                                     }
                                 }
                                 if ok && n > 0 {
-                                    let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((n - 1) * HC_DIM * 2) as *const std::ffi::c_void };
-                                    let _ = mc.pending_hyper.copy_from_raw_device(last_src, HC_DIM * 2);
+                                    let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((n - 1) * hc_dim * 2) as *const std::ffi::c_void };
+                                    let _ = mc.pending_hyper.copy_from_raw_device(last_src, hc_dim * 2);
                                 }
                             }
                         }
@@ -677,7 +678,7 @@ pub fn spawn_scheduler(
                                                 let mut sub = 0usize;
                                                 while sub < n - 1 {
                                                     let step = (n - 1 - sub).min(PREFILL_CHUNK);
-                                                    let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + sub) * HC_DIM * 2) as *const std::ffi::c_void };
+                                                    let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + sub) * hc_dim * 2) as *const std::ffi::c_void };
                                                     if m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], cs + sub, false).is_err() {
                                                         ok = false;
                                                         break;
@@ -686,8 +687,8 @@ pub fn spawn_scheduler(
                                                 }
                                             }
                                             if ok {
-                                                let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + n - 1) * HC_DIM * 2) as *const std::ffi::c_void };
-                                                let _ = mc.pending_hyper.copy_from_raw_device(last_src, HC_DIM * 2);
+                                                let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + n - 1) * hc_dim * 2) as *const std::ffi::c_void };
+                                                let _ = mc.pending_hyper.copy_from_raw_device(last_src, hc_dim * 2);
                                             }
                                         }
                                     }
@@ -1427,7 +1428,7 @@ pub fn spawn_scheduler(
                         }
                         if !done {
                             let mc = slot.mtp_cache.as_mut().unwrap();
-                            let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((i * 2) * HC_DIM * 2) as *const std::ffi::c_void };
+                            let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((i * 2) * hc_dim * 2) as *const std::ffi::c_void };
                             match m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &mtp_toks, start_positions[i], true) {
                                 Ok(Some(next_d1)) => {
                                     a.mtp_drafts.clear();

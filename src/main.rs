@@ -183,7 +183,7 @@ async fn main() -> Result<()> {
     };
     let mtp_k = if dflash.is_some() { 0 } else { args.mtp.min(3) };
     let mtp = if mtp_k > 0 {
-        Some((MtpModel::load(&args.model_dir)?, mtp_k))
+        Some((MtpModel::load(&args.model_dir, &model.config)?, mtp_k))
     } else {
         None
     };
