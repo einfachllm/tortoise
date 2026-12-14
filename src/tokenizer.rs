@@ -35,37 +35,87 @@ pub struct Qwen4Tokenizer {
     regex: Regex,
 }
 
+/// Standard GPT-2 / Qwen byte-level BPE inverse map (unicode char -> raw byte).
+fn build_gpt2_unicode_to_byte() -> FxHashMap<char, u8> {
+    let mut bs: Vec<u8> = Vec::with_capacity(256);
+    for b in b'!'..=b'~' { bs.push(b); }
+    for b in 0xA1u8..=0xACu8 { bs.push(b); }
+    for b in 0xAEu8..=0xFFu8 { bs.push(b); }
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u8..=255u8 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    let mut map = FxHashMap::default();
+    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+        if let Some(ch) = char::from_u32(c) {
+            map.insert(ch, b);
+        }
+    }
+    map
+}
+
 impl Qwen4Tokenizer {
     pub fn load(model_dir: &Path) -> Result<Self> {
-        let model_path = model_dir.join("tiktoken.model");
-        let file = File::open(&model_path)
-            .with_context(|| format!("Failed to open {:?}", model_path))?;
-        let reader = BufReader::new(file);
-
         let mut encoder: FxHashMap<Vec<u8>, i32> = FxHashMap::default();
         let mut decoder: Vec<Vec<u8>> = Vec::with_capacity(248320);
 
-        for line in reader.lines() {
-            let line = line?;
-            if line.is_empty() {
-                continue;
+        let model_path = model_dir.join("tiktoken.model");
+        if model_path.is_file() {
+            let file = File::open(&model_path)
+                .with_context(|| format!("Failed to open {:?}", model_path))?;
+            let reader = BufReader::new(file);
+
+            for line in reader.lines() {
+                let line = line?;
+                if line.is_empty() {
+                    continue;
+                }
+                let mut it = line.split_whitespace();
+                let b64 = match it.next() {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let rank: i32 = it
+                    .next()
+                    .context("Missing rank in tiktoken.model")?
+                    .parse()?;
+                let bytes = BASE64.decode(b64)?;
+                let idx = rank as usize;
+                if idx >= decoder.len() {
+                    decoder.resize(idx + 1, Vec::new());
+                }
+                decoder[idx] = bytes.clone();
+                encoder.insert(bytes, rank);
             }
-            let mut it = line.split_whitespace();
-            let b64 = match it.next() {
-                Some(s) => s,
-                None => continue,
-            };
-            let rank: i32 = it
-                .next()
-                .context("Missing rank in tiktoken.model")?
-                .parse()?;
-            let bytes = BASE64.decode(b64)?;
-            let idx = rank as usize;
-            if idx >= decoder.len() {
-                decoder.resize(idx + 1, Vec::new());
+        } else {
+            let vocab_path = model_dir.join("vocab.json");
+            let vocab_str = std::fs::read_to_string(&vocab_path)
+                .with_context(|| format!("Neither {:?} nor {:?} found", model_path, vocab_path))?;
+            let vocab_map: FxHashMap<String, i32> = serde_json::from_str(&vocab_str)
+                .with_context(|| format!("Failed to parse {:?}", vocab_path))?;
+            let u2b = build_gpt2_unicode_to_byte();
+            for (tok_str, rank) in vocab_map {
+                let mut bytes = Vec::with_capacity(tok_str.len());
+                for ch in tok_str.chars() {
+                    if let Some(&b) = u2b.get(&ch) {
+                        bytes.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                let idx = rank as usize;
+                if idx >= decoder.len() {
+                    decoder.resize(idx + 1, Vec::new());
+                }
+                decoder[idx] = bytes.clone();
+                encoder.insert(bytes, rank);
             }
-            decoder[idx] = bytes.clone();
-            encoder.insert(bytes, rank);
         }
 
         let num_base = decoder.len();
