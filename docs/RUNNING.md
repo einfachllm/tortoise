@@ -37,9 +37,26 @@ tortoise-start
 | `HOST=127.0.0.1 tortoise-start` | Local-only, not reachable on the LAN |
 | `PORT=9000 tortoise-start` | Change port |
 | `MAX_SLOTS=2 tortoise-start` | Fewer concurrent slots (less memory) |
+| `MAX_CONTEXT=524288 tortoise-start` | Override context window (see below) |
 | `MODEL_DIR=/path/to/model tortoise-start` | Use a model folder elsewhere |
 
-## 3. Memory
+## 3. Context window
+
+| Model | Default `MAX_CONTEXT` | Model native max | Notes |
+| :--- | ---: | ---: | :--- |
+| `Qwen4-35B-A3B-NVFP4` | **270,336** (~264K) | 1,048,576 (1M) | Default caps at ~264K for memory/speed |
+| `Qwen3.8-Flash-Next-NVFP4` | **65,536** (64K) | 262,144 (256K) | Conservative default; Flash-Next already uses ~86 GiB |
+
+Override with `MAX_CONTEXT`:
+
+```bash
+MAX_CONTEXT=262144 MODEL=flash-next tortoise-start   # Flash-Next full 256K
+MAX_CONTEXT=524288 tortoise-start                    # Qwen4 at 512K
+```
+
+Larger context = larger KV cache = more memory. On Flash-Next, raising context may require `EXPERT_CACHE_GB` to free RAM headroom.
+
+## 4. Memory
 
 | Model | Disk | GPU/unified RAM at load | Headroom on 128 GB Spark |
 | :--- | ---: | ---: | ---: |
@@ -52,7 +69,7 @@ Why the 136 GB model fits in ~86 GiB: the 51 GB n-gram PLE table stays zero-copy
 EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start
 ```
 
-## 4. Load time & speed
+## 5. Load time & speed
 
 | Model | Load time | Single-stream speed | Multi-agent |
 | :--- | ---: | :--- | :--- |
@@ -63,7 +80,7 @@ Prefill (Qwen4, 32K tokens cold): **4,706 tok/s**; cached re-prefill: 0.03 s.
 
 Full history: [`benchmarks/PERFORMANCE_LOG.md`](../benchmarks/PERFORMANCE_LOG.md).
 
-## 5. Connect an app
+## 6. Connect an app
 
 Add an OpenAI-compatible provider:
 
@@ -79,7 +96,7 @@ Quick check:
 curl http://localhost:8089/v1/models
 ```
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Problem | Fix |
 | :--- | :--- |
