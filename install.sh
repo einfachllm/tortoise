@@ -121,9 +121,22 @@ if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
 fi
 
 echo ""
-echo "Done! Next steps:"
-echo "  1. Download the model (about 47 GB):"
-echo "       pip install -U huggingface_hub"
-echo "       hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4"
-echo "  2. Start Tortoise:"
-echo "       tortoise-start"
+echo "Tortoise is installed."
+
+# Offer the guided setup (pick a model, download weights if missing, start).
+# Reads answers from the terminal, so this also works with `curl ... | bash`.
+if [ -z "${TORTOISE_NO_PROMPT:-}" ] && [ -x "$INSTALL_DIR/tortoise-start" ] && { exec 3</dev/tty; } 2>/dev/null; then
+    printf 'Set up a model and start Tortoise now? [Y/n] ' >/dev/tty
+    read -r -u 3 reply || reply=""
+    exec 3<&-
+    case "${reply:-y}" in
+        [Yy]*)
+            export PATH="$INSTALL_DIR:$PATH"
+            exec "$INSTALL_DIR/tortoise-start" </dev/tty
+            ;;
+    esac
+fi
+
+echo ""
+echo "Next step — run this in a terminal (it asks which model to start and downloads it if needed):"
+echo "  tortoise-start"

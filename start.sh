@@ -2,30 +2,124 @@
 # Start Tortoise with optimal defaults for Qwen4-35B-A3B or Qwen3.8-Flash-Next.
 # Installed as `tortoise-start` by install.sh.
 #
+# Run in a terminal with no MODEL/MODEL_DIR set, it asks which model to start
+# and offers to download it if it isn't on disk yet.
+#
 # Examples:
-#   tortoise-start                          # Qwen4-35B-A3B-NVFP4 (default)
+#   tortoise-start                          # Guided: pick a model, download if missing, start
+#   MODEL=qwen4 tortoise-start              # Qwen4-35B-A3B-NVFP4, no questions
 #   MODEL=flash-next tortoise-start         # Qwen3.8-Flash-Next-NVFP4 (full resident + MTP-3)
 #   MODEL_DIR=/path/to/model tortoise-start # Auto-detects model architecture from config.json
+#   TORTOISE_NO_PROMPT=1 tortoise-start     # Never ask questions (scripts, systemd)
 set -euo pipefail
 
 BIN="${BIN:-$(command -v qwen4-engine || command -v tortoise || echo ./target/release/qwen4-engine)}"
+MODELS_DIR="${MODELS_DIR:-$HOME/models}"
 pick_dir() { for d in "$@"; do [[ -d "$d" ]] && { echo "$d"; return; }; done; echo "${@: -1}"; }
+
+# --- Model catalog -----------------------------------------------------------
+QWEN4_NAME="Qwen4-35B-A3B-NVFP4";        QWEN4_REPO="RadixArk/Qwen4-35B-A3B-NVFP4"
+DRAFT_NAME="Qwen4-35B-A3B-Dflash2";      DRAFT_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
+FLASH_NAME="Qwen3.8-Flash-Next-NVFP4";   FLASH_REPO="nvidia/Qwen3.8-Flash-Next-NVFP4"
+model_dir_for() { pick_dir "./$1" "$MODELS_DIR/$1"; }
+have_model() { # complete = config.json present and no unfinished download marker
+  local d; d="$(model_dir_for "$1")"
+  [[ -f "$d/config.json" && ! -e "$d/.tortoise-downloading" ]]
+}
+
+# --- Interactive helpers (read from the terminal, also works under `curl | bash`) ---
+INTERACTIVE=0
+if [[ -z "${TORTOISE_NO_PROMPT:-}" ]] && { exec 3</dev/tty; } 2>/dev/null; then
+  INTERACTIVE=1
+fi
+ask() { # ask "Question" default -> echoes answer
+  local reply
+  printf '%s ' "$1" >/dev/tty
+  read -r -u 3 reply || reply=""
+  echo "${reply:-$2}"
+}
+yes_no() { # yes_no "Question" Y|N
+  local hint="[Y/n]"; [[ "$2" == N ]] && hint="[y/N]"
+  local a; a="$(ask "$1 $hint" "$2")"
+  [[ "${a,,}" == y* ]]
+}
+
+hf_cli() {
+  if command -v hf >/dev/null 2>&1; then echo hf
+  elif command -v huggingface-cli >/dev/null 2>&1; then echo huggingface-cli
+  fi
+}
+ensure_hf_cli() {
+  [[ -n "$(hf_cli)" ]] && return 0
+  echo "The Hugging Face CLI (hf) is needed to download models."
+  if [[ "$INTERACTIVE" -eq 1 ]] && yes_no "Install it now with 'pip install --user -U huggingface_hub'?" Y; then
+    python3 -m pip install --user -U huggingface_hub || pip install --user -U huggingface_hub
+    export PATH="$HOME/.local/bin:$PATH"
+  fi
+  [[ -n "$(hf_cli)" ]] || { echo "Error: hf CLI not available. Run: pip install -U huggingface_hub" >&2; exit 1; }
+}
+download_model() { # download_model <hf-repo> <folder-name> <size-label>
+  ensure_hf_cli
+  mkdir -p "$MODELS_DIR"
+  echo ""
+  echo "Downloading $1 ($3) to $MODELS_DIR/$2"
+  echo "Free space in $MODELS_DIR: $(df -h --output=avail "$MODELS_DIR" 2>/dev/null | tail -1 | tr -d ' ')"
+  echo "(Safe to interrupt with Ctrl+C — rerun tortoise-start to resume.)"
+  mkdir -p "$MODELS_DIR/$2" && touch "$MODELS_DIR/$2/.tortoise-downloading"
+  "$(hf_cli)" download "$1" --local-dir "$MODELS_DIR/$2"
+  rm -f "$MODELS_DIR/$2/.tortoise-downloading"
+}
+status_of() { have_model "$1" && echo "downloaded" || echo "not downloaded"; }
+
+# --- Guided setup: choose a model, download it if missing ---------------------
+if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
+  default=1
+  if ! have_model "$QWEN4_NAME" && have_model "$FLASH_NAME"; then default=2; fi
+  echo ""
+  echo "Which model do you want to start?"
+  printf '  1) Qwen4-35B-A3B       fast, recommended  ~47 GB   [%s]\n' "$(status_of "$QWEN4_NAME")"
+  printf '  2) Qwen3.8-Flash-Next  larger model       ~136 GB  [%s]\n' "$(status_of "$FLASH_NAME")"
+  choice="$(ask "Choice [$default]:" "$default")"
+  case "$choice" in
+    2) MODEL=flash-next ;;
+    1) MODEL=qwen4 ;;
+    *) echo "Unknown choice '$choice'." >&2; exit 1 ;;
+  esac
+
+  if [[ "$MODEL" == qwen4 ]]; then
+    if ! have_model "$QWEN4_NAME"; then
+      yes_no "Qwen4-35B-A3B is not downloaded yet. Download the weights now (~47 GB)?" Y \
+        || { echo "Not downloading. Rerun tortoise-start when you're ready."; exit 0; }
+      download_model "$QWEN4_REPO" "$QWEN4_NAME" "~47 GB"
+      just_downloaded=1
+    fi
+    if [[ -n "${just_downloaded:-}" ]] && ! have_model "$DRAFT_NAME" && yes_no "Also download the optional DFlash2 drafter (makes answers ~2x faster)?" Y; then
+      download_model "$DRAFT_REPO" "$DRAFT_NAME" "small"
+    fi
+  else
+    if ! have_model "$FLASH_NAME"; then
+      yes_no "Qwen3.8-Flash-Next is not downloaded yet. Download the weights now (~136 GB)?" Y \
+        || { echo "Not downloading. Rerun tortoise-start when you're ready."; exit 0; }
+      download_model "$FLASH_REPO" "$FLASH_NAME" "~136 GB"
+    fi
+  fi
+  echo ""
+fi
 
 MODEL="${MODEL:-qwen4}"
 if [[ -z "${MODEL_DIR:-}" ]]; then
   case "${MODEL,,}" in
-    flash-next|flashnext|qwen3.8|qwen3.8-flash-next*)
-      MODEL_DIR="$(pick_dir ./Qwen3.8-Flash-Next-NVFP4 "$HOME/models/Qwen3.8-Flash-Next-NVFP4")"
-      ;;
-    *)
-      MODEL_DIR="$(pick_dir ./Qwen4-35B-A3B-NVFP4 "$HOME/models/Qwen4-35B-A3B-NVFP4")"
-      ;;
+    flash-next|flashnext|qwen3.8|qwen3.8-flash-next*) MODEL_DIR="$(model_dir_for "$FLASH_NAME")" ;;
+    *) MODEL_DIR="$(model_dir_for "$QWEN4_NAME")" ;;
   esac
 fi
 
-if [[ ! -f "$MODEL_DIR/config.json" ]]; then
+if [[ ! -f "$MODEL_DIR/config.json" || -e "$MODEL_DIR/.tortoise-downloading" ]]; then
   cat >&2 <<EOF
-Model not found in: $MODEL_DIR
+Model not found (or download unfinished) in: $MODEL_DIR
+
+Easiest: run \`tortoise-start\` in a terminal — it asks which model you want
+and downloads it for you.
 
 Download one of the supported models:
   Qwen4-35B-A3B (fast, ~47 GB):
@@ -63,7 +157,7 @@ else
   MAX_CONTEXT="${MAX_CONTEXT:-270336}"
   MAX_SLOTS="${MAX_SLOTS:-8}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
-  DRAFT_DIR="${DRAFT_DIR:-$(pick_dir ./Qwen4-35B-A3B-Dflash2 "$HOME/models/Qwen4-35B-A3B-Dflash2")}"
+  DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-1}")
   if [[ -f "$DRAFT_DIR/config.json" ]]; then
     SPEC_ARGS=(--draft-dir "$DRAFT_DIR" --draft-k "${DRAFT_K:-3}")
