@@ -79,12 +79,16 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
   echo "Which model do you want to start?"
   printf '  1) Qwen4-35B-A3B       fast, recommended  ~47 GB   [%s]\n' "$(status_of "$QWEN4_NAME")"
   printf '  2) Qwen3.8-Flash-Next  larger model       ~136 GB  [%s]\n' "$(status_of "$FLASH_NAME")"
-  choice="$(ask "Choice [$default]:" "$default")"
-  case "$choice" in
-    2) MODEL=flash-next ;;
-    1) MODEL=qwen4 ;;
-    *) echo "Unknown choice '$choice'." >&2; exit 1 ;;
-  esac
+  echo "  q) Quit"
+  while true; do
+    choice="$(ask "Choice [$default]:" "$default")"
+    case "${choice,,}" in
+      1) MODEL=qwen4; break ;;
+      2) MODEL=flash-next; break ;;
+      q|quit|exit) echo "Bye. Run tortoise-start again any time."; exit 0 ;;
+      *) echo "Please type 1, 2 or q." ;;
+    esac
+  done
 
   if [[ "$MODEL" == qwen4 ]]; then
     if ! have_model "$QWEN4_NAME"; then
@@ -93,7 +97,7 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
       download_model "$QWEN4_REPO" "$QWEN4_NAME" "~47 GB"
       just_downloaded=1
     fi
-    if [[ -n "${just_downloaded:-}" ]] && ! have_model "$DRAFT_NAME" && yes_no "Also download the optional DFlash2 drafter (makes answers ~2x faster)?" Y; then
+    if [[ -n "${just_downloaded:-}" ]] && ! have_model "$DRAFT_NAME" && yes_no "Also download DFlash2 (recommended — makes answers 2x faster)?" Y; then
       download_model "$DRAFT_REPO" "$DRAFT_NAME" "small"
     fi
   else
@@ -165,7 +169,23 @@ else
   EXTRA_ARGS=()
 fi
 
-echo "Starting Tortoise on http://localhost:$PORT/v1  (model: $MODEL_DIR)"
+APP_MODEL="$(basename "$MODEL_DIR" | tr '[:upper:]' '[:lower:]')"
+cat <<EOF
+
+  ────────────────────────────────────────────────────────────────────
+    Starting Tortoise with $(basename "$MODEL_DIR")
+    Loading takes about 20–70 seconds. Tortoise is READY when you see
+    a line with "listening on".
+
+    Then connect your app (any OpenAI-compatible provider):
+      Base URL:  http://localhost:$PORT/v1
+      API key:   tortoise   (anything works)
+      Model:     $APP_MODEL
+
+    Keep this terminal open while you work. Stop with Ctrl+C.
+  ────────────────────────────────────────────────────────────────────
+
+EOF
 exec "$BIN" \
   --model-dir "$MODEL_DIR" \
   "${SPEC_ARGS[@]}" \

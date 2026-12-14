@@ -30,12 +30,13 @@ At the end the installer asks **"Set up a model and start Tortoise now?"** — p
 Which model do you want to start?
   1) Qwen4-35B-A3B       fast, recommended  ~47 GB   [not downloaded]
   2) Qwen3.8-Flash-Next  larger model       ~136 GB  [not downloaded]
+  q) Quit
 Choice [1]:
 Qwen4-35B-A3B is not downloaded yet. Download the weights now (~47 GB)? [Y/n]
-Also download the optional DFlash2 drafter (makes answers ~2x faster)? [Y/n]
+Also download DFlash2 (recommended — makes answers 2x faster)? [Y/n]
 ```
 
-It installs the Hugging Face CLI if needed, downloads into `~/models/` (change with `MODELS_DIR=/big/disk`), and starts the server. An interrupted download resumes the next time you run it. If it asks you to add `~/.local/bin` to your `PATH`, open a new terminal.
+It installs the Hugging Face CLI if needed, downloads into `~/models/` (change with `MODELS_DIR=/big/disk`), and starts the server. Before loading, it prints the Base URL, API key and model name to put into your app; Tortoise is ready when you see a line with `listening on`. An interrupted download resumes the next time you run it. If it asks you to add `~/.local/bin` to your `PATH`, open a new terminal.
 
 ### 2. Start Tortoise (any time later)
 
