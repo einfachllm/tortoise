@@ -1,0 +1,89 @@
+# Running Tortoise on Your PC — Quick Reference
+
+How to start the engine, how much memory it needs, and how fast it runs.
+All numbers below are measured on **NVIDIA DGX Spark (128 GB, `sm_121`)** with the default model.
+
+## 1. One-time setup
+
+```bash
+# Install the engine (puts `tortoise` and `tortoise-start` in ~/.local/bin)
+curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
+
+# Download the default model (~47 GB) + optional DFlash2 drafter (~754 MB)
+pip install -U huggingface_hub
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
+```
+
+Requirements: Linux (`aarch64` or `x86_64`), Blackwell GPU (`sm_121` / `sm_120`), CUDA 13.0+.
+On Windows: use WSL2 (no native binary).
+
+## 2. Start the server
+
+```bash
+tortoise-start
+```
+
+- Default model: `Qwen4-35B-A3B-NVFP4` (auto-detected from `config.json`)
+- API: `http://localhost:8089/v1` (OpenAI-compatible: `/v1/chat/completions`, `/v1/responses`, `/v1/completions`)
+- API key: anything (not checked)
+- Keep the terminal open while working.
+
+### Variants
+
+| Command | Effect |
+| :--- | :--- |
+| `MODEL=flash-next tortoise-start` | Start the larger `Qwen3.8-Flash-Next-NVFP4` (~136 GB) |
+| `HOST=127.0.0.1 tortoise-start` | Local-only, not reachable on the LAN |
+| `PORT=9000 tortoise-start` | Change port |
+| `MAX_SLOTS=2 tortoise-start` | Fewer concurrent slots (less memory) |
+| `MODEL_DIR=/path/to/model tortoise-start` | Use a model folder elsewhere |
+
+## 3. Memory
+
+| Model | Disk | GPU/unified RAM at load | Headroom on 128 GB Spark |
+| :--- | ---: | ---: | ---: |
+| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~46 GiB** | ~80 GiB free |
+| `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~86 GiB** (full resident) | ~28–31 GiB free |
+
+Why the 136 GB model fits in ~86 GiB: the 51 GB n-gram PLE table stays zero-copy `mmap`'d on NVMe, so all 24,576 MoE experts fit resident in unified memory. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
+
+```bash
+EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start
+```
+
+## 4. Load time & speed
+
+| Model | Load time | Single-stream speed | Multi-agent |
+| :--- | ---: | :--- | :--- |
+| `Qwen4-35B-A3B-NVFP4` | **~20 s** | ~111 tok/s code · ~170 tok/s structured (DFlash2) | 181.8 tok/s @ 4 agents · 245.4 tok/s @ 8 agents |
+| `Qwen3.8-Flash-Next-NVFP4` | ~70 s | ~36 tok/s code · ~43 tok/s structured (native MTP-3) | — |
+
+Prefill (Qwen4, 32K tokens cold): **4,706 tok/s**; cached re-prefill: 0.03 s.
+
+Full history: [`benchmarks/PERFORMANCE_LOG.md`](../benchmarks/PERFORMANCE_LOG.md).
+
+## 5. Connect an app
+
+Add an OpenAI-compatible provider:
+
+| Setting | Value |
+| :--- | :--- |
+| Base URL | `http://localhost:8089/v1` |
+| API key | anything (e.g. `tortoise`) |
+| Model | `qwen4-35b-a3b-nvfp4` or `qwen3.8-flash-next-nvfp4` (auto-reported by `/v1/models`) |
+
+Quick check:
+
+```bash
+curl http://localhost:8089/v1/models
+```
+
+## 6. Troubleshooting
+
+| Problem | Fix |
+| :--- | :--- |
+| `tortoise-start: command not found` | Open a new terminal, or `export PATH="$HOME/.local/bin:$PATH"` |
+| "Model not found" | Download not finished, or `MODEL_DIR=/your/folder tortoise-start` |
+| Out of memory | `MAX_SLOTS=2 tortoise-start`; for Flash-Next: `EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start` |
+| Port 8089 in use | `PORT=9000 tortoise-start` |
