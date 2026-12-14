@@ -68,6 +68,7 @@ impl ResponseStore {
 pub struct AppState {
     pub scheduler: BatchSchedulerHandle,
     pub tokenizer: Arc<Qwen4Tokenizer>,
+    pub model_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -430,19 +431,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn list_models() -> impl IntoResponse {
+async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(json!({
         "object": "list",
         "data": [{
-            "id": "qwen4-35b-a3b-nvfp4",
+            "id": state.model_name,
             "object": "model",
             "owned_by": "qwen"
         }]
     }))
 }
 
-async fn health() -> impl IntoResponse {
-    Json(json!({ "status": "ok", "model": "qwen4-35b-a3b-nvfp4", "api": "responses" }))
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({ "status": "ok", "model": state.model_name, "api": "responses" }))
 }
 
 async fn get_response(State(state): State<Arc<AppState>>, AxumPath(response_id): AxumPath<String>) -> Response {
