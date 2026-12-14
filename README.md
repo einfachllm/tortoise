@@ -4,7 +4,7 @@
 
 **Your own fast local AI coding assistant on NVIDIA Blackwell GPUs.** No cloud, no subscription, and your code never leaves your machine.
 
-- **Supported hardware:** **NVIDIA DGX Spark** (Linux `aarch64`, `sm_121`) or a **Linux `x86_64` PC** with a large-memory Blackwell GPU such as an RTX PRO 6000 (`sm_120`). **
+- **Supported hardware & OS:** **NVIDIA DGX Spark** (Linux `aarch64`, `sm_121`), **Linux `x86_64`** with a large-memory Blackwell GPU such as an RTX PRO 6000 (`sm_120`), or **Windows via WSL2** (no native Windows binary).
 - **Supported models:** One `tortoise` binary runs both **`Qwen4-35B-A3B-NVFP4`** and **`Qwen3.8-Flash-Next-NVFP4`** (auto-detected from `config.json`), exposing an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`) that works out of the box with coding tools and chat apps.
 
 ## Quick Start
@@ -33,7 +33,7 @@ Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
 
 | Model | Disk | GPU RAM | Load Time | Speed (`B=1` code / struct) | Best For |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B-NVFP4`** *(default)* | ~47 GB | ~46 GiB | ~20 s | **~111 / 170 tok/s** *(DFlash2)* · **245 tok/s** @ C8 | Everyday fast coding & multi-agent workflows |
+| **`Qwen4-35B-A3B-NVFP4`** *(default)* | ~47 GB | ~46 GiB | ~20 s | **~114 / 170 / 284 tok/s** *(DFlash2 + Suffix: code / struct / edit)* · **245 tok/s** @ C8 | Everyday fast coding & multi-agent workflows |
 | **`Qwen3.8-Flash-Next-NVFP4`** | ~136 GB | ~86 GiB *(full resident)* | ~70 s | **~36–43 tok/s** *(native MTP-3 + Suffix)* | Larger 48-layer / 512-expert model on 1 Spark |
 
 > **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
@@ -121,7 +121,7 @@ curl http://localhost:8089/v1/models
 
 ## Benchmarks (`Qwen4-35B-A3B`, NVIDIA DGX Spark)
 
-- **Single-stream (`v0.1.8`)**: **`110.6`** code / **`74.7`** prose / **`170.2`** structured tok/s · **`4,706 tok/s`** 32K cold prefill (`0.03 s` cached) · **`20.0 / 20.0`** SparkModelBench fidelity (`24/24` 2-hop needles up to 128K)
+- **Single-stream (`main`)**: **`114`** code / **`75`** prose / **`170`** structured / **`284`** code-edit tok/s *(DFlash2 + Suffix `T<=16`)* · **`5,003 tok/s`** 32K cold prefill (`0.03 s` cached) · **`20.0 / 20.0`** SparkModelBench fidelity (`24/24` 2-hop needles up to 128K)
 - **Multi-agent (`main`)**: **`181.8 tok/s`** at 4 agents · **`245.4 tok/s`** at 8 agents (batched DFlash2 `B<=8` + BF16 TC `M>8` LM-head + fused GDN state backup)
 
 ![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)

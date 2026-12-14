@@ -78,6 +78,15 @@ extern "C" {
         src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_swizzled: *mut u8,
         dst_act_s2: *mut f32, m: i32, k: i32,
     );
+    pub fn cublaslt_gemm_nvfp4_nt_moe_multi(
+        num_active: i32, n: i32, k: i32,
+        slots_host: *const i32, ci_pads_host: *const i32,
+        pad_offs_host: *const i32, sc_row_offs_host: *const i32,
+        act_fp4_all: *const u8, act_sc_all: *const u8, act_sc_stride: usize,
+        w_all: *const u8, w_expert_bytes: usize,
+        w_sc_all: *const u8, w_sc_expert_bytes: usize,
+        out_bf16_all: *mut c_void,
+    ) -> i32;
     pub fn cublaslt_gemm_nvfp4_nt(
         m: i32, n: i32, k: i32,
         a_fp4: *const u8, a_scale_swz: *const u8,
@@ -349,6 +358,17 @@ extern "C" {
     pub fn launch_moe_gather_quantize_nvfp4(
         src_bf16: *const c_void, tok_indices: *const i32,
         dst_fp4: *mut u8, dst_scale_swizzled: *mut u8, m: i32, k: i32,
+    );
+    pub fn launch_moe_gather_nvfp4_swizzle_batched(
+        src_fp4: *const u8, src_scale: *const u8, tok_indices: *const i32,
+        expert_meta: *const i32, dst_fp4_all: *mut u8, dst_scale_swz_all: *mut u8,
+        num_active: i32, max_m_pad: i32, k: i32,
+    );
+    pub fn launch_moe_silu_mul_quantize_nvfp4_batched(
+        gate_up_all_bf16: *const c_void,
+        s2_gate_dev: *const f32, s2_up_dev: *const f32, expert_meta: *const i32,
+        dst_fp4_all: *mut u8, dst_scale_swz_all: *mut u8,
+        num_active: i32, max_m_pad: i32, k: i32,
     );
     pub fn launch_moe_silu_mul_quantize_nvfp4(
         gate_up_bf16: *const c_void,

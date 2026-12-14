@@ -69,6 +69,15 @@ void launch_quantize_bf16_act_to_nvfp4_swizzled(
     const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_swizzled,
     float* dst_act_s2, int M, int K
 );
+int cublaslt_gemm_nvfp4_nt_moe_multi(
+    int num_active, int n, int k,
+    const int32_t* slots_host, const int32_t* ci_pads_host,
+    const int32_t* pad_offs_host, const int32_t* sc_row_offs_host,
+    const uint8_t* act_fp4_all, const uint8_t* act_sc_all, size_t act_sc_stride,
+    const uint8_t* w_all, size_t w_expert_bytes,
+    const uint8_t* w_sc_all, size_t w_sc_expert_bytes,
+    void* out_bf16_all
+);
 int cublaslt_gemm_nvfp4_nt(
     int m, int n, int k,
     const uint8_t* a_fp4, const uint8_t* a_scale_swz,
@@ -313,6 +322,17 @@ void launch_logprob_targets_f32(
 void launch_moe_gather_quantize_nvfp4(
     const void* src_bf16, const int32_t* tok_indices,
     uint8_t* dst_fp4, uint8_t* dst_scale_swizzled, int M, int K
+);
+void launch_moe_gather_nvfp4_swizzle_batched(
+    const uint8_t* src_fp4, const uint8_t* src_scale, const int32_t* tok_indices,
+    const int32_t* expert_meta, uint8_t* dst_fp4_all, uint8_t* dst_scale_swz_all,
+    int num_active, int max_m_pad, int K
+);
+void launch_moe_silu_mul_quantize_nvfp4_batched(
+    const void* gate_up_all_bf16,
+    const float* s2_gate_dev, const float* s2_up_dev, const int32_t* expert_meta,
+    uint8_t* dst_fp4_all, uint8_t* dst_scale_swz_all,
+    int num_active, int max_m_pad, int K
 );
 void launch_moe_silu_mul_quantize_nvfp4(
     const void* gate_up_bf16,
