@@ -247,6 +247,16 @@ impl ShardedSafeTensors {
             .advise_range(memmap2::Advice::Random, loc.1, loc.2 - loc.1)
     }
 
+    /// Advise the OS kernel to prefetch this tensor's mmap range into page cache (`MADV_SEQUENTIAL` + `MADV_WILLNEED`).
+    pub fn advise_willneed(&self, loc: (usize, usize, usize)) -> std::io::Result<()> {
+        let _ = self.shards[loc.0]
+            .mmap
+            .advise_range(memmap2::Advice::Sequential, loc.1, loc.2 - loc.1);
+        self.shards[loc.0]
+            .mmap
+            .advise_range(memmap2::Advice::WillNeed, loc.1, loc.2 - loc.1)
+    }
+
     pub fn upload_device(&self, name: &str) -> Result<DeviceBuf> {
         let (bytes, _) = self.get_bytes(name)?;
         DeviceBuf::from_bytes(bytes)
