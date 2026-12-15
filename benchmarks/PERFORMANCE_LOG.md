@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-15 | `v0.1.13` candidate (Zero-Atomic MoE Down + 4-Warp HC + Fused GDN Backup/Rollback + GPU HMM PLE Gather) | candidate | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **120.8 code / 77.0 prose / 185.6 struct** *(SparkModelBench A+B+C clean run; D pending full rerun)* | **202.4 agg** *(C4 155.2, C8 202.4)* | — | — | **0.03 s** *(32K replay 1.18M; 262K 4.56M)* |
 | 2026-12-14 | `v0.1.8` (Zero-Scatter MoE Gather-Reduce + Pre-Quant NVFP4 Gather + `HC_TILE=512` + Adaptive DFlash2) | `0a48fd2` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **110.6 code / 74.7 prose / 170.2 struct** *(SparkModelBench)* | **181.8 agg** *(C4 147.4, C8 code)* | — | — | **0.03 s** *(32K replay 1.26M; 262K 4.59M)* |
 | 2026-12-13 | `v0.1.7` (Adaptive DFlash2 `T=2..8` + Bank-Conflict-Free FP32 Q2 LM-Head + Coalesced FP8 HC) | `bea42a6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **106.6 code / 72.9 prose / 178.5 struct** *(SparkModelBench)* | **177.5 agg** *(C4 145.7, C8 code)* | — | — | **0.03 s** *(32K replay, 1.27M tok/s; 262K 4.25M)* |
 | 2026-12-13 | `v0.1.6` (FP8 Dense/HC + Q2/BF16 LM-head + DFlash2 + L2-HC + FP8 TC) | `f9d09c8` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **90.4 code / 126.3 struct** *(SparkModelBench)* | **175.7 agg** *(C8 code)* | — | — | **0.03 s** *(32K replay, 1.28M tok/s)* |
@@ -16,6 +17,18 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-15` — `v0.1.13` candidate (Zero-Atomic MoE Down + 4-Warp HC + Fused GDN Backup/Rollback + GPU HMM PLE Gather)
+
+### What Changed
+- **Zero-Atomic Grouped MoE Down-Projection (`moe_nvfp4_down_grouped_noatomic_kernel`) + coalesced L2 slot reduction:** removes `atomicAdd` contention and `cudaMemsetAsync` in the small-T grouped MoE path (`14.989 → 14.006 ms/step` microbench, bit-exact).
+- **4-Warp/Row `hc_mix_down_silu_inject_fp8_kernel`:** raises occupancy (`5.4 → 21.7 warps/SM`), `0.984 → 0.657 ms` across 80 calls at `M=6`.
+- **Fused in-kernel GDN SSM backup/rollback:** eliminates 60 `cudaMemcpy` calls (`240 MB` D2D traffic per verify+rollback step).
+- **Zero-copy GPU HMM/ATS PLE gather (`TORTOISE_PLE_GPU=0` forces CPU worker pool):** direct GPU reads of page-warmed PLE mmap shards; selective A/B `97.7 → 100.9 tok/s` (`+3.3%`), 100% bit-exact. Full 7-lane rerun with this change is pending.
+- **SparkModelBench 7-lane clean run (A+B+C, `runs/tortoise-v0113-clean`):** `120.82` code / `77.03` prose / `185.65` structured tok/s; `155.22` C4 / `202.39` C8 aggregate; prefill `4,966 / 5,009 / 4,899 / 4,365 / 4,105 tok/s` (8K–262K cold); `24/24` needles; fidelity `0.92489` overall NLL (`1.32616` short / `0.61621` 32K); `35.44 s` median staggered C4.
+- **Baseline (`runs/tortoise-v0112`):** `106.70` code / `74.49` prose / `177.27` structured tok/s; `128.11` C4 / `175.00` C8; fidelity `0.92438` overall NLL; `24/24` needles.
 
 ---
 
