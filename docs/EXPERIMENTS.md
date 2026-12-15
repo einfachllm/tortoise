@@ -65,6 +65,10 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 | 12 | **Transposed SMEM `s_x[M][8][32]` + 4-reg streaming in `fp8_gemm_small_m_nt_kernel`** | `nsys` `B=1` code decode: `M=2`: `28.3 → 29.3 µs` (+3.5% slower), `M=4`: `29.1 → 30.7 µs` (+5.5% slower) | `x` (`4–16 KB`) already fits in L1/L2 cache; 8 `__syncthreads()` barriers per `K=2048` added more latency than L1 reads. Reverted. |
 | 13 | **Uniform `--dense-dtype nvfp4 --hc-dtype nvfp4` (existing HC kernels)** | `nsys`: `nvfp4_gemm_small_m_nt<8,2>` was **-26% faster** (`20.9` vs `28.3 µs`), **but `hc_*_nvfp4_kernel<0>` was 1.7× slower** (`22.6` vs `12.9 µs` FP8 HC), netting only `79.5 → 83.7 tok/s` (+5.3%) | Slow dynamic-M `<0>` NVFP4 HC kernels wiped out most NVFP4 dense gains, and uniform NVFP4 breaks prefill NLL (§3 #1). Solved by **Dual-Resident `--dense-dtype dual` + `--hc-dtype fp8`** (§2E). |
 | 14 | **`--lm-head-dtype fp8` vs `q2bf16` Quality A/B** | Both scored **9/12** RigMark Quality (`go-transfer-ledger` PASS; `go-worker-pool` missed only `gofmt`); `fp8` was slower and lost `json_fields` on `security-boundary` | Confirmed `q2bf16` LM-head is not hurting agent quality while staying faster than `fp8`. |
+| 15 | **Extending `nvfp4_gemm_small_m_nt` from `M <= 5` to `M <= 8`** | `structured`: `195.2 → 135.8 tok/s` (-30.4%), `C4`: `173.6 → 167.7`, `C8`: `225.8 → 218.1` | At `M=6..8`, SIMT `nvfp4_gemm_small_m_nt` (`38.1 µs`) is slower than `cublaslt_gemm_nvfp4_nt` Tensor Cores (`20.6 µs`). Keep `M <= 5` crossover. |
+| 16 | **Extending QSA sparse per-token loop from `T <= 8` to `T <= 16`** | Contributed to `structured` regression (`195.2 → 135.8 tok/s`) on `--suffix` `T=9..16` matches | Launching 4 kernels per token (`64` launches at `T=16`) is slower than the single fused kernel. Keep `T <= 8`. |
+| 17 | **NVFP4 `hc_mix_up_streams_nvfp4_kernel` (static `M=1..8`)** | `nsys`: `13.8 / 19.8 / 24.6 µs` at `M=2/3/4` vs FP8 `13.4 / 16.4 / 18.3 µs` | `mix_up` weight is only `1 MB` (100% L2-resident on GB10), so FP4 dequant + SMEM bank conflicts make it compute-bound vs FP8. Keep FP8 `mix_up` inside `--hc-dtype dual`. |
+| 18 | **`ld.global.cs.v4.u32` (L2 cache-bypass) on MoE experts** | `nsys`: `moe_nvfp4_gate_up` `118.3 → 125.7 µs` (+6.3%), `moe_nvfp4_down` `71.0 → 76.5 µs` (+7.7%) | Hot experts reuse the 24 MB L2 across consecutive verify steps; bypassing L2 hurts MoE. Reverted on MoE, kept on Dense + HC `mix_down` (§2F). |
 
 ---
 
@@ -84,6 +88,14 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
   - Fidelity: **`0.92527`** overall NLL (`1.32616` short / `0.61689` 32K, `0` non-finite) — **exact `20.0 / 20.0`!**
   - RigMark Quality: **`9/12`** (`go-worker-pool` **PASS** incl. `gofmt: true` in `65.7 s`; `python-expiry` `9.4 s`, `node-idempotency` `17.7 s`)
   - **Projected SparkIndex:** **~68.7** (`+1.3` vs `v0.1.14` `67.4`, **+2.1** vs `v0.1.8` `66.6` → **#18** in `Qwen4-35B-A3B` `tp1-128gb`).
+
+### F. 4-Warp Static-`M` NVFP4 HC `mix_down` (`--hc-dtype dual`) + Selective `ld.global.cs.v4.u32` on Dense/HC
+- **Change:** Upgraded `hc_mix_down_silu_inject_nvfp4_kernel` to 4 warps/row (`21.7` warps/SM) + static `M=1..8` + 16-reg reuse (`22.6 → 10.0 µs`, **-22.5% faster than FP8 HC** `12.9 µs`), paired with coalesced FP8 `mix_up` inside `--hc-dtype dual` (`M <= 8` decode, FP8 prefill `M > 8`). Added `ld.global.cs.v4.u32` streaming loads to `nvfp4_gemm_small_m_nt` (`20.9 → 19.6 µs`, **-6.2%**) and `hc_mix_down_silu_inject_nvfp4` (keeping `hc_mix_up_fp8` hotter in L2: `16.4 → 15.2 µs`, **-7.3%**).
+- **Silicon Verification (`--dense-dtype dual --hc-dtype dual` vs `v0.1.14`):**
+  - Single-prompt decode: `79.5 → 93.9 tok/s` (**+18.1%**)
+  - RigMark Decode: **`131.2`** code (+7.5%, peak `138.0`) / **`82.9`** prose (+7.4%, peak `87.8`) / **`204.3`** structured (+10.4%, peak `207.6`)
+  - RigMark Concurrency: **`117.1`** C2 (+14.9%) / **`170.0`** C4 (+6.9%) / **`218.6`** C8 (peak **`230.8`**)
+  - Staggered C4: **`31.59 s`** median (best `31.21 s`, max gap **`0.55 s`** across all 4 rounds, 4/4 full)
 
 ---
 
