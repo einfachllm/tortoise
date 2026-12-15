@@ -1,0 +1,1327 @@
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::net::{TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::ServeArgs;
+
+/// Top-level `tortoise` CLI (clean subcommands for humans; raw flags fall through to `ServeArgs`).
+#[derive(Parser, Debug)]
+#[command(
+    name = "tortoise",
+    version,
+    about = "Tortoise — fast local AI inference engine for NVIDIA Blackwell GPUs",
+    long_about = "Tortoise — fast local AI inference engine for NVIDIA Blackwell GPUs.\n\nRun `tortoise` with no arguments for the interactive guided setup and launcher."
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CliCommand {
+    /// Start a model with optimal presets (downloads it first if missing)
+    Run(RunArgs),
+    /// Download a supported model (and its DFlash2 fast-mode drafter)
+    Pull(PullArgs),
+    /// List supported models and their local download status
+    #[command(visible_alias = "ls")]
+    Models(ModelsArgs),
+    /// Check GPU, memory, disk space, Hugging Face CLI, and port availability
+    Doctor,
+    /// View or update saved Tortoise preferences (~/.config/tortoise/config.json)
+    Config(ConfigArgs),
+    /// Advanced: start the engine directly with raw low-level flags
+    Serve(ServeArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RunArgs {
+    /// Model name (`qwen4`, `flash-next`) or path to a local model folder
+    pub model: Option<String>,
+    /// Bind address (default: saved preference or 0.0.0.0)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Port to listen on (default: saved preference or 8089)
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Override context window length
+    #[arg(long)]
+    pub max_context: Option<usize>,
+    /// Override maximum concurrent slots
+    #[arg(long)]
+    pub max_slots: Option<usize>,
+    /// Optional GPU/RAM budget in GiB for hot MoE experts (streams cold experts from SSD)
+    #[arg(long)]
+    pub expert_cache_gb: Option<f64>,
+    /// Directory where models are stored (default: saved preference or ~/models)
+    #[arg(long)]
+    pub models_dir: Option<PathBuf>,
+    /// Disable DFlash2 speculative drafter
+    #[arg(long)]
+    pub no_draft: bool,
+    /// Disable CPU Suffix Automaton speculative drafting
+    #[arg(long)]
+    pub no_suffix: bool,
+    /// Never ask interactive questions (auto-download if missing)
+    #[arg(long)]
+    pub no_prompt: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PullArgs {
+    /// Model to download: `qwen4` or `flash-next`
+    pub model: String,
+    /// Directory where models are stored (default: saved preference or ~/models)
+    #[arg(long)]
+    pub models_dir: Option<PathBuf>,
+    /// Skip downloading the DFlash2 fast-mode drafter
+    #[arg(long)]
+    pub no_draft: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ModelsArgs {
+    /// Directory where models are stored (default: saved preference or ~/models)
+    #[arg(long)]
+    pub models_dir: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ConfigArgs {
+    /// Set default models directory
+    #[arg(long)]
+    pub models_dir: Option<PathBuf>,
+    /// Set default bind host (e.g. 127.0.0.1 or 0.0.0.0)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Set default port
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Reset saved configuration to defaults
+    #[arg(long)]
+    pub reset: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ModelSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub tagline: &'static str,
+    pub folder_name: &'static str,
+    pub hf_repo: &'static str,
+    pub draft_folder_name: &'static str,
+    pub draft_hf_repo: &'static str,
+    pub disk_gb: u64,
+    pub draft_size_label: &'static str,
+    pub ram_gib: u64,
+}
+
+pub const MODEL_CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        id: "qwen4",
+        display_name: "Qwen4-35B-A3B",
+        tagline: "Fast coding (recommended)",
+        folder_name: "Qwen4-35B-A3B-NVFP4",
+        hf_repo: "RadixArk/Qwen4-35B-A3B-NVFP4",
+        draft_folder_name: "Qwen4-35B-A3B-Dflash2",
+        draft_hf_repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
+        disk_gb: 47,
+        draft_size_label: "~0.8 GB",
+        ram_gib: 47,
+    },
+    ModelSpec {
+        id: "flash-next",
+        display_name: "Qwen3.8-Flash-Next",
+        tagline: "Larger, smarter model",
+        folder_name: "Qwen3.8-Flash-Next-NVFP4",
+        hf_repo: "nvidia/Qwen3.8-Flash-Next-NVFP4",
+        draft_folder_name: "Qwen3.8-Flash-Next-DFlash2",
+        draft_hf_repo: "incoai/Qwen3.8-Flash-Next-DFlash2",
+        disk_gb: 136,
+        draft_size_label: "~1.2 GB",
+        ram_gib: 97,
+    },
+];
+
+// --- Minimal ANSI styling (auto-disabled when stdout is not a TTY or NO_COLOR is set) ---
+struct Style {
+    color: bool,
+}
+
+impl Style {
+    fn detect() -> Self {
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        Self {
+            color: !no_color && io::stdout().is_terminal(),
+        }
+    }
+
+    fn wrap(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn bold(&self, s: &str) -> String { self.wrap("1", s) }
+    fn dim(&self, s: &str) -> String { self.wrap("2", s) }
+    fn green(&self, s: &str) -> String { self.wrap("32", s) }
+    fn yellow(&self, s: &str) -> String { self.wrap("33", s) }
+    fn cyan(&self, s: &str) -> String { self.wrap("36", s) }
+    fn bold_green(&self, s: &str) -> String { self.wrap("1;32", s) }
+
+    fn status_pill(&self, status: DownloadStatus, with_draft: bool) -> String {
+        match status {
+            DownloadStatus::Ready if with_draft => self.green("● ready (DFlash2)"),
+            DownloadStatus::Ready => self.green("● ready"),
+            DownloadStatus::Incomplete => self.yellow("◐ partial (will resume)"),
+            DownloadStatus::NotDownloaded => self.dim("○ not downloaded"),
+        }
+    }
+}
+
+pub fn lookup_model(name: &str) -> Option<&'static ModelSpec> {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "qwen4" | "qwen4-35b" | "qwen4-35b-a3b" | "qwen4-35b-a3b-nvfp4" => Some(&MODEL_CATALOG[0]),
+        "flash-next" | "flashnext" | "qwen3.8" | "qwen3.8-flash-next" | "qwen3.8-flash-next-nvfp4" => {
+            Some(&MODEL_CATALOG[1])
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserConfig {
+    pub models_dir: PathBuf,
+    pub last_model: Option<String>,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub setup_completed: bool,
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        Self {
+            models_dir: default_models_dir(),
+            last_model: None,
+            host: "0.0.0.0".to_string(),
+            port: 8089,
+            setup_completed: false,
+        }
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn default_models_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("MODELS_DIR") {
+        if !env_dir.trim().is_empty() {
+            return expand_tilde(&env_dir);
+        }
+    }
+    home_dir().join("models")
+}
+
+pub fn config_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("tortoise").join("config.json");
+        }
+    }
+    home_dir().join(".config").join("tortoise").join("config.json")
+}
+
+pub fn load_config() -> UserConfig {
+    let path = config_path();
+    if let Ok(text) = fs::read_to_string(&path) {
+        if let Ok(mut cfg) = serde_json::from_str::<UserConfig>(&text) {
+            if let Ok(env_dir) = std::env::var("MODELS_DIR") {
+                if !env_dir.trim().is_empty() {
+                    cfg.models_dir = expand_tilde(&env_dir);
+                }
+            }
+            return cfg;
+        }
+    }
+    UserConfig::default()
+}
+
+pub fn save_config(cfg: &UserConfig) -> Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(cfg)?;
+    fs::write(&path, format!("{json}\n"))?;
+    Ok(())
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        home_dir()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+pub fn display_path(p: &Path) -> String {
+    let home = home_dir();
+    if let Ok(stripped) = p.strip_prefix(&home) {
+        if stripped.as_os_str().is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", stripped.display())
+        }
+    } else {
+        p.display().to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Ready,
+    Incomplete,
+    NotDownloaded,
+}
+
+pub fn resolve_model_folder(models_dir: &Path, folder_name: &str) -> PathBuf {
+    let local = PathBuf::from(".").join(folder_name);
+    if local.is_dir() && local.join("config.json").is_file() {
+        return local;
+    }
+    models_dir.join(folder_name)
+}
+
+pub fn model_status(dir: &Path) -> DownloadStatus {
+    if dir.join(".tortoise-downloading").exists() {
+        DownloadStatus::Incomplete
+    } else if dir.join("config.json").is_file() {
+        DownloadStatus::Ready
+    } else {
+        DownloadStatus::NotDownloaded
+    }
+}
+
+pub struct HardwareInfo {
+    pub gpu_name: Option<String>,
+    pub gpu_vram_gib: Option<u64>,
+    pub compute_cap: Option<String>,
+    pub system_ram_gib: Option<u64>,
+}
+
+pub fn detect_hardware() -> HardwareInfo {
+    let mut gpu_name = None;
+    let mut gpu_vram_gib = None;
+    let mut compute_cap = None;
+
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,memory.total,compute_cap",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(first_line) = stdout.lines().next() {
+                let parts: Vec<&str> = first_line.split(',').map(|s| s.trim()).collect();
+                if let Some(name) = parts.first() {
+                    if !name.is_empty() {
+                        gpu_name = Some((*name).to_string());
+                    }
+                }
+                if let Some(mem) = parts.get(1) {
+                    if let Ok(mib) = mem.parse::<u64>() {
+                        gpu_vram_gib = Some((mib + 512) / 1024);
+                    }
+                }
+                if let Some(cc) = parts.get(2) {
+                    if !cc.is_empty() {
+                        compute_cap = Some((*cc).to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let system_ram_gib = fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some((kib + 524_288) / 1_048_576);
+            }
+        }
+        None
+    });
+
+    HardwareInfo {
+        gpu_name,
+        gpu_vram_gib,
+        compute_cap,
+        system_ram_gib,
+    }
+}
+
+impl HardwareInfo {
+    pub fn effective_gpu_ram_gib(&self) -> Option<u64> {
+        self.gpu_vram_gib.or(self.system_ram_gib)
+    }
+
+    pub fn summary_line(&self) -> String {
+        match (&self.gpu_name, self.gpu_vram_gib, self.system_ram_gib) {
+            (Some(gpu), Some(vram), _) => format!("{gpu} · {vram} GiB VRAM"),
+            (Some(gpu), None, Some(ram)) => format!("{gpu} · {ram} GiB RAM"),
+            (Some(gpu), None, None) => gpu.clone(),
+            (None, _, Some(ram)) => format!("No GPU detected · {ram} GiB RAM"),
+            (None, _, None) => "No GPU detected".to_string(),
+        }
+    }
+}
+
+pub fn free_disk_gb(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            probe = PathBuf::from("/");
+            break;
+        }
+    }
+    let out = Command::new("df")
+        .args(["-BG", "--output=avail"])
+        .arg(&probe)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.lines().nth(1)?.trim();
+    let num = line.trim_end_matches('G').trim();
+    num.parse::<u64>().ok()
+}
+
+pub fn detect_lan_ip() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let addr = sock.local_addr().ok()?;
+    let ip = addr.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+fn is_interactive(no_prompt_flag: bool) -> bool {
+    if no_prompt_flag {
+        return false;
+    }
+    if let Ok(v) = std::env::var("TORTOISE_NO_PROMPT") {
+        if !v.is_empty() && v != "0" {
+            return false;
+        }
+    }
+    io::stdin().is_terminal() || fs::OpenOptions::new().read(true).open("/dev/tty").is_ok()
+}
+
+struct Prompter {
+    reader: BufReader<Box<dyn io::Read>>,
+}
+
+impl Prompter {
+    fn open() -> Result<Self> {
+        if let Ok(tty) = fs::OpenOptions::new().read(true).open("/dev/tty") {
+            Ok(Self {
+                reader: BufReader::new(Box::new(tty)),
+            })
+        } else {
+            Ok(Self {
+                reader: BufReader::new(Box::new(io::stdin())),
+            })
+        }
+    }
+
+    fn ask(&mut self, prompt: &str, default: &str) -> Result<String> {
+        let mut out = io::stdout();
+        write!(out, "{prompt} ")?;
+        out.flush()?;
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(default.to_string());
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            Ok(default.to_string())
+        } else {
+            Ok(trimmed.to_string())
+        }
+    }
+
+    fn yes_no(&mut self, question: &str, default_yes: bool) -> Result<bool> {
+        let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+        let def = if default_yes { "y" } else { "n" };
+        let ans = self.ask(&format!("{question} {hint}"), def)?;
+        Ok(ans.to_ascii_lowercase().starts_with('y'))
+    }
+}
+
+fn find_hf_cli() -> Option<PathBuf> {
+    for bin in ["hf", "huggingface-cli"] {
+        if let Ok(out) = Command::new("which").arg(bin).output() {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    return Some(PathBuf::from(p));
+                }
+            }
+        }
+        let local = home_dir().join(".local/bin").join(bin);
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    None
+}
+
+fn ensure_hf_cli(interactive: bool, prompter: Option<&mut Prompter>) -> Result<PathBuf> {
+    if let Some(path) = find_hf_cli() {
+        return Ok(path);
+    }
+
+    println!();
+    println!("The Hugging Face CLI (`hf`) is needed to download model weights.");
+
+    let should_install = if interactive {
+        if let Some(p) = prompter {
+            p.yes_no("Install it now (`pip install --user -U huggingface_hub`)?", true)?
+        } else {
+            true
+        }
+    } else {
+        true
+    };
+
+    if should_install {
+        println!("Installing huggingface_hub...");
+        let status = Command::new("python3")
+            .args(["-m", "pip", "install", "--user", "-U", "huggingface_hub"])
+            .status()
+            .or_else(|_| {
+                Command::new("pip")
+                    .args(["install", "--user", "-U", "huggingface_hub"])
+                    .status()
+            });
+        if let Ok(s) = status {
+            if s.success() {
+                if let Some(path) = find_hf_cli() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+
+    bail!("Hugging Face CLI (`hf`) not found. Install it with: pip install -U huggingface_hub")
+}
+
+fn download_repo(
+    hf_bin: &Path,
+    repo: &str,
+    target_dir: &Path,
+    size_label: &str,
+) -> Result<()> {
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("failed to create {}", target_dir.display()))?;
+    let marker = target_dir.join(".tortoise-downloading");
+    fs::write(&marker, b"downloading\n")?;
+
+    println!();
+    println!("Downloading {repo} ({size_label})");
+    println!("  Destination: {}", display_path(target_dir));
+    if let Some(free) = free_disk_gb(target_dir) {
+        println!("  Free space:  {free} GB");
+    }
+    println!("  (Safe to interrupt with Ctrl+C — rerun `tortoise` to resume.)");
+    println!();
+
+    let status = Command::new(hf_bin)
+        .args(["download", repo, "--local-dir"])
+        .arg(target_dir)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .with_context(|| format!("failed to launch {}", hf_bin.display()))?;
+
+    if !status.success() {
+        bail!("download of {repo} exited with status {status}");
+    }
+
+    let _ = fs::remove_file(&marker);
+    Ok(())
+}
+
+pub fn build_serve_args_for_dir(
+    model_dir: PathBuf,
+    models_dir: &Path,
+    host: String,
+    port: u16,
+    max_context_override: Option<usize>,
+    max_slots_override: Option<usize>,
+    expert_cache_gb: Option<f64>,
+    no_draft: bool,
+    no_suffix: bool,
+) -> Result<ServeArgs> {
+    let cfg_path = model_dir.join("config.json");
+    if !cfg_path.is_file() || model_dir.join(".tortoise-downloading").exists() {
+        bail!(
+            "Model not found (or download unfinished) in: {}\nRun `tortoise` to download and start a model.",
+            model_dir.display()
+        );
+    }
+
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let is_flash_next = cfg_text.contains("\"qwen4_exp\"");
+
+    let env_opt = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+
+    let (max_context, max_slots, dense_dtype, hc_dtype, lm_head_dtype, default_draft_folder, default_mtp) =
+        if is_flash_next {
+            (
+                max_context_override
+                    .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
+                    .unwrap_or(65536),
+                max_slots_override
+                    .or_else(|| env_opt("MAX_SLOTS").and_then(|v| v.parse().ok()))
+                    .unwrap_or(4),
+                env_opt("DENSE_DTYPE").unwrap_or_else(|| "fp8".to_string()),
+                env_opt("HC_DTYPE").unwrap_or_else(|| "fp8".to_string()),
+                env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "fp8".to_string()),
+                MODEL_CATALOG[1].draft_folder_name,
+                3usize,
+            )
+        } else {
+            (
+                max_context_override
+                    .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
+                    .unwrap_or(270336),
+                max_slots_override
+                    .or_else(|| env_opt("MAX_SLOTS").and_then(|v| v.parse().ok()))
+                    .unwrap_or(8),
+                env_opt("DENSE_DTYPE").unwrap_or_else(|| "dual".to_string()),
+                env_opt("HC_DTYPE").unwrap_or_else(|| "dual".to_string()),
+                env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
+                MODEL_CATALOG[0].draft_folder_name,
+                1usize,
+            )
+        };
+
+    let explicit_mtp = env_opt("MTP").and_then(|v| v.parse::<usize>().ok());
+    let draft_dir_candidate = env_opt("DRAFT_DIR")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|| resolve_model_folder(models_dir, default_draft_folder));
+
+    let use_draft = !no_draft
+        && !(is_flash_next && explicit_mtp.is_some())
+        && model_status(&draft_dir_candidate) == DownloadStatus::Ready;
+
+    let draft_dir = if use_draft {
+        Some(draft_dir_candidate)
+    } else {
+        None
+    };
+
+    let draft_k = env_opt("DRAFT_K")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mtp = if draft_dir.is_some() {
+        0
+    } else {
+        explicit_mtp.unwrap_or(default_mtp)
+    };
+    let suffix = !no_suffix && env_opt("SUFFIX").map(|v| v != "0").unwrap_or(true);
+    let expert_cache_gb = expert_cache_gb
+        .or_else(|| env_opt("EXPERT_CACHE_GB").and_then(|v| v.parse().ok()));
+
+    Ok(ServeArgs {
+        model_dir,
+        draft_dir,
+        draft_k,
+        mtp,
+        suffix,
+        host,
+        port,
+        max_context,
+        max_slots,
+        max_stored_responses: 32,
+        prefill_chunk_busy: 2048,
+        prefill_share: 1.0,
+        prefill_batch_tokens: 16384,
+        dense_dtype,
+        lm_head_dtype,
+        hc_dtype,
+        selftest_prefill: false,
+        expert_cache_gb,
+        print_config: false,
+    })
+}
+
+pub fn print_loading_banner(args: &ServeArgs) {
+    let st = Style::detect();
+    let model_folder = args
+        .model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let is_flash = model_folder.to_ascii_lowercase().contains("flash");
+    let eta = if is_flash { "~75-84 s" } else { "~20 s" };
+    let spec_label = if args.draft_dir.is_some() {
+        if args.suffix { "DFlash2 + Suffix" } else { "DFlash2" }
+    } else if args.mtp > 0 {
+        if args.suffix { "MTP + Suffix" } else { "MTP" }
+    } else if args.suffix {
+        "Suffix"
+    } else {
+        "Standard"
+    };
+
+    println!();
+    println!("  {} {}", st.bold("Starting"), st.cyan(model_folder));
+    println!(
+        "  {}",
+        st.dim(&format!(
+            "Context {} · {} slots · {} · loads in {}",
+            args.max_context, args.max_slots, spec_label, eta
+        ))
+    );
+    println!();
+}
+
+pub fn print_ready_card(host: &str, port: u16, model_name: &str) {
+    let st = Style::detect();
+    let lan_url = if host == "0.0.0.0" || host == "::" {
+        detect_lan_ip().map(|ip| format!("http://{ip}:{port}/v1"))
+    } else {
+        None
+    };
+
+    let rule = st.dim("────────────────────────────────────────────────────────────");
+    println!();
+    println!("  {rule}");
+    println!("  {}", st.bold_green("✓ Tortoise is ready"));
+    println!();
+    println!("    {}  {}", st.dim("Model   "), st.bold(model_name));
+    println!("    {}  {}", st.dim("Base URL"), st.cyan(&format!("http://localhost:{port}/v1")));
+    if let Some(lan) = lan_url {
+        println!("    {}  {}", st.dim("LAN URL "), st.cyan(&lan));
+    }
+    println!("    {}  {} {}", st.dim("API Key "), "tortoise", st.dim("(any value works)"));
+    println!();
+    println!("    {}  curl http://localhost:{port}/v1/models", st.dim("Test    "));
+    println!("    {}  Ctrl+C", st.dim("Stop    "));
+    println!("  {rule}");
+    println!();
+}
+
+pub fn run_models_cmd(args: ModelsArgs) -> Result<()> {
+    let st = Style::detect();
+    let cfg = load_config();
+    let models_dir = args
+        .models_dir
+        .map(|p| expand_tilde(&p.to_string_lossy()))
+        .unwrap_or(cfg.models_dir);
+
+    let free_str = free_disk_gb(&models_dir)
+        .map(|gb| format!(" · {gb} GB free"))
+        .unwrap_or_default();
+
+    println!();
+    println!(
+        "  {}  {}",
+        st.bold("Models"),
+        st.dim(&format!("({}{free_str})", display_path(&models_dir)))
+    );
+    println!();
+
+    for (i, spec) in MODEL_CATALOG.iter().enumerate() {
+        let dir = resolve_model_folder(&models_dir, spec.folder_name);
+        let status = model_status(&dir);
+        let draft_dir = resolve_model_folder(&models_dir, spec.draft_folder_name);
+        let draft_ready = model_status(&draft_dir) == DownloadStatus::Ready;
+        println!(
+            "    {}) {} {}",
+            i + 1,
+            st.bold(&format!("{:<20}", spec.display_name)),
+            st.status_pill(status, draft_ready)
+        );
+        println!(
+            "       {}",
+            st.dim(&format!(
+                "id: {} · {} GB disk · {} GiB RAM",
+                spec.id, spec.disk_gb, spec.ram_gib
+            ))
+        );
+        println!();
+    }
+
+    println!(
+        "  {}",
+        st.dim("Run `tortoise` for guided setup, or `tortoise run qwen4` to start.")
+    );
+    println!();
+    Ok(())
+}
+
+pub fn run_doctor_cmd() -> Result<()> {
+    let st = Style::detect();
+    let cfg = load_config();
+    let hw = detect_hardware();
+
+    println!();
+    println!(
+        "  {}  {}",
+        st.bold("Tortoise Doctor"),
+        st.dim(&format!("v{}", env!("CARGO_PKG_VERSION")))
+    );
+    println!();
+
+    // GPU
+    match &hw.gpu_name {
+        Some(name) => {
+            let cc = hw.compute_cap.as_deref().unwrap_or("unknown");
+            let blackwell = cc.starts_with("12.");
+            let icon = if blackwell { st.green("✓") } else { st.yellow("!") };
+            let note = if blackwell {
+                format!("sm_{}, Blackwell", cc.replace('.', ""))
+            } else {
+                format!("sm_{} — needs Blackwell sm_120/sm_121", cc.replace('.', ""))
+            };
+            println!("    {icon} {:<9} {} {}", "GPU", name, st.dim(&format!("({note})")));
+        }
+        None => {
+            println!("    {} {:<9} {}", st.yellow("!"), "GPU", "not detected (nvidia-smi failed)");
+        }
+    }
+
+    // Memory
+    if let Some(vram) = hw.gpu_vram_gib {
+        println!("    {} {:<9} {vram} GiB VRAM", st.green("✓"), "Memory");
+    } else if let Some(ram) = hw.system_ram_gib {
+        println!("    {} {:<9} {ram} GiB unified RAM", st.green("✓"), "Memory");
+    }
+
+    // Disk
+    match free_disk_gb(&cfg.models_dir) {
+        Some(gb) => println!(
+            "    {} {:<9} {gb} GB free {}",
+            st.green("✓"),
+            "Disk",
+            st.dim(&format!("in {}", display_path(&cfg.models_dir)))
+        ),
+        None => println!(
+            "    {} {:<9} {}",
+            st.dim("·"),
+            "Disk",
+            display_path(&cfg.models_dir)
+        ),
+    }
+
+    // HF CLI
+    match find_hf_cli() {
+        Some(p) => println!("    {} {:<9} {}", st.green("✓"), "HF CLI", display_path(&p)),
+        None => println!(
+            "    {} {:<9} {}",
+            st.dim("·"),
+            "HF CLI",
+            st.dim("not installed (auto-installs on download)")
+        ),
+    }
+
+    // Port
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    match TcpListener::bind(&bind_addr) {
+        Ok(_) => println!(
+            "    {} {:<9} {} available {}",
+            st.green("✓"),
+            "Port",
+            cfg.port,
+            st.dim(&format!("({})", cfg.host))
+        ),
+        Err(_) => println!(
+            "    {} {:<9} {} in use {}",
+            st.yellow("!"),
+            "Port",
+            cfg.port,
+            st.dim(&format!("on {} — override with --port", cfg.host))
+        ),
+    }
+
+    // Config
+    let cfg_p = config_path();
+    let cfg_state = if cfg_p.is_file() { "saved" } else { "defaults" };
+    println!(
+        "    {} {:<9} {} {}",
+        st.dim("·"),
+        "Config",
+        display_path(&cfg_p),
+        st.dim(&format!("({cfg_state})"))
+    );
+
+    // Models
+    println!();
+    println!("  {}", st.bold("Models"));
+    for spec in MODEL_CATALOG {
+        let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name);
+        let status = model_status(&dir);
+        let fit = match hw.effective_gpu_ram_gib() {
+            Some(avail) if avail >= spec.ram_gib + 8 => "fits comfortably",
+            Some(avail) if avail >= spec.ram_gib => "fits",
+            Some(_) => "tight — use --expert-cache-gb",
+            None => "",
+        };
+        let fit_col = if fit.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", st.dim(&format!("· {fit}")))
+        };
+        println!(
+            "    {:<20} {}{}",
+            spec.display_name,
+            st.status_pill(status, false),
+            fit_col
+        );
+    }
+    println!();
+
+    Ok(())
+}
+
+pub fn run_config_cmd(args: ConfigArgs) -> Result<()> {
+    if args.reset {
+        let path = config_path();
+        if path.is_file() {
+            fs::remove_file(&path)?;
+        }
+        println!("Reset configuration to defaults ({}).", display_path(&path));
+        return Ok(());
+    }
+
+    let mut cfg = load_config();
+    let mut changed = false;
+
+    if let Some(dir) = args.models_dir {
+        cfg.models_dir = expand_tilde(&dir.to_string_lossy());
+        changed = true;
+    }
+    if let Some(host) = args.host {
+        cfg.host = host;
+        changed = true;
+    }
+    if let Some(port) = args.port {
+        cfg.port = port;
+        changed = true;
+    }
+
+    if changed {
+        cfg.setup_completed = true;
+        save_config(&cfg)?;
+        println!("Updated {}.", display_path(&config_path()));
+    }
+
+    println!("Current Tortoise configuration ({}):", display_path(&config_path()));
+    println!("  models_dir: {}", display_path(&cfg.models_dir));
+    println!("  host:       {}", cfg.host);
+    println!("  port:       {}", cfg.port);
+    println!(
+        "  last_model: {}",
+        cfg.last_model.as_deref().unwrap_or("(none)")
+    );
+    Ok(())
+}
+
+pub fn run_pull_cmd(args: PullArgs) -> Result<()> {
+    let spec = lookup_model(&args.model).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unknown model '{}'. Supported models: qwen4, flash-next",
+            args.model
+        )
+    })?;
+    let cfg = load_config();
+    let models_dir = args
+        .models_dir
+        .map(|p| expand_tilde(&p.to_string_lossy()))
+        .unwrap_or(cfg.models_dir);
+
+    let interactive = is_interactive(false);
+    let mut prompter = if interactive { Prompter::open().ok() } else { None };
+    let hf_bin = ensure_hf_cli(interactive, prompter.as_mut())?;
+
+    let model_dir = models_dir.join(spec.folder_name);
+    if model_status(&model_dir) != DownloadStatus::Ready {
+        download_repo(&hf_bin, spec.hf_repo, &model_dir, &format!("~{} GB", spec.disk_gb))?;
+    } else {
+        println!("{} is already downloaded at {}.", spec.display_name, display_path(&model_dir));
+    }
+
+    if !args.no_draft {
+        let draft_dir = models_dir.join(spec.draft_folder_name);
+        if model_status(&draft_dir) != DownloadStatus::Ready {
+            download_repo(&hf_bin, spec.draft_hf_repo, &draft_dir, spec.draft_size_label)?;
+        }
+    }
+
+    println!();
+    println!("Done! Start it anytime with: tortoise run {}", spec.id);
+    Ok(())
+}
+
+/// Interactive walkthrough (`tortoise` with no args) or direct preset launch (`tortoise run ...`).
+/// Returns `Ok(Some(ServeArgs))` when ready to start the engine, or `Ok(None)` if user quit.
+pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeArgs>> {
+    let mut cfg = load_config();
+    let env_host = std::env::var("HOST").ok().filter(|v| !v.trim().is_empty());
+    let env_port = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok());
+    let env_model = std::env::var("MODEL").ok().filter(|v| !v.trim().is_empty());
+    let env_model_dir = std::env::var("MODEL_DIR").ok().filter(|v| !v.trim().is_empty());
+
+    // Direct `tortoise run ...` or env-driven launch (e.g. `MODEL=qwen4 tortoise-start`)
+    if let Some(ra) = run_args {
+        let models_dir = ra
+            .models_dir
+            .clone()
+            .map(|p| expand_tilde(&p.to_string_lossy()))
+            .unwrap_or_else(|| cfg.models_dir.clone());
+        let host = ra.host.clone().or(env_host).unwrap_or_else(|| cfg.host.clone());
+        let port = ra.port.or(env_port).unwrap_or(cfg.port);
+        let interactive = is_interactive(ra.no_prompt);
+
+        let target = ra
+            .model
+            .clone()
+            .or(env_model)
+            .or_else(|| cfg.last_model.clone())
+            .unwrap_or_else(|| "qwen4".to_string());
+
+        let (model_dir, spec_opt) = if let Some(spec) = lookup_model(&target) {
+            (resolve_model_folder(&models_dir, spec.folder_name), Some(spec))
+        } else {
+            (expand_tilde(&target), None)
+        };
+
+        if let Some(spec) = spec_opt {
+            if model_status(&model_dir) != DownloadStatus::Ready {
+                let mut prompter = if interactive { Prompter::open().ok() } else { None };
+                let hf_bin = ensure_hf_cli(interactive, prompter.as_mut())?;
+                download_repo(
+                    &hf_bin,
+                    spec.hf_repo,
+                    &model_dir,
+                    &format!("~{} GB", spec.disk_gb),
+                )?;
+                if !ra.no_draft {
+                    let draft_dir = models_dir.join(spec.draft_folder_name);
+                    if model_status(&draft_dir) != DownloadStatus::Ready {
+                        download_repo(
+                            &hf_bin,
+                            spec.draft_hf_repo,
+                            &draft_dir,
+                            spec.draft_size_label,
+                        )?;
+                    }
+                }
+            }
+            cfg.last_model = Some(spec.id.to_string());
+            cfg.models_dir = models_dir.clone();
+            cfg.host = host.clone();
+            cfg.port = port;
+            cfg.setup_completed = true;
+            let _ = save_config(&cfg);
+        }
+
+        let serve = build_serve_args_for_dir(
+            model_dir,
+            &models_dir,
+            host,
+            port,
+            ra.max_context,
+            ra.max_slots,
+            ra.expert_cache_gb,
+            ra.no_draft,
+            ra.no_suffix,
+        )?;
+        print_loading_banner(&serve);
+        return Ok(Some(serve));
+    }
+
+    // If MODEL_DIR or MODEL is set in the environment, skip prompts (backwards compat with start.sh)
+    if env_model_dir.is_some() || env_model.is_some() || !is_interactive(false) {
+        let models_dir = cfg.models_dir.clone();
+        let host = env_host.unwrap_or_else(|| cfg.host.clone());
+        let port = env_port.unwrap_or(cfg.port);
+        let model_dir = if let Some(dir) = env_model_dir {
+            expand_tilde(&dir)
+        } else {
+            let model_key = env_model
+                .or_else(|| cfg.last_model.clone())
+                .unwrap_or_else(|| "qwen4".to_string());
+            let spec = lookup_model(&model_key).unwrap_or(&MODEL_CATALOG[0]);
+            resolve_model_folder(&models_dir, spec.folder_name)
+        };
+        let serve = build_serve_args_for_dir(
+            model_dir,
+            &models_dir,
+            host,
+            port,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )?;
+        print_loading_banner(&serve);
+        return Ok(Some(serve));
+    }
+
+    // --- Interactive guided walkthrough -------------------------------------
+    let st = Style::detect();
+    let hw = detect_hardware();
+    let mut prompter = Prompter::open()?;
+
+    let disk_part = free_disk_gb(&cfg.models_dir)
+        .map(|gb| format!(" · {gb} GB free"))
+        .unwrap_or_default();
+
+    println!();
+    println!(
+        "  {} {}",
+        st.bold("Tortoise"),
+        st.dim(&format!("v{}", env!("CARGO_PKG_VERSION")))
+    );
+    println!("  {}", st.dim(&format!("{}{disk_part}", hw.summary_line())));
+
+    // Fast path for returning users who already have a working last_model
+    let mut run_full_setup = !cfg.setup_completed;
+    if cfg.setup_completed {
+        if let Some(ref last_id) = cfg.last_model {
+            if let Some(spec) = lookup_model(last_id) {
+                let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name);
+                if model_status(&dir) == DownloadStatus::Ready {
+                    let host = env_host.clone().unwrap_or_else(|| cfg.host.clone());
+                    let port = env_port.unwrap_or(cfg.port);
+                    println!();
+                    println!(
+                        "  {}  {}",
+                        st.bold(spec.display_name),
+                        st.dim(&format!("http://localhost:{port}/v1"))
+                    );
+                    println!();
+                    println!("    {}  Start {}", st.bold("[Enter]"), spec.display_name);
+                    println!("    {}      Change model or settings", st.dim("[c]"));
+                    println!("    {}      Quit", st.dim("[q]"));
+                    println!();
+                    let ans = prompter.ask("  Action [Enter]:", "")?;
+                    match ans.to_ascii_lowercase().as_str() {
+                        "" | "y" | "yes" | "s" | "start" => {
+                            let serve = build_serve_args_for_dir(
+                                dir,
+                                &cfg.models_dir,
+                                host,
+                                port,
+                                None,
+                                None,
+                                None,
+                                false,
+                                false,
+                            )?;
+                            print_loading_banner(&serve);
+                            return Ok(Some(serve));
+                        }
+                        "q" | "quit" | "exit" => {
+                            println!("  Bye.");
+                            return Ok(None);
+                        }
+                        _ => {
+                            run_full_setup = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 1: Pick a model
+    let qwen4_ready =
+        model_status(&resolve_model_folder(&cfg.models_dir, MODEL_CATALOG[0].folder_name))
+            == DownloadStatus::Ready;
+    let flash_ready =
+        model_status(&resolve_model_folder(&cfg.models_dir, MODEL_CATALOG[1].folder_name))
+            == DownloadStatus::Ready;
+    let default_idx = if !qwen4_ready && flash_ready { "2" } else { "1" };
+
+    println!();
+    println!("  {}  {}", st.bold("Choose a model"), st.dim("(1/3)"));
+    println!();
+    for (i, spec) in MODEL_CATALOG.iter().enumerate() {
+        let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name);
+        let status = model_status(&dir);
+        let ram_note = match hw.effective_gpu_ram_gib() {
+            Some(avail) if avail < spec.ram_gib => " · tight RAM",
+            _ => "",
+        };
+        println!(
+            "    {}) {} {}",
+            i + 1,
+            st.bold(&format!("{:<20}", spec.display_name)),
+            st.status_pill(status, false)
+        );
+        println!(
+            "       {}",
+            st.dim(&format!("{} · {} GB{}", spec.tagline, spec.disk_gb, ram_note))
+        );
+        println!();
+    }
+    println!("    {}  Quit", st.dim("q)"));
+    println!();
+
+    let chosen_spec: &'static ModelSpec = loop {
+        let choice = prompter.ask(&format!("  Choice [{default_idx}]:"), default_idx)?;
+        match choice.to_ascii_lowercase().as_str() {
+            "1" | "qwen4" => break &MODEL_CATALOG[0],
+            "2" | "flash-next" => break &MODEL_CATALOG[1],
+            "q" | "quit" | "exit" => {
+                println!("  Bye.");
+                return Ok(None);
+            }
+            _ => println!("  Please type 1, 2, or q."),
+        }
+    };
+
+    // Step 2: Models folder (asked on first run or when reconfiguring)
+    if run_full_setup {
+        println!();
+        let current_disp = display_path(&cfg.models_dir);
+        let free_hint = free_disk_gb(&cfg.models_dir)
+            .map(|gb| format!(" ({gb} GB free)"))
+            .unwrap_or_default();
+        println!("  {}  {}", st.bold("Models folder"), st.dim("(2/3)"));
+        let raw_dir = prompter.ask(
+            &format!("  Folder [{current_disp}]{free_hint}:"),
+            &current_disp,
+        )?;
+        cfg.models_dir = expand_tilde(&raw_dir);
+
+        if let Some(free) = free_disk_gb(&cfg.models_dir) {
+            let model_dir_check = resolve_model_folder(&cfg.models_dir, chosen_spec.folder_name);
+            if model_status(&model_dir_check) != DownloadStatus::Ready && free < chosen_spec.disk_gb + 2 {
+                println!(
+                    "  {} only {free} GB free in {}, but {} needs ~{} GB.",
+                    st.yellow("Warning:"),
+                    display_path(&cfg.models_dir),
+                    chosen_spec.display_name,
+                    chosen_spec.disk_gb
+                );
+            }
+        }
+
+        // Step 3: Network access
+        println!();
+        let lan_hint = detect_lan_ip()
+            .map(|ip| format!("  (http://{ip}:{}/v1)", cfg.port))
+            .unwrap_or_default();
+        println!("  {}  {}", st.bold("Network access"), st.dim("(3/3)"));
+        println!(
+            "    1) {:<22} {}",
+            "This computer only",
+            st.dim(&format!("127.0.0.1:{}", cfg.port))
+        );
+        println!(
+            "    2) {:<22} {}",
+            "Local network (LAN)",
+            st.dim(&format!("0.0.0.0:{}{lan_hint}", cfg.port))
+        );
+        let def_net = if cfg.host == "127.0.0.1" { "1" } else { "2" };
+        let net_choice = prompter.ask(&format!("  Choice [{def_net}]:"), def_net)?;
+        cfg.host = if net_choice.trim() == "1" {
+            "127.0.0.1".to_string()
+        } else {
+            "0.0.0.0".to_string()
+        };
+    }
+
+    // Download model (+ DFlash2 drafter) if missing
+    let model_dir = resolve_model_folder(&cfg.models_dir, chosen_spec.folder_name);
+    if model_status(&model_dir) != DownloadStatus::Ready {
+        println!();
+        let action = if model_status(&model_dir) == DownloadStatus::Incomplete {
+            "Resume downloading"
+        } else {
+            "Download"
+        };
+        let ok = prompter.yes_no(
+            &format!(
+                "  {action} {} now (~{} GB + {} fast-mode drafter)?",
+                chosen_spec.display_name, chosen_spec.disk_gb, chosen_spec.draft_size_label
+            ),
+            true,
+        )?;
+        if !ok {
+            println!("  Not downloading. Run `tortoise` again when you're ready.");
+            return Ok(None);
+        }
+
+        let hf_bin = ensure_hf_cli(true, Some(&mut prompter))?;
+        download_repo(
+            &hf_bin,
+            chosen_spec.hf_repo,
+            &model_dir,
+            &format!("~{} GB", chosen_spec.disk_gb),
+        )?;
+
+        let draft_dir = cfg.models_dir.join(chosen_spec.draft_folder_name);
+        if model_status(&draft_dir) != DownloadStatus::Ready {
+            download_repo(
+                &hf_bin,
+                chosen_spec.draft_hf_repo,
+                &draft_dir,
+                chosen_spec.draft_size_label,
+            )?;
+        }
+    }
+
+    cfg.last_model = Some(chosen_spec.id.to_string());
+    cfg.setup_completed = true;
+    let _ = save_config(&cfg);
+
+    let host = env_host.unwrap_or_else(|| cfg.host.clone());
+    let port = env_port.unwrap_or(cfg.port);
+    let serve = build_serve_args_for_dir(
+        model_dir,
+        &cfg.models_dir,
+        host,
+        port,
+        None,
+        None,
+        None,
+        false,
+        false,
+    )?;
+    print_loading_banner(&serve);
+    Ok(Some(serve))
+}

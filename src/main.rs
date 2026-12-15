@@ -1,4 +1,5 @@
 mod chat_completions;
+mod cli;
 mod config;
 mod cuda;
 mod dflash2;
@@ -29,70 +30,105 @@ use crate::scheduler::{spawn_scheduler, SchedulerConfig};
 use crate::tokenizer::Qwen4Tokenizer;
 
 #[derive(Parser, Debug)]
-#[command(name = "qwen4-engine", about = "Dedicated Rust+CUDA inference engine for Qwen4-35B-A3B-NVFP4 (OpenAI Responses API)")]
-struct Args {
+#[command(name = "qwen4-engine", about = "Dedicated Rust+CUDA inference engine for Qwen4 / Qwen3.8-Flash-Next (OpenAI Responses & Chat API)")]
+pub struct ServeArgs {
     #[arg(long, default_value = "./Qwen4-35B-A3B-NVFP4")]
-    model_dir: PathBuf,
+    pub model_dir: PathBuf,
     #[arg(long)]
-    draft_dir: Option<PathBuf>,
+    pub draft_dir: Option<PathBuf>,
     /// Number of speculative draft tokens for DFlash2 (1..=7; default 3 -> T=4 verify at B=1, T=8 at B=2).
     #[arg(long, default_value_t = 3)]
-    draft_k: usize,
+    pub draft_k: usize,
     /// Native Qwen4 Multi-Token Prediction speculative depth (0=off, 1=MTP-1, 2=MTP-2, 3=MTP-3).
     #[arg(long, default_value_t = 0)]
-    mtp: usize,
+    pub mtp: usize,
     /// Enable CPU Suffix Automaton (SAM-Decoding) speculative drafting (works standalone or hybrid with --mtp).
     #[arg(long)]
-    suffix: bool,
+    pub suffix: bool,
     #[arg(long, default_value = "0.0.0.0")]
-    host: String,
+    pub host: String,
     #[arg(long, default_value_t = 8089)]
-    port: u16,
+    pub port: u16,
     #[arg(long, default_value_t = 262144)]
-    max_context: usize,
+    pub max_context: usize,
     #[arg(long, default_value_t = 4)]
-    max_slots: usize,
+    pub max_slots: usize,
     #[arg(long, default_value_t = 32)]
-    max_stored_responses: usize,
+    pub max_stored_responses: usize,
     /// Max prefill tokens per step while other agents are decoding.
     /// Smaller = smoother decode, larger = faster prefill.
     #[arg(long, default_value_t = 2048)]
-    prefill_chunk_busy: usize,
+    pub prefill_chunk_busy: usize,
     /// Share of GPU time given to prefill while other agents are decoding (0.05..=1.0).
     #[arg(long, default_value_t = 1.0)]
-    prefill_share: f64,
+    pub prefill_share: f64,
     /// Max tokens packed into one prefill pass across requests when nobody is decoding
     /// (1024..=16384). Larger = bigger expert GEMMs, more workspace memory.
     #[arg(long, default_value_t = 16384)]
-    prefill_batch_tokens: usize,
+    pub prefill_batch_tokens: usize,
     /// Precision for dense projections (attention, GDN, PLE, shared expert): nvfp4, fp8, bf16, outer12, or dual (NVFP4 decode M<=8 + FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
-    dense_dtype: String,
+    pub dense_dtype: String,
     /// Precision for lm_head projection: nvfp4, fp8, bf16, or q2bf16 (2-bit screen + exact BF16 rescore).
     #[arg(long, default_value = "nvfp4")]
-    lm_head_dtype: String,
+    pub lm_head_dtype: String,
     /// Precision for Hyper-Connection projections (mix_down, mix_up): nvfp4, fp8, bf16, or dual (NVFP4 mix_down + FP8 mix_up decode, FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
-    hc_dtype: String,
+    pub hc_dtype: String,
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
     #[arg(long)]
-    selftest_prefill: bool,
+    pub selftest_prefill: bool,
     /// Optional GPU/RAM budget in GiB for hot MoE experts; remaining cold experts stream from NVMe SSD.
     /// Omit to keep all routed experts resident in memory.
     #[arg(long)]
-    expert_cache_gb: Option<f64>,
+    pub expert_cache_gb: Option<f64>,
     /// Parse config.json and print architecture + MoE memory/SSD cache plan, then exit without loading weights.
     #[arg(long)]
-    print_config: bool,
+    pub print_config: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    let first_arg = std::env::args().nth(1);
+    let is_raw_flag_mode = matches!(
+        first_arg.as_deref(),
+        Some(a) if a.starts_with('-') && !matches!(a, "-h" | "--help" | "-V" | "--version")
+    );
 
-    let args = Args::parse();
+    if is_raw_flag_mode {
+        let args = ServeArgs::parse();
+        return run_server(args, false).await;
+    }
+
+    let parsed = cli::Cli::parse();
+    match parsed.command {
+        Some(cli::CliCommand::Models(a)) => cli::run_models_cmd(a),
+        Some(cli::CliCommand::Doctor) => cli::run_doctor_cmd(),
+        Some(cli::CliCommand::Config(a)) => cli::run_config_cmd(a),
+        Some(cli::CliCommand::Pull(a)) => cli::run_pull_cmd(a),
+        Some(cli::CliCommand::Serve(args)) => run_server(args, false).await,
+        Some(cli::CliCommand::Run(run_args)) => {
+            if let Some(args) = cli::resolve_guided_or_run(Some(run_args))? {
+                run_server(args, true).await
+            } else {
+                Ok(())
+            }
+        }
+        None => {
+            if let Some(args) = cli::resolve_guided_or_run(None)? {
+                run_server(args, true).await
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .try_init();
+
     info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
     info!("Model directory: {:?}", args.model_dir);
 
@@ -208,12 +244,15 @@ async fn main() -> Result<()> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "qwen4-35b-a3b-nvfp4".to_string());
-    let state = Arc::new(AppState { scheduler, tokenizer, model_name });
+    let state = Arc::new(AppState { scheduler, tokenizer, model_name: model_name.clone() });
     let app = build_router(state);
 
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!("qwen4-engine listening on http://{} (OpenAI Responses API: POST /v1/responses, Chat Completions: POST /v1/chat/completions)", addr);
+    if show_ready_card {
+        cli::print_ready_card(&args.host, args.port, &model_name);
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }

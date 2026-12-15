@@ -6,25 +6,20 @@ All numbers below are measured on **NVIDIA DGX Spark (128 GB, `sm_121`)** with t
 ## 1. One-time setup
 
 ```bash
-# Install the engine (puts `tortoise` and `tortoise-start` in ~/.local/bin)
+# Install the engine (puts `tortoise` in ~/.local/bin and launches the guided walkthrough)
 curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
-
-# Download the default model (~47 GB) + optional DFlash2 drafter (~754 MB)
-pip install -U huggingface_hub
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
 ```
 
-Requirements: Linux (`aarch64` or `x86_64`), Blackwell GPU (`sm_121` / `sm_120`), CUDA 13.0+.
-On Windows: use WSL2 (no native binary).
+Requirements: Linux only (`aarch64` DGX Spark / GB10 `sm_121` or `x86_64` Blackwell `sm_120`), CUDA 13.0+ (no Windows).
 
 ## 2. Start the server
 
 ```bash
-tortoise-start
+tortoise
 ```
 
-- Default model: `Qwen4-35B-A3B-NVFP4` (auto-detected from `config.json`)
+- First run walks you through picking a model, models folder (`~/models`), and local vs LAN access, downloads the model + DFlash2 drafter, and starts the server.
+- Returning runs just press **Enter** to start your last model.
 - API: `http://localhost:8089/v1` (OpenAI-compatible: `/v1/chat/completions`, `/v1/responses`, `/v1/completions`)
 - API key: anything (not checked)
 - Keep the terminal open while working.
@@ -33,12 +28,14 @@ tortoise-start
 
 | Command | Effect |
 | :--- | :--- |
-| `MODEL=flash-next tortoise-start` | Start the larger `Qwen3.8-Flash-Next-NVFP4` (~136 GB) |
-| `HOST=127.0.0.1 tortoise-start` | Local-only, not reachable on the LAN |
-| `PORT=9000 tortoise-start` | Change port |
-| `MAX_SLOTS=2 tortoise-start` | Fewer concurrent slots (less memory) |
-| `MAX_CONTEXT=524288 tortoise-start` | Override context window (see below) |
-| `MODEL_DIR=/path/to/model tortoise-start` | Use a model folder elsewhere |
+| `tortoise run qwen4` | Start `Qwen4-35B-A3B-NVFP4` directly |
+| `tortoise run flash-next` | Start the larger `Qwen3.8-Flash-Next-NVFP4` (~136 GB) |
+| `tortoise run qwen4 --host 127.0.0.1` | Local-only, not reachable on the LAN |
+| `tortoise run qwen4 --port 9000` | Change port |
+| `tortoise run qwen4 --max-slots 2` | Fewer concurrent slots (less memory) |
+| `tortoise run qwen4 --max-context 524288` | Override context window (see below) |
+| `tortoise run /path/to/model` | Use a model folder elsewhere |
+| `tortoise models` / `tortoise doctor` | Check downloaded models or GPU/memory/disk/port |
 
 ## 3. Context window
 

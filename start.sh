@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Start Tortoise with optimal defaults for Qwen4-35B-A3B or Qwen3.8-Flash-Next.
-# Installed as `tortoise-start` by install.sh.
-#
-# Run in a terminal with no MODEL/MODEL_DIR set, it asks which model to start
-# and offers to download it if it isn't on disk yet.
-#
-# Examples:
-#   tortoise-start                          # Guided: pick a model, download if missing, start
-#   MODEL=qwen4 tortoise-start              # Qwen4-35B-A3B-NVFP4, no questions
-#   MODEL=flash-next tortoise-start         # Qwen3.8-Flash-Next-NVFP4 (full resident + MTP-3)
-#   MODEL_DIR=/path/to/model tortoise-start # Auto-detects model architecture from config.json
-#   TORTOISE_NO_PROMPT=1 tortoise-start     # Never ask questions (scripts, systemd)
+# Backwards-compatible launcher for Tortoise (installed as `tortoise-start`).
+# The primary CLI is now `tortoise` itself:
+#   tortoise                     # Guided setup & launcher
+#   tortoise run qwen4           # Start Qwen4-35B-A3B directly
+#   tortoise run flash-next      # Start Qwen3.8-Flash-Next directly
+#   tortoise models              # List models & download status
+#   tortoise doctor              # Check GPU, memory, disk, and port
 set -euo pipefail
 
-BIN="${BIN:-$(command -v qwen4-engine || command -v tortoise || echo ./target/release/qwen4-engine)}"
+BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/release/qwen4-engine)}"
+
+# When called with no extra raw flags, delegate straight to `tortoise` (which handles
+# the interactive walkthrough as well as MODEL, MODEL_DIR, MODELS_DIR, HOST, PORT,
+# MAX_CONTEXT, MAX_SLOTS, EXPERT_CACHE_GB, TORTOISE_NO_PROMPT, etc.).
+if [[ $# -eq 0 ]]; then
+  exec "$BIN"
+fi
+
 MODELS_DIR="${MODELS_DIR:-$HOME/models}"
 pick_dir() { for d in "$@"; do [[ -d "$d" ]] && { echo "$d"; return; }; done; echo "${@: -1}"; }
 
