@@ -2330,6 +2330,63 @@ __global__ void hc_inject_bf16_kernel(
     }
 }
 
+// Fused Hyper-Connection inject (hyper += block_out * 2*sigmoid(inj_pre/4)) + Group-RMSNorm (1+w)
+// for H == 2048 (256 threads x 8 BF16 = 1 uint4/thread). Eliminates 134 MB/layer ws.hyper re-read!
+__global__ void hc_inject_and_group_rmsnorm_1pw_h2048_bf16_kernel(
+    __nv_bfloat16* __restrict__ hyper,            // [T, 8192] in-place updated
+    const __nv_bfloat16* __restrict__ block_out,  // [T, 2048]
+    const __nv_bfloat16* __restrict__ inj_pre,    // [T, 4]
+    const __nv_bfloat16* __restrict__ norm_w,     // [8192]
+    __nv_bfloat16* __restrict__ out_norm,         // [T, 8192]
+    float eps
+) {
+    __shared__ float smem[8];
+    int idx = blockIdx.x;
+    int t = idx >> 2;
+    int s = idx & 3;
+    int h = threadIdx.x << 3; // 0..2040 (8 BF16 per thread)
+
+    float ip = __bfloat162float(inj_pre[(size_t)t * 4 + s]) * 0.25f;
+    float iw = 2.0f / (1.0f + expf(-ip));
+
+    uint4 bv = *reinterpret_cast<const uint4*>(block_out + (size_t)t * 2048 + h);
+    uint4* hp = reinterpret_cast<uint4*>(hyper + (size_t)t * 8192 + (size_t)s * 2048 + h);
+    uint4 hv = *hp;
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    __nv_bfloat162* h2 = reinterpret_cast<__nv_bfloat162*>(&hv);
+
+    float vals[8];
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 bf = __bfloat1622float2(b2[j]);
+        float2 cur = __bfloat1622float2(h2[j]);
+        __nv_bfloat162 upd = __floats2bfloat162_rn(fmaf(bf.x, iw, cur.x), fmaf(bf.y, iw, cur.y));
+        h2[j] = upd;
+        float2 uf = __bfloat1622float2(upd);
+        vals[j * 2 + 0] = uf.x;
+        vals[j * 2 + 1] = uf.y;
+        sum_sq = fmaf(uf.x, uf.x, fmaf(uf.y, uf.y, sum_sq));
+    }
+    *hp = hv;
+
+    sum_sq = block_reduce_sum(sum_sq, smem);
+    float inv_rms = rsqrtf(sum_sq * (1.0f / 2048.0f) + eps);
+
+    uint4 wv = *reinterpret_cast<const uint4*>(norm_w + (size_t)s * 2048 + h);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    uint4 ov;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 wf = __bfloat1622float2(w2[j]);
+        float v0 = vals[j * 2 + 0] * inv_rms * (1.0f + wf.x);
+        float v1 = vals[j * 2 + 1] * inv_rms * (1.0f + wf.y);
+        o2[j] = __floats2bfloat162_rn(v0, v1);
+    }
+    *reinterpret_cast<uint4*>(out_norm + (size_t)t * 8192 + (size_t)s * 2048 + h) = ov;
+}
+
 // Fused NVFP4 Hyper-Connections mix_down ([256, 8192] NVFP4) + 0.25*SiLU + optional block_inject ([4, 8192] BF16)
 // 4 warps/row (128 threads/block, grid = 256 or 260 -> 21.7 warps/SM on GB10!) + static M=1..8 + 16-reg reuse.
 template<int M_STATIC>
@@ -5615,6 +5672,15 @@ void launch_hc_inject_bf16(void* hyper, const void* block_out, const void* inj_p
     dim3 grid(((H >> 3) + 255) / 256, T);
     hc_inject_bf16_kernel<<<grid, 256, 0, g_stream>>>(
         (__nv_bfloat16*)hyper, (const __nv_bfloat16*)block_out, (const __nv_bfloat16*)inj_pre, T, H
+    );
+}
+
+void launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+    void* hyper, const void* block_out, const void* inj_pre, const void* norm_w, void* out_norm, int T, float eps
+) {
+    hc_inject_and_group_rmsnorm_1pw_h2048_bf16_kernel<<<T * 4, 256, 0, g_stream>>>(
+        (__nv_bfloat16*)hyper, (const __nv_bfloat16*)block_out, (const __nv_bfloat16*)inj_pre,
+        (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out_norm, eps
     );
 }
 

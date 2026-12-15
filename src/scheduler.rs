@@ -139,7 +139,7 @@ const MAX_SYSTEM_PREFIXES: usize = 8;
 /// Sequences per packed prefill pass (bounded by the 8 logits rows of `verify_logits`).
 const MAX_PREFILL_SEQS: usize = 8;
 /// Upper bound for the packed prefill workspace (MoE activation scratch is sized for this).
-const MAX_PREFILL_BATCH_TOKENS: usize = 8192;
+const MAX_PREFILL_BATCH_TOKENS: usize = 16384;
 const MAX_TURN_PREFIXES: usize = 24;
 const MAX_TURN_PREFIX_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap (safe for 16+ agents on 128 GB GB10)
 

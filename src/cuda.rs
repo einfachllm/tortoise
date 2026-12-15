@@ -131,6 +131,9 @@ extern "C" {
     pub fn launch_hc_inject_bf16(
         hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, t: i32, h: i32,
     );
+    pub fn launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+        hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, norm_w: *const c_void, out_norm: *mut c_void, t: i32, eps: f32,
+    );
     pub fn launch_hc_mix_down_silu_inject_nvfp4(
         hyper_norm_bf16: *const c_void,
         w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
