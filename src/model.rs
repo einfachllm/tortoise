@@ -1294,6 +1294,33 @@ impl Qwen4Model {
         let is_h2048 = h == 2048 && hc_lowrank == 256;
 
         if is_h2048 {
+            // Dual-resident HC: 4-warp static-M NVFP4 mix_down (10.0 us vs 12.9 us FP8, -22.5%)
+            // + coalesced FP8 mix_up (13.4-18.3 us vs 13.8-24.6 us NVFP4; 1 MB weight is L2-resident!) for decode (t <= 8),
+            // and FP8 for prefill/NLL (t > 8).
+            if t <= 8 {
+                if let (LinearWeight::Dual { nvfp4: md, .. }, LinearWeight::Dual { fp8: mu_fp8, .. }) = (&hc.mix_down, &hc.mix_up) {
+                    unsafe {
+                        launch_group_rmsnorm_1pw_bf16(
+                            ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                            ti, hc_dim as i32, h as i32, RMS_EPS,
+                        );
+                    }
+                    let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                    unsafe {
+                        launch_hc_mix_down_silu_inject_nvfp4(
+                            ws.hyper_norm.as_ptr(),
+                            md.data.as_u8_ptr(), md.scale_fp8.as_u8_ptr(), md.row_scale.as_f32_ptr(),
+                            inj_ptr, ws.hc_mid.as_mut_ptr(), ws.hc_inj_pre.as_mut_ptr(), ti,
+                        );
+                        launch_hc_mix_up_streams_fp8(
+                            ws.hc_mid.as_ptr(), ws.hyper_norm.as_ptr(),
+                            mu_fp8.data.as_u8_ptr(), mu_fp8.scale.as_f32_ptr(),
+                            ws.block_in.as_mut_ptr(), ti,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
             if let (LinearWeight::Nvfp4(md), LinearWeight::Nvfp4(mu)) = (&hc.mix_down, &hc.mix_up) {
                 if t <= 8 {
                     unsafe {
@@ -1405,7 +1432,8 @@ impl Qwen4Model {
         if t >= 512 {
             // Pre-dequantize mix_down and mix_up once if FP8 (stays hot in L2 across all tiles!)
             let (md_bf16, mu_bf16) = match (&hc.mix_down, &hc.mix_up) {
-                (LinearWeight::Fp8(md), LinearWeight::Fp8(mu)) => {
+                (LinearWeight::Fp8(md), LinearWeight::Fp8(mu))
+                | (LinearWeight::Dual { fp8: md, .. }, LinearWeight::Dual { fp8: mu, .. }) => {
                     let md_bytes = (md.n as usize) * (md.k as usize) * 2;
                     let md_ptr = ws.dequant_scratch.as_mut_ptr();
                     let mu_ptr = unsafe { ws.dequant_scratch.as_mut_u8_ptr().add(md_bytes) as *mut c_void };
