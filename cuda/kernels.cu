@@ -6638,31 +6638,32 @@ __global__ void rmsnorm_plain_bf16_kernel(const __nv_bfloat16* x, const __nv_bfl
     }
 }
 
-// DFlash2 grouped dynamic conv: H=2048, num_groups=128, group_size=16, taps=2
-// proj_coeffs: [block_size, 2, 2, 128] bf16; base_kernel: [2, 2, 2048] bf16
+// DFlash2 grouped dynamic conv: arbitrary H (multiple of 16), num_groups=H/16, group_size=16, taps=2
+// proj_coeffs: [block_size, 2, 2, num_groups] bf16; base_kernel: [2, 2, H] bf16
 __global__ void dflash_grouped_conv_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ proj_coeffs,
     const __nv_bfloat16* __restrict__ base_kernel,
     __nv_bfloat16* __restrict__ out,
-    int block_size, int side
+    int block_size, int H, int side
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = block_size * 2048;
+    int total = block_size * H;
     if (idx >= total) return;
-    int b = idx / 2048;
-    int c = idx % 2048;
-    int g = c >> 4; // 0..127
+    int b = idx / H;
+    int c = idx % H;
+    int num_groups = H >> 4;
+    int g = c >> 4;
 
-    const __nv_bfloat16* bk0 = base_kernel + (size_t)(side * 2 + 0) * 2048;
-    const __nv_bfloat16* bk1 = base_kernel + (size_t)(side * 2 + 1) * 2048;
-    const __nv_bfloat16* dc = proj_coeffs + (size_t)b * 512 + (size_t)(side * 2) * 128;
+    const __nv_bfloat16* bk0 = base_kernel + (size_t)(side * 2 + 0) * H;
+    const __nv_bfloat16* bk1 = base_kernel + (size_t)(side * 2 + 1) * H;
+    const __nv_bfloat16* dc = proj_coeffs + (size_t)b * (4 * num_groups) + (size_t)(side * 2) * num_groups;
 
-    float c0 = __bfloat162float(bk0[c]) + __bfloat162float(dc[0 * 128 + g]);
+    float c0 = __bfloat162float(bk0[c]) + __bfloat162float(dc[0 * num_groups + g]);
     float val = c0 * __bfloat162float(x[idx]);
     if (b >= 1) {
-        float c1 = __bfloat162float(bk1[c]) + __bfloat162float(dc[1 * 128 + g]);
-        val = fmaf(c1, __bfloat162float(x[(size_t)(b - 1) * 2048 + c]), val);
+        float c1 = __bfloat162float(bk1[c]) + __bfloat162float(dc[1 * num_groups + g]);
+        val = fmaf(c1, __bfloat162float(x[(size_t)(b - 1) * H + c]), val);
     }
     out[idx] = __float2bfloat16(val);
 }
@@ -6713,32 +6714,33 @@ __global__ void dflash_qk_norm_rope_kernel(
 __global__ void dflash_kv_write_bf16_kernel(
     const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
     __nv_bfloat16* k_cache, __nv_bfloat16* v_cache,
-    int T, int start_pos, int cache_cap
+    int T, int kv_dim, int start_pos, int cache_cap
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = T * 256; // 2 KV heads * 128
+    int total = T * kv_dim;
     if (idx >= total) return;
-    int t = idx / 256;
-    int c = idx % 256;
+    int t = idx / kv_dim;
+    int c = idx % kv_dim;
     int slot = (start_pos + t) % cache_cap;
-    k_cache[(size_t)slot * 256 + c] = k_in[idx];
-    v_cache[(size_t)slot * 256 + c] = v_in[idx];
+    k_cache[(size_t)slot * kv_dim + c] = k_in[idx];
+    v_cache[(size_t)slot * kv_dim + c] = v_in[idx];
 }
 
-// DFlash2 8-token block attention: attends to past sliding-window context [kv_start..ctx_len) + all 8 block KV tokens!
+// DFlash2 8-token block attention: attends to past sliding-window context [kv_start..ctx_len) + all block KV tokens!
 __global__ void dflash_block_attn_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q,       // [block_size, 16, 128]
-    const __nv_bfloat16* __restrict__ k_cache, // [cache_cap, 2, 128]
-    const __nv_bfloat16* __restrict__ v_cache, // [cache_cap, 2, 128]
-    const __nv_bfloat16* __restrict__ block_k, // [block_size, 2, 128]
-    const __nv_bfloat16* __restrict__ block_v, // [block_size, 2, 128]
-    __nv_bfloat16* __restrict__ out,           // [block_size, 16, 128]
-    int block_size, int ctx_len, const int32_t* __restrict__ d_ctx_len, int cache_cap
+    const __nv_bfloat16* __restrict__ q,       // [block_size, num_q_heads, 128]
+    const __nv_bfloat16* __restrict__ k_cache, // [cache_cap, num_kv_heads, 128]
+    const __nv_bfloat16* __restrict__ v_cache, // [cache_cap, num_kv_heads, 128]
+    const __nv_bfloat16* __restrict__ block_k, // [block_size, num_kv_heads, 128]
+    const __nv_bfloat16* __restrict__ block_v, // [block_size, num_kv_heads, 128]
+    __nv_bfloat16* __restrict__ out,           // [block_size, num_q_heads, 128]
+    int block_size, int num_q_heads, int num_kv_heads,
+    int ctx_len, const int32_t* __restrict__ d_ctx_len, int cache_cap
 ) {
-    int idx = blockIdx.x; // b * 16 + qh
-    int b = idx >> 4;
-    int qh = idx & 15;
-    int kvh = qh >> 3; // 16 Q / 2 KV -> GQA 8:1
+    int idx = blockIdx.x; // b * num_q_heads + qh
+    int qh = idx % num_q_heads;
+    int gqa_ratio = num_q_heads / num_kv_heads;
+    int kvh = qh / gqa_ratio;
     int lane = threadIdx.x; // 0..31 -> 4 elements
     int cl = d_ctx_len ? d_ctx_len[0] : ctx_len;
 
@@ -6758,7 +6760,7 @@ __global__ void dflash_block_attn_bf16_kernel(
     // 1. Past context KV cache
     for (int kp = kv_start; kp < cl; ++kp) {
         int slot = kp % cache_cap;
-        size_t off = ((size_t)slot * 2 + kvh) * 128;
+        size_t off = ((size_t)slot * num_kv_heads + kvh) * 128;
         float kf[4], vf[4];
         unpack_bf16_u2(reinterpret_cast<const uint2*>(k_cache + off)[lane], kf[0], kf[1], kf[2], kf[3]);
         float dot = fmaf(qf[0], kf[0], fmaf(qf[1], kf[1], fmaf(qf[2], kf[2], qf[3] * kf[3])));
@@ -6773,9 +6775,9 @@ __global__ void dflash_block_attn_bf16_kernel(
         m = mn;
     }
 
-    // 2. Bidirectional within the 8-token draft block
+    // 2. Bidirectional within the draft block
     for (int j = 0; j < block_size; ++j) {
-        size_t off = ((size_t)j * 2 + kvh) * 128;
+        size_t off = ((size_t)j * num_kv_heads + kvh) * 128;
         float kf[4], vf[4];
         unpack_bf16_u2(reinterpret_cast<const uint2*>(block_k + off)[lane], kf[0], kf[1], kf[2], kf[3]);
         float dot = fmaf(qf[0], kf[0], fmaf(qf[1], kf[1], fmaf(qf[2], kf[2], qf[3] * kf[3])));
@@ -6952,29 +6954,30 @@ void launch_rmsnorm_plain_bf16(const void* x, const void* weight, void* out, int
     rmsnorm_plain_bf16_kernel<<<T, 256, 0, g_stream>>>((const __nv_bfloat16*)x, (const __nv_bfloat16*)weight, (__nv_bfloat16*)out, H, eps);
 }
 
-void launch_dflash_grouped_conv_bf16(const void* x, const void* proj_coeffs, const void* base_kernel, void* out, int block_size, int side) {
-    int total = block_size * 2048;
+void launch_dflash_grouped_conv_bf16(const void* x, const void* proj_coeffs, const void* base_kernel, void* out, int block_size, int H, int side) {
+    int total = block_size * H;
     dflash_grouped_conv_bf16_kernel<<<(total + 255) / 256, 256, 0, g_stream>>>(
-        (const __nv_bfloat16*)x, (const __nv_bfloat16*)proj_coeffs, (const __nv_bfloat16*)base_kernel, (__nv_bfloat16*)out, block_size, side
+        (const __nv_bfloat16*)x, (const __nv_bfloat16*)proj_coeffs, (const __nv_bfloat16*)base_kernel, (__nv_bfloat16*)out, block_size, H, side
     );
 }
 
-void launch_dflash_qk_norm_rope_bf16(void* q, void* k, const void* q_norm_w, const void* k_norm_w, int T, int start_pos, const int32_t* d_pos, float eps, float rope_theta) {
-    if (q) dflash_qk_norm_rope_kernel<<<T * 16, 32, 0, g_stream>>>((__nv_bfloat16*)q, (const __nv_bfloat16*)q_norm_w, 16, start_pos, d_pos, eps, rope_theta);
-    if (k) dflash_qk_norm_rope_kernel<<<T * 2, 32, 0, g_stream>>>((__nv_bfloat16*)k, (const __nv_bfloat16*)k_norm_w, 2, start_pos, d_pos, eps, rope_theta);
+void launch_dflash_qk_norm_rope_bf16(void* q, void* k, const void* q_norm_w, const void* k_norm_w, int T, int num_q_heads, int num_kv_heads, int start_pos, const int32_t* d_pos, float eps, float rope_theta) {
+    if (q) dflash_qk_norm_rope_kernel<<<T * num_q_heads, 32, 0, g_stream>>>((__nv_bfloat16*)q, (const __nv_bfloat16*)q_norm_w, num_q_heads, start_pos, d_pos, eps, rope_theta);
+    if (k) dflash_qk_norm_rope_kernel<<<T * num_kv_heads, 32, 0, g_stream>>>((__nv_bfloat16*)k, (const __nv_bfloat16*)k_norm_w, num_kv_heads, start_pos, d_pos, eps, rope_theta);
 }
 
-void launch_dflash_kv_write_bf16(const void* k_in, const void* v_in, void* k_cache, void* v_cache, int T, int start_pos, int cache_cap) {
-    int total = T * 256;
+void launch_dflash_kv_write_bf16(const void* k_in, const void* v_in, void* k_cache, void* v_cache, int T, int kv_dim, int start_pos, int cache_cap) {
+    int total = T * kv_dim;
     dflash_kv_write_bf16_kernel<<<(total + 255) / 256, 256, 0, g_stream>>>(
-        (const __nv_bfloat16*)k_in, (const __nv_bfloat16*)v_in, (__nv_bfloat16*)k_cache, (__nv_bfloat16*)v_cache, T, start_pos, cache_cap
+        (const __nv_bfloat16*)k_in, (const __nv_bfloat16*)v_in, (__nv_bfloat16*)k_cache, (__nv_bfloat16*)v_cache, T, kv_dim, start_pos, cache_cap
     );
 }
 
-void launch_dflash_block_attn_bf16(const void* q, const void* k_cache, const void* v_cache, const void* block_k, const void* block_v, void* out, int block_size, int ctx_len, const int32_t* d_ctx_len, int cache_cap) {
-    dflash_block_attn_bf16_kernel<<<block_size * 16, 32, 0, g_stream>>>(
+void launch_dflash_block_attn_bf16(const void* q, const void* k_cache, const void* v_cache, const void* block_k, const void* block_v, void* out, int block_size, int num_q_heads, int num_kv_heads, int ctx_len, const int32_t* d_ctx_len, int cache_cap) {
+    dflash_block_attn_bf16_kernel<<<block_size * num_q_heads, 32, 0, g_stream>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache,
-        (const __nv_bfloat16*)block_k, (const __nv_bfloat16*)block_v, (__nv_bfloat16*)out, block_size, ctx_len, d_ctx_len, cache_cap
+        (const __nv_bfloat16*)block_k, (const __nv_bfloat16*)block_v, (__nv_bfloat16*)out,
+        block_size, num_q_heads, num_kv_heads, ctx_len, d_ctx_len, cache_cap
     );
 }
 

@@ -247,20 +247,20 @@ void launch_embed_lookup_bf16(const int32_t* token_ids, const void* embed_weight
 void launch_rmsnorm_plain_bf16(const void* x, const void* weight, void* out, int T, int H, float eps);
 void launch_dflash_grouped_conv_bf16(
     const void* x, const void* proj_coeffs, const void* base_kernel, void* out,
-    int block_size, int side
+    int block_size, int H, int side
 );
 void launch_dflash_qk_norm_rope_bf16(
     void* q, void* k, const void* q_norm_w, const void* k_norm_w,
-    int T, int start_pos, const int32_t* d_pos, float eps, float rope_theta
+    int T, int num_q_heads, int num_kv_heads, int start_pos, const int32_t* d_pos, float eps, float rope_theta
 );
 void launch_dflash_kv_write_bf16(
     const void* k_in, const void* v_in, void* k_cache, void* v_cache,
-    int T, int start_pos, int cache_cap
+    int T, int kv_dim, int start_pos, int cache_cap
 );
 void launch_dflash_block_attn_bf16(
     const void* q, const void* k_cache, const void* v_cache,
     const void* block_k, const void* block_v, void* out,
-    int block_size, int ctx_len, const int32_t* d_ctx_len, int cache_cap
+    int block_size, int num_q_heads, int num_kv_heads, int ctx_len, const int32_t* d_ctx_len, int cache_cap
 );
 void launch_topk16_f32(
     const float* logits, int32_t* out_ids, float* out_vals, int B, int vocab_size

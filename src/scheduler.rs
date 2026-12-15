@@ -276,10 +276,11 @@ pub fn spawn_scheduler(
 
     let mut workspace = Workspace::new(&model.config, prefill_batch_tokens, max_context)?;
     let mut df_ws = if let Some((ref df, _)) = dflash {
-        Some(DFlash2Workspace::new(prefill_batch_tokens, df.hot_vocab)?)
+        Some(DFlash2Workspace::new(&df.config, prefill_batch_tokens, df.hot_vocab)?)
     } else {
         None
     };
+    let model_h = model.config.hidden_size;
     let hc_dim = model.config.hc_dim();
     let mtp_ws = if mtp.is_some() {
         Some(MtpWorkspace::new(&model.config, PREFILL_CHUNK)?)
@@ -290,7 +291,7 @@ pub fn spawn_scheduler(
     for _ in 0..max_slots {
         slots.push(GpuSlot {
             cache: SessionCache::new(&model.config, max_context)?,
-            df_cache: if dflash.is_some() { Some(DFlash2Cache::new()?) } else { None },
+            df_cache: if let Some((ref df, _)) = dflash { Some(DFlash2Cache::new(&df.config)?) } else { None },
             mtp_cache: if mtp.is_some() { Some(MtpCache::new(&model.config, max_context)?) } else { None },
             sam: SuffixAutomaton::new(if use_suffix { 65536 } else { 16 }),
             busy: false,
@@ -590,7 +591,7 @@ pub fn spawn_scheduler(
                                 let ingest_start = off.max(df_keep_start);
                                 let ingest_n = end - ingest_start;
                                 let tap_row_off = ingest_start - off;
-                                let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * H * 2) as *const std::ffi::c_void };
+                                let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * model_h * 2) as *const std::ffi::c_void };
                                 let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off);
                             }
                         }
@@ -651,7 +652,7 @@ pub fn spawn_scheduler(
                                             let ingest_start = off.max(df_keep_start);
                                             let ingest_n = end - ingest_start;
                                             let tap_row_off = row_off + (ingest_start - off);
-                                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * H * 2) as *const std::ffi::c_void };
+                                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * model_h * 2) as *const std::ffi::c_void };
                                             let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, ingest_n, chunk_starts[k] + (ingest_start - off));
                                         }
                                     }
@@ -1327,7 +1328,7 @@ pub fn spawn_scheduler(
                             let _ = model.rollback_batch_dflash_slot(&workspace, &mut slot.cache, i, blk_sz, start_positions[i], n_accept, old_ples[i], &drafts[i]);
                         }
                         if let Some(ref mut dc) = slot.df_cache {
-                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add((i * blk_sz) * 5 * H * 2) as *const std::ffi::c_void };
+                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add((i * blk_sz) * 5 * model_h * 2) as *const std::ffi::c_void };
                             let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, n_accept, start_positions[i]);
                         }
 
