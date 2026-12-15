@@ -106,10 +106,13 @@ pub enum LinearWeight {
     Dual { fp8: Fp8Weight, nvfp4: Nvfp4Weight },
 }
 
-/// Per-row FP8 E4M3FN quantized dense weight on GPU (`[N, K]` u8 + `[N]` f32 scale).
+/// Per-row FP8 E4M3FN quantized dense weight on GPU (`[N, K]` u8 + `[N]` f32 scale),
+/// plus optional Blackwell MXFP8 (`1x32` UE8M0 swizzled) copy for 172+ TFLOPS prefill.
 pub struct Fp8Weight {
     pub data: DeviceBuf,
     pub scale: DeviceBuf,
+    pub mx_data: Option<DeviceBuf>,
+    pub mx_scale: Option<DeviceBuf>,
     pub n: i32,
     pub k: i32,
 }
@@ -309,8 +312,26 @@ impl ShardedSafeTensors {
                 k,
             );
         }
+        let (mx_data, mx_scale) = if (k & 31) == 0 && (n & 15) == 0 && n <= 16384 {
+            let num_k_tiles = ((k as usize / 32) + 3) / 4;
+            let sc_bytes = ((n as usize + 127) / 128) * num_k_tiles * 512;
+            let mxd = DeviceBuf::alloc((n as usize) * (k as usize))?;
+            let mxs = DeviceBuf::alloc(sc_bytes)?;
+            unsafe {
+                crate::cuda::launch_quantize_bf16_to_mxfp8_swizzle(
+                    tmp_bf16.as_ptr(),
+                    mxd.as_mut_u8_ptr(),
+                    mxs.as_mut_u8_ptr(),
+                    n,
+                    k,
+                );
+            }
+            (Some(mxd), Some(mxs))
+        } else {
+            (None, None)
+        };
         crate::cuda::sync()?;
-        Ok(Fp8Weight { data, scale, n, k })
+        Ok(Fp8Weight { data, scale, mx_data, mx_scale, n, k })
     }
 
     pub fn upload_device_nvfp4(&self, name: &str) -> Result<Nvfp4Weight> {

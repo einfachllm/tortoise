@@ -84,6 +84,15 @@ int cublaslt_gemm_nvfp4_nt(
     const uint8_t* b_fp4, const uint8_t* b_scale_swz,
     void* c_bf16
 );
+void launch_quantize_bf16_to_mxfp8_swizzle(
+    const void* src_bf16, uint8_t* dst_fp8, uint8_t* dst_sc_swz, int rows, int K
+);
+int cublaslt_gemm_mxfp8_nt(
+    int m, int n, int k,
+    const uint8_t* a_fp8, const uint8_t* a_scale_swz,
+    const uint8_t* w_fp8, const uint8_t* w_scale_swz,
+    void* c_out, int out_f32
+);
 void launch_scale_rows_bf16(
     void* data_bf16, const float* col_scale, const float* scalar_scale_dev, int M, int N
 );
