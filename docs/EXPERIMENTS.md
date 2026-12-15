@@ -73,6 +73,7 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 | 20 | **`mma.sync.aligned.m16n8k16` FP16 & Coalesced BF16 Grouped NVFP4 MoE (Option B)** | SIMT baseline: **`111.4`** `B=1` (`df_avg 2.90/4`), **`156.3`** `C4`, **`186.9`** `C8`.<br>FP16 MMA v1 (4w/blk, scalar byte loads): `89.3` `B=1` (`-19.8%`, `df_avg 2.48/4`).<br>BF16 MMA v2 (2w/blk, 32B-coalesced `uint2` + `__shfl_sync(4)`): `86.5` `B=1` (`-22.4%`, `df_avg 2.37/4`), `135.4` `C4` (`-13.4%`), `171.2` `C8` (`-8.4%`) | With 256 experts (`top_k=8`), average tokens per active expert is only `1.1–1.5` across `B=1..C8`; `m16n8k16` wastes `75–87.5%` of its `N=8` tile on zero padding while paying SMEM + `__syncthreads()` + weight-dequant overhead. Our existing `uint4` (512B/warp) coalesced SIMT grouped MoE with `count==1` fast path already saturates GB10's `273 GB/s` DRAM bandwidth. Reverted. |
 | 21 | **Raising `LinearWeight::Dual` NVFP4 threshold `M <= 8` → `M <= 32` in `verify_batch_dflash`** | `C2`: `126.3 → 125.5`, `C4`: `146.0 → 142.1` (`-2.7%`), `C8`: `191.6 → 187.3` (`-2.2%`); `avg_accept` dropped `2.18/3 → 2.11/3` and `2.11/4 → 2.01/4` | At `M > 5`, `cublaslt_gemm_nvfp4_nt` quantizes BF16 activations to 4-bit NVFP4, adding activation noise that drops batched DFlash2 speculative acceptance more than the GEMM speedup. Keep `M <= 8` (`FP8` for `M > 8`). Reverted. |
 | 22 | **MXFP8 on `HC_TILE=1024` (`mix_down` + `mix_up`) in `run_hc_pre_with_inject`** | 46K cold prefill regressed `5,426.0 → 5,169.3 tok/s` (`-4.7%`) | `HC_TILE=1024` (`hyper_norm` 16 MB + `act_fp8` 8 MB + `hc_mix_pre` 16 MB = 40 MB) spilled GB10's 24 MB L2 cache and quantized `8192`-wide `hyper_norm` 8× per HC block. Keep L2-resident `HC_TILE=512` BF16 for HC while using MXFP8 for dense projections (§2I). Reverted. |
+| 23 | **Dynamic-SMEM Batched `Q2` LM-Head (`M = 12, 16, 24`)** | `M<=8` baseline: `C4 163.4`, **`C8 210.8`** (`9.72 s`).<br>`M<=16`: `C4 161.0`, `C8 203.5` (`-3.5%`).<br>`M<=24`: `C4 164.6`, `C8 195.6` (`-7.2%`) | At `M=12..16`, `48–64 KB` dynamic SMEM drops occupancy to 1 block/SM and SIMT 2-bit unpack × `M` FMAs becomes slower than cuBLAS BF16 Tensor Cores (`4.49 ms`). Keep `M <= 8` crossover. Reverted. |
 
 ---
 
@@ -117,11 +118,16 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 
 ### I. Native Blackwell `sm_121` MXFP8 (`VEC32_UE8M0`) Dense Prefill + 16K Default Prefill Chunks
 - **Change:** Microbenchmarking `[8192, 8192, 2048]` on GB10 `sm_121` showed `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0` (MXFP8) runs at **`172.6 TFLOPS`** (`1.593 ms` vs `3.004 ms` BF16 = **1.89× faster**, zero `scale_outer_bf16` kernel, `0.22%` rel L2 error). Added 1-warp-per-32-block `quantize_bf16_to_mxfp8_swizzle_kernel` + `cublaslt_gemm_mxfp8_nt` (`cuda/kernels.cu`, `src/cuda.rs`, `src/safetensors.rs`) for `Fp8Weight` prefill (`M >= 32`) and raised default `--prefill-batch-tokens` to `16384` (`src/main.rs`).
-- **Silicon Verification (uninstrumented 46K cold prefill + official SparkModelBench Fidelity NLL):**
+- **Silicon Verification (uninstrumented 46K cold prefill + official SparkModelBench Fidelity NLL + Quality + Concurrency + Decode):**
   - `GDN_proj` (`T=8192`): `264.4 → 202.9 ms` (**-23.3%**); `QSA_proj`: `71.7 → 60.9 ms` (**-15.1%**)
   - 46K cold prefill (`8K` chunks): `5,099.4 → 5,311.9 tok/s` (**+4.2%**)
   - 46K cold prefill (`16K` chunks): **`5,426.0 tok/s`** (`8.558 s` vs `9.106 s`, **+6.4%**)
   - Official Fidelity NLL: `short = 1.33074` (`4.000/4.0`), `32k = 0.61772` (`4.000/4.0`), `overall = 0.92773`, `0` non-finite — **exact `8.0/8.0` NLL**, wall time `53.39 → 49.39 s` (**-7.5%**)
+  - Official RigMark Quality: **`10/12`** (4/4 coding incl. both Go `gofmt: true`), Concurrency **`C2 132.9 / C8 236.7`** (peak `237.1`), Decode **`133.3 code / 83.5 prose`** (`15/15` gates)
+
+### J. Re-enabled Chunk-64 WY GDN Prefill on 16K MXFP8 (`TORTOISE_GDN_CHUNKED=1`)
+- **Change:** Wired `launch_gdn_chunked_wy_bf16` into `execute_forward_ops_segs` (`src/model.rs`) for non-rollback prefill segments `len >= 64`.
+- **Silicon Verification:** 46K cold prefill `5,399.1 → 5,437.0 tok/s` (**+0.7%**) AND improved Fidelity NLL (`short 1.33074 → 1.32818`, `32k 0.61772 → 0.61649`, `overall 0.92773 → 0.92592`, exact **`8.0/8.0` NLL**). *(Note: `GDN_rec` stays at `581 ms` for `16K` because `gdn_chunk_wy_prep` writes 5 intermediate buffers = `1.24 GB/layer` to DRAM; further GDN speedup requires fusing prep+inter or reducing intermediate DRAM writes.)*
 
 ---
 
