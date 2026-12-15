@@ -2,133 +2,129 @@
 
 # Tortoise
 
-**Your own fast local AI coding assistant on NVIDIA Blackwell GPUs.** No cloud, no subscription, and your code never leaves your machine.
+**Fast, private local AI coding assistant for NVIDIA Blackwell GPUs.** No cloud, no subscription — your code stays on your machine.
 
-- **Supported hardware & OS:** **NVIDIA DGX Spark** (Linux `aarch64`, `sm_121`), **Linux `x86_64`** with a large-memory Blackwell GPU such as an RTX PRO 6000 (`sm_120`), or **Windows via WSL2** (no native Windows binary).
-- **Supported models:** One `tortoise` binary runs both **`Qwen4-35B-A3B-NVFP4`** and **`Qwen3.8-Flash-Next-NVFP4`** (auto-detected from `config.json`), exposing an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`) that works out of the box with coding tools and chat apps.
+- **Supported platforms:** **Linux only** — tested on **NVIDIA DGX Spark / GB10** (Linux `aarch64`, `sm_121`, 128 GB); prebuilt **Linux `x86_64`** (`sm_120`) binary also provided for Blackwell GPUs *(no Windows)*.
+- **OpenAI-compatible API:** Works out of the box with coding tools and chat apps (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`).
+
+---
 
 ## Quick Start
 
-```bash
-# 1. Install
-curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
-
-# 2. Download the default model (~47 GB)
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
-
-# 3. Start
-tortoise-start
-```
-
-| | Qwen4-35B-A3B (default) | Qwen3.8-Flash-Next |
-| :--- | :--- | :--- |
-| **Memory** | ~47 GiB GPU RAM | ~97 GiB GPU RAM *(with DFlash2 + 16K prefill)* |
-| **Context (default)** | 270,336 tokens (~264K) | 65,536 tokens (64K) |
-| **Load time** | ~20 s | ~75–84 s |
-| **Speed** | ~125–212 tok/s (`188 C4 / 223 C8`) | ~58–70 tok/s (`83 C2 / 133 C4`, DFlash2 + Suffix) |
-| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `5,165 tok/s` 32K prefill) | — |
-
-Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
-
-## Supported Models (1× DGX Spark 128 GB)
-
-| Model | Disk | GPU RAM | Load Time | Speed (`B=1` code / struct) | Best For |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B-NVFP4`** *(default)* | ~47 GB | ~47 GiB | ~20 s | **~125–146 / 152–212 / 284 tok/s** *(code / structured / edit)* · **~188 C4 / ~223–234 C8 tok/s** | Everyday fast coding & multi-agent workflows |
-| **`Qwen3.8-Flash-Next-NVFP4`** | ~136 GB | ~97 GiB *(full resident + DFlash2)* | ~75–84 s | **~58–70 / 65 tok/s** *(code / structured, DFlash2 + Suffix)* · **~83 C2 / ~133 C4 tok/s** *(~40–53 tok/s with native MTP-3)* | Larger 48-layer / 512-expert model on 1 Spark |
-
-> **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. When plenty of RAM is available (such as `Qwen4-35B-A3B` on a 128 GB Spark), Tortoise automatically pre-warms the `19 GiB` PLE shards into Linux page cache at load time (`TORTOISE_PLE_WARM=0` to disable) to eliminate random NVMe page faults during decode. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
-
-## Setup
-
-### 1. Install Tortoise
+Run one command — Tortoise installs itself, asks which model you want, downloads it, and starts the server:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
 ```
 
-At the end the installer asks **"Set up a model and start Tortoise now?"** — press Enter and it walks you through the rest:
+![Tortoise install and guided setup](assets/cli-setup.png)
 
-```text
-Which model do you want to start?
-  1) Qwen4-35B-A3B       fast, recommended  ~47 GB   [not downloaded]
-  2) Qwen3.8-Flash-Next  larger model       ~136 GB  [not downloaded]
-  q) Quit
-Choice [1]:
-Qwen4-35B-A3B is not downloaded yet. Download the weights now (~47 GB)? [Y/n]
-Also download DFlash2 (recommended — makes answers 2x faster)? [Y/n]
-```
+When loading finishes, Tortoise prints a **Ready** card with your local and LAN URLs:
 
-It installs the Hugging Face CLI if needed, downloads into `~/models/` (change with `MODELS_DIR=/big/disk`), and starts the server. Before loading, it prints the Base URL, API key and model name to put into your app; Tortoise is ready when you see a line with `listening on`. An interrupted download resumes the next time you run it. If it asks you to add `~/.local/bin` to your `PATH`, open a new terminal.
+![Tortoise CLI ready screen](assets/cli-ready.png)
 
-### 2. Start Tortoise (any time later)
+To start Tortoise again anytime later, just run:
 
 ```bash
-tortoise-start
+tortoise
 ```
 
-Run in a terminal, it asks which model to start (Enter = the default) and offers to download any model you don't have yet. To skip the questions:
+and press **Enter** to launch your last model.
 
-```bash
-# Start Qwen4-35B-A3B directly:
-MODEL=qwen4 tortoise-start
-
-# Start Qwen3.8-Flash-Next directly (auto-uses DFlash2 if downloaded, else native MTP-3 + Suffix):
-MODEL=flash-next tortoise-start
-```
-
-`MODEL=…`, `MODEL_DIR=…`, or `TORTOISE_NO_PROMPT=1` (for scripts/systemd) never prompt.
-
-<details>
-<summary>Prefer to download models manually?</summary>
-
-```bash
-pip install -U huggingface_hub
-# Qwen4-35B-A3B (~47 GB) + optional DFlash2 drafter:
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
-# Qwen3.8-Flash-Next (~136 GB) + optional DFlash2 drafter (~1.2 GB):
-hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4
-hf download incoai/Qwen3.8-Flash-Next-DFlash2 --local-dir ~/models/Qwen3.8-Flash-Next-DFlash2
-```
-
-</details>
-
-Keep that terminal open while you work. To keep Tortoise local-only (not reachable on your LAN), prefix with `HOST=127.0.0.1`.
+---
 
 ## Connect Your App
 
-Add an **OpenAI-compatible** provider in your app (tested with Kilo Code, OpenAI SDKs, etc.):
+Add an **OpenAI-compatible** provider in your editor or app (Claude Code, Kilo Code, OpenAI SDK, etc.):
 
 | Setting | Value |
 | :--- | :--- |
-| Base URL | `http://localhost:8089/v1` |
-| API key | anything (e.g. `tortoise` — not checked) |
-| Model | `qwen4-35b-a3b-nvfp4` or `qwen3.8-flash-next-nvfp4` *(auto-reported by `/v1/models`)* |
+| **Base URL** | `http://localhost:8089/v1` *(or the LAN URL shown on the Ready card)* |
+| **API Key** | `tortoise` *(any value works — not checked)* |
+| **Model** | `qwen4-35b-a3b-nvfp4` or `qwen3.8-flash-next-nvfp4` *(auto-reported by `/v1/models`)* |
 
-Quick test:
+Quick check in another terminal:
 
 ```bash
 curl http://localhost:8089/v1/models
 ```
 
+---
+
+## Supported Models — Which One Should I Pick?
+
+One `tortoise` binary runs both models (auto-detected from `config.json`). All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)**:
+
+| Characteristic | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` |
+| :--- | :--- | :--- |
+| **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
+| **CLI command** | `tortoise run qwen4` | `tortoise run flash-next` |
+| **Weights (HF repo)** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · **~47 GB** disk | [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) · **~136 GB** disk |
+| **Drafter (auto-installed)** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · **~0.8 GB** | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) · **~1.2 GB** |
+| **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~97 GiB** *(~25 GiB free on 128 GB Spark)* |
+| **Context window** | **270,336** (~264K) default · up to **1M** | **65,536** (64K) default · up to **256K** |
+| **Loading time** | **~20 s** | **~75–84 s** |
+| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **58–70 tok/s** code · **65** structured |
+| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **83 C2** · **133 C4 tok/s** |
+| **Prefill speed** | **5,165 tok/s** cold (32K) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | Fast cached replay |
+| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | — |
+
+---
+
+## Everyday CLI Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `tortoise` | Guided launcher (press **Enter** on returning runs to start your last model) |
+| `tortoise run qwen4` | Start `Qwen4-35B-A3B` directly (downloads first if missing) |
+| `tortoise run flash-next` | Start `Qwen3.8-Flash-Next` directly |
+| `tortoise models` | List supported models, sizes, and local download status |
+| `tortoise pull qwen4` | Download a model and its DFlash2 drafter without starting the server |
+| `tortoise doctor` | Check GPU, memory, disk space, Hugging Face CLI, and port |
+| `tortoise config` | View or update saved settings (`--models-dir`, `--host`, `--port`, `--reset`) |
+| `tortoise serve ...` | Advanced: pass raw low-level engine flags directly |
+
+Use `tortoise doctor` anytime to check your hardware, free disk space, and which models fit:
+
+![Tortoise doctor output](assets/cli-doctor.png)
+
+<details>
+<summary>Manual download & scripting options</summary>
+
+```bash
+# Manual download with Hugging Face CLI:
+pip install -U huggingface_hub
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
+
+# Headless / systemd (never prompts):
+TORTOISE_NO_PROMPT=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
+```
+
+`tortoise-start` and environment variables (`MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `EXPERT_CACHE_GB`, `TORTOISE_NO_PROMPT=1`) remain fully supported. Full reference: [`docs/RUNNING.md`](docs/RUNNING.md).
+
+</details>
+
+---
+
 ## Troubleshooting
 
 | Problem | Fix |
 | :--- | :--- |
-| `tortoise-start: command not found` | Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` |
-| "Model not found" | Run `tortoise-start` in a terminal to download it, or pass `MODEL_DIR=/your/folder tortoise-start` |
-| Out of memory | Use fewer slots (`MAX_SLOTS=2 tortoise-start`), or for Flash-Next enable SSD expert tiering (`EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start`) |
-| Port 8089 already in use | `PORT=9000 tortoise-start` |
+| `tortoise: command not found` | Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` |
+| Check GPU, RAM, disk, or port | Run `tortoise doctor` |
+| Out of memory | Use fewer slots (`tortoise run qwen4 --max-slots 2`) or SSD tiering (`tortoise run flash-next --expert-cache-gb 60`) |
+| Port 8089 already in use | `tortoise run qwen4 --port 9000` (or `tortoise config --port 9000`) |
+| Use a model folder elsewhere | `tortoise run /path/to/model` (or `tortoise config --models-dir /big/disk`) |
 
-## Benchmarks (`Qwen4-35B-A3B`, NVIDIA DGX Spark)
+---
 
-- **Single-stream (`v0.1.14`)**: **`122.1`** code / **`77.2`** prose / **`185.0`** structured / **`284`** code-edit tok/s *(DFlash2 + Suffix `T<=16`)* · **`5,011 tok/s`** 32K cold prefill (`0.03 s` cached, `4.67M tok/s` 262K replay) · **`20.0 / 20.0`** SparkModelBench fidelity (`0.92569` overall NLL, `24/24` 2-hop needles up to 128K) · **`9/12`** RigMark Quality (`encoding_qwen4.py` tool-JSON parity) · **`33.3 s`** staggered C4
-- **Multi-agent (`v0.1.14`)**: **`159.1 tok/s`** at 4 agents · **`211.5 tok/s`** at 8 agents (batched DFlash2 `B<=8` + BF16 TC `M>8` LM-head + fused GDN state backup)
+## Benchmarks
 
 ![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)
 
 Full benchmark history: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
+
 ## License
 
 [Apache License 2.0](LICENSE)

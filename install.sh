@@ -115,28 +115,52 @@ else
 fi
 
 if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
-    echo ""
-    echo "Add $INSTALL_DIR to your PATH:"
-    echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    ADDED_TO_RC=""
+    SHELL_RC=""
+    case "${SHELL:-}" in
+        */zsh)  SHELL_RC="$HOME/.zshrc" ;;
+        */bash) SHELL_RC="$HOME/.bashrc" ;;
+        *)      [ -f "$HOME/.bashrc" ] && SHELL_RC="$HOME/.bashrc" ;;
+    esac
+    if [ -n "$SHELL_RC" ] && ! grep -qsF "$INSTALL_DIR" "$SHELL_RC" 2>/dev/null; then
+        if [ -z "${TORTOISE_NO_PROMPT:-}" ] && { exec 3</dev/tty; } 2>/dev/null; then
+            printf 'Add %s to your PATH in %s? [Y/n] ' "$INSTALL_DIR" "$SHELL_RC" >/dev/tty
+            read -r -u 3 rc_reply || rc_reply=""
+            exec 3<&-
+            case "${rc_reply:-y}" in
+                [Yy]*)
+                    printf '\n# Tortoise CLI\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$SHELL_RC"
+                    ADDED_TO_RC="$SHELL_RC"
+                    ;;
+            esac
+        fi
+    fi
+    if [ -n "$ADDED_TO_RC" ]; then
+        echo "Added $INSTALL_DIR to $ADDED_TO_RC (open a new terminal, or run: source $ADDED_TO_RC)."
+    else
+        echo ""
+        echo "Add $INSTALL_DIR to your PATH:"
+        echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+    fi
 fi
 
 echo ""
 echo "Tortoise is installed."
 
-# Offer the guided setup (pick a model, download weights if missing, start).
+# Offer the guided setup (hardware check, pick a model, download if missing, start).
 # Reads answers from the terminal, so this also works with `curl ... | bash`.
-if [ -z "${TORTOISE_NO_PROMPT:-}" ] && [ -x "$INSTALL_DIR/tortoise-start" ] && { exec 3</dev/tty; } 2>/dev/null; then
+if [ -z "${TORTOISE_NO_PROMPT:-}" ] && [ -x "$INSTALL_DIR/tortoise" ] && { exec 3</dev/tty; } 2>/dev/null; then
     printf 'Set up a model and start Tortoise now? [Y/n] ' >/dev/tty
     read -r -u 3 reply || reply=""
     exec 3<&-
     case "${reply:-y}" in
         [Yy]*)
             export PATH="$INSTALL_DIR:$PATH"
-            exec "$INSTALL_DIR/tortoise-start" </dev/tty
+            exec "$INSTALL_DIR/tortoise" </dev/tty
             ;;
     esac
 fi
 
 echo ""
-echo "Next step — run this in a terminal (it asks which model to start and downloads it if needed):"
-echo "  tortoise-start"
+echo "Next step — run this in a terminal (walks you through picking/downloading a model and starts the engine):"
+echo "  tortoise"
