@@ -4185,10 +4185,10 @@ __global__ void gdn_chunk_wy_prep_kernel(
     extern __shared__ char smem_raw[];
     __half* s_k  = reinterpret_cast<__half*>(smem_raw);                    // [64][132] = 16,896 B
     __half* s_q  = reinterpret_cast<__half*>(smem_raw + 16896);            // [64][132] = 16,896 B
-    float* s_A   = reinterpret_cast<float*>(smem_raw + 33792);             // [64][64]  = 16,384 B
-    __half* s_Ab = reinterpret_cast<__half*>(smem_raw + 50176);            // [64][68]  =  8,704 B
-    float* s_g   = reinterpret_cast<float*>(smem_raw + 58880);             // [64]
-    float* s_beta= reinterpret_cast<float*>(smem_raw + 59136);             // [64]
+    float* s_A   = reinterpret_cast<float*>(smem_raw + 33792);             // [64][65]  = 16,640 B (bank-conflict-free!)
+    __half* s_Ab = reinterpret_cast<__half*>(smem_raw + 50432);            // [64][68]  =  8,704 B (also reused as f32 tmp)
+    float* s_g   = reinterpret_cast<float*>(smem_raw + 59136);             // [64]
+    float* s_beta= reinterpret_cast<float*>(smem_raw + 59392);             // [64]
 
     int c = blockIdx.x;
     int hv = blockIdx.y;
@@ -4283,10 +4283,10 @@ __global__ void gdn_chunk_wy_prep_kernel(
             int c0 = nt * 8 + ltid * 2;
             int c1 = c0 + 1;
             float gc0 = s_g[c0], gc1 = s_g[c1];
-            s_A[r0 * 64 + c0] = (c0 < r0) ? (br0 * expf(gr0 - gc0) * d[nt][0]) : ((c0 == r0) ? 1.0f : 0.0f);
-            s_A[r0 * 64 + c1] = (c1 < r0) ? (br0 * expf(gr0 - gc1) * d[nt][1]) : ((c1 == r0) ? 1.0f : 0.0f);
-            s_A[r1 * 64 + c0] = (c0 < r1) ? (br1 * expf(gr1 - gc0) * d[nt][2]) : ((c0 == r1) ? 1.0f : 0.0f);
-            s_A[r1 * 64 + c1] = (c1 < r1) ? (br1 * expf(gr1 - gc1) * d[nt][3]) : ((c1 == r1) ? 1.0f : 0.0f);
+            s_A[r0 * 65 + c0] = (c0 < r0) ? (br0 * expf(gr0 - gc0) * d[nt][0]) : ((c0 == r0) ? 1.0f : 0.0f);
+            s_A[r0 * 65 + c1] = (c1 < r0) ? (br0 * expf(gr0 - gc1) * d[nt][1]) : ((c1 == r0) ? 1.0f : 0.0f);
+            s_A[r1 * 65 + c0] = (c0 < r1) ? (br1 * expf(gr1 - gc0) * d[nt][2]) : ((c0 == r1) ? 1.0f : 0.0f);
+            s_A[r1 * 65 + c1] = (c1 < r1) ? (br1 * expf(gr1 - gc1) * d[nt][3]) : ((c1 == r1) ? 1.0f : 0.0f);
         }
     }
 
@@ -4324,24 +4324,84 @@ __global__ void gdn_chunk_wy_prep_kernel(
     }
     __syncthreads();
 
-    // 5. In-place exact 64x64 unit-lower-triangular inversion of (I + M) in s_A
-    for (int i = 1; i < 64; ++i) {
-        float a_val = 0.0f;
-        if (tid < i) {
-            float sum = 0.0f;
-            for (int k = tid; k < i; ++k) {
-                sum = fmaf(s_A[i * 64 + k], s_A[k * 64 + tid], sum);
+    // 5. Fast exact FP32 4x16x16 block-triangular inversion of (I + M) in s_A[64][65] (7 barriers vs 126!)
+    {
+        float* s_T = reinterpret_cast<float*>(s_Ab); // 8704 B = up to 8 x (16x16) f32 blocks!
+        // Phase 1: 4 warps invert their own 16x16 diagonal blocks in parallel (zero __syncthreads!)
+        int b0 = wid * 16;
+        for (int i = 1; i < 16; ++i) {
+            float av = 0.0f;
+            if (lane < i) {
+                float sum = 0.0f;
+                for (int k = lane; k < i; ++k) {
+                    sum = fmaf(s_A[(b0 + i) * 65 + (b0 + k)], s_A[(b0 + k) * 65 + (b0 + lane)], sum);
+                }
+                av = -sum;
             }
-            a_val = -sum;
+            __syncwarp();
+            if (lane < i) s_A[(b0 + i) * 65 + (b0 + lane)] = av;
+            __syncwarp();
         }
         __syncthreads();
-        if (tid < i) s_A[i * 64 + tid] = a_val;
+
+        // Phase 2: 2 independent 32x32 diagonal blocks -> A10 (warps 0,1) and A32 (warps 2,3) in parallel!
+        // Leaves the entire 32x32 bottom-left block L_BL = [L20, L21; L30, L31] completely untouched!
+        {
+            int grp2 = wid >> 1; // 0 -> A10 (rb=16, cb=0), 1 -> A32 (rb=48, cb=32)
+            int sub = wid & 1;
+            int rb = (grp2 * 2 + 1) * 16;
+            int cb = (grp2 * 2) * 16;
+            float* T = s_T + grp2 * 256;
+            for (int idx = sub * 32 + lane; idx < 256; idx += 64) {
+                int r = idx >> 4, c = idx & 15;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = c; k < 16; ++k) sum = fmaf(s_A[(rb + r) * 65 + (cb + k)], s_A[(cb + k) * 65 + (cb + c)], sum);
+                T[idx] = sum;
+            }
+        }
+        __syncthreads();
+        {
+            int grp2 = wid >> 1;
+            int sub = wid & 1;
+            int rb = (grp2 * 2 + 1) * 16;
+            int cb = (grp2 * 2) * 16;
+            float* T = s_T + grp2 * 256;
+            for (int idx = sub * 32 + lane; idx < 256; idx += 64) {
+                int r = idx >> 4, c = idx & 15;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k <= r; ++k) sum = fmaf(s_A[(rb + r) * 65 + (rb + k)], T[k * 16 + c], sum);
+                s_A[(rb + r) * 65 + (cb + c)] = -sum;
+            }
+        }
+        __syncthreads();
+
+        // Phase 3: bottom-left 32x32 block A_BL = -A_BR @ (L_BL @ A_TL) using all 128 threads!
+        // T[32][32] = L_BL[32][32] @ A_TL[32][32] (4096 B inside s_Ab's 8704 B)
+        for (int idx = tid; idx < 1024; idx += 128) {
+            int r = idx >> 5, c = idx & 31;
+            float sum = 0.0f;
+            for (int k = c; k < 32; ++k) {
+                sum = fmaf(s_A[(32 + r) * 65 + k], s_A[k * 65 + c], sum);
+            }
+            s_T[idx] = sum;
+        }
+        __syncthreads();
+        for (int idx = tid; idx < 1024; idx += 128) {
+            int r = idx >> 5, c = idx & 31;
+            float sum = 0.0f;
+            for (int k = 0; k <= r; ++k) {
+                sum = fmaf(s_A[(32 + r) * 65 + (32 + k)], s_T[k * 32 + c], sum);
+            }
+            s_A[(32 + r) * 65 + c] = -sum;
+        }
         __syncthreads();
     }
     // Copy A to s_Ab [64][68] as FP16 (10-bit mantissa)
     for (int idx = tid; idx < 64 * 64; idx += 128) {
         int i = idx >> 6, j = idx & 63;
-        s_Ab[i * 68 + j] = __float2half(s_A[idx]);
+        s_Ab[i * 68 + j] = __float2half(s_A[i * 65 + j]);
     }
     __syncthreads();
 
@@ -4565,10 +4625,15 @@ __global__ void gdn_chunk_inter_tc_kernel(
         __syncthreads();
 
         // 3. State update: S^T[32, 128] = Glast * S^T + U_new^T[32, 64] @ Ks[64, 128]
-        const __half* Ks_ptr = Ks_in + ch_off_128;
-        for (int idx = tid; idx < 64 * 128; idx += 128) {
-            int t = idx >> 7, k = idx & 127;
-            s_tmp[k * 68 + t] = Ks_ptr[idx];
+        const uint2* Ks_u2 = reinterpret_cast<const uint2*>(Ks_in + ch_off_128);
+        for (int idx = tid; idx < 64 * 32; idx += 128) {
+            int t = idx >> 5, k4 = (idx & 31) << 2;
+            uint2 v = Ks_u2[idx];
+            const __half* vh = reinterpret_cast<const __half*>(&v);
+            s_tmp[(k4 + 0) * 68 + t] = vh[0];
+            s_tmp[(k4 + 1) * 68 + t] = vh[1];
+            s_tmp[(k4 + 2) * 68 + t] = vh[2];
+            s_tmp[(k4 + 3) * 68 + t] = vh[3];
         }
         __syncthreads();
         float g_last_exp = Glast_in[(size_t)c * 32 + hv];
@@ -5963,17 +6028,23 @@ void launch_gdn_chunked_wy_bf16(
         launch_gdn_recurrent_bf16(qkv, a_in, b_in, a_log, dt_bias, ssm_state_fp16, out, T, 16, 32);
         return;
     }
-    constexpr int PREP_SMEM = 59408;
+    constexpr int PREP_SMEM = 59664;
     constexpr int INTER_SMEM = 47104;
     if (!g_gdn_chunk_smem_inited) {
         cudaFuncSetAttribute(gdn_chunk_wy_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, PREP_SMEM);
         cudaFuncSetAttribute(gdn_chunk_inter_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, INTER_SMEM);
         g_gdn_chunk_smem_inited = true;
     }
-    constexpr int MAX_TILE_CHUNKS = 24; // 1536 tokens -> 56.6 MB scratch (< 67 MB dequant_scratch)
+    static int max_tile_chunks = -1;
+    if (max_tile_chunks < 0) {
+        const char* env = getenv("TORTOISE_GDN_TILE_CHUNKS");
+        max_tile_chunks = env ? atoi(env) : 6; // 6 chunks = 384 tok = 14.1 MB (< 24 MB GB10 L2!)
+        if (max_tile_chunks < 1) max_tile_chunks = 1;
+        if (max_tile_chunks > 24) max_tile_chunks = 24;
+    }
     uint8_t* base = (uint8_t*)scratch;
-    size_t sz_128 = (size_t)MAX_TILE_CHUNKS * 32 * 64 * 128 * 2;
-    size_t sz_64  = (size_t)MAX_TILE_CHUNKS * 32 * 64 * 64 * 2;
+    size_t sz_128 = (size_t)max_tile_chunks * 32 * 64 * 128 * 2;
+    size_t sz_64  = (size_t)max_tile_chunks * 32 * 64 * 64 * 2;
     __half* W_buf  = (__half*)(base + 0 * sz_128);
     __half* U_buf  = (__half*)(base + 1 * sz_128);
     __half* Qs_buf = (__half*)(base + 2 * sz_128);
@@ -5982,8 +6053,8 @@ void launch_gdn_chunked_wy_bf16(
     float* Glast_buf      = (float*)(base + 4 * sz_128 + sz_64);
 
     int total_chunks = T >> 6;
-    for (int c0 = 0; c0 < total_chunks; c0 += MAX_TILE_CHUNKS) {
-        int nc = min(MAX_TILE_CHUNKS, total_chunks - c0);
+    for (int c0 = 0; c0 < total_chunks; c0 += max_tile_chunks) {
+        int nc = min(max_tile_chunks, total_chunks - c0);
         int t_off = c0 * 64;
         gdn_chunk_wy_prep_kernel<<<dim3(nc, 32), 128, PREP_SMEM, g_stream>>>(
             (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a_in, (const __nv_bfloat16*)b_in,

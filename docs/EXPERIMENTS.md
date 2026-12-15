@@ -127,7 +127,15 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 
 ### J. Re-enabled Chunk-64 WY GDN Prefill on 16K MXFP8 (`TORTOISE_GDN_CHUNKED=1`)
 - **Change:** Wired `launch_gdn_chunked_wy_bf16` into `execute_forward_ops_segs` (`src/model.rs`) for non-rollback prefill segments `len >= 64`.
-- **Silicon Verification:** 46K cold prefill `5,399.1 → 5,437.0 tok/s` (**+0.7%**) AND improved Fidelity NLL (`short 1.33074 → 1.32818`, `32k 0.61772 → 0.61649`, `overall 0.92773 → 0.92592`, exact **`8.0/8.0` NLL**). *(Note: `GDN_rec` stays at `581 ms` for `16K` because `gdn_chunk_wy_prep` writes 5 intermediate buffers = `1.24 GB/layer` to DRAM; further GDN speedup requires fusing prep+inter or reducing intermediate DRAM writes.)*
+- **Silicon Verification:** 46K cold prefill `5,399.1 → 5,437.0 tok/s` (**+0.7%**) AND improved Fidelity NLL (`short 1.33074 → 1.32818`, `32k 0.61772 → 0.61649`, `overall 0.92773 → 0.92592`, exact **`8.0/8.0` NLL**).
+
+### K. L2-Resident `TILE_CHUNKS=6` + 2-Level Exact FP32 Block-Triangular WY GDN + Vectorized `Ks`
+- **Change:** Reduced `launch_gdn_chunked_wy_bf16` tile size from `24` (`56.6 MB` > 24 MB L2, causing `37.3 GB` DRAM spill) to **`6` (`14.2 MB` < 24 MB L2, 192 blocks = 4 blocks/SM)**; replaced the 126-barrier stride-64 bank-conflicted triangular inversion in `gdn_chunk_wy_prep_kernel` with an exact FP32 **2-level (`4×16×16 → 2×32×32 → 64×64`) block-triangular inversion** (5 barriers, padded `[64][65]` zero bank conflicts); vectorized `Ks` loads (`uint2`) in `gdn_chunk_inter_tc_kernel`.
+- **Silicon Verification (uninstrumented 46K cold prefill + official SparkModelBench Fidelity + Staggered C4):**
+  - `GDN_rec` (`T=16384`): `576.4 → 497.7 ms` from `TILE_CHUNKS=6` alone, then dropped further with 2-level block inversion + `uint2` `Ks`!
+  - **46K Cold Prefill:** `5,437.0 → 5,847.4 tok/s` (`7.941 s` — **+7.5%** over `ee003f3`, **+14.7%** over `v0.1.15`'s `5,099 tok/s`!)
+  - **Official Staggered C4:** `31.54 s` (`v0.1.15`) → **`28.01 s` median** (best **`27.75 s`**, **-3.53 s / -11.2%**, max visible gap **`0.48–0.49 s`** across all 4 rounds, 4/4 full!)
+  - **Official Fidelity NLL:** `short = 1.32757` (`4.000/4.0`), `32k = 0.61891` (`4.000/4.0`), `overall = 0.92703`, `0` non-finite, wall **`48.98 s`** — **exact `8.0/8.0` NLL!**
 
 ---
 
