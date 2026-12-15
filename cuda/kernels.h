@@ -112,6 +112,9 @@ void launch_hc_mix_streams_bf16(
 void launch_hc_inject_bf16(
     void* hyper, const void* block_out, const void* inj_pre, int T, int H
 );
+void launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+    void* hyper, const void* block_out, const void* inj_pre, const void* norm_w, void* out_norm, int T, float eps
+);
 void launch_hc_mix_down_silu_inject_nvfp4(
     const void* hyper_norm_bf16,
     const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
