@@ -72,6 +72,7 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 | 19 | **Wide-M `cublaslt_gemm_fp8_nt` (removing `4*M < 3*K` guard at `M=8192`)** | 30K cold prefill regressed `5,099 → 5,025 tok/s` (`-1.4%`) | `sm_121` cuBLASLt FP8 does not support fused `OUTER_VEC` epilogue on wide `M=8192`, falling back to `scale_outer_bf16_kernel` (`268 MB` extra DRAM). Reverted. |
 | 20 | **`mma.sync.aligned.m16n8k16` FP16 & Coalesced BF16 Grouped NVFP4 MoE (Option B)** | SIMT baseline: **`111.4`** `B=1` (`df_avg 2.90/4`), **`156.3`** `C4`, **`186.9`** `C8`.<br>FP16 MMA v1 (4w/blk, scalar byte loads): `89.3` `B=1` (`-19.8%`, `df_avg 2.48/4`).<br>BF16 MMA v2 (2w/blk, 32B-coalesced `uint2` + `__shfl_sync(4)`): `86.5` `B=1` (`-22.4%`, `df_avg 2.37/4`), `135.4` `C4` (`-13.4%`), `171.2` `C8` (`-8.4%`) | With 256 experts (`top_k=8`), average tokens per active expert is only `1.1–1.5` across `B=1..C8`; `m16n8k16` wastes `75–87.5%` of its `N=8` tile on zero padding while paying SMEM + `__syncthreads()` + weight-dequant overhead. Our existing `uint4` (512B/warp) coalesced SIMT grouped MoE with `count==1` fast path already saturates GB10's `273 GB/s` DRAM bandwidth. Reverted. |
 | 21 | **Raising `LinearWeight::Dual` NVFP4 threshold `M <= 8` → `M <= 32` in `verify_batch_dflash`** | `C2`: `126.3 → 125.5`, `C4`: `146.0 → 142.1` (`-2.7%`), `C8`: `191.6 → 187.3` (`-2.2%`); `avg_accept` dropped `2.18/3 → 2.11/3` and `2.11/4 → 2.01/4` | At `M > 5`, `cublaslt_gemm_nvfp4_nt` quantizes BF16 activations to 4-bit NVFP4, adding activation noise that drops batched DFlash2 speculative acceptance more than the GEMM speedup. Keep `M <= 8` (`FP8` for `M > 8`). Reverted. |
+| 22 | **MXFP8 on `HC_TILE=1024` (`mix_down` + `mix_up`) in `run_hc_pre_with_inject`** | 46K cold prefill regressed `5,426.0 → 5,169.3 tok/s` (`-4.7%`) | `HC_TILE=1024` (`hyper_norm` 16 MB + `act_fp8` 8 MB + `hc_mix_pre` 16 MB = 40 MB) spilled GB10's 24 MB L2 cache and quantized `8192`-wide `hyper_norm` 8× per HC block. Keep L2-resident `HC_TILE=512` BF16 for HC while using MXFP8 for dense projections (§2I). Reverted. |
 
 ---
 
@@ -113,6 +114,14 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
   - **`C2`:** `112.1 / 116.3` → **`127.7 / 126.3 agg tok/s`** (**+8.6% to +13.9%**)
   - **`C4`:** `144.2 / 142.5` → **`157.7 / 155.9 agg tok/s`** (**+9.4%**)
   - **`C8`:** `181.0 / 187.3` → **`200.0 / 207.3 agg tok/s`** (**+10.5% to +10.7%**)
+
+### I. Native Blackwell `sm_121` MXFP8 (`VEC32_UE8M0`) Dense Prefill + 16K Default Prefill Chunks
+- **Change:** Microbenchmarking `[8192, 8192, 2048]` on GB10 `sm_121` showed `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0` (MXFP8) runs at **`172.6 TFLOPS`** (`1.593 ms` vs `3.004 ms` BF16 = **1.89× faster**, zero `scale_outer_bf16` kernel, `0.22%` rel L2 error). Added 1-warp-per-32-block `quantize_bf16_to_mxfp8_swizzle_kernel` + `cublaslt_gemm_mxfp8_nt` (`cuda/kernels.cu`, `src/cuda.rs`, `src/safetensors.rs`) for `Fp8Weight` prefill (`M >= 32`) and raised default `--prefill-batch-tokens` to `16384` (`src/main.rs`).
+- **Silicon Verification (uninstrumented 46K cold prefill + official SparkModelBench Fidelity NLL):**
+  - `GDN_proj` (`T=8192`): `264.4 → 202.9 ms` (**-23.3%**); `QSA_proj`: `71.7 → 60.9 ms` (**-15.1%**)
+  - 46K cold prefill (`8K` chunks): `5,099.4 → 5,311.9 tok/s` (**+4.2%**)
+  - 46K cold prefill (`16K` chunks): **`5,426.0 tok/s`** (`8.558 s` vs `9.106 s`, **+6.4%**)
+  - Official Fidelity NLL: `short = 1.33074` (`4.000/4.0`), `32k = 0.61772` (`4.000/4.0`), `overall = 0.92773`, `0` non-finite — **exact `8.0/8.0` NLL**, wall time `53.39 → 49.39 s` (**-7.5%**)
 
 ---
 

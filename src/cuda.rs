@@ -99,6 +99,15 @@ extern "C" {
         w_fp8: *const u8, w_scale: *const f32,
         c_out: *mut c_void, out_f32: i32,
     ) -> i32;
+    pub fn launch_quantize_bf16_to_mxfp8_swizzle(
+        src_bf16: *const c_void, dst_fp8: *mut u8, dst_sc_swz: *mut u8, rows: i32, k: i32,
+    );
+    pub fn cublaslt_gemm_mxfp8_nt(
+        m: i32, n: i32, k: i32,
+        a_fp8: *const u8, a_scale_swz: *const u8,
+        w_fp8: *const u8, w_scale_swz: *const u8,
+        c_out: *mut c_void, out_f32: i32,
+    ) -> i32;
     pub fn launch_scale_rows_bf16(
         data_bf16: *mut c_void, col_scale: *const f32, scalar_scale_dev: *const f32, m: i32, n: i32,
     );
@@ -648,6 +657,36 @@ impl CublasHandle {
                 launch_fp8_gemv_nt(a, w.data.as_u8_ptr(), w.scale.as_f32_ptr(), c, w.n, w.k, if out_f32 { 1 } else { 0 });
             }
             return Ok(());
+        }
+        // Native Blackwell sm_121 MXFP8 (VEC32_UE8M0) Tensor Cores for wide prefill M >= 32 (172+ TFLOPS, fused block scaling!)
+        static USE_MXFP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_mxfp8 = *USE_MXFP8.get_or_init(|| std::env::var("TORTOISE_MXFP8_PREFILL").as_deref() != Ok("0"));
+        if use_mxfp8 && m >= 32 && !out_f32 && (w.k & 31) == 0 && (w.n & 15) == 0 {
+            if let (Some(ref mx_w), Some(ref mx_s)) = (&w.mx_data, &w.mx_scale) {
+                let act_fp8_bytes = ((m as usize) * (w.k as usize) + 255) & !255;
+                let num_k_tiles = ((w.k as usize / 32) + 3) / 4;
+                let act_sc_bytes = ((m as usize + 127) / 128) * num_k_tiles * 512;
+                let act_sc_aligned = (act_sc_bytes + 255) & !255;
+                if act_fp8_bytes + act_sc_aligned <= scratch_bf16.len_bytes() {
+                    let base = scratch_bf16.as_mut_u8_ptr();
+                    let act_fp8 = base;
+                    let act_sc = unsafe { base.add(act_fp8_bytes) };
+                    unsafe {
+                        launch_quantize_bf16_to_mxfp8_swizzle(a, act_fp8, act_sc, m, w.k);
+                    }
+                    let err = unsafe {
+                        cublaslt_gemm_mxfp8_nt(
+                            m, w.n, w.k,
+                            act_fp8, act_sc,
+                            mx_w.as_u8_ptr(), mx_s.as_u8_ptr(),
+                            c, 0,
+                        )
+                    };
+                    if err == 0 {
+                        return Ok(());
+                    }
+                }
+            }
         }
         // Native Blackwell sm_121 cuBLASLt FP8 Tensor Cores when 4*M < 3*K (avoids scale_outer DRAM blowup on wide M=8192!)
         if m >= 8 && (m as usize) * 4 < (w.k as usize) * 3 && (w.k & 15) == 0 && (w.n & 15) == 0 {
