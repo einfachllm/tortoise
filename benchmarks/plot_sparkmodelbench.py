@@ -36,8 +36,8 @@ def render_png(svg: str, png_path: Path, width: int, height: int):
         print(f"Warning: could not render PNG via google-chrome: {e}", file=sys.stderr)
 
 
-def build_svg() -> str:
-    W, H = 1040, 740
+def build_svg() -> tuple[str, int, int]:
+    W = 1140
     # Versions and pillar scores (Quality/25, Fidelity/20, C4/20, Prefill/15, Decode/12, Concurrency/8)
     versions = [
         {
@@ -77,14 +77,14 @@ def build_svg() -> str:
         },
         {
             "label": "v0.1.14",
-            "sub": "Zero-Atomic MoE + 4w HC + encoding_qwen4 Parity",
+            "sub": "Zero-Atomic MoE + 4w HC + Qwen4 Parity",
             "total": 67.4,
             "pillars": [19.7, 20.0, 11.0, 8.8, 5.0, 3.0],
             "stats": "122.1 code · 185.0 struct · 9/12 Qual · 20.0/20 Fid · 33.3s C4 · 5,011 tok/s 32K",
         },
         {
             "label": "v0.1.15",
-            "sub": "Dual NVFP4/FP8 + Fused HC + 16K + Graphed Batch DFlash2",
+            "sub": "Dual NVFP4/FP8 + 16K + Graphed DFlash2",
             "total": 69.4,
             "pillars": [21.7, 19.5, 11.2, 8.9, 4.8, 3.3],
             "stats": "125.3 code · 187.6 C4 · 222.9 C8 · 10/12 Qual · 31.5s C4 · 5,165 tok/s 32K",
@@ -93,10 +93,14 @@ def build_svg() -> str:
     pillar_names = ["Quality (25)", "Fidelity (20)", "Staggered C4 (20)", "Prefill (15)", "Decode (12)", "Concurrency (8)"]
     pillar_colors = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#dc2626", "#0891b2"]
 
-    ml, mr, mt = 185, 65, 118
+    ml, mr, mt = 275, 85, 118
     pw = W - ml - mr
-    bar_h = 54
-    gap = 46
+    bar_h = 46
+    gap = 38
+    y_top = mt
+    y_bot = mt + len(versions) * (bar_h + gap) - gap + 26
+    card_y = y_bot + 36
+    H = card_y + 74 + 28
 
     def x_of(v: float) -> float:
         return ml + (v / 100.0) * pw
@@ -117,8 +121,6 @@ def build_svg() -> str:
         lx += len(name) * 7.2 + 34
 
     # Vertical gridlines (0..100 step 10)
-    y_top = mt
-    y_bot = mt + len(versions) * (bar_h + gap) - gap + 26
     for v in range(0, 101, 10):
         x = x_of(v)
         stroke = "#cbd5e1" if v % 20 == 0 else "#f1f5f9"
@@ -156,13 +158,12 @@ def build_svg() -> str:
             f'<text x="{ml}" y="{y + bar_h + 16}" font-size="11.5" fill="#475569">{ver["stats"]}</text>'
         )
 
-    # Bottom highlight cards for v0.1.6
-    card_y = y_bot + 38
+    # Bottom highlight cards for v0.1.15
     cards = [
-        ("Fidelity & Needles", "20.0 / 20.0", "0.92455 NLL · 24/24 2-hop"),
-        ("Structured / Code", "126.3 / 90.4 tok/s", "15/15 output gates · DFlash2"),
-        ("Cold Prefill (32K)", "4,028 tok/s", "3.62M tok/s warm replay"),
-        ("Concurrency (C8)", "175.7 tok/s", "36.09s staggered C4 · 0.82s gap"),
+        ("Quality & Fidelity", "10/12 · 0.926 NLL", "23/24 2-hop needles · 0 non-finite"),
+        ("Decode (15/15 gates)", "125.3 / 152.4 tok/s", "peak 146.4 code · 211.6 struct"),
+        ("Cold Prefill (32K)", "5,165 tok/s", "4.95M tok/s 262K warm replay"),
+        ("Concurrency (C4 / C8)", "187.6 / 222.9 tok/s", "peak 234.4 C8 · 31.54s staggered C4"),
     ]
     cw = (W - 72 - 36) / 4
     for i, (title, val, sub) in enumerate(cards):
@@ -173,17 +174,17 @@ def build_svg() -> str:
         parts.append(f'<text x="{cx + 14:.1f}" y="{card_y + 63}" font-size="11" fill="#475569">{sub}</text>')
 
     parts.append("</svg>")
-    return "\n".join(parts)
+    return "\n".join(parts), W, H
 
 
 def main():
     bdir = Path(__file__).resolve().parent
-    svg = build_svg()
+    svg, W, H = build_svg()
     svg_path = bdir / "sparkmodelbench_progress_gb10.svg"
     png_path = bdir / "sparkmodelbench_progress_gb10.png"
     svg_path.write_text(svg)
     print(f"Wrote {svg_path}")
-    render_png(svg, png_path, 1040, 560)
+    render_png(svg, png_path, W, H)
 
 
 if __name__ == "__main__":
