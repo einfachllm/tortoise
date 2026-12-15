@@ -7,7 +7,6 @@ extern "C" {
 #endif
 
 // Device, Stream, Graph & cuBLAS
-int cuda_device_pageable_memory_access(int device_id);
 int cuda_init_device(int device_id);
 void* cuda_alloc(size_t bytes);
 void cuda_free(void* ptr);
@@ -128,10 +127,6 @@ void launch_hc_mix_up_streams_nvfp4(
 );
 
 // PLE Layer (Layer 1)
-void launch_ple_gather_hmm_bf16(
-    const uint64_t* shard_ptrs, const int64_t* head_vocab_sizes, const int64_t* head_offsets,
-    const int64_t* mixes, void* out, int T, int head_dim, int H, int shard_rows, float ngram_scale
-);
 void launch_ple_gate_bf16(
     const void* key_normed, const void* query_normed, const void* value,
     void* out_gated, int T, int H

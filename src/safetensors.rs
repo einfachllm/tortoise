@@ -239,13 +239,6 @@ impl ShardedSafeTensors {
         &self.shards[loc.0].mmap[loc.1..loc.2]
     }
 
-    /// Raw host virtual address of the first byte of a tensor's mmap range
-    /// (dereferenceable by GPU kernels on HMM/ATS-capable systems).
-    #[inline]
-    pub fn get_tensor_data_ptr_by_loc(&self, loc: (usize, usize, usize)) -> *const u8 {
-        unsafe { self.shards[loc.0].mmap.as_ptr().add(loc.1) }
-    }
-
     /// Advise the OS kernel that access to this tensor's mmap range is random (`MADV_RANDOM`),
     /// disabling 128 KiB readahead amplification on small random NVMe reads (e.g. PLE n-gram rows).
     pub fn advise_random(&self, loc: (usize, usize, usize)) -> std::io::Result<()> {
