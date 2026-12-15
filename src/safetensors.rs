@@ -42,6 +42,8 @@ pub enum LinearDtype {
     Fp8,
     Bf16,
     Q2Bf16,
+    /// Dual-resident FP8 (prefill M>8 & prompt NLL) + NVFP4 (decode M<=8).
+    Dual,
 }
 
 impl LinearDtype {
@@ -51,7 +53,8 @@ impl LinearDtype {
             "fp8" => Ok(Self::Fp8),
             "bf16" => Ok(Self::Bf16),
             "q2bf16" | "q2" => Ok(Self::Q2Bf16),
-            _ => bail!("Invalid linear dtype '{}': expected nvfp4, fp8, bf16, or q2bf16", s),
+            "dual" | "fp8nvfp4" => Ok(Self::Dual),
+            _ => bail!("Invalid linear dtype '{}': expected nvfp4, fp8, bf16, q2bf16, or dual", s),
         }
     }
 }
@@ -99,6 +102,8 @@ pub enum LinearWeight {
     Fp8(Fp8Weight),
     Bf16 { data: DeviceBuf, n: i32, k: i32 },
     Q2Bf16 { q2_data: DeviceBuf, q2_scale: DeviceBuf, bf16_data: DeviceBuf, n: i32, k: i32 },
+    /// Dual-resident FP8 (prefill M>8 & prompt logprobs) + NVFP4 (decode M<=8).
+    Dual { fp8: Fp8Weight, nvfp4: Nvfp4Weight },
 }
 
 /// Per-row FP8 E4M3FN quantized dense weight on GPU (`[N, K]` u8 + `[N]` f32 scale).
@@ -367,6 +372,11 @@ impl ShardedSafeTensors {
                 }
                 crate::cuda::sync()?;
                 Ok(LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k })
+            }
+            LinearDtype::Dual => {
+                let fp8 = self.upload_device_fp8(name)?;
+                let nvfp4 = self.upload_device_nvfp4(name)?;
+                Ok(LinearWeight::Dual { fp8, nvfp4 })
             }
         }
     }

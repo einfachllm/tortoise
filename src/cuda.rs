@@ -580,6 +580,13 @@ impl CublasHandle {
         match w {
             LinearWeight::Nvfp4(nw) => self.linear_nvfp4_nt(m, nw, a, c, out_f32, scratch_bf16),
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
+            LinearWeight::Dual { fp8, nvfp4 } => {
+                if m <= 8 {
+                    self.linear_nvfp4_nt(m, nvfp4, a, c, out_f32, scratch_bf16)
+                } else {
+                    self.linear_fp8_nt(m, fp8, a, c, out_f32, scratch_bf16)
+                }
+            }
             LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
             LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
                 // Q2 screen + BF16 rescore is optimal for M=1..8 (single pass over 127 MB Q2 weights).
@@ -621,6 +628,9 @@ impl CublasHandle {
         match w {
             LinearWeight::Q2Bf16 { bf16_data, n, k, .. } => {
                 self.linear_bf16_nt(m, *n, *k, a, bf16_data.as_ptr(), c, out_f32)
+            }
+            LinearWeight::Dual { fp8, .. } => {
+                self.linear_fp8_nt(m, fp8, a, c, out_f32, scratch_bf16)
             }
             _ => self.linear_weight_nt(m, w, a, c, out_f32, scratch_bf16),
         }
