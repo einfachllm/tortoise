@@ -20,13 +20,13 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::model::CacheSnapshot;
+use crate::arch::EngineSnapshot;
 use crate::scheduler::{store_completed_response, BatchSchedulerHandle, InferenceJob, JobEvent};
 use crate::tokenizer::{ParseEvent, Qwen4OutputParser, Qwen4Tokenizer};
 
 pub struct StoredResponse {
     pub response: ResponseObject,
-    pub snapshot: CacheSnapshot,
+    pub snapshot: EngineSnapshot,
     pub call_id_to_name: FxHashMap<String, String>,
 }
 
@@ -303,7 +303,7 @@ fn prepare_delta_tokens(
                     ));
                 }
             };
-            (stored.snapshot.seq_len, stored.call_id_to_name.clone(), true)
+            (stored.snapshot.seq_len(), stored.call_id_to_name.clone(), true)
         } else {
             (0, FxHashMap::default(), false)
         };

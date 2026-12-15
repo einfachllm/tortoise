@@ -5,7 +5,7 @@ use tracing::info;
 
 use crate::config::ModelConfig;
 use crate::cuda::*;
-use crate::model::{Qwen4Model, RMS_EPS, ROPE_THETA};
+use crate::arch::{EngineModel, RMS_EPS, ROPE_THETA};
 use crate::safetensors::ShardedSafeTensors;
 
 pub struct MtpHcWeights {
@@ -373,7 +373,7 @@ impl MtpModel {
     /// If `predict_next`, projects last row through `target.lm_head` and returns greedy argmax token.
     pub fn forward(
         &self,
-        target: &Qwen4Model,
+        target: &EngineModel,
         target_deq_scratch: &DeviceBuf,
         ws: &MtpWorkspace,
         cache: &mut MtpCache,
@@ -402,20 +402,20 @@ impl MtpModel {
         ws.tok_ids.copy_from_host_async(tok_bytes)?;
 
         unsafe {
-            launch_embed_lookup_bf16(ws.tok_ids.as_i32_ptr(), target.embed_weight.as_ptr(), ws.emb.as_mut_ptr(), ti, h as i32);
+            launch_embed_lookup_bf16(ws.tok_ids.as_i32_ptr(), target.embed_weight().as_ptr(), ws.emb.as_mut_ptr(), ti, h as i32);
             launch_group_rmsnorm_1pw_bf16(ws.emb.as_ptr(), self.pre_fc_norm_embedding.as_ptr(), ws.emb_norm.as_mut_ptr(), ti, h as i32, h as i32, RMS_EPS);
             launch_group_rmsnorm_1pw_bf16(target_hyper_ptr, self.pre_fc_norm_hidden.as_ptr(), ws.hid_norm.as_mut_ptr(), ti, hc_dim as i32, h as i32, RMS_EPS);
         }
-        target.cublas.linear_bf16_nt(ti, h as i32, h as i32, ws.emb_norm.as_ptr(), self.fc_embedding.as_ptr(), ws.emb_proj.as_mut_ptr(), false)?;
-        target.cublas.linear_bf16_nt((t * hc_count) as i32, h as i32, h as i32, ws.hid_norm.as_ptr(), self.fc_hidden.as_ptr(), ws.hid_proj.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, h as i32, h as i32, ws.emb_norm.as_ptr(), self.fc_embedding.as_ptr(), ws.emb_proj.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt((t * hc_count) as i32, h as i32, h as i32, ws.hid_norm.as_ptr(), self.fc_hidden.as_ptr(), ws.hid_proj.as_mut_ptr(), false)?;
         unsafe {
             launch_mtp_fuse_hyper_bf16(ws.hid_proj.as_ptr(), ws.emb_proj.as_ptr(), ws.hyper.as_mut_ptr(), ti, h as i32);
         }
 
         // 1. Attention HC + QSA (KV cache write)
-        self.run_hc_pre(&target.cublas, ws, &self.attn_hc, t)?;
-        target.cublas.linear_bf16_nt(ti, qsa_kv_dim as i32, h as i32, ws.block_in.as_ptr(), self.k_proj.as_ptr(), ws.k_buf.as_mut_ptr(), false)?;
-        target.cublas.linear_bf16_nt(ti, qsa_kv_dim as i32, h as i32, ws.block_in.as_ptr(), self.v_proj.as_ptr(), ws.v_buf.as_mut_ptr(), false)?;
+        self.run_hc_pre(target.cublas(), ws, &self.attn_hc, t)?;
+        target.cublas().linear_bf16_nt(ti, qsa_kv_dim as i32, h as i32, ws.block_in.as_ptr(), self.k_proj.as_ptr(), ws.k_buf.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, qsa_kv_dim as i32, h as i32, ws.block_in.as_ptr(), self.v_proj.as_ptr(), ws.v_buf.as_mut_ptr(), false)?;
         if !predict_next {
             // Single-layer MTP: prefill ingest only needs K/V written to MTP's KV cache!
             unsafe {
@@ -430,7 +430,7 @@ impl MtpModel {
             cache.seq_len = start_pos + t;
             return Ok(None);
         }
-        target.cublas.linear_bf16_nt(ti, (2 * qsa_q_dim) as i32, h as i32, ws.block_in.as_ptr(), self.q_proj.as_ptr(), ws.qkv_buf.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, (2 * qsa_q_dim) as i32, h as i32, ws.block_in.as_ptr(), self.q_proj.as_ptr(), ws.qkv_buf.as_mut_ptr(), false)?;
         unsafe {
             launch_qsa_split_q_gate_bf16(ws.qkv_buf.as_ptr(), ws.q_buf.as_mut_ptr(), ws.q_gate.as_mut_ptr(), ti, qsa_q_heads as i32, qsa_head_dim as i32);
             launch_qsa_qk_norm_rope_cache_fp8(
@@ -448,14 +448,14 @@ impl MtpModel {
             );
             launch_sigmoid_gate_mul_bf16(ws.attn_out.as_mut_ptr(), ws.q_gate.as_ptr(), (t * qsa_q_dim) as i32);
         }
-        target.cublas.linear_bf16_nt(ti, h as i32, qsa_q_dim as i32, ws.attn_out.as_ptr(), self.o_proj.as_ptr(), ws.block_out.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, h as i32, qsa_q_dim as i32, ws.attn_out.as_ptr(), self.o_proj.as_ptr(), ws.block_out.as_mut_ptr(), false)?;
         unsafe {
             launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
         }
 
         // 2. MLP HC + Routed MoE (BF16 or FP8 block-128) + Shared Expert
-        self.run_hc_pre(&target.cublas, ws, &self.mlp_hc, t)?;
-        target.cublas.linear_bf16_nt(ti, num_experts as i32, h as i32, ws.block_in.as_ptr(), self.router_w.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
+        self.run_hc_pre(target.cublas(), ws, &self.mlp_hc, t)?;
+        target.cublas().linear_bf16_nt(ti, num_experts as i32, h as i32, ws.block_in.as_ptr(), self.router_w.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
         unsafe {
             launch_moe_softmax_topk(ws.router_logits.as_f32_ptr(), ws.topk_idx.as_mut_i32_ptr(), ws.topk_w.as_mut_f32_ptr(), ti, num_experts as i32, top_k as i32);
             match &self.experts {
@@ -483,13 +483,13 @@ impl MtpModel {
                 }
             }
         }
-        target.cublas.linear_bf16_nt(ti, shared_inter as i32, h as i32, ws.block_in.as_ptr(), self.shared_gate.as_ptr(), ws.shared_g.as_mut_ptr(), false)?;
-        target.cublas.linear_bf16_nt(ti, shared_inter as i32, h as i32, ws.block_in.as_ptr(), self.shared_up.as_ptr(), ws.shared_u.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, shared_inter as i32, h as i32, ws.block_in.as_ptr(), self.shared_gate.as_ptr(), ws.shared_g.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, shared_inter as i32, h as i32, ws.block_in.as_ptr(), self.shared_up.as_ptr(), ws.shared_u.as_mut_ptr(), false)?;
         unsafe {
             launch_silu_mul_bf16(ws.shared_g.as_ptr(), ws.shared_u.as_ptr(), ws.shared_g.as_mut_ptr(), (t * shared_inter) as i32);
         }
-        target.cublas.linear_bf16_nt(ti, h as i32, shared_inter as i32, ws.shared_g.as_ptr(), self.shared_down.as_ptr(), ws.shared_out.as_mut_ptr(), false)?;
-        target.cublas.linear_bf16_nt(ti, 1, h as i32, ws.block_in.as_ptr(), self.shared_gate_proj.as_ptr(), ws.shared_logit.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, h as i32, shared_inter as i32, ws.shared_g.as_ptr(), self.shared_down.as_ptr(), ws.shared_out.as_mut_ptr(), false)?;
+        target.cublas().linear_bf16_nt(ti, 1, h as i32, ws.block_in.as_ptr(), self.shared_gate_proj.as_ptr(), ws.shared_logit.as_mut_ptr(), false)?;
         unsafe {
             launch_shared_expert_gate_add_bf16(ws.block_out.as_mut_ptr(), ws.shared_out.as_ptr(), ws.shared_logit.as_ptr(), ti, h as i32);
             launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
@@ -506,9 +506,9 @@ impl MtpModel {
         ws.last_hyper.copy_from_raw_device(last_h_src, hc_dim * 2)?;
 
         // Final HC mixer on last row -> target.lm_head -> argmax
-        self.run_hc_pre(&target.cublas, ws, &self.final_hc, t)?;
+        self.run_hc_pre(target.cublas(), ws, &self.final_hc, t)?;
         let last_in = unsafe { (ws.block_in.as_ptr() as *const u8).add((t - 1) * h * 2) as *const c_void };
-        target.cublas.linear_weight_nt(1, &target.lm_head, last_in, ws.logits.as_mut_ptr(), true, target_deq_scratch)?;
+        target.cublas().linear_weight_nt(1, target.lm_head(), last_in, ws.logits.as_mut_ptr(), true, target_deq_scratch)?;
         unsafe {
             launch_argmax_f32(ws.logits.as_f32_ptr(), ws.argmax_dev.as_mut_i32_ptr(), vocab_size as i32);
         }
