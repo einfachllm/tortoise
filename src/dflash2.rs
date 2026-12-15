@@ -78,7 +78,7 @@ impl SingleSafeTensors {
             launch_quantize_bf16_to_fp8_rowwise(tmp.as_ptr(), data.as_mut_u8_ptr(), scale.as_mut_f32_ptr(), n, k);
         }
         sync()?;
-        Ok(Fp8Weight { data, scale, n, k })
+        Ok(Fp8Weight { data, scale, mx_data: None, mx_scale: None, n, k })
     }
 }
 
@@ -262,7 +262,7 @@ fn build_hot_vocab_fp8_head(target_head: &LinearWeight, hot_vocab: usize) -> Res
         }
     }
     sync()?;
-    Ok(Fp8Weight { data, scale, n, k })
+    Ok(Fp8Weight { data, scale, mx_data: None, mx_scale: None, n, k })
 }
 
 impl DFlash2Model {
