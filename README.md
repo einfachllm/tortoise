@@ -121,8 +121,6 @@ TORTOISE_NO_PROMPT=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 
 ## Benchmarks
 
-![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)
-
 Full benchmark history: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
 
 ## License
