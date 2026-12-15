@@ -172,8 +172,8 @@ pub struct DFlash2Workspace {
     pub ctx_v: DeviceBuf,         // [max_t, 256] bf16
 
     pub blk_ids: DeviceBuf,       // [DFLASH_MAX_BATCH_T] i32
-    pub d_pos: DeviceBuf,         // [1] i32 (for CUDA Graph replay)
-    pub d_ctx_len: DeviceBuf,     // [1] i32 (for CUDA Graph replay)
+    pub d_pos: DeviceBuf,         // [8] i32 (for single & batched CUDA Graph replay)
+    pub d_ctx_len: DeviceBuf,     // [8] i32 (for single & batched CUDA Graph replay)
     pub blk_h: DeviceBuf,         // [DFLASH_MAX_BATCH_T, 2048] bf16
     pub blk_norm: DeviceBuf,      // [DFLASH_MAX_BATCH_T, 2048] bf16
     pub blk_prop_h: DeviceBuf,    // [DFLASH_MAX_BATCH_SLOTS, 2048] bf16 (packed proposal hidden states)
@@ -195,6 +195,9 @@ pub struct DFlash2Workspace {
 
     /// Persistent CUDA Graphs per (slot_idx, blk_sz) for zero-overhead drafting!
     pub draft_graphs: Vec<Vec<Option<CudaGraphExec>>>,
+    /// Persistent batched draft CUDA Graphs keyed by (sorted slot_indices, blk_sz)
+    pub batch_draft_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>,
+    pub batch_draft_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,
 }
 
 impl DFlash2Workspace {
@@ -205,8 +208,8 @@ impl DFlash2Workspace {
             ctx_v: DeviceBuf::alloc(max_t * 256 * 2)?,
 
             blk_ids: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * 4)?,
-            d_pos: DeviceBuf::alloc(4)?,
-            d_ctx_len: DeviceBuf::alloc(4)?,
+            d_pos: DeviceBuf::alloc(8 * 4)?,
+            d_ctx_len: DeviceBuf::alloc(8 * 4)?,
             blk_h: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
             blk_norm: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * H * 2)?,
             blk_prop_h: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * H * 2)?,
@@ -226,6 +229,8 @@ impl DFlash2Workspace {
             topk_vals: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_TOPK * 4)?,
             sel_h: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_RANK * 2)?,
             draft_graphs: (0..8).map(|_| (0..=DFLASH_BLOCK_SIZE).map(|_| None).collect()).collect(),
+            batch_draft_graphs: std::collections::HashMap::new(),
+            batch_draft_hits: std::collections::HashMap::new(),
         })
     }
 }
@@ -543,8 +548,9 @@ impl DFlash2Model {
         &self,
         target: &Qwen4Model,
         target_deq_scratch: &DeviceBuf,
-        ws: &DFlash2Workspace,
+        ws: &mut DFlash2Workspace,
         caches: &[&DFlash2Cache],
+        slot_indices: &[usize],
         anchor_toks: &[i32],
         anchor_positions: &[usize],
         block_size: usize,
@@ -555,129 +561,173 @@ impl DFlash2Model {
         let slots_per = blk_sz - 1;
         let total_slots = b * slots_per;
         anyhow::ensure!(
-            b >= 1 && total_t <= DFLASH_MAX_BATCH_T && total_slots <= DFLASH_MAX_BATCH_SLOTS,
+            b >= 1 && b <= 8 && slot_indices.len() == b && total_t <= DFLASH_MAX_BATCH_T && total_slots <= DFLASH_MAX_BATCH_SLOTS,
             "draft_batch: B={} blk_sz={} exceeds workspace limits", b, blk_sz
         );
 
         let mut flat_ids = vec![DFLASH_MASK_TOKEN_ID; total_t];
+        let mut pos_i32 = [0i32; 8];
+        let mut ctx_i32 = [0i32; 8];
         for i in 0..b {
             flat_ids[i * blk_sz] = anchor_toks[i];
+            pos_i32[i] = anchor_positions[i] as i32;
+            ctx_i32[i] = caches[i].ctx_len as i32;
         }
         let id_bytes = unsafe { std::slice::from_raw_parts(flat_ids.as_ptr() as *const u8, total_t * 4) };
         ws.blk_ids.copy_from_host_async(id_bytes)?;
 
-        let ti = total_t as i32;
-        let bi = blk_sz as i32;
-        unsafe {
-            launch_embed_lookup_bf16(ws.blk_ids.as_i32_ptr(), target.embed_weight.as_ptr(), ws.blk_h.as_mut_ptr(), ti, H as i32);
-        }
-
-        for (l, layer) in self.layers.iter().enumerate() {
+        let run_ops = |ws_ref: &DFlash2Workspace, use_dev_ptrs: bool| -> Result<()> {
+            let ti = total_t as i32;
+            let bi = blk_sz as i32;
             unsafe {
-                launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), layer.input_layernorm.as_ptr(), ws.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
+                launch_embed_lookup_bf16(ws_ref.blk_ids.as_i32_ptr(), target.embed_weight.as_ptr(), ws_ref.blk_h.as_mut_ptr(), ti, H as i32);
             }
-            target.cublas.linear_bf16_nt(ti, 512, H as i32, ws.blk_norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
-            for i in 0..b {
+
+            for (l, layer) in self.layers.iter().enumerate() {
                 unsafe {
-                    let norm_p = (ws.blk_norm.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
-                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
-                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
-                    launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, 0);
+                    launch_rmsnorm_plain_bf16(ws_ref.blk_h.as_ptr(), layer.input_layernorm.as_ptr(), ws_ref.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
+                }
+                target.cublas.linear_bf16_nt(ti, 512, H as i32, ws_ref.blk_norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws_ref.blk_conv_c.as_mut_ptr(), false)?;
+                for i in 0..b {
+                    unsafe {
+                        let norm_p = (ws_ref.blk_norm.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                        let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                        let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                        launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, 0);
+                    }
+                }
+                target.cublas.linear_fp8_nt(ti, &layer.q_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
+                target.cublas.linear_bf16_nt(ti, 256, H as i32, ws_ref.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws_ref.blk_k.as_mut_ptr(), false)?;
+                target.cublas.linear_bf16_nt(ti, 256, H as i32, ws_ref.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws_ref.blk_v.as_mut_ptr(), false)?;
+                for i in 0..b {
+                    unsafe {
+                        let q_p = (ws_ref.blk_q.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                        let k_p = (ws_ref.blk_k.as_mut_ptr() as *mut u8).add(i * blk_sz * 256 * 2) as *mut c_void;
+                        let v_p = (ws_ref.blk_v.as_ptr() as *const u8).add(i * blk_sz * 256 * 2) as *const c_void;
+                        let attn_p = (ws_ref.blk_attn.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                        let d_pos_p = if use_dev_ptrs { ws_ref.d_pos.as_i32_ptr().add(i) } else { std::ptr::null() };
+                        let d_ctx_p = if use_dev_ptrs { ws_ref.d_ctx_len.as_i32_ptr().add(i) } else { std::ptr::null() };
+                        launch_dflash_qk_norm_rope_bf16(
+                            q_p, k_p, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
+                            bi, anchor_positions[i] as i32, d_pos_p, RMS_EPS, ROPE_THETA,
+                        );
+                        launch_dflash_block_attn_bf16(
+                            q_p as *const c_void, caches[i].k_caches[l].as_ptr(), caches[i].v_caches[l].as_ptr(),
+                            k_p as *const c_void, v_p, attn_p,
+                            bi, caches[i].ctx_len as i32, d_ctx_p, DFLASH_SLIDING_WINDOW as i32,
+                        );
+                    }
+                }
+                target.cublas.linear_fp8_nt(ti, &layer.o_proj, ws_ref.blk_attn.as_ptr(), ws_ref.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
+                for i in 0..b {
+                    unsafe {
+                        let o_p = (ws_ref.blk_o.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                        let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                        let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                        launch_dflash_grouped_conv_bf16(o_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, 1);
+                    }
+                }
+                unsafe {
+                    launch_add_bf16_inplace(ws_ref.blk_h.as_mut_ptr(), ws_ref.blk_conv_out.as_mut_ptr(), ti * H as i32);
+                    launch_rmsnorm_plain_bf16(ws_ref.blk_h.as_ptr(), layer.post_attention_layernorm.as_ptr(), ws_ref.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
+                }
+                target.cublas.linear_bf16_nt(ti, 512, H as i32, ws_ref.blk_norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws_ref.blk_conv_c.as_mut_ptr(), false)?;
+                for i in 0..b {
+                    unsafe {
+                        let norm_p = (ws_ref.blk_norm.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                        let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                        let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                        launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, 0);
+                    }
+                }
+                target.cublas.linear_fp8_nt(ti, &layer.gate_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
+                target.cublas.linear_fp8_nt(ti, &layer.up_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
+                unsafe {
+                    launch_silu_mul_bf16(ws_ref.blk_g.as_ptr(), ws_ref.blk_u.as_ptr(), ws_ref.blk_g.as_mut_ptr(), ti * DFLASH_INTER as i32);
+                }
+                target.cublas.linear_fp8_nt(ti, &layer.down_proj, ws_ref.blk_g.as_ptr(), ws_ref.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
+                for i in 0..b {
+                    unsafe {
+                        let mlp_p = (ws_ref.blk_mlp.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
+                        let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
+                        let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
+                        launch_dflash_grouped_conv_bf16(mlp_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, 1);
+                    }
+                }
+                unsafe {
+                    launch_add_bf16_inplace(ws_ref.blk_h.as_mut_ptr(), ws_ref.blk_conv_out.as_mut_ptr(), ti * H as i32);
                 }
             }
-            target.cublas.linear_fp8_nt(ti, &layer.q_proj, ws.blk_conv_out.as_ptr(), ws.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
-            target.cublas.linear_bf16_nt(ti, 256, H as i32, ws.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws.blk_k.as_mut_ptr(), false)?;
-            target.cublas.linear_bf16_nt(ti, 256, H as i32, ws.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws.blk_v.as_mut_ptr(), false)?;
+
+            unsafe {
+                launch_rmsnorm_plain_bf16(ws_ref.blk_h.as_ptr(), self.norm.as_ptr(), ws_ref.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
+            }
+
+            let prop_bytes = slots_per * H * 2;
             for i in 0..b {
                 unsafe {
-                    let q_p = (ws.blk_q.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
-                    let k_p = (ws.blk_k.as_mut_ptr() as *mut u8).add(i * blk_sz * 256 * 2) as *mut c_void;
-                    let v_p = (ws.blk_v.as_ptr() as *const u8).add(i * blk_sz * 256 * 2) as *const c_void;
-                    let attn_p = (ws.blk_attn.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
-                    launch_dflash_qk_norm_rope_bf16(
-                        q_p, k_p, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
-                        bi, anchor_positions[i] as i32, std::ptr::null(), RMS_EPS, ROPE_THETA,
+                    let src_p = (ws_ref.blk_norm.as_ptr() as *const u8).add((i * blk_sz + 1) * H * 2) as *const c_void;
+                    let dst_p = (ws_ref.blk_prop_h.as_mut_ptr() as *mut u8).add(i * prop_bytes) as *mut c_void;
+                    memcpy_d2d(dst_p, src_p, prop_bytes)?;
+                }
+            }
+
+            let si = total_slots as i32;
+            target.cublas.linear_fp8_nt(si, &self.draft_lm_head, ws_ref.blk_prop_h.as_ptr(), ws_ref.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
+            unsafe {
+                launch_topk16_f32(ws_ref.unary_logits.as_f32_ptr(), ws_ref.topk_ids.as_mut_i32_ptr(), ws_ref.topk_vals.as_mut_f32_ptr(), si, self.hot_vocab as i32);
+            }
+            target.cublas.linear_bf16_nt(si, DFLASH_SELECTOR_RANK as i32, H as i32, ws_ref.blk_prop_h.as_ptr(), self.selector_h_proj.as_ptr(), ws_ref.sel_h.as_mut_ptr(), false)?;
+
+            for i in 0..b {
+                unsafe {
+                    let ids_p = ws_ref.blk_ids.as_mut_i32_ptr().add(i * blk_sz);
+                    let topk_ids_p = ws_ref.topk_ids.as_i32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
+                    let topk_vals_p = ws_ref.topk_vals.as_f32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
+                    let sel_h_p = (ws_ref.sel_h.as_ptr() as *const u8).add(i * slots_per * DFLASH_SELECTOR_RANK * 2) as *const c_void;
+                    launch_dflash_candidate_selector_bf16(
+                        ids_p, topk_ids_p, topk_vals_p, sel_h_p,
+                        self.pred_cb.as_ptr(), self.succ_cb.as_ptr(), slots_per as i32,
                     );
-                    launch_dflash_block_attn_bf16(
-                        q_p as *const c_void, caches[i].k_caches[l].as_ptr(), caches[i].v_caches[l].as_ptr(),
-                        k_p as *const c_void, v_p, attn_p,
-                        bi, caches[i].ctx_len as i32, std::ptr::null(), DFLASH_SLIDING_WINDOW as i32,
-                    );
                 }
             }
-            target.cublas.linear_fp8_nt(ti, &layer.o_proj, ws.blk_attn.as_ptr(), ws.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
-            for i in 0..b {
-                unsafe {
-                    let o_p = (ws.blk_o.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
-                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
-                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
-                    launch_dflash_grouped_conv_bf16(o_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, 1);
+            Ok(())
+        };
+
+        static USE_BATCH_DRAFT_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_graph = *USE_BATCH_DRAFT_GRAPH.get_or_init(|| {
+            std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
+        });
+
+        let key = (slot_indices.to_vec(), blk_sz);
+        let hits = if use_graph {
+            let h = ws.batch_draft_hits.entry(key.clone()).or_insert(0);
+            *h = h.saturating_add(1);
+            *h
+        } else {
+            0
+        };
+
+        if use_graph && (ws.batch_draft_graphs.contains_key(&key) || hits >= 2) {
+            let pos_bytes = unsafe { std::slice::from_raw_parts(pos_i32.as_ptr() as *const u8, b * 4) };
+            let ctx_bytes = unsafe { std::slice::from_raw_parts(ctx_i32.as_ptr() as *const u8, b * 4) };
+            ws.d_pos.copy_from_host_async(pos_bytes)?;
+            ws.d_ctx_len.copy_from_host_async(ctx_bytes)?;
+            if !ws.batch_draft_graphs.contains_key(&key) {
+                if ws.batch_draft_graphs.len() >= 24 {
+                    ws.batch_draft_graphs.clear();
+                    ws.batch_draft_hits.clear();
                 }
+                sync()?;
+                CudaGraphExec::begin_capture()?;
+                let res = run_ops(ws, true);
+                let graph = CudaGraphExec::end_capture()?;
+                res?;
+                ws.batch_draft_graphs.insert(key.clone(), graph);
             }
-            unsafe {
-                launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_mut_ptr(), ti * H as i32);
-                launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), layer.post_attention_layernorm.as_ptr(), ws.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
-            }
-            target.cublas.linear_bf16_nt(ti, 512, H as i32, ws.blk_norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
-            for i in 0..b {
-                unsafe {
-                    let norm_p = (ws.blk_norm.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
-                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
-                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
-                    launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, 0);
-                }
-            }
-            target.cublas.linear_fp8_nt(ti, &layer.gate_proj, ws.blk_conv_out.as_ptr(), ws.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
-            target.cublas.linear_fp8_nt(ti, &layer.up_proj, ws.blk_conv_out.as_ptr(), ws.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
-            unsafe {
-                launch_silu_mul_bf16(ws.blk_g.as_ptr(), ws.blk_u.as_ptr(), ws.blk_g.as_mut_ptr(), ti * DFLASH_INTER as i32);
-            }
-            target.cublas.linear_fp8_nt(ti, &layer.down_proj, ws.blk_g.as_ptr(), ws.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
-            for i in 0..b {
-                unsafe {
-                    let mlp_p = (ws.blk_mlp.as_ptr() as *const u8).add(i * blk_sz * H * 2) as *const c_void;
-                    let conv_c_p = (ws.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * 512 * 2) as *const c_void;
-                    let conv_out_p = (ws.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * H * 2) as *mut c_void;
-                    launch_dflash_grouped_conv_bf16(mlp_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, 1);
-                }
-            }
-            unsafe {
-                launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_mut_ptr(), ti * H as i32);
-            }
-        }
-
-        unsafe {
-            launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), self.norm.as_ptr(), ws.blk_norm.as_mut_ptr(), ti, H as i32, RMS_EPS);
-        }
-
-        // Pack all B * (blk_sz - 1) proposal rows contiguously into ws.blk_prop_h
-        let prop_bytes = slots_per * H * 2;
-        for i in 0..b {
-            unsafe {
-                let src_p = (ws.blk_norm.as_ptr() as *const u8).add((i * blk_sz + 1) * H * 2) as *const c_void;
-                let dst_p = (ws.blk_prop_h.as_mut_ptr() as *mut u8).add(i * prop_bytes) as *mut c_void;
-                memcpy_d2d(dst_p, src_p, prop_bytes)?;
-            }
-        }
-
-        let si = total_slots as i32;
-        target.cublas.linear_fp8_nt(si, &self.draft_lm_head, ws.blk_prop_h.as_ptr(), ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
-        unsafe {
-            launch_topk16_f32(ws.unary_logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), si, self.hot_vocab as i32);
-        }
-        target.cublas.linear_bf16_nt(si, DFLASH_SELECTOR_RANK as i32, H as i32, ws.blk_prop_h.as_ptr(), self.selector_h_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
-
-        for i in 0..b {
-            unsafe {
-                let ids_p = ws.blk_ids.as_mut_i32_ptr().add(i * blk_sz);
-                let topk_ids_p = ws.topk_ids.as_i32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
-                let topk_vals_p = ws.topk_vals.as_f32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
-                let sel_h_p = (ws.sel_h.as_ptr() as *const u8).add(i * slots_per * DFLASH_SELECTOR_RANK * 2) as *const c_void;
-                launch_dflash_candidate_selector_bf16(
-                    ids_p, topk_ids_p, topk_vals_p, sel_h_p,
-                    self.pred_cb.as_ptr(), self.succ_cb.as_ptr(), slots_per as i32,
-                );
-            }
+            ws.batch_draft_graphs.get(&key).unwrap().launch()?;
+        } else {
+            run_ops(ws, false)?;
         }
 
         let out_bytes = unsafe { std::slice::from_raw_parts_mut(flat_ids.as_mut_ptr() as *mut u8, total_t * 4) };
