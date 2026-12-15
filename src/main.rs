@@ -3,7 +3,7 @@ mod config;
 mod cuda;
 mod dflash2;
 mod expert_cache;
-mod model;
+mod arch;
 mod mtp;
 mod responses_api;
 mod safetensors;
@@ -21,7 +21,7 @@ use tracing::info;
 use crate::config::ModelConfig;
 use crate::dflash2::DFlash2Model;
 use crate::expert_cache::{ExpertStorageMode, SsdExpertCache};
-use crate::model::Qwen4Model;
+use crate::arch::EngineModel;
 use crate::mtp::MtpModel;
 use crate::responses_api::{build_router, AppState};
 use crate::safetensors::{DenseSchedule, LinearDtype};
@@ -170,7 +170,7 @@ async fn main() -> Result<()> {
     let lm_head_dtype = LinearDtype::parse(&args.lm_head_dtype)?;
     let hc_dtype = LinearDtype::parse(&args.hc_dtype)?;
     let tokenizer = Arc::new(Qwen4Tokenizer::load(&args.model_dir)?);
-    let model = Qwen4Model::load_with_options(&args.model_dir, dense_sched, lm_head_dtype, hc_dtype, expert_mode)?;
+    let model = EngineModel::load_with_options(&args.model_dir, dense_sched, lm_head_dtype, hc_dtype, expert_mode)?;
     if args.selftest_prefill {
         return selftest::run(&model, &tokenizer);
     }
@@ -183,7 +183,7 @@ async fn main() -> Result<()> {
     };
     let mtp_k = if dflash.is_some() { 0 } else { args.mtp.min(3) };
     let mtp = if mtp_k > 0 {
-        Some((MtpModel::load(&args.model_dir, &model.config)?, mtp_k))
+        Some((MtpModel::load(&args.model_dir, model.config())?, mtp_k))
     } else {
         None
     };
