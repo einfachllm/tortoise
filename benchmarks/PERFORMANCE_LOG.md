@@ -6,7 +6,8 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| 2026-12-15 | `v0.1.14` (`encoding_qwen4.py` Tool-JSON Parity + `v0.1.13` Kernels) | `eaa3688` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **122.1 code / 77.2 prose / 185.0 struct** *(SparkModelBench, 9/12 Quality)* | **211.5 agg** *(C4 159.1, C8 211.5)* | — | — | **0.03 s** *(32K replay 1.17M; 262K 4.67M)* |
+| 2026-12-15 | `v0.1.15` (Dual NVFP4/FP8 Dense & HC + Fused HC-Inject+RMSNorm + 16K Prefill + CUDA-Graphed Batched DFlash2) | `0a3fb6d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **125.3 code (peak 146.4) / 82.1 prose / 152.4 struct (peak 211.6)** *(SparkModelBench **69.4**, #16, **10/12** Quality, 15/15 gates)* | **222.9 agg** *(peak 234.4; C4 **187.6**, C2 122.6)* | — | — | **0.03 s** *(32K cold **5,165** / replay 1.31M; 262K **4.95M**)* |
+| 2026-12-15 | `v0.1.14` (`encoding_qwen4.py` Tool-JSON Parity + `v0.1.13` Kernels) | `eaa3688` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **122.1 code / 77.2 prose / 185.0 struct** *(SparkModelBench **67.4**, 9/12 Quality)* | **211.5 agg** *(C4 159.1, C8 211.5)* | — | — | **0.03 s** *(32K replay 1.17M; 262K 4.67M)* |
 | 2026-12-15 | `v0.1.13` (Zero-Atomic MoE Down + 4-Warp HC + Fused GDN Backup/Rollback) | `3ce6391` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **121.6 code / 76.9 prose / 185.0 struct** *(SparkModelBench)* | **223.3 agg** *(C4 163.8, C8 223.3)* | — | — | **0.03 s** *(32K replay 1.13M; 262K 4.19M)* |
 | 2026-12-14 | `v0.1.8` (Zero-Scatter MoE Gather-Reduce + Pre-Quant NVFP4 Gather + `HC_TILE=512` + Adaptive DFlash2) | `0a48fd2` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **110.6 code / 74.7 prose / 170.2 struct** *(SparkModelBench)* | **181.8 agg** *(C4 147.4, C8 code)* | — | — | **0.03 s** *(32K replay 1.26M; 262K 4.59M)* |
 | 2026-12-13 | `v0.1.7` (Adaptive DFlash2 `T=2..8` + Bank-Conflict-Free FP32 Q2 LM-Head + Coalesced FP8 HC) | `bea42a6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **106.6 code / 72.9 prose / 178.5 struct** *(SparkModelBench)* | **177.5 agg** *(C4 145.7, C8 code)* | — | — | **0.03 s** *(32K replay, 1.27M tok/s; 262K 4.25M)* |
@@ -18,6 +19,21 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-15` — `v0.1.15` (commit `0a3fb6d`, Dual NVFP4/FP8 Dense & HC + Fused HC-Inject+RMSNorm + 16K Prefill + CUDA-Graphed Batched DFlash2)
+
+![Tortoise SparkModelBench 7-Lane Progression (NVIDIA GB10)](sparkmodelbench_progress_gb10.png)
+
+*(Vector source: [sparkmodelbench_progress_gb10.svg](sparkmodelbench_progress_gb10.svg), generator: [plot_sparkmodelbench.py](plot_sparkmodelbench.py))*
+
+### What Changed
+- **Dual-Resident `--dense-dtype dual` & `--hc-dtype dual` (now default for `Qwen4-35B-A3B`):** Stores both `Fp8Weight` (prefill `M > 8` & prompt-logprob NLL) and `Nvfp4Weight` (decode `M <= 8`), cutting decode DRAM traffic while preserving exact `8.0/8.0` FP8 NLL fidelity (`0.92606` overall NLL).
+- **4-Warp Static-`M` NVFP4 HC `mix_down` + Selective `ld.global.cs.v4.u32`:** Upgraded `hc_mix_down_silu_inject_nvfp4_kernel` (`22.6 → 10.0 µs`, -22.5% vs FP8 HC) and added L2-bypass streaming loads to dense/HC decode kernels.
+- **Fused 1-Pass `uint4` `hc_inject + group_rmsnorm` + 16K Prefill Chunks:** Eliminated 79 full-tensor `ws.hyper` passes/step and raised `MAX_PREFILL_BATCH_TOKENS` to `16384`, lifting 32K cold prefill to **`5,165 tok/s`** and 262K warm replay to **`4.95M tok/s`**.
+- **Persistent CUDA-Graphed Batched DFlash2 (`draft_batch` + `verify_batch_dflash`, `B = 2..8`):** Eliminated `~4,300` ungraphed launches + `~340` `cudaMemcpyAsync` calls per step with canonical slot sorting and 2-hit capture gating, jumping `C4` to **`187.6 tok/s`** (+17.9% vs `v0.1.14`) and `C8` to **`222.9 tok/s`** (peak `234.4`).
+- **SparkModelBench (`tp1-128gb`, `Qwen4-35B-A3B`, PR #105 merged):** **`69.4`** (**+2.0** vs `v0.1.14`'s `67.4`, **#16** of 38 engines) — **`10/12` RigMark Quality** (`21.7`, `go-worker-pool` PASS w/ `gofmt: true` in `42.6 s`), **`19.5/20.0` Fidelity** (`0.92606` NLL: `1.32760` short / `0.61719` 32K, `0` non-finite; `23/24` 2-hop needles in `363.3 s`), **`125.3` code (peak `146.4`) / `82.1` prose / `152.4` struct (peak `211.6`) tok/s** (`15/15` gates), **`5,119 / 5,165 / 5,057 / 4,823 / 4,375 tok/s` cold prefill** (`8K–262K`), **`31.54 s` staggered C4** (`-1.71 s` vs `v0.1.14`), **`114.7 C1 / 122.6 C2 / 187.6 C4 / 222.9 C8` agg tok/s**.
 
 ---
 

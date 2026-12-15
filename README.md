@@ -25,7 +25,8 @@ tortoise-start
 | **Memory** | ~47 GiB GPU RAM | ~86 GiB GPU RAM |
 | **Context (default)** | 270,336 tokens (~264K) | 65,536 tokens (64K) |
 | **Load time** | ~20 s | ~70 s |
-| **Speed** | ~131–204 tok/s | ~36–43 tok/s |
+| **Speed** | ~125–212 tok/s (`188 C4 / 223 C8`) | ~36–43 tok/s |
+| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `5,165 tok/s` 32K prefill) | — |
 
 Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
 

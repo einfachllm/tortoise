@@ -71,9 +71,23 @@ def build_svg() -> str:
         {
             "label": "v0.1.8",
             "sub": "+ Zero-Scatter MoE + Pre-Quant Gather + HC512",
-            "total": 68.4,
-            "pillars": [19.7, 20.0, 12.0, 9.5, 4.6, 2.6],
+            "total": 66.6,
+            "pillars": [19.7, 20.0, 11.0, 8.6, 4.6, 2.6],
             "stats": "110.6 code · 170.2 struct · 9/12 Qual · 20.0/20 Fid · 32.8s C4 · 4,706 tok/s 32K",
+        },
+        {
+            "label": "v0.1.14",
+            "sub": "Zero-Atomic MoE + 4w HC + encoding_qwen4 Parity",
+            "total": 67.4,
+            "pillars": [19.7, 20.0, 11.0, 8.8, 5.0, 3.0],
+            "stats": "122.1 code · 185.0 struct · 9/12 Qual · 20.0/20 Fid · 33.3s C4 · 5,011 tok/s 32K",
+        },
+        {
+            "label": "v0.1.15",
+            "sub": "Dual NVFP4/FP8 + Fused HC + 16K + Graphed Batch DFlash2",
+            "total": 69.4,
+            "pillars": [21.7, 19.5, 11.2, 8.9, 4.8, 3.3],
+            "stats": "125.3 code · 187.6 C4 · 222.9 C8 · 10/12 Qual · 31.5s C4 · 5,165 tok/s 32K",
         },
     ]
     pillar_names = ["Quality (25)", "Fidelity (20)", "Staggered C4 (20)", "Prefill (15)", "Decode (12)", "Concurrency (8)"]

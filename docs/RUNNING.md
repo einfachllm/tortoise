@@ -60,7 +60,7 @@ Larger context = larger KV cache = more memory. On Flash-Next, raising context m
 
 | Model | Disk | GPU/unified RAM at load | Headroom on 128 GB Spark |
 | :--- | ---: | ---: | ---: |
-| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~46 GiB** | ~80 GiB free |
+| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~47 GiB** | ~79 GiB free |
 | `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~86 GiB** (full resident) | ~28–31 GiB free |
 
 Why the 136 GB model fits in ~86 GiB: the 51 GB n-gram PLE table stays zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 MoE experts fit resident in unified memory. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
@@ -73,10 +73,10 @@ EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start
 
 | Model | Load time | Single-stream speed | Multi-agent |
 | :--- | ---: | :--- | :--- |
-| `Qwen4-35B-A3B-NVFP4` | **~20 s** | ~122 tok/s code · ~185 tok/s structured (DFlash2) | 163.8 tok/s @ 4 agents · 223.3 tok/s @ 8 agents |
+| `Qwen4-35B-A3B-NVFP4` | **~20 s** | ~125 tok/s code (peak 146) · ~152–212 tok/s structured (DFlash2 + SAM) | 187.6 tok/s @ 4 agents · 222.9 tok/s @ 8 agents (peak 234.4) |
 | `Qwen3.8-Flash-Next-NVFP4` | ~70 s | ~36–43 tok/s code / edit (native MTP-3 + Suffix; `SUFFIX=0` to disable) | — |
 
-Prefill (Qwen4, 32K tokens cold): **5,037 tok/s**; cached re-prefill: 0.03 s.
+Prefill (Qwen4, 32K tokens cold): **5,165 tok/s**; cached re-prefill: 0.03 s (262K replay: 4.95M tok/s).
 
 Full history: [`benchmarks/PERFORMANCE_LOG.md`](../benchmarks/PERFORMANCE_LOG.md).
 
