@@ -151,6 +151,8 @@ fi
 if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
   MAX_CONTEXT="${MAX_CONTEXT:-65536}"
   MAX_SLOTS="${MAX_SLOTS:-4}"
+  DENSE_DTYPE="${DENSE_DTYPE:-fp8}"
+  HC_DTYPE="${HC_DTYPE:-fp8}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-fp8}"
   SPEC_ARGS=(--mtp "${MTP:-3}")
   if [[ "${SUFFIX:-1}" != "0" ]]; then
@@ -163,6 +165,8 @@ if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
 else
   MAX_CONTEXT="${MAX_CONTEXT:-270336}"
   MAX_SLOTS="${MAX_SLOTS:-8}"
+  DENSE_DTYPE="${DENSE_DTYPE:-dual}"
+  HC_DTYPE="${HC_DTYPE:-dual}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
   DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-1}")
@@ -195,9 +199,9 @@ EOF
 exec "$BIN" \
   --model-dir "$MODEL_DIR" \
   "${SPEC_ARGS[@]}" \
-  --dense-dtype "${DENSE_DTYPE:-fp8}" \
+  --dense-dtype "$DENSE_DTYPE" \
   --lm-head-dtype "$LM_HEAD_DTYPE" \
-  --hc-dtype "${HC_DTYPE:-fp8}" \
+  --hc-dtype "$HC_DTYPE" \
   --host "$HOST" \
   --port "$PORT" \
   --max-context "$MAX_CONTEXT" \
