@@ -241,7 +241,7 @@ fn build_hot_vocab_fp8_head(target_head: &LinearWeight, hot_vocab: usize) -> Res
                 launch_quantize_bf16_to_fp8_rowwise(bf16_data.as_ptr(), data.as_mut_u8_ptr(), scale.as_mut_f32_ptr(), n, k);
             }
         }
-        LinearWeight::Fp8(fw) => {
+        LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => {
             data.copy_from_raw_device(fw.data.as_ptr(), hot_vocab * H)?;
             scale.copy_from_raw_device(fw.scale.as_ptr(), hot_vocab * 4)?;
         }

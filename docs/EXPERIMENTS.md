@@ -62,6 +62,28 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 | 9 | **Apache-2.0 `DSpark-16` (`dspark16_v3_q3`, `gamma=16`) + `WideEngram-56` with linear verification** | Causal: `66.7–83.2` CODE.<br>Bidirectional + WideEngram-56: `df_avg 2.54 → 2.82`, `99.8 → 102.5` CODE, `105.7–115.0` JSON.<br>**Still behind `DFlash2 FP8 64K` (`106.2` CODE / `124.4` JSON, `df_avg 2.91`)** | `DSpark-16` is trained for **branching tree speculative verification (`M=12..16`)**, not a single linear verify chain. Without tree attention/verification, DFlash2 FP8 64K wins on both acceptance and throughput. |
 | 10 | **Disabling DFlash2 adaptive trimming (`TORTOISE_DFLASH_TRIM_THRESH=0.0`)** | Regressed `code`: `115.1 → 87.1`, `prose`: `85.3 → 57.5 tok/s` | Always verifying full draft depth wastes verify compute on low-confidence tails. |
 | 11 | **Zero-Copy GPU HMM/ATS PLE Gather (`TORTOISE_PLE_GPU`)** | Selective A/B: gather `842 µs → 2.2 µs`, `97.7 → 100.9 tok/s` (+3.3%), bit-exact. Full A/B on same binary `0f053b1`: code `102.3` GPU vs `119.6` CPU, prose `67.3` vs `77.2`, C4 `142.5` vs `161.1`, C8 `176.8` vs `220.5` | Kernel was faster in isolation but regressed end-to-end decode/concurrency; CPU worker pool retained for `v0.1.13` (default removed). Also unvalidated for Flash-Next's non-prewarmed PLE table. |
+| 12 | **Transposed SMEM `s_x[M][8][32]` + 4-reg streaming in `fp8_gemm_small_m_nt_kernel`** | `nsys` `B=1` code decode: `M=2`: `28.3 → 29.3 µs` (+3.5% slower), `M=4`: `29.1 → 30.7 µs` (+5.5% slower) | `x` (`4–16 KB`) already fits in L1/L2 cache; 8 `__syncthreads()` barriers per `K=2048` added more latency than L1 reads. Reverted. |
+| 13 | **Uniform `--dense-dtype nvfp4 --hc-dtype nvfp4` (existing HC kernels)** | `nsys`: `nvfp4_gemm_small_m_nt<8,2>` was **-26% faster** (`20.9` vs `28.3 µs`), **but `hc_*_nvfp4_kernel<0>` was 1.7× slower** (`22.6` vs `12.9 µs` FP8 HC), netting only `79.5 → 83.7 tok/s` (+5.3%) | Slow dynamic-M `<0>` NVFP4 HC kernels wiped out most NVFP4 dense gains, and uniform NVFP4 breaks prefill NLL (§3 #1). Solved by **Dual-Resident `--dense-dtype dual` + `--hc-dtype fp8`** (§2E). |
+| 14 | **`--lm-head-dtype fp8` vs `q2bf16` Quality A/B** | Both scored **9/12** RigMark Quality (`go-transfer-ledger` PASS; `go-worker-pool` missed only `gofmt`); `fp8` was slower and lost `json_fields` on `security-boundary` | Confirmed `q2bf16` LM-head is not hurting agent quality while staying faster than `fp8`. |
+
+---
+
+## 2D–2E. What Worked on Silicon (`v0.1.14` & Next)
+
+### D. Official `encoding_qwen4.py` Tool-JSON & Reasoning-Trim Parity (Shipped in `v0.1.14`, PR #104)
+- **Change:** Enabled `serde_json` `preserve_order`, added `format_json_python_style` matching Python's `json.dumps(..., ensure_ascii=False)` (`", "` / `": "` separators + preserved key order in `<tools>` and `<parameter>`), and trimmed outer whitespace on historical `reasoning_content` (`src/responses_api.rs`, `src/chat_completions.rs`).
+- **Result:** Lifted RigMark Quality from **8/12 → 9/12** (`go-transfer-ledger` **PASS**; `go-worker-pool` reasoning dropped from `8,409` cap-exhaustion to `446` tokens across 9 steps, passing all code checks). Full 7-lane SparkModelBench `v0.1.14` (`eaa3688`): **`67.4`** composite (`+0.8` vs `v0.1.8` `66.6`, **#20** in `Qwen4-35B-A3B` `tp1-128gb`), **20.0/20.0** Fidelity (`0.92569` NLL, `24/24` needles), `122.1` code / `77.2` prose / `185.0` struct (`14/15` gates), `5,011` 32K prefill (`4.67M` 262K replay), `33.25 s` C4, `159.1` C4 / `211.5` C8 agg.
+
+### E. Dual-Resident `--dense-dtype dual` (`LinearWeight::Dual { fp8, nvfp4 }`) + `--hc-dtype fp8` (Implemented, Ready for `v0.1.15`)
+- **Change:** Stores both `Fp8Weight` (used for prefill `M > 8` and prompt-logprob NLL) and `Nvfp4Weight` (used for decode `M <= 8`, ~750 MiB extra RAM) for all 160 dense projections, paired with the fast 4-warp `--hc-dtype fp8` kernels.
+- **Silicon A/B (`nsys` + 5-lane SparkModelBench verification vs `v0.1.14`):**
+  - Single-prompt decode (`df_avg = 2.06/4` identical): `79.5 → 88.2 tok/s` (**+10.9%**)
+  - RigMark Decode: **`126.7`** code (+3.8%) / **`81.9`** prose (+6.1%) / **`195.2`** structured (+5.5%, peak `198.4`) — **ALL `15/15` gates passed**!
+  - RigMark Concurrency: **`109.0`** C1 (+6.0%) / **`111.1`** C2 (+9.0%) / **`173.6`** C4 (+9.1%) / **`225.8`** C8 (+6.8%) tok/s
+  - Staggered C4: **`31.60 s`** median (best `30.73 s`, max visible gap **`0.55 s`** across all rounds vs `0.99 s` in `v0.1.14`, 4/4 full)
+  - Fidelity: **`0.92527`** overall NLL (`1.32616` short / `0.61689` 32K, `0` non-finite) — **exact `20.0 / 20.0`!**
+  - RigMark Quality: **`9/12`** (`go-worker-pool` **PASS** incl. `gofmt: true` in `65.7 s`; `python-expiry` `9.4 s`, `node-idempotency` `17.7 s`)
+  - **Projected SparkIndex:** **~68.7** (`+1.3` vs `v0.1.14` `67.4`, **+2.1** vs `v0.1.8` `66.6` → **#18** in `Qwen4-35B-A3B` `tp1-128gb`).
 
 ---
 
