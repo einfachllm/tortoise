@@ -65,13 +65,13 @@ struct Args {
     /// (1024..=8192). Larger = bigger expert GEMMs, more workspace memory.
     #[arg(long, default_value_t = 8192)]
     prefill_batch_tokens: usize,
-    /// Precision for dense projections (attention, GDN, PLE, shared expert): nvfp4, fp8, bf16, or outer12.
+    /// Precision for dense projections (attention, GDN, PLE, shared expert): nvfp4, fp8, bf16, outer12, or dual (NVFP4 decode M<=8 + FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
     dense_dtype: String,
     /// Precision for lm_head projection: nvfp4, fp8, bf16, or q2bf16 (2-bit screen + exact BF16 rescore).
     #[arg(long, default_value = "nvfp4")]
     lm_head_dtype: String,
-    /// Precision for Hyper-Connection projections (mix_down, mix_up): nvfp4, fp8, or bf16.
+    /// Precision for Hyper-Connection projections (mix_down, mix_up): nvfp4, fp8, bf16, or dual (NVFP4 mix_down + FP8 mix_up decode, FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
     hc_dtype: String,
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
