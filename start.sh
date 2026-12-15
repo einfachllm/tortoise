@@ -21,6 +21,7 @@ pick_dir() { for d in "$@"; do [[ -d "$d" ]] && { echo "$d"; return; }; done; ec
 QWEN4_NAME="Qwen4-35B-A3B-NVFP4";        QWEN4_REPO="RadixArk/Qwen4-35B-A3B-NVFP4"
 DRAFT_NAME="Qwen4-35B-A3B-Dflash2";      DRAFT_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
 FLASH_NAME="Qwen3.8-Flash-Next-NVFP4";   FLASH_REPO="nvidia/Qwen3.8-Flash-Next-NVFP4"
+FLASH_DRAFT_NAME="Qwen3.8-Flash-Next-DFlash2"; FLASH_DRAFT_REPO="incoai/Qwen3.8-Flash-Next-DFlash2"
 model_dir_for() { pick_dir "./$1" "$MODELS_DIR/$1"; }
 have_model() { # complete = config.json present and no unfinished download marker
   local d; d="$(model_dir_for "$1")"
@@ -105,6 +106,10 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
       yes_no "Qwen3.8-Flash-Next is not downloaded yet. Download the weights now (~136 GB)?" Y \
         || { echo "Not downloading. Rerun tortoise-start when you're ready."; exit 0; }
       download_model "$FLASH_REPO" "$FLASH_NAME" "~136 GB"
+      just_downloaded=1
+    fi
+    if [[ -n "${just_downloaded:-}" ]] && ! have_model "$FLASH_DRAFT_NAME" && yes_no "Also download Flash-Next DFlash2 (recommended — faster decode & multi-agent)?" Y; then
+      download_model "$FLASH_DRAFT_REPO" "$FLASH_DRAFT_NAME" "~1.2 GB"
     fi
   fi
   echo ""
@@ -154,7 +159,11 @@ if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
   DENSE_DTYPE="${DENSE_DTYPE:-fp8}"
   HC_DTYPE="${HC_DTYPE:-fp8}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-fp8}"
+  DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$FLASH_DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-3}")
+  if [[ -z "${MTP:-}" && -f "$DRAFT_DIR/config.json" ]]; then
+    SPEC_ARGS=(--draft-dir "$DRAFT_DIR" --draft-k "${DRAFT_K:-3}")
+  fi
   if [[ "${SUFFIX:-1}" != "0" ]]; then
     SPEC_ARGS+=(--suffix)
   fi

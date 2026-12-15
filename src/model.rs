@@ -10,7 +10,7 @@ use tracing::info;
 
 use crate::config::ModelConfig;
 use crate::cuda::*;
-use crate::dflash2::{DFLASH_BLOCK_SIZE, DFLASH_TARGET_LAYERS};
+use crate::dflash2::{DFLASH_BLOCK_SIZE, DFLASH_EXP_CAPTURE_AT_LAYERS, DFLASH_TARGET_LAYERS};
 use crate::expert_cache::{
     index_experts_from_safetensors, ExpertStorageMode, GpuExpertPoolSink, GpuExpertSlotBuffers,
     SsdExpertCache,
@@ -1173,9 +1173,12 @@ impl Workspace {
         let gdn_k_dim = cfg.gdn_key_head_dim;
         let gdn_v_head_dim = cfg.gdn_val_head_dim;
         let gdn_conv_len = cfg.gdn_conv_kernel_dim.saturating_sub(1);
+        let qsa_q_dim = cfg.qsa_q_dim();
         let qsa_kv_dim = cfg.qsa_kv_dim();
         let qsa_idx_q_dim = cfg.qsa_idx_q_dim();
         let qsa_idx_qk_dim = cfg.qsa_idx_qk_dim();
+        let qkv_buf_dim = gdn_qkv_dim.max(2 * qsa_q_dim);
+        let qsa_or_gdn_v_dim = gdn_v_dim.max(qsa_q_dim);
         let num_experts = cfg.num_experts;
         let top_k = cfg.top_k;
         let moe_inter = cfg.moe_inter;
@@ -1213,13 +1216,13 @@ impl Workspace {
             ple_gated: DeviceBuf::alloc(max_t * hc_dim * 2)?,
             ple_conv_out: DeviceBuf::alloc(max_t * hc_dim * 2)?,
 
-            qkv_buf: DeviceBuf::alloc(max_t * gdn_qkv_dim * 2)?,
+            qkv_buf: DeviceBuf::alloc(max_t * qkv_buf_dim * 2)?,
             qkv_conv: DeviceBuf::alloc(max_t * gdn_qkv_dim * 2)?,
-            z_buf: DeviceBuf::alloc(max_t * gdn_v_dim * 2)?,
+            z_buf: DeviceBuf::alloc(max_t * qsa_or_gdn_v_dim * 2)?,
             a_buf: DeviceBuf::alloc(max_t * gdn_v_heads * 2)?,
             b_buf: DeviceBuf::alloc(max_t * gdn_v_heads * 2)?,
-            gdn_out: DeviceBuf::alloc(max_t * gdn_v_dim * 2)?,
-            gdn_normed: DeviceBuf::alloc(max_t * gdn_v_dim * 2)?,
+            gdn_out: DeviceBuf::alloc(max_t * qsa_or_gdn_v_dim * 2)?,
+            gdn_normed: DeviceBuf::alloc(max_t * qsa_or_gdn_v_dim * 2)?,
             k_buf: DeviceBuf::alloc(max_t * qsa_kv_dim * 2)?,
             v_buf: DeviceBuf::alloc(max_t * qsa_kv_dim * 2)?,
             idx_qk_buf: DeviceBuf::alloc(max_t * qsa_idx_qk_dim * 2)?,
@@ -1929,9 +1932,21 @@ impl Qwen4Model {
             // 1. Attention Hyper-Connection pre-mix (fuses previous layer's MoE inject for l > 0!)
             let t0 = if prof { sync()?; Some(std::time::Instant::now()) } else { None };
             self.run_hc_pre_with_inject(ws, &layer.attn_hc, t, l > 0)?;
-            // Capture DFlash2 next-layer attn_hc pre-mixed readout taps at layers [20, 24, 28, 32, 36]
+            // Capture DFlash2 target taps:
+            // - Qwen4-35B-A3B: next-layer attn_hc pre-mixed readout (ws.block_in) at layers [20, 24, 28, 32, 36]
+            // - Qwen3.8-Flash-Next (qwen4_exp): completed-layer 4-stream HC mean (ws.hyper) of layers [5, 15, 25, 35, 45],
+            //   captured right after run_hc_pre_with_inject finishes layer l-1's MoE inject at l = [6, 16, 26, 36, 46].
             if record_taps {
-                if let Some(tap_idx) = DFLASH_TARGET_LAYERS.iter().position(|&id| id == l) {
+                if self.config.model_type == "qwen4_exp" {
+                    if let Some(tap_idx) = DFLASH_EXP_CAPTURE_AT_LAYERS.iter().position(|&id| id == l) {
+                        unsafe {
+                            launch_copy_tap_bf16(
+                                ws.hyper.as_ptr(), ws.dflash_taps.as_mut_ptr(),
+                                ti, h as i32, tap_idx as i32, DFLASH_EXP_CAPTURE_AT_LAYERS.len() as i32,
+                            );
+                        }
+                    }
+                } else if let Some(tap_idx) = DFLASH_TARGET_LAYERS.iter().position(|&id| id == l) {
                     unsafe {
                         launch_copy_block_in_tap_bf16(
                             ws.block_in.as_ptr(), ws.dflash_taps.as_mut_ptr(),
