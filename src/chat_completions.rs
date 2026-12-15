@@ -17,7 +17,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
 
 use crate::responses_api::{
-    default_model, extract_text_content, gen_id, map_effort, render_tools_block, unix_now,
+    default_model, extract_text_content, format_json_python_style, gen_id, map_effort,
+    render_tools_block, unix_now,
     AppState, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
 };
 use crate::scheduler::{InferenceJob, JobEvent};
@@ -119,14 +120,16 @@ fn prepare_chat_tokens(
                     .get("reasoning_content")
                     .or_else(|| msg.get("reasoning"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .trim();
                 ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>", true));
                 if !reasoning.is_empty() {
                     ids.extend(tok.encode_segment(reasoning, false));
                 }
                 ids.extend(tok.encode_segment("</think>", true));
-                if !text.is_empty() {
-                    ids.extend(tok.encode_segment(text.trim(), false));
+                let trimmed_text = text.trim();
+                if !trimmed_text.is_empty() {
+                    ids.extend(tok.encode_segment(trimmed_text, false));
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -146,7 +149,7 @@ fn prepare_chat_tokens(
                                 let vs = v
                                     .as_str()
                                     .map(|s| s.to_string())
-                                    .unwrap_or_else(|| v.to_string());
+                                    .unwrap_or_else(|| format_json_python_style(v));
                                 body.push_str(&format!("<parameter={}>\n{}\n</parameter>\n", k, vs));
                             }
                         }

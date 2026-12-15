@@ -197,6 +197,49 @@ pub(crate) fn extract_text_content(val: &Value) -> String {
     }
 }
 
+/// Format a JSON value matching Python's `json.dumps(v, ensure_ascii=False)`
+/// (default `", "` and `": "` separators, preserving object key order).
+/// Matches Qwen4's official `encoding_qwen4.py` tool schema and parameter rendering.
+pub(crate) fn format_json_python_style(v: &Value) -> String {
+    let mut out = String::new();
+    write_json_python_style(v, &mut out);
+    out
+}
+
+fn write_json_python_style(v: &Value, out: &mut String) {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            if let Ok(s) = serde_json::to_string(v) {
+                out.push_str(&s);
+            }
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_json_python_style(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(ks) = serde_json::to_string(k) {
+                    out.push_str(&ks);
+                }
+                out.push_str(": ");
+                write_json_python_style(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
 pub(crate) fn render_tools_block(tok: &Qwen4Tokenizer, tools: &[Value], out: &mut Vec<i32>) {
     out.extend(tok.encode_segment(
         "# Tools\n\n\
@@ -215,7 +258,7 @@ pub(crate) fn render_tools_block(tok: &Qwen4Tokenizer, tools: &[Value], out: &mu
         } else {
             json!({ "type": "function", "function": t })
         };
-        let s = serde_json::to_string(&normalized).unwrap_or_default();
+        let s = format_json_python_style(&normalized);
         out.extend(tok.encode_segment(&s, false));
         out.extend(tok.encode_segment("\n", true));
     }
