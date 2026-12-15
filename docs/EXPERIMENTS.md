@@ -45,12 +45,6 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
   - `Fidelity`: **`20.0 / 20.0`**, `Needles`: **`24 / 24`**
   - *Note on SparkIndex (`64.6` vs `v0.1.8` `66.6`):* Quality scored `8/12` and `decode/code` passed `2/5` gates because Qwen4-35B-A3B's thinking chain hit the 8,192-token cap on both Go tasks and 3/5 code runs (confirmed via 3-way parity test as benign near-tie GEMM/GEMV rounding divergence, not numerical corruption).
 
-### D. Zero-Copy GPU HMM/ATS PLE Gather (GB10 Unified Memory)
-- **Change:** Direct GPU kernel reading page-warmed `mmap` PLE pointers inside the verify & decode CUDA Graphs (leveraging `cudaDevAttrPageableMemoryAccess = 1`; note `cudaHostRegisterReadOnly` is unsupported on GB10 ARM64 mmap, whereas direct hardware ATS/HMM access works natively).
-- **Result:**
-  - PLE gather latency: `842 µs` CPU → **`2.2 µs`** GPU (**380× faster**, zero extra RAM, zero H2D copy).
-  - Selective A/B (1,024-tok Go prompt): `97.7 → 100.9 tok/s` (**+3.3%**, `-0.87 ms/step`), **100% bit-exact** across all 1,024 tokens (`369` DFlash2 + `8` SAM steps identical).
-
 ---
 
 ## 3. What Did NOT Work / Was Pruned
@@ -67,6 +61,7 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 | 8 | **`sm_121a` `mma.sync...kind::mxf4nvf4.block_scale...m16n8k64` NVFP4×NVFP4 grouped MoE** | Uncoalesced: `19.470 ms` (`α = 4.0`).<br>Coalesced SMEM: **`14.006 → 11.345 ms`** microbench (`-2.66 ms/step`, `0` spills/memcheck), live **`26.68 → 25.55 ms/step`**, **but net `101.8 → 94.3 tok/s`** | Quantizing BF16 activations (`x` and post-SiLU `out_inter`) to 4-bit E2M1 added rounding noise that dropped `df_avg` (`2.67 → 2.42`).<br>**Lesson:** If revisiting small-M TC MoE, use **BF16-activation `mma.m16n8k16`** with in-register NVFP4 weight dequant instead of 4-bit activations. *(Also requires `-gencode arch=compute_121a,code=sm_121a` for `ptxas`.)* |
 | 9 | **Apache-2.0 `DSpark-16` (`dspark16_v3_q3`, `gamma=16`) + `WideEngram-56` with linear verification** | Causal: `66.7–83.2` CODE.<br>Bidirectional + WideEngram-56: `df_avg 2.54 → 2.82`, `99.8 → 102.5` CODE, `105.7–115.0` JSON.<br>**Still behind `DFlash2 FP8 64K` (`106.2` CODE / `124.4` JSON, `df_avg 2.91`)** | `DSpark-16` is trained for **branching tree speculative verification (`M=12..16`)**, not a single linear verify chain. Without tree attention/verification, DFlash2 FP8 64K wins on both acceptance and throughput. |
 | 10 | **Disabling DFlash2 adaptive trimming (`TORTOISE_DFLASH_TRIM_THRESH=0.0`)** | Regressed `code`: `115.1 → 87.1`, `prose`: `85.3 → 57.5 tok/s` | Always verifying full draft depth wastes verify compute on low-confidence tails. |
+| 11 | **Zero-Copy GPU HMM/ATS PLE Gather (`TORTOISE_PLE_GPU`)** | Selective A/B: gather `842 µs → 2.2 µs`, `97.7 → 100.9 tok/s` (+3.3%), bit-exact. Full A/B on same binary `0f053b1`: code `102.3` GPU vs `119.6` CPU, prose `67.3` vs `77.2`, C4 `142.5` vs `161.1`, C8 `176.8` vs `220.5` | Kernel was faster in isolation but regressed end-to-end decode/concurrency; CPU worker pool retained for `v0.1.13` (default removed). Also unvalidated for Flash-Next's non-prewarmed PLE table. |
 
 ---
 
