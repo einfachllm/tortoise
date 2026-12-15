@@ -43,21 +43,21 @@ def build_ti_svg() -> str:
     ph = H - mt - mb
 
     # Official SparkModelBench RigMark Concurrency (code prompts, 256 out, median of 3 rounds)
-    v016 = [
+    v0115 = [
+        {"c": 1, "stream": 120.47, "agg": 114.70, "ttft": 0.11},
+        {"c": 2, "stream": 67.80, "agg": 122.58, "ttft": 0.14},
+        {"c": 4, "stream": 49.58, "agg": 187.61, "ttft": 0.31},
+        {"c": 8, "stream": 31.03, "agg": 222.95, "ttft": 0.42},
+    ]
+    v018 = [
         {"c": 1, "stream": 105.12, "agg": 94.75, "ttft": 0.28},
         {"c": 2, "stream": 54.57, "agg": 99.82, "ttft": 0.34},
         {"c": 4, "stream": 40.54, "agg": 147.35, "ttft": 0.66},
         {"c": 8, "stream": 24.36, "agg": 181.75, "ttft": 0.79},
     ]
-    v015 = [
-        {"c": 1, "stream": 95.89, "agg": 87.04, "ttft": 0.29},
-        {"c": 2, "stream": 55.79, "agg": 97.78, "ttft": 0.37},
-        {"c": 4, "stream": 34.30, "agg": 127.08, "ttft": 0.67},
-        {"c": 8, "stream": 23.53, "agg": 175.73, "ttft": 0.81},
-    ]
 
-    x_min, x_max = 0.0, 120.0
-    y_min, y_max = 0.0, 200.0
+    x_min, x_max = 0.0, 140.0
+    y_min, y_max = 0.0, 250.0
 
     def sx(x: float) -> float:
         return ml + (x - x_min) / (x_max - x_min) * pw
@@ -83,18 +83,18 @@ def build_ti_svg() -> str:
         "</style>",
         f'<rect x="0" y="0" width="{W}" height="{H}" fill="#ffffff"/>',
         f'<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>',
-        f'<text x="{ml}" y="34" class="title">Tortoise (qwen4-engine) — Throughput–Interactivity Curve (v0.1.6)</text>',
+        f'<text x="{ml}" y="34" class="title">Tortoise (qwen4-engine) — Throughput–Interactivity Curve (v0.1.15)</text>',
         f'<text x="{ml}" y="54" class="subtitle">'
-        "NVIDIA DGX Spark (GB10, 273 GB/s LPDDR5X) · Qwen4-35B-A3B-NVFP4 · 20/20 Fidelity (FP8 Dense/HC + Q2/BF16 Head) · RigMark Code (C = 1, 2, 4, 8)"
+        "NVIDIA DGX Spark (GB10, 273 GB/s) · Qwen4-35B-A3B-NVFP4 · Dual NVFP4/FP8 + Graphed Batched DFlash2 · RigMark Code (C = 1..8)"
         "</text>",
     ]
 
-    for x in range(0, 111, 10):
+    for x in range(0, 141, 20):
         px = sx(x)
         lines.append(f'<line x1="{px:.1f}" y1="{mt}" x2="{px:.1f}" y2="{mt + ph}" stroke="#e2e8f0" stroke-width="1"/>')
         lines.append(f'<text x="{px:.1f}" y="{mt + ph + 20}" text-anchor="middle" class="tick">{x}</text>')
 
-    for y in range(0, 201, 25):
+    for y in range(0, 251, 25):
         py = sy(y)
         lines.append(f'<line x1="{ml}" y1="{py:.1f}" x2="{ml + pw}" y2="{py:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
         lines.append(f'<text x="{ml - 10}" y="{py + 4:.1f}" text-anchor="end" class="tick">{y}</text>')
@@ -115,30 +115,30 @@ def build_ti_svg() -> str:
         dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
         lines.append(f'<polyline fill="none" stroke="{color}" stroke-width="{width}"{dash_attr} stroke-linejoin="round" stroke-linecap="round" points="{coords}"/>')
 
-    polyline(v015, c_v15, 2.4, "6,4")
-    polyline(v016, c_v16, 3.2)
+    polyline(v018, c_v15, 2.4, "6,4")
+    polyline(v0115, c_v16, 3.2)
 
-    for p in v015:
+    for p in v018:
         px, py = sx(p["stream"]), sy(p["agg"])
         lines.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.5" fill="#ffffff" stroke="{c_v15}" stroke-width="2"/>')
 
-    offsets_16 = {
+    offsets_new = {
         1: (0, -24, "middle"),
-        2: (10, -18, "start"),
+        2: (10, -20, "start"),
         4: (12, -14, "start"),
-        8: (12, -8, "start"),
+        8: (12, -6, "start"),
     }
-    offsets_15 = {
+    offsets_old = {
         1: (0, 22, "middle"),
         2: (-8, 22, "end"),
         4: (-10, 18, "end"),
-        8: (-10, 16, "end"),
+        8: (-10, 18, "end"),
     }
 
-    for p in v016:
+    for p in v0115:
         px, py = sx(p["stream"]), sy(p["agg"])
         lines.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="6" fill="{c_v16}" stroke="#ffffff" stroke-width="2"/>')
-        dx, dy, anchor = offsets_16[p["c"]]
+        dx, dy, anchor = offsets_new[p["c"]]
         lines.append(
             f'<text x="{px + dx:.1f}" y="{py + dy:.1f}" text-anchor="{anchor}" class="pt-label" fill="{c_v16}">'
             f'C={p["c"]}: {p["agg"]:.1f} agg / {p["stream"]:.1f} stream</text>'
@@ -148,28 +148,28 @@ def build_ti_svg() -> str:
             f'TTFT {p["ttft"]:.2f}s</text>'
         )
 
-    for p in v015:
+    for p in v018:
         px, py = sx(p["stream"]), sy(p["agg"])
-        dx, dy, anchor = offsets_15[p["c"]]
+        dx, dy, anchor = offsets_old[p["c"]]
         lines.append(
             f'<text x="{px + dx:.1f}" y="{py + dy:.1f}" text-anchor="{anchor}" class="pt-sub" fill="#64748b">'
-            f'v0.1.6 C={p["c"]}: {p["agg"]:.1f} / {p["stream"]:.1f}</text>'
+            f'v0.1.8 C={p["c"]}: {p["agg"]:.1f} / {p["stream"]:.1f}</text>'
         )
 
     # Legend box (top-right inside plot)
-    lx, ly = ml + pw - 365, mt + 14
-    lines.append(f'<rect x="{lx}" y="{ly}" width="352" height="64" rx="7" fill="#ffffff" fill-opacity="0.94" stroke="#cbd5e1" stroke-width="1"/>')
+    lx, ly = ml + pw - 414, mt + 14
+    lines.append(f'<rect x="{lx}" y="{ly}" width="402" height="64" rx="7" fill="#ffffff" fill-opacity="0.94" stroke="#cbd5e1" stroke-width="1"/>')
     lines.append(f'<line x1="{lx + 14}" y1="{ly + 22}" x2="{lx + 42}" y2="{ly + 22}" stroke="{c_v16}" stroke-width="3.2"/>')
     lines.append(f'<circle cx="{lx + 28}" cy="{ly + 22}" r="4.5" fill="{c_v16}"/>')
-    lines.append(f'<text x="{lx + 52}" y="{ly + 26}" class="legend" font-weight="600">v0.1.8 — Adaptive DFlash2 + Zero-Scatter MoE + FP32 Q2</text>')
+    lines.append(f'<text x="{lx + 52}" y="{ly + 26}" class="legend" font-weight="600">v0.1.15 — Dual NVFP4/FP8 + CUDA-Graphed Batch DFlash2</text>')
 
     lines.append(f'<line x1="{lx + 14}" y1="{ly + 46}" x2="{lx + 42}" y2="{ly + 46}" stroke="{c_v15}" stroke-width="2.4" stroke-dasharray="6,4"/>')
     lines.append(f'<circle cx="{lx + 28}" cy="{ly + 46}" r="4" fill="#ffffff" stroke="{c_v15}" stroke-width="2"/>')
-    lines.append(f'<text x="{lx + 52}" y="{ly + 50}" class="legend" fill="#475569">v0.1.6 — Fixed DFlash2 (--draft-k 3) baseline</text>')
+    lines.append(f'<text x="{lx + 52}" y="{ly + 50}" class="legend" fill="#475569">v0.1.8 — Adaptive DFlash2 + Zero-Scatter MoE baseline</text>')
 
     lines.append(
         f'<text x="{ml}" y="{H - 8}" class="note">'
-        "Source: Official SparkModelBench RigMark Concurrency lane (code prompts, 256 out, median of 3 rounds, temp=0, 20/20 fidelity)."
+        "Source: Official SparkModelBench RigMark Concurrency lane (code prompts, 256 out, median of 3 rounds, temp=0, 69.4 composite)."
         "</text>"
     )
     lines.append("</svg>")
