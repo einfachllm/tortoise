@@ -91,12 +91,6 @@ __device__ __forceinline__ void unpack_fp8_u32(uint32_t packed, float& f0, float
 
 extern "C" {
 
-int cuda_device_pageable_memory_access(int device_id) {
-    int val = 0;
-    if (cudaDeviceGetAttribute(&val, cudaDevAttrPageableMemoryAccess, device_id) != cudaSuccess) return 0;
-    return val;
-}
-
 int cuda_init_device(int device_id) {
     cudaError_t err = cudaSetDevice(device_id);
     if (err != cudaSuccess) return (int)err;
@@ -2755,53 +2749,6 @@ __global__ void hc_mix_up_streams_fp8_kernel(
 // ============================================================================
 // 4. PLE Layer (Layer 1: Gated N-gram Value + Dilated Causal Conv1d)
 // ============================================================================
-
-// Exact FP8 E4M3FN -> float conversion matching the CPU lookup table
-__device__ __forceinline__ float ple_fp8_to_f32(uint8_t b) {
-    float sign = (b & 0x80) ? -1.0f : 1.0f;
-    int exp = (b >> 3) & 0x0f;
-    int man = b & 0x07;
-    float val;
-    if (exp == 0) {
-        val = (float)man * 0.001953125f; // 2^-9
-    } else if (exp == 15 && man == 7) {
-        val = 0.0f;
-    } else {
-        val = (1.0f + (float)man * 0.125f) * exp2f((float)(exp - 7));
-    }
-    return sign * val;
-}
-
-// Zero-copy GPU HMM/ATS gather of 16 FP8 n-gram rows per token directly from
-// page-warmed host mmap pointers (GB10 unified memory: cudaDevAttrPageableMemoryAccess == 1).
-// One block (16 warps) per token; warp h owns head h (8 bigram heads use mix2, 8 trigram use mix3).
-__global__ void ple_gather_hmm_kernel(
-    const uint64_t* __restrict__ shard_ptrs,
-    const int64_t* __restrict__ head_vocab_sizes,
-    const int64_t* __restrict__ head_offsets,
-    const int64_t* __restrict__ mixes, // [T, 2] i64 {mix2, mix3}
-    __nv_bfloat16* __restrict__ out,   // [T, H] bf16
-    int T, int head_dim, int H, int shard_rows, float ngram_scale
-) {
-    int ti = blockIdx.x;
-    if (ti >= T) return;
-    int h = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    if (h >= 16) return;
-    int64_t mixed = (h < 8) ? mixes[(size_t)ti * 2] : mixes[(size_t)ti * 2 + 1];
-    int64_t vocab = head_vocab_sizes[h];
-    int64_t rem = mixed % vocab;
-    if (rem < 0) rem += vocab;
-    int64_t global_row = rem + head_offsets[h];
-    int shard_id = (int)(global_row / shard_rows);
-    int64_t local_row = global_row % shard_rows;
-    if (shard_id < 0 || shard_id >= 128) return;
-    const uint8_t* rowp = (const uint8_t*)(uintptr_t)shard_ptrs[shard_id] + (size_t)local_row * (size_t)head_dim;
-    __nv_bfloat16* dst = out + (size_t)ti * H + (size_t)h * head_dim;
-    for (int d = lane; d < head_dim; d += 32) {
-        dst[d] = __float2bfloat16(ple_fp8_to_f32(rowp[d]) * ngram_scale);
-    }
-}
 
 __global__ void ple_gate_bf16_kernel(
     const __nv_bfloat16* __restrict__ key_normed,
@@ -5721,17 +5668,6 @@ void launch_ple_gate_bf16(const void* key_normed, const void* query_normed, cons
     ple_gate_bf16_kernel<<<T * 4, 256, 0, g_stream>>>(
         (const __nv_bfloat16*)key_normed, (const __nv_bfloat16*)query_normed,
         (const __nv_bfloat16*)value, (__nv_bfloat16*)out_gated, H
-    );
-}
-
-void launch_ple_gather_hmm_bf16(
-    const uint64_t* shard_ptrs, const int64_t* head_vocab_sizes, const int64_t* head_offsets,
-    const int64_t* mixes, void* out, int T, int head_dim, int H, int shard_rows, float ngram_scale
-) {
-    if (T <= 0) return;
-    ple_gather_hmm_kernel<<<T, 512, 0, g_stream>>>(
-        shard_ptrs, head_vocab_sizes, head_offsets, mixes,
-        (__nv_bfloat16*)out, T, head_dim, H, shard_rows, ngram_scale
     );
 }
 

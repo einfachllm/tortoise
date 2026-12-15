@@ -283,10 +283,6 @@ pub struct PleWeights {
     pub ngram_scale: f32,
     pub fp8_bf16_lut: [u16; 256],
     pub shard_locs: [(usize, usize, usize); PLE_NGRAM_SHARDS],
-    pub use_gpu_gather: bool,
-    pub gpu_shard_ptrs: DeviceBuf,    // [128] u64 host mmap data pointers
-    pub gpu_head_sizes: DeviceBuf,    // [16] i64
-    pub gpu_head_offsets: DeviceBuf,  // [16] i64
     pub pool: PleWorkerPool,
     pub key_proj: LinearWeight,     // [hc_dim, h]
     pub value_proj: LinearWeight,   // [h, h]
@@ -443,47 +439,16 @@ impl Qwen4Model {
         let ple_threads = std::thread::available_parallelism()
             .map(|n| n.get().min(16))
             .unwrap_or(8);
-        let ple_head_sizes: [i64; 16] = sizes_v.clone().try_into().map_err(|_| anyhow::anyhow!("bad head_vocab_sizes"))?;
-        let ple_head_offsets: [i64; 16] = offs_v.clone().try_into().map_err(|_| anyhow::anyhow!("bad head_offsets"))?;
-        let ple_hmm_ok = device_pageable_memory_access(0);
-        let ple_gpu_env = std::env::var("TORTOISE_PLE_GPU").ok();
-        let use_gpu_gather = match ple_gpu_env.as_deref() {
-            Some("0") | Some("false") | Some("FALSE") => false,
-            Some("1") | Some("true") | Some("TRUE") => ple_hmm_ok,
-            _ => ple_hmm_ok,
-        };
-        let mut shard_ptr_host = [0u64; PLE_NGRAM_SHARDS];
-        for s in 0..PLE_NGRAM_SHARDS {
-            shard_ptr_host[s] = st.get_tensor_data_ptr_by_loc(shard_locs[s]) as u64;
-        }
-        let gpu_shard_ptrs = DeviceBuf::from_bytes(unsafe {
-            std::slice::from_raw_parts(shard_ptr_host.as_ptr() as *const u8, PLE_NGRAM_SHARDS * 8)
-        })?;
-        let gpu_head_sizes = DeviceBuf::from_bytes(unsafe {
-            std::slice::from_raw_parts(ple_head_sizes.as_ptr() as *const u8, 16 * 8)
-        })?;
-        let gpu_head_offsets = DeviceBuf::from_bytes(unsafe {
-            std::slice::from_raw_parts(ple_head_offsets.as_ptr() as *const u8, 16 * 8)
-        })?;
-        info!(
-            "PLE n-gram gather: {} (pageableMemoryAccess={})",
-            if use_gpu_gather { "zero-copy GPU HMM/ATS" } else { "CPU worker pool" },
-            ple_hmm_ok
-        );
         let ple = PleWeights {
             layer_idx: ple_layer_idx,
             shard_rows: ple_shard_rows,
             head_dim: ple_head_dim,
             layer_multipliers: mults_v.try_into().map_err(|_| anyhow::anyhow!("bad layer_multipliers"))?,
-            head_vocab_sizes: ple_head_sizes,
-            head_offsets: ple_head_offsets,
+            head_vocab_sizes: sizes_v.try_into().map_err(|_| anyhow::anyhow!("bad head_vocab_sizes"))?,
+            head_offsets: offs_v.try_into().map_err(|_| anyhow::anyhow!("bad head_offsets"))?,
             ngram_scale,
             fp8_bf16_lut: build_fp8_e4m3_bf16_lut(ngram_scale),
             shard_locs,
-            use_gpu_gather,
-            gpu_shard_ptrs,
-            gpu_head_sizes,
-            gpu_head_offsets,
             pool: PleWorkerPool::new(ple_threads),
             key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_sched.for_ple())?,
             value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_sched.for_ple())?,
@@ -844,9 +809,8 @@ impl Qwen4Model {
         }
     }
 
-    /// Gather `mixes.len()` rows of PLE n-gram embeddings into `ws.ple_emb` (rows `0..T`).
-    /// Uses zero-copy GPU HMM/ATS reads of page-warmed host mmap shards when available,
-    /// otherwise the parallel CPU mmap worker pool.
+    /// Gather `mixes.len()` rows of PLE n-gram embeddings into `ws.ple_emb` (rows `0..T`)
+    /// using the parallel CPU mmap worker pool.
     pub fn load_ple_embeddings(&self, ws: &mut Workspace, mixes: &[(i64, i64)]) -> Result<()> {
         let t = mixes.len();
         if t == 0 {
@@ -855,37 +819,14 @@ impl Qwen4Model {
         let prof_ple = std::env::var_os("TORTOISE_PROFILE_PLE").is_some();
         let t0 = if prof_ple { Some(std::time::Instant::now()) } else { None };
         let h_dim = self.config.hidden_size;
-        if self.ple.use_gpu_gather {
-            ws.ple_mix_host.clear();
-            ws.ple_mix_host.extend_from_slice(mixes);
-            let mix_bytes = unsafe {
-                std::slice::from_raw_parts(ws.ple_mix_host.as_ptr() as *const u8, t * 16)
-            };
-            ws.ple_mix_buf.copy_from_host_async(mix_bytes)?;
-            unsafe {
-                launch_ple_gather_hmm_bf16(
-                    self.ple.gpu_shard_ptrs.as_u8_ptr() as *const u64,
-                    self.ple.gpu_head_sizes.as_u8_ptr() as *const i64,
-                    self.ple.gpu_head_offsets.as_u8_ptr() as *const i64,
-                    ws.ple_mix_buf.as_u8_ptr() as *const i64,
-                    ws.ple_emb.as_mut_ptr(),
-                    t as i32,
-                    self.ple.head_dim as i32,
-                    h_dim as i32,
-                    self.ple.shard_rows as i32,
-                    self.ple.ngram_scale,
-                );
-            }
-        } else {
-            ws.ple_host_buf.resize(t * h_dim * 2, 0);
-            let out_bf16 = unsafe {
-                std::slice::from_raw_parts_mut(ws.ple_host_buf.as_mut_ptr() as *mut u16, t * h_dim)
-            };
-            self.ple.pool.execute(&self.safetensors, &self.ple, mixes, out_bf16, h_dim);
-            ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
-        }
+        ws.ple_host_buf.resize(t * h_dim * 2, 0);
+        let out_bf16 = unsafe {
+            std::slice::from_raw_parts_mut(ws.ple_host_buf.as_mut_ptr() as *mut u16, t * h_dim)
+        };
+        self.ple.pool.execute(&self.safetensors, &self.ple, mixes, out_bf16, h_dim);
+        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
         if let Some(s) = t0 {
-            info!("PLE_GATHER T={} gpu={} elapsed={:.3}ms", t, self.ple.use_gpu_gather, s.elapsed().as_secs_f64() * 1000.0);
+            info!("PLE_GATHER T={} elapsed={:.3}ms", t, s.elapsed().as_secs_f64() * 1000.0);
         }
         Ok(())
     }
@@ -1128,9 +1069,7 @@ pub struct Workspace {
     pub decode_graphs: Vec<Option<CudaGraphExec>>,       // 1 persistent CUDA graph per slot (T=1)
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
     pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=8 speculative verify CUDA Graph [slot][k_blk]
-    pub ple_host_buf: Vec<u8>,       // reusable host scratch for CPU PLE gather (zero allocs!)
-    pub ple_mix_buf: DeviceBuf,      // [max_t, 2] i64 PLE n-gram mixes (GPU HMM gather)
-    pub ple_mix_host: Vec<(i64, i64)>, // reusable host mixes scratch
+    pub ple_host_buf: Vec<u8>,       // reusable host scratch for PLE gather (zero allocs!)
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
     pub hyper_norm: DeviceBuf,     // [max_t, 8192] bf16
@@ -1255,8 +1194,6 @@ impl Workspace {
             batch_decode_graphs: (0..9).map(|_| None).collect(),
             verify_graphs: (0..8).map(|_| (0..=MAX_VERIFY_K).map(|_| None).collect()).collect(),
             ple_host_buf: Vec::with_capacity(max_t * h * 2),
-            ple_mix_buf: DeviceBuf::alloc(max_t * 16)?,
-            ple_mix_host: Vec::with_capacity(max_t),
 
             hyper: DeviceBuf::alloc(max_t * hc_dim * 2)?,
             hyper_norm: DeviceBuf::alloc(max_t * hc_dim * 2)?,
