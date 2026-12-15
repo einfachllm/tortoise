@@ -25,7 +25,7 @@ tortoise-start
 | **Memory** | ~46 GiB GPU RAM | ~86 GiB GPU RAM |
 | **Context (default)** | 270,336 tokens (~264K) | 65,536 tokens (64K) |
 | **Load time** | ~20 s | ~70 s |
-| **Speed** | ~111–170 tok/s | ~36–43 tok/s |
+| **Speed** | ~121–186 tok/s | ~36–43 tok/s |
 
 Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
 
@@ -33,10 +33,10 @@ Full details: [`docs/RUNNING.md`](docs/RUNNING.md)
 
 | Model | Disk | GPU RAM | Load Time | Speed (`B=1` code / struct) | Best For |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B-NVFP4`** *(default)* | ~47 GB | ~46 GiB | ~20 s | **~114 / 170 / 284 tok/s** *(DFlash2 + Suffix: code / struct / edit)* · **245 tok/s** @ C8 | Everyday fast coding & multi-agent workflows |
+| **`Qwen4-35B-A3B-NVFP4`** *(default)* | ~47 GB | ~46 GiB | ~20 s | **~121 / 186 / 284 tok/s** *(code / structured / edit)* · **~155 C4 / ~202 C8 tok/s** | Everyday fast coding & multi-agent workflows |
 | **`Qwen3.8-Flash-Next-NVFP4`** | ~136 GB | ~86 GiB *(full resident)* | ~70 s | **~36–43 tok/s** *(native MTP-3 + Suffix)* | Larger 48-layer / 512-expert model on 1 Spark |
 
-> **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. When plenty of RAM is available (such as `Qwen4-35B-A3B` on a 128 GB Spark), Tortoise automatically pre-warms the `19 GiB` PLE shards into Linux page cache at load time (`TORTOISE_PLE_WARM=0` to disable) to eliminate random NVMe page faults during decode. Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
+> **How does a 136 GB model fit in 86 GiB?** Tortoise keeps the `51 GB` n-gram PLE table zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 routed MoE experts fit resident in unified memory with ~28–31 GiB still free. When plenty of RAM is available (such as `Qwen4-35B-A3B` on a 128 GB Spark), Tortoise automatically pre-warms the `19 GiB` PLE shards into Linux page cache at load time (`TORTOISE_PLE_WARM=0` to disable) to eliminate random NVMe page faults during decode. On GB10 unified memory, PLE n-gram lookup gathers directly on the GPU via zero-copy HMM/ATS (`TORTOISE_PLE_GPU=0` forces the CPU worker pool). Optional `--expert-cache-gb <N>` streams cold experts from SSD if you need even more RAM headroom.
 
 ## Setup
 
@@ -121,8 +121,8 @@ curl http://localhost:8089/v1/models
 
 ## Benchmarks (`Qwen4-35B-A3B`, NVIDIA DGX Spark)
 
-- **Single-stream (`main`)**: **`114`** code / **`75`** prose / **`170`** structured / **`284`** code-edit tok/s *(DFlash2 + Suffix `T<=16`)* · **`5,003 tok/s`** 32K cold prefill (`0.03 s` cached) · **`20.0 / 20.0`** SparkModelBench fidelity (`24/24` 2-hop needles up to 128K)
-- **Multi-agent (`main`)**: **`181.8 tok/s`** at 4 agents · **`245.4 tok/s`** at 8 agents (batched DFlash2 `B<=8` + BF16 TC `M>8` LM-head + fused GDN state backup)
+- **Single-stream (`main`)**: **`120.8`** code / **`77.0`** prose / **`185.6`** structured / **`284`** code-edit tok/s *(DFlash2 + Suffix `T<=16`)* · **`5,009 tok/s`** 32K cold prefill (`0.03 s` cached) · **`20.0 / 20.0`** SparkModelBench fidelity (`24/24` 2-hop needles up to 128K)
+- **Multi-agent (`main`)**: **`155.2 tok/s`** at 4 agents · **`202.4 tok/s`** at 8 agents (batched DFlash2 `B<=8` + BF16 TC `M>8` LM-head + fused GDN state backup)
 
 ![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)
 

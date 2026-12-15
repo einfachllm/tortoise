@@ -283,6 +283,10 @@ pub struct PleWeights {
     pub ngram_scale: f32,
     pub fp8_bf16_lut: [u16; 256],
     pub shard_locs: [(usize, usize, usize); PLE_NGRAM_SHARDS],
+    pub use_gpu_gather: bool,
+    pub gpu_shard_ptrs: DeviceBuf,    // [128] u64 host mmap data pointers
+    pub gpu_head_sizes: DeviceBuf,    // [16] i64
+    pub gpu_head_offsets: DeviceBuf,  // [16] i64
     pub pool: PleWorkerPool,
     pub key_proj: LinearWeight,     // [hc_dim, h]
     pub value_proj: LinearWeight,   // [h, h]
@@ -439,16 +443,47 @@ impl Qwen4Model {
         let ple_threads = std::thread::available_parallelism()
             .map(|n| n.get().min(16))
             .unwrap_or(8);
+        let ple_head_sizes: [i64; 16] = sizes_v.clone().try_into().map_err(|_| anyhow::anyhow!("bad head_vocab_sizes"))?;
+        let ple_head_offsets: [i64; 16] = offs_v.clone().try_into().map_err(|_| anyhow::anyhow!("bad head_offsets"))?;
+        let ple_hmm_ok = device_pageable_memory_access(0);
+        let ple_gpu_env = std::env::var("TORTOISE_PLE_GPU").ok();
+        let use_gpu_gather = match ple_gpu_env.as_deref() {
+            Some("0") | Some("false") | Some("FALSE") => false,
+            Some("1") | Some("true") | Some("TRUE") => ple_hmm_ok,
+            _ => ple_hmm_ok,
+        };
+        let mut shard_ptr_host = [0u64; PLE_NGRAM_SHARDS];
+        for s in 0..PLE_NGRAM_SHARDS {
+            shard_ptr_host[s] = st.get_tensor_data_ptr_by_loc(shard_locs[s]) as u64;
+        }
+        let gpu_shard_ptrs = DeviceBuf::from_bytes(unsafe {
+            std::slice::from_raw_parts(shard_ptr_host.as_ptr() as *const u8, PLE_NGRAM_SHARDS * 8)
+        })?;
+        let gpu_head_sizes = DeviceBuf::from_bytes(unsafe {
+            std::slice::from_raw_parts(ple_head_sizes.as_ptr() as *const u8, 16 * 8)
+        })?;
+        let gpu_head_offsets = DeviceBuf::from_bytes(unsafe {
+            std::slice::from_raw_parts(ple_head_offsets.as_ptr() as *const u8, 16 * 8)
+        })?;
+        info!(
+            "PLE n-gram gather: {} (pageableMemoryAccess={})",
+            if use_gpu_gather { "zero-copy GPU HMM/ATS" } else { "CPU worker pool" },
+            ple_hmm_ok
+        );
         let ple = PleWeights {
             layer_idx: ple_layer_idx,
             shard_rows: ple_shard_rows,
             head_dim: ple_head_dim,
             layer_multipliers: mults_v.try_into().map_err(|_| anyhow::anyhow!("bad layer_multipliers"))?,
-            head_vocab_sizes: sizes_v.try_into().map_err(|_| anyhow::anyhow!("bad head_vocab_sizes"))?,
-            head_offsets: offs_v.try_into().map_err(|_| anyhow::anyhow!("bad head_offsets"))?,
+            head_vocab_sizes: ple_head_sizes,
+            head_offsets: ple_head_offsets,
             ngram_scale,
             fp8_bf16_lut: build_fp8_e4m3_bf16_lut(ngram_scale),
             shard_locs,
+            use_gpu_gather,
+            gpu_shard_ptrs,
+            gpu_head_sizes,
+            gpu_head_offsets,
             pool: PleWorkerPool::new(ple_threads),
             key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_sched.for_ple())?,
             value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_sched.for_ple())?,
@@ -749,24 +784,16 @@ impl Qwen4Model {
         })
     }
 
-    /// Zero-copy parallel CPU mmap gather of 16 FP8 n-gram embeddings per token -> `[T, H]` BF16 host buffer.
-    pub fn compute_ple_embeddings_into(&self, tokens: &[i32], ple_prev_tokens: &mut [i32; 2], out_bytes: &mut Vec<u8>) {
+    /// Compute the 16-head n-gram hash mixes for `tokens` (appending to `out`) and advance
+    /// `ple_prev_tokens`, matching the exact EOS segment-reset semantics.
+    pub fn compute_ple_mixes(&self, tokens: &[i32], ple_prev_tokens: &mut [i32; 2], out: &mut Vec<(i64, i64)>) {
         let t_len = tokens.len();
         if t_len == 0 {
             return;
         }
-        let prof_ple = (t_len >= 16 && std::env::var_os("TORTOISE_PROFILE_PREFILL").is_some())
-            || std::env::var_os("TORTOISE_PROFILE_PLE").is_some();
-        let t0 = if prof_ple { Some(std::time::Instant::now()) } else { None };
-
-        let h_dim = self.config.hidden_size;
-        out_bytes.resize(t_len * h_dim * 2, 0);
-        let out_bf16 = unsafe { std::slice::from_raw_parts_mut(out_bytes.as_mut_ptr() as *mut u16, t_len * h_dim) };
-
         let mult = self.ple.layer_multipliers;
         let eos = ENDOFTEXT_ID as i64;
 
-        // Fast zero-allocation path for T=1 decode (parallel across 16 heads for NVMe QD=16 on cold misses).
         if t_len == 1 {
             let p0 = ple_prev_tokens[0] as i64;
             let p1 = ple_prev_tokens[1] as i64;
@@ -780,11 +807,7 @@ impl Qwen4Model {
             let m0 = s0.wrapping_mul(mult[0]);
             let mix2 = m0 ^ s1.wrapping_mul(mult[1]);
             let mix3 = mix2 ^ s2.wrapping_mul(mult[2]);
-            let mixes = [(mix2, mix3)];
-            self.ple.pool.execute(&self.safetensors, &self.ple, &mixes, out_bf16, h_dim);
-            if let Some(s) = t0 {
-                info!("PLE_GATHER T=1 elapsed={:.3}ms", s.elapsed().as_secs_f64() * 1000.0);
-            }
+            out.push((mix2, mix3));
             return;
         }
 
@@ -807,7 +830,6 @@ impl Qwen4Model {
             }
         }
 
-        let mut mixes = Vec::with_capacity(t_len);
         for ti in 0..t_len {
             let pos = ti + 2;
             let pos_in_seg = pos - seg_start[pos];
@@ -818,13 +840,54 @@ impl Qwen4Model {
             let m0 = s0.wrapping_mul(mult[0]);
             let mix2 = m0 ^ s1.wrapping_mul(mult[1]);
             let mix3 = mix2 ^ s2.wrapping_mul(mult[2]);
-            mixes.push((mix2, mix3));
+            out.push((mix2, mix3));
         }
+    }
 
-        self.ple.pool.execute(&self.safetensors, &self.ple, &mixes, out_bf16, h_dim);
-        if let Some(s) = t0 {
-            info!("PLE_GATHER T={} elapsed={:.2}ms", t_len, s.elapsed().as_secs_f64() * 1000.0);
+    /// Gather `mixes.len()` rows of PLE n-gram embeddings into `ws.ple_emb` (rows `0..T`).
+    /// Uses zero-copy GPU HMM/ATS reads of page-warmed host mmap shards when available,
+    /// otherwise the parallel CPU mmap worker pool.
+    pub fn load_ple_embeddings(&self, ws: &mut Workspace, mixes: &[(i64, i64)]) -> Result<()> {
+        let t = mixes.len();
+        if t == 0 {
+            return Ok(());
         }
+        let prof_ple = std::env::var_os("TORTOISE_PROFILE_PLE").is_some();
+        let t0 = if prof_ple { Some(std::time::Instant::now()) } else { None };
+        let h_dim = self.config.hidden_size;
+        if self.ple.use_gpu_gather {
+            ws.ple_mix_host.clear();
+            ws.ple_mix_host.extend_from_slice(mixes);
+            let mix_bytes = unsafe {
+                std::slice::from_raw_parts(ws.ple_mix_host.as_ptr() as *const u8, t * 16)
+            };
+            ws.ple_mix_buf.copy_from_host_async(mix_bytes)?;
+            unsafe {
+                launch_ple_gather_hmm_bf16(
+                    self.ple.gpu_shard_ptrs.as_u8_ptr() as *const u64,
+                    self.ple.gpu_head_sizes.as_u8_ptr() as *const i64,
+                    self.ple.gpu_head_offsets.as_u8_ptr() as *const i64,
+                    ws.ple_mix_buf.as_u8_ptr() as *const i64,
+                    ws.ple_emb.as_mut_ptr(),
+                    t as i32,
+                    self.ple.head_dim as i32,
+                    h_dim as i32,
+                    self.ple.shard_rows as i32,
+                    self.ple.ngram_scale,
+                );
+            }
+        } else {
+            ws.ple_host_buf.resize(t * h_dim * 2, 0);
+            let out_bf16 = unsafe {
+                std::slice::from_raw_parts_mut(ws.ple_host_buf.as_mut_ptr() as *mut u16, t * h_dim)
+            };
+            self.ple.pool.execute(&self.safetensors, &self.ple, mixes, out_bf16, h_dim);
+            ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
+        }
+        if let Some(s) = t0 {
+            info!("PLE_GATHER T={} gpu={} elapsed={:.3}ms", t, self.ple.use_gpu_gather, s.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(())
     }
 }
 
@@ -1065,7 +1128,9 @@ pub struct Workspace {
     pub decode_graphs: Vec<Option<CudaGraphExec>>,       // 1 persistent CUDA graph per slot (T=1)
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
     pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=8 speculative verify CUDA Graph [slot][k_blk]
-    pub ple_host_buf: Vec<u8>,       // reusable host scratch for PLE gather (zero allocs!)
+    pub ple_host_buf: Vec<u8>,       // reusable host scratch for CPU PLE gather (zero allocs!)
+    pub ple_mix_buf: DeviceBuf,      // [max_t, 2] i64 PLE n-gram mixes (GPU HMM gather)
+    pub ple_mix_host: Vec<(i64, i64)>, // reusable host mixes scratch
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
     pub hyper_norm: DeviceBuf,     // [max_t, 8192] bf16
@@ -1190,6 +1255,8 @@ impl Workspace {
             batch_decode_graphs: (0..9).map(|_| None).collect(),
             verify_graphs: (0..8).map(|_| (0..=MAX_VERIFY_K).map(|_| None).collect()).collect(),
             ple_host_buf: Vec::with_capacity(max_t * h * 2),
+            ple_mix_buf: DeviceBuf::alloc(max_t * 16)?,
+            ple_mix_host: Vec::with_capacity(max_t),
 
             hyper: DeviceBuf::alloc(max_t * hc_dim * 2)?,
             hyper_norm: DeviceBuf::alloc(max_t * hc_dim * 2)?,
@@ -1882,14 +1949,19 @@ impl Qwen4Model {
                     for (seg_i, s) in segs.iter().enumerate() {
                         let LayerState::Gdn { ssm_state, .. } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
-                            if record_rollback && segs.len() > 1 {
+                            if record_rollback {
+                                let backup_ptr = if segs.len() > 1 {
+                                    ws.batch_gdn_ssm_backup[seg_i][gdn_idx].as_mut_ptr()
+                                } else {
+                                    ws.gdn_ssm_backup[gdn_idx].as_mut_ptr()
+                                };
                                 launch_gdn_recurrent_bf16_io(
                                     bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
                                     bf16_row(&ws.a_buf, s.row, gdn_v_heads),
                                     bf16_row(&ws.b_buf, s.row, gdn_v_heads),
                                     gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
                                     ssm_state.as_ptr(), ssm_state.as_mut_ptr(),
-                                    ws.batch_gdn_ssm_backup[seg_i][gdn_idx].as_mut_ptr(),
+                                    backup_ptr,
                                     bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
                                     s.len as i32, gdn_k_heads as i32, gdn_v_heads as i32,
                                 );
@@ -2072,13 +2144,11 @@ impl Qwen4Model {
         }
 
         // PLE n-gram embeddings per sequence (each with its own previous tokens), packed.
-        let h = self.config.hidden_size;
-        let mut ple_all: Vec<u8> = Vec::with_capacity(t * h * 2);
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(t);
         for (i, c) in chunks.iter().enumerate() {
-            self.compute_ple_embeddings_into(c, &mut caches[i].ple_prev_tokens, &mut ws.ple_host_buf);
-            ple_all.extend_from_slice(&ws.ple_host_buf[..c.len() * h * 2]);
+            self.compute_ple_mixes(c, &mut caches[i].ple_prev_tokens, &mut mixes);
         }
-        ws.ple_emb.copy_from_host_async(&ple_all)?;
+        self.load_ple_embeddings(ws, &mixes)?;
         let tokens: Vec<i32> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
         let tok_bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, t * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
@@ -2128,8 +2198,9 @@ impl Qwen4Model {
             bail!("Context {} exceeds max_ctx {}", start_pos + t, cache.max_ctx);
         }
 
-        self.compute_ple_embeddings_into(tokens, &mut cache.ple_prev_tokens, &mut ws.ple_host_buf);
-        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(t);
+        self.compute_ple_mixes(tokens, &mut cache.ple_prev_tokens, &mut mixes);
+        self.load_ple_embeddings(ws, &mixes)?;
 
         let tok_bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, t * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
@@ -2239,8 +2310,7 @@ impl Qwen4Model {
         }
         let t = b * 2;
         let mut old_ples = Vec::with_capacity(b);
-        let h = self.config.hidden_size;
-        let mut ple_all: Vec<u8> = Vec::with_capacity(t * h * 2);
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(t);
         let mut flat_toks: Vec<i32> = Vec::with_capacity(t);
 
         for i in 0..b {
@@ -2257,13 +2327,12 @@ impl Qwen4Model {
                     gdn_idx += 1;
                 }
             }
-            self.compute_ple_embeddings_into(&drafts[i], &mut caches[i].ple_prev_tokens, &mut ws.ple_host_buf);
-            ple_all.extend_from_slice(&ws.ple_host_buf[..2 * h * 2]);
+            self.compute_ple_mixes(&drafts[i], &mut caches[i].ple_prev_tokens, &mut mixes);
             flat_toks.push(drafts[i][0]);
             flat_toks.push(drafts[i][1]);
         }
 
-        ws.ple_emb.copy_from_host_async(&ple_all)?;
+        self.load_ple_embeddings(ws, &mixes)?;
         let tok_bytes = unsafe { std::slice::from_raw_parts(flat_toks.as_ptr() as *const u8, t * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
@@ -2443,8 +2512,7 @@ impl Qwen4Model {
         }
 
         let mut old_ples = Vec::with_capacity(b);
-        let h = self.config.hidden_size;
-        let mut ple_all: Vec<u8> = Vec::with_capacity(t * h * 2);
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(t);
         let mut flat_toks: Vec<i32> = Vec::with_capacity(t);
 
         for i in 0..b {
@@ -2461,12 +2529,11 @@ impl Qwen4Model {
                     gdn_idx += 1;
                 }
             }
-            self.compute_ple_embeddings_into(&drafts[i], &mut caches[i].ple_prev_tokens, &mut ws.ple_host_buf);
-            ple_all.extend_from_slice(&ws.ple_host_buf[..blk_sz * h * 2]);
+            self.compute_ple_mixes(&drafts[i], &mut caches[i].ple_prev_tokens, &mut mixes);
             flat_toks.extend_from_slice(&drafts[i]);
         }
 
-        ws.ple_emb.copy_from_host_async(&ple_all)?;
+        self.load_ple_embeddings(ws, &mixes)?;
         let tok_bytes = unsafe { std::slice::from_raw_parts(flat_toks.as_ptr() as *const u8, t * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
@@ -2671,8 +2738,9 @@ impl Qwen4Model {
         }
         let old_ple_prev = cache.ple_prev_tokens;
 
-        self.compute_ple_embeddings_into(draft_block, &mut cache.ple_prev_tokens, &mut ws.ple_host_buf);
-        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf[..k_blk * self.config.hidden_size * 2])?;
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(k_blk);
+        self.compute_ple_mixes(draft_block, &mut cache.ple_prev_tokens, &mut mixes);
+        self.load_ple_embeddings(ws, &mixes)?;
         let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
@@ -2686,9 +2754,8 @@ impl Qwen4Model {
                     ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
                     let mut gdn_idx = 0usize;
                     for l in &cache.layers {
-                        if let LayerState::Gdn { conv_state, ssm_state } = l {
+                        if let LayerState::Gdn { conv_state, .. } = l {
                             ws.gdn_conv_backup[gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                            ws.gdn_ssm_backup[gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
                             gdn_idx += 1;
                         }
                     }
@@ -2707,9 +2774,8 @@ impl Qwen4Model {
             ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
             let mut gdn_idx = 0usize;
             for l in &cache.layers {
-                if let LayerState::Gdn { conv_state, ssm_state } = l {
+                if let LayerState::Gdn { conv_state, .. } = l {
                     ws.gdn_conv_backup[gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                    ws.gdn_ssm_backup[gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
                     gdn_idx += 1;
                 }
             }
@@ -2753,18 +2819,20 @@ impl Qwen4Model {
         }
 
         let mut gdn_idx = 0usize;
-        for l in 0..NUM_LAYERS {
+        for l in 0..self.config.num_layers {
             if let (AttnBlockWeights::Gdn(gdn), LayerState::Gdn { conv_state, ssm_state }) = (&self.layers[l].attn, &cache.layers[l]) {
                 conv_state.copy_from_raw_device(ws.gdn_conv_backup[gdn_idx].as_ptr(), conv_state.len_bytes())?;
-                ssm_state.copy_from_raw_device(ws.gdn_ssm_backup[gdn_idx].as_ptr(), ssm_state.len_bytes())?;
                 unsafe {
                     launch_causal_conv1d_silu_bf16(
                         ws.gdn_qkv_in_hist[gdn_idx].as_ptr(), gdn.conv1d_w.as_ptr(),
                         conv_state.as_mut_ptr(), ws.qkv_conv.as_mut_ptr(), n_accept as i32, self.config.gdn_qkv_dim() as i32,
                     );
-                    launch_gdn_recurrent_bf16(
+                    // Read pre-step backup directly and write replayed state to ssm_state (zero restore cudaMemcpy!)
+                    launch_gdn_recurrent_bf16_io(
                         ws.gdn_qkv_conv_hist[gdn_idx].as_ptr(), ws.gdn_a_hist[gdn_idx].as_ptr(), ws.gdn_b_hist[gdn_idx].as_ptr(),
-                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(), ssm_state.as_mut_ptr(), ws.gdn_out.as_mut_ptr(),
+                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                        ws.gdn_ssm_backup[gdn_idx].as_ptr(), ssm_state.as_mut_ptr(), std::ptr::null_mut(),
+                        ws.gdn_out.as_mut_ptr(),
                         n_accept as i32, self.config.gdn_k_heads as i32, self.config.gdn_v_heads as i32,
                     );
                 }
@@ -2792,16 +2860,16 @@ impl Qwen4Model {
         ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
         let mut gdn_idx = 0usize;
         for l in &cache.layers {
-            if let LayerState::Gdn { conv_state, ssm_state } = l {
+            if let LayerState::Gdn { conv_state, .. } = l {
                 ws.gdn_conv_backup[gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                ws.gdn_ssm_backup[gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
                 gdn_idx += 1;
             }
         }
 
         // 2. Upload PLE embeddings & 8 draft token IDs
-        self.compute_ple_embeddings_into(draft_block, &mut cache.ple_prev_tokens, &mut ws.ple_host_buf);
-        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(DFLASH_BLOCK_SIZE);
+        self.compute_ple_mixes(draft_block, &mut cache.ple_prev_tokens, &mut mixes);
+        self.load_ple_embeddings(ws, &mixes)?;
         let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, DFLASH_BLOCK_SIZE * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
@@ -2843,15 +2911,15 @@ impl Qwen4Model {
         ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
         let mut gdn_idx = 0usize;
         for l in &cache.layers {
-            if let LayerState::Gdn { conv_state, ssm_state } = l {
+            if let LayerState::Gdn { conv_state, .. } = l {
                 ws.gdn_conv_backup[gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                ws.gdn_ssm_backup[gdn_idx].copy_from_raw_device(ssm_state.as_ptr(), ssm_state.len_bytes())?;
                 gdn_idx += 1;
             }
         }
 
-        self.compute_ple_embeddings_into(draft_block, &mut cache.ple_prev_tokens, &mut ws.ple_host_buf);
-        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf[..k_blk * self.config.hidden_size * 2])?;
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(k_blk);
+        self.compute_ple_mixes(draft_block, &mut cache.ple_prev_tokens, &mut mixes);
+        self.load_ple_embeddings(ws, &mixes)?;
         let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
@@ -2985,18 +3053,20 @@ impl Qwen4Model {
 
         // Restore 30 GDN conv+SSM states & replay ONLY n_accept tokens using saved histories (~0.35 ms total!)
         let mut gdn_idx = 0usize;
-        for l in 0..NUM_LAYERS {
+        for l in 0..self.config.num_layers {
             if let (AttnBlockWeights::Gdn(gdn), LayerState::Gdn { conv_state, ssm_state }) = (&self.layers[l].attn, &cache.layers[l]) {
                 conv_state.copy_from_raw_device(ws.gdn_conv_backup[gdn_idx].as_ptr(), conv_state.len_bytes())?;
-                ssm_state.copy_from_raw_device(ws.gdn_ssm_backup[gdn_idx].as_ptr(), ssm_state.len_bytes())?;
                 unsafe {
                     launch_causal_conv1d_silu_bf16(
                         ws.gdn_qkv_in_hist[gdn_idx].as_ptr(), gdn.conv1d_w.as_ptr(),
                         conv_state.as_mut_ptr(), ws.qkv_conv.as_mut_ptr(), n_accept as i32, self.config.gdn_qkv_dim() as i32,
                     );
-                    launch_gdn_recurrent_bf16(
+                    // Read pre-step backup directly and write replayed state to ssm_state (zero restore cudaMemcpy!)
+                    launch_gdn_recurrent_bf16_io(
                         ws.gdn_qkv_conv_hist[gdn_idx].as_ptr(), ws.gdn_a_hist[gdn_idx].as_ptr(), ws.gdn_b_hist[gdn_idx].as_ptr(),
-                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(), ssm_state.as_mut_ptr(), ws.gdn_out.as_mut_ptr(),
+                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                        ws.gdn_ssm_backup[gdn_idx].as_ptr(), ssm_state.as_mut_ptr(), std::ptr::null_mut(),
+                        ws.gdn_out.as_mut_ptr(),
                         n_accept as i32, self.config.gdn_k_heads as i32, self.config.gdn_v_heads as i32,
                     );
                 }
@@ -3201,17 +3271,16 @@ impl Qwen4Model {
         let num_layers = self.config.num_layers;
 
         // 1. Compute per-agent PLE embeddings & upload tokens + positions
-        let mut ple_all = vec![0u8; b * h * 2];
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(b);
         let mut positions = [0i32; 8];
         for i in 0..b {
             if caches[i].seq_len + 1 > caches[i].max_ctx {
                 bail!("Slot {} exceeds max_ctx {}", i, caches[i].max_ctx);
             }
             positions[i] = caches[i].seq_len as i32;
-            self.compute_ple_embeddings_into(&[tokens[i]], &mut caches[i].ple_prev_tokens, &mut ws.ple_host_buf);
-            ple_all[i * h * 2..(i + 1) * h * 2].copy_from_slice(&ws.ple_host_buf[..h * 2]);
+            self.compute_ple_mixes(&[tokens[i]], &mut caches[i].ple_prev_tokens, &mut mixes);
         }
-        ws.ple_emb.copy_from_host_async(&ple_all)?;
+        self.load_ple_embeddings(ws, &mixes)?;
         let tok_bytes = unsafe { std::slice::from_raw_parts(tokens.as_ptr() as *const u8, b * 4) };
         let pos_bytes = unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, b * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;

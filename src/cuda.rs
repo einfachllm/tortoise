@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use crate::safetensors::{Fp8Weight, LinearWeight, Nvfp4Weight};
 
 extern "C" {
+    fn cuda_device_pageable_memory_access(device_id: i32) -> i32;
     fn cuda_init_device(device_id: i32) -> i32;
     fn cuda_alloc(bytes: usize) -> *mut c_void;
     fn cuda_free(ptr: *mut c_void);
@@ -155,6 +156,11 @@ extern "C" {
         m: i32,
     );
 
+    pub fn launch_ple_gather_hmm_bf16(
+        shard_ptrs: *const u64, head_vocab_sizes: *const i64, head_offsets: *const i64,
+        mixes: *const i64, out: *mut c_void, t: i32, head_dim: i32, h_dim: i32,
+        shard_rows: i32, ngram_scale: f32,
+    );
     pub fn launch_ple_gate_bf16(
         key_normed: *const c_void, query_normed: *const c_void, value: *const c_void,
         out_gated: *mut c_void, t: i32, h: i32,
@@ -387,6 +393,10 @@ extern "C" {
         a_log: *const c_void, dt_bias: *const c_void, ssm_state_fp16: *mut c_void, out: *mut c_void,
         scratch: *mut c_void, t: i32,
     );
+}
+
+pub fn device_pageable_memory_access(device_id: i32) -> bool {
+    unsafe { cuda_device_pageable_memory_access(device_id) != 0 }
 }
 
 pub fn init_device(device_id: i32) -> Result<()> {
