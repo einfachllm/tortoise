@@ -1069,6 +1069,8 @@ pub struct Workspace {
     pub decode_graphs: Vec<Option<CudaGraphExec>>,       // 1 persistent CUDA graph per slot (T=1)
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
     pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=8 speculative verify CUDA Graph [slot][k_blk]
+    pub batch_verify_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>, // persistent batched DFlash2 verify graphs keyed by (slot_indices, blk_sz)
+    pub batch_verify_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,            // hit counts so 1-step tail transitions don't waste capture time
     pub ple_host_buf: Vec<u8>,       // reusable host scratch for PLE gather (zero allocs!)
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
@@ -1193,6 +1195,8 @@ impl Workspace {
             decode_graphs: (0..8).map(|_| None).collect(),
             batch_decode_graphs: (0..9).map(|_| None).collect(),
             verify_graphs: (0..8).map(|_| (0..=MAX_VERIFY_K).map(|_| None).collect()).collect(),
+            batch_verify_graphs: std::collections::HashMap::new(),
+            batch_verify_hits: std::collections::HashMap::new(),
             ple_host_buf: Vec::with_capacity(max_t * h * 2),
 
             hyper: DeviceBuf::alloc(max_t * hc_dim * 2)?,
@@ -2513,12 +2517,13 @@ impl Qwen4Model {
         &self,
         ws: &mut Workspace,
         caches: &mut [&mut SessionCache],
+        slot_indices: &[usize],
         drafts: &[Vec<i32>],
         temps: &[f32],
         top_ps: &[f32],
     ) -> Result<(Vec<(usize, i32)>, Vec<[i32; 2]>)> {
         let b = drafts.len();
-        if b == 0 || b > 8 || caches.len() != b {
+        if b == 0 || b > 8 || caches.len() != b || slot_indices.len() != b {
             bail!("verify_batch_dflash: invalid batch size {}", b);
         }
         let blk_sz = drafts[0].len();
@@ -2530,21 +2535,14 @@ impl Qwen4Model {
         let mut old_ples = Vec::with_capacity(b);
         let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(t);
         let mut flat_toks: Vec<i32> = Vec::with_capacity(t);
+        let mut positions = [0i32; 8];
 
         for i in 0..b {
             if caches[i].seq_len + blk_sz > caches[i].max_ctx {
                 bail!("Context exceeds max_ctx during verify_batch_dflash (slot {})", i);
             }
             old_ples.push(caches[i].ple_prev_tokens);
-            ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
-            let mut gdn_idx = 0usize;
-            for l in &caches[i].layers {
-                if let LayerState::Gdn { conv_state, .. } = l {
-                    ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                    // ssm_state backup is fused into launch_gdn_recurrent_bf16_io (zero extra DRAM reads / cudaMemcpy!)
-                    gdn_idx += 1;
-                }
-            }
+            positions[i] = caches[i].seq_len as i32;
             self.compute_ple_mixes(&drafts[i], &mut caches[i].ple_prev_tokens, &mut mixes);
             flat_toks.extend_from_slice(&drafts[i]);
         }
@@ -2553,13 +2551,74 @@ impl Qwen4Model {
         let tok_bytes = unsafe { std::slice::from_raw_parts(flat_toks.as_ptr() as *const u8, t * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
-        let mut segs = Vec::with_capacity(b);
-        for i in 0..b {
-            segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: caches[i].seq_len, d_pos: std::ptr::null() });
+        static USE_BATCH_VERIFY_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_graph = !self.uses_ssd_experts() && *USE_BATCH_VERIFY_GRAPH.get_or_init(|| {
+            std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
+        });
+
+        let key = (slot_indices.to_vec(), blk_sz);
+        let hits = if use_graph {
+            let h = ws.batch_verify_hits.entry(key.clone()).or_insert(0);
+            *h = h.saturating_add(1);
+            *h
+        } else {
+            0
+        };
+
+        if use_graph && (ws.batch_verify_graphs.contains_key(&key) || hits >= 2) {
+            let pos_bytes = unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, b * 4) };
+            ws.d_batch_pos.copy_from_host_async(pos_bytes)?;
+            if !ws.batch_verify_graphs.contains_key(&key) {
+                if ws.batch_verify_graphs.len() >= 24 {
+                    ws.batch_verify_graphs.clear();
+                    ws.batch_verify_hits.clear();
+                }
+                let mut segs = Vec::with_capacity(b);
+                for i in 0..b {
+                    let d_pos = unsafe { ws.d_batch_pos.as_i32_ptr().add(i) };
+                    segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: 0, d_pos });
+                }
+                sync()?;
+                CudaGraphExec::begin_capture()?;
+                let res = (|| -> Result<()> {
+                    for i in 0..b {
+                        ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+                        let mut gdn_idx = 0usize;
+                        for l in &caches[i].layers {
+                            if let LayerState::Gdn { conv_state, .. } = l {
+                                ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                                gdn_idx += 1;
+                            }
+                        }
+                    }
+                    self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true)
+                })();
+                let graph = CudaGraphExec::end_capture()?;
+                drop(segs);
+                res?;
+                ws.batch_verify_graphs.insert(key.clone(), graph);
+                info!("Captured batched DFlash2 verify CUDA Graph (slots={:?}, blk_sz={}, T={})", slot_indices, blk_sz, t);
+            }
+            ws.batch_verify_graphs.get(&key).unwrap().launch()?;
+        } else {
+            for i in 0..b {
+                ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+                let mut gdn_idx = 0usize;
+                for l in &caches[i].layers {
+                    if let LayerState::Gdn { conv_state, .. } = l {
+                        ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                        gdn_idx += 1;
+                    }
+                }
+            }
+            let mut segs = Vec::with_capacity(b);
+            for i in 0..b {
+                segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: caches[i].seq_len, d_pos: std::ptr::null() });
+            }
+            let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true);
+            drop(segs);
+            res?;
         }
-        let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true);
-        drop(segs);
-        res?;
 
         let all_greedy = temps.iter().all(|&temp| temp <= 1e-5);
         let mut out = Vec::with_capacity(b);

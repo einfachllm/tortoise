@@ -1246,6 +1246,8 @@ pub fn spawn_scheduler(
                     })
                 {
                     // Batched DFlash2 speculative decode for B = 2..8: ONE batched draft pass + ONE batched verify!
+                    // Sort active by slot_idx so CUDA graph cache keys are canonical regardless of arrival order.
+                    active.sort_by_key(|a| a.slot_idx);
                     let (ref df, _) = dflash.as_ref().unwrap();
                     let blk_sz = df_batch_blk_override.unwrap_or_else(|| if b <= 4 { 4usize } else { 3usize }).min(32 / b);
                     let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
@@ -1280,7 +1282,7 @@ pub fn spawn_scheduler(
                             .collect();
                         match df.draft_batch(
                             &model, &workspace.dequant_scratch, dws, &df_cache_refs,
-                            &anchor_toks, &start_positions, blk_sz,
+                            &slot_indices, &anchor_toks, &start_positions, blk_sz,
                         ) {
                             Ok(d) => d,
                             Err(e) => {
@@ -1300,7 +1302,7 @@ pub fn spawn_scheduler(
                         .map(|p| unsafe { &mut **p })
                         .collect();
 
-                    let verified = match model.verify_batch_dflash(&mut workspace, &mut cache_refs, &drafts, &temps, &top_ps) {
+                    let verified = match model.verify_batch_dflash(&mut workspace, &mut cache_refs, &slot_indices, &drafts, &temps, &top_ps) {
                         Ok(v) => v,
                         Err(e) => {
                             error!("Batched DFlash2 verify error (B={}): {:?}", b, e);
