@@ -71,6 +71,7 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 | 18 | **`ld.global.cs.v4.u32` (L2 cache-bypass) on MoE experts** | `nsys`: `moe_nvfp4_gate_up` `118.3 → 125.7 µs` (+6.3%), `moe_nvfp4_down` `71.0 → 76.5 µs` (+7.7%) | Hot experts reuse the 24 MB L2 across consecutive verify steps; bypassing L2 hurts MoE. Reverted on MoE, kept on Dense + HC `mix_down` (§2F). |
 | 19 | **Wide-M `cublaslt_gemm_fp8_nt` (removing `4*M < 3*K` guard at `M=8192`)** | 30K cold prefill regressed `5,099 → 5,025 tok/s` (`-1.4%`) | `sm_121` cuBLASLt FP8 does not support fused `OUTER_VEC` epilogue on wide `M=8192`, falling back to `scale_outer_bf16_kernel` (`268 MB` extra DRAM). Reverted. |
 | 20 | **`mma.sync.aligned.m16n8k16` FP16 & Coalesced BF16 Grouped NVFP4 MoE (Option B)** | SIMT baseline: **`111.4`** `B=1` (`df_avg 2.90/4`), **`156.3`** `C4`, **`186.9`** `C8`.<br>FP16 MMA v1 (4w/blk, scalar byte loads): `89.3` `B=1` (`-19.8%`, `df_avg 2.48/4`).<br>BF16 MMA v2 (2w/blk, 32B-coalesced `uint2` + `__shfl_sync(4)`): `86.5` `B=1` (`-22.4%`, `df_avg 2.37/4`), `135.4` `C4` (`-13.4%`), `171.2` `C8` (`-8.4%`) | With 256 experts (`top_k=8`), average tokens per active expert is only `1.1–1.5` across `B=1..C8`; `m16n8k16` wastes `75–87.5%` of its `N=8` tile on zero padding while paying SMEM + `__syncthreads()` + weight-dequant overhead. Our existing `uint4` (512B/warp) coalesced SIMT grouped MoE with `count==1` fast path already saturates GB10's `273 GB/s` DRAM bandwidth. Reverted. |
+| 21 | **Raising `LinearWeight::Dual` NVFP4 threshold `M <= 8` → `M <= 32` in `verify_batch_dflash`** | `C2`: `126.3 → 125.5`, `C4`: `146.0 → 142.1` (`-2.7%`), `C8`: `191.6 → 187.3` (`-2.2%`); `avg_accept` dropped `2.18/3 → 2.11/3` and `2.11/4 → 2.01/4` | At `M > 5`, `cublaslt_gemm_nvfp4_nt` quantizes BF16 activations to 4-bit NVFP4, adding activation noise that drops batched DFlash2 speculative acceptance more than the GEMM speedup. Keep `M <= 8` (`FP8` for `M > 8`). Reverted. |
 
 ---
 
@@ -105,6 +106,13 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
   - 30K cold prefill (`8192` chunks): `5,099 → 5,202 tok/s` (`-117 ms`, **+2.0%**)
   - 30K cold prefill (`16384` chunks): **`5,328 tok/s`** (`-252 ms` total, **+4.5%**)
   - Code decode (same prompt): `93.9 → 97.2 tok/s` (**+3.5%**, now **+22.3%** over `v0.1.14`'s `79.5 tok/s`)
+
+### H. Persistent CUDA-Graphed Batched DFlash2 (`draft_batch` + `verify_batch_dflash`, `B = 2..8`)
+- **Change:** `nsys` on `C4` showed `4,327` ungraphed kernel launches + `344` `cudaMemcpyAsync` calls per step (`~38%` of wall time). Added persistent CUDA-Graph capture for both `verify_batch_dflash` (`src/model.rs`, including GDN/PLE rollback backups + `d_batch_pos`) and `draft_batch` (`src/dflash2.rs`, using 8-slot `d_pos` / `d_ctx_len`), with canonical `active.sort_by_key(|a| a.slot_idx)` (`src/scheduler.rs`) and a 2-hit capture threshold so 1-step tail transitions don't waste capture time.
+- **Silicon Verification (uninstrumented 2-round `C2` / `C4` / `C8`, 256 tok/req):**
+  - **`C2`:** `112.1 / 116.3` → **`127.7 / 126.3 agg tok/s`** (**+8.6% to +13.9%**)
+  - **`C4`:** `144.2 / 142.5` → **`157.7 / 155.9 agg tok/s`** (**+9.4%**)
+  - **`C8`:** `181.0 / 187.3` → **`200.0 / 207.3 agg tok/s`** (**+10.5% to +10.7%**)
 
 ---
 
