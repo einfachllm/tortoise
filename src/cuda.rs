@@ -282,20 +282,20 @@ extern "C" {
     pub fn launch_rmsnorm_plain_bf16(x: *const c_void, weight: *const c_void, out: *mut c_void, t: i32, h: i32, eps: f32);
     pub fn launch_dflash_grouped_conv_bf16(
         x: *const c_void, proj_coeffs: *const c_void, base_kernel: *const c_void, out: *mut c_void,
-        block_size: i32, side: i32,
+        block_size: i32, h: i32, side: i32,
     );
     pub fn launch_dflash_qk_norm_rope_bf16(
         q: *mut c_void, k: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
-        t: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
+        t: i32, num_q_heads: i32, num_kv_heads: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
     );
     pub fn launch_dflash_kv_write_bf16(
         k_in: *const c_void, v_in: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
-        t: i32, start_pos: i32, cache_cap: i32,
+        t: i32, kv_dim: i32, start_pos: i32, cache_cap: i32,
     );
     pub fn launch_dflash_block_attn_bf16(
         q: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
         block_k: *const c_void, block_v: *const c_void, out: *mut c_void,
-        block_size: i32, ctx_len: i32, d_ctx_len: *const i32, cache_cap: i32,
+        block_size: i32, num_q_heads: i32, num_kv_heads: i32, ctx_len: i32, d_ctx_len: *const i32, cache_cap: i32,
     );
     pub fn launch_topk16_f32(logits: *const f32, out_ids: *mut i32, out_vals: *mut f32, b: i32, vocab_size: i32);
     pub fn launch_copy_tap_bf16(hyper: *const c_void, dst_taps: *mut c_void, t: i32, h: i32, tap_idx: i32, num_taps: i32);
