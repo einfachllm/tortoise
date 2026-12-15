@@ -121,8 +121,8 @@ curl http://localhost:8089/v1/models
 
 ## Benchmarks (`Qwen4-35B-A3B`, NVIDIA DGX Spark)
 
-- **Single-stream (`v0.1.13`)**: **`121.6`** code / **`76.9`** prose / **`185.0`** structured / **`284`** code-edit tok/s *(DFlash2 + Suffix `T<=16`)* · **`5,037 tok/s`** 32K cold prefill (`0.03 s` cached) · **`20.0 / 20.0`** SparkModelBench fidelity (`0.92526` overall NLL, `24/24` 2-hop needles up to 128K) · **`32.1 s`** staggered C4
-- **Multi-agent (`v0.1.13`)**: **`163.8 tok/s`** at 4 agents · **`223.3 tok/s`** at 8 agents (batched DFlash2 `B<=8` + BF16 TC `M>8` LM-head + fused GDN state backup)
+- **Single-stream (`v0.1.14`)**: **`122.1`** code / **`77.2`** prose / **`185.0`** structured / **`284`** code-edit tok/s *(DFlash2 + Suffix `T<=16`)* · **`5,011 tok/s`** 32K cold prefill (`0.03 s` cached, `4.67M tok/s` 262K replay) · **`20.0 / 20.0`** SparkModelBench fidelity (`0.92569` overall NLL, `24/24` 2-hop needles up to 128K) · **`9/12`** RigMark Quality (`encoding_qwen4.py` tool-JSON parity) · **`33.3 s`** staggered C4
+- **Multi-agent (`v0.1.14`)**: **`159.1 tok/s`** at 4 agents · **`211.5 tok/s`** at 8 agents (batched DFlash2 `B<=8` + BF16 TC `M>8` LM-head + fused GDN state backup)
 
 ![Token generation: day 1 vs today](media/animations/02-token-generation-day1-vs-today.png)
 
