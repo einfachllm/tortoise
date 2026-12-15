@@ -62,7 +62,7 @@ struct Args {
     #[arg(long, default_value_t = 1.0)]
     prefill_share: f64,
     /// Max tokens packed into one prefill pass across requests when nobody is decoding
-    /// (1024..=8192). Larger = bigger expert GEMMs, more workspace memory.
+    /// (1024..=16384). Larger = bigger expert GEMMs, more workspace memory.
     #[arg(long, default_value_t = 8192)]
     prefill_batch_tokens: usize,
     /// Precision for dense projections (attention, GDN, PLE, shared expert): nvfp4, fp8, bf16, outer12, or dual (NVFP4 decode M<=8 + FP8 prefill).

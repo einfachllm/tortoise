@@ -1286,6 +1286,10 @@ impl Workspace {
 
 impl Qwen4Model {
     fn run_hc_pre(&self, ws: &Workspace, hc: &HyperConnWeights, t: usize) -> Result<()> {
+        self.run_hc_pre_with_inject(ws, hc, t, false)
+    }
+
+    fn run_hc_pre_with_inject(&self, ws: &Workspace, hc: &HyperConnWeights, t: usize, pending_inject: bool) -> Result<()> {
         let ti = t as i32;
         let h = self.config.hidden_size;
         let hc_dim = self.config.hc_dim();
@@ -1300,10 +1304,17 @@ impl Qwen4Model {
             if t <= 8 {
                 if let (LinearWeight::Dual { nvfp4: md, .. }, LinearWeight::Dual { fp8: mu_fp8, .. }) = (&hc.mix_down, &hc.mix_up) {
                     unsafe {
-                        launch_group_rmsnorm_1pw_bf16(
-                            ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                            ti, hc_dim as i32, h as i32, RMS_EPS,
-                        );
+                        if pending_inject {
+                            launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                            );
+                        } else {
+                            launch_group_rmsnorm_1pw_bf16(
+                                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                ti, hc_dim as i32, h as i32, RMS_EPS,
+                            );
+                        }
                     }
                     let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
                     unsafe {
@@ -1324,10 +1335,17 @@ impl Qwen4Model {
             if let (LinearWeight::Nvfp4(md), LinearWeight::Nvfp4(mu)) = (&hc.mix_down, &hc.mix_up) {
                 if t <= 8 {
                     unsafe {
-                        launch_group_rmsnorm_1pw_bf16(
-                            ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                            ti, hc_dim as i32, h as i32, RMS_EPS,
-                        );
+                        if pending_inject {
+                            launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                            );
+                        } else {
+                            launch_group_rmsnorm_1pw_bf16(
+                                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                ti, hc_dim as i32, h as i32, RMS_EPS,
+                            );
+                        }
                     }
                     let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
                     unsafe {
@@ -1354,6 +1372,11 @@ impl Qwen4Model {
                     return Ok(());
                 }
                 // Fused Group-RMSNorm + NVFP4 Quantize for mix_down (reads hyper ONCE, skips 67 MB re-read!)
+                if pending_inject {
+                    unsafe {
+                        launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
+                    }
+                }
                 let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
                 let down_fp4_bytes = ((t * (hc_dim / 2)) + 255) & !255;
                 let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
@@ -1403,10 +1426,17 @@ impl Qwen4Model {
             if t <= 7 {
                 if let (LinearWeight::Fp8(md), LinearWeight::Fp8(mu)) = (&hc.mix_down, &hc.mix_up) {
                     unsafe {
-                        launch_group_rmsnorm_1pw_bf16(
-                            ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                            ti, hc_dim as i32, h as i32, RMS_EPS,
-                        );
+                        if pending_inject {
+                            launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                            );
+                        } else {
+                            launch_group_rmsnorm_1pw_bf16(
+                                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                ti, hc_dim as i32, h as i32, RMS_EPS,
+                            );
+                        }
                     }
                     let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
                     unsafe {
@@ -1454,13 +1484,27 @@ impl Qwen4Model {
                 while off < t {
                     let cur = (t - off).min(HC_TILE);
                     let cur_i = cur as i32;
-                    let hyp_ptr = unsafe { (ws.hyper.as_ptr() as *const u8).add(off * hc_dim * 2) as *const c_void };
+                    let hyp_ptr = unsafe { ws.hyper.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void };
                     let blk_ptr = unsafe { (ws.block_in.as_mut_u8_ptr()).add(off * h * 2) as *mut c_void };
                     unsafe {
-                        launch_group_rmsnorm_1pw_bf16(
-                            hyp_ptr, hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                            cur_i, hc_dim as i32, h as i32, RMS_EPS,
-                        );
+                        if pending_inject && is_h2048 {
+                            let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
+                            let inj_in_ptr = (ws.hc_inj_pre.as_ptr() as *const u8).add(off * hc_count * 2) as *const c_void;
+                            launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                hyp_ptr, bout_ptr, inj_in_ptr, hc.hc_norm.as_ptr(),
+                                ws.hyper_norm.as_mut_ptr(), cur_i, RMS_EPS,
+                            );
+                        } else {
+                            if pending_inject {
+                                let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
+                                let inj_in_ptr = (ws.hc_inj_pre.as_ptr() as *const u8).add(off * hc_count * 2) as *const c_void;
+                                launch_hc_inject_bf16(hyp_ptr, bout_ptr, inj_in_ptr, cur_i, h as i32);
+                            }
+                            launch_group_rmsnorm_1pw_bf16(
+                                hyp_ptr as *const c_void, hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                cur_i, hc_dim as i32, h as i32, RMS_EPS,
+                            );
+                        }
                     }
                     self.cublas.linear_bf16_nt(cur_i, hc_lowrank as i32, hc_dim as i32, ws.hyper_norm.as_ptr(), md_w, ws.hc_mid.as_mut_ptr(), false)?;
                     unsafe {
@@ -1482,10 +1526,20 @@ impl Qwen4Model {
 
         // Generic NVFP4 / FP8 / BF16 Hyper-Connection path
         unsafe {
-            launch_group_rmsnorm_1pw_bf16(
-                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                ti, hc_dim as i32, h as i32, RMS_EPS,
-            );
+            if pending_inject && is_h2048 {
+                launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                    ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                    hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                );
+            } else {
+                if pending_inject {
+                    launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
+                }
+                launch_group_rmsnorm_1pw_bf16(
+                    ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                    ti, hc_dim as i32, h as i32, RMS_EPS,
+                );
+            }
         }
         self.cublas.linear_weight_nt(ti, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
         unsafe {
@@ -1868,9 +1922,9 @@ impl Qwen4Model {
                 }
             }
 
-            // 1. Attention Hyper-Connection pre-mix
+            // 1. Attention Hyper-Connection pre-mix (fuses previous layer's MoE inject for l > 0!)
             let t0 = if prof { sync()?; Some(std::time::Instant::now()) } else { None };
-            self.run_hc_pre(ws, &layer.attn_hc, t)?;
+            self.run_hc_pre_with_inject(ws, &layer.attn_hc, t, l > 0)?;
             // Capture DFlash2 next-layer attn_hc pre-mixed readout taps at layers [20, 24, 28, 32, 36]
             if record_taps {
                 if let Some(tap_idx) = DFLASH_TARGET_LAYERS.iter().position(|&id| id == l) {
@@ -2017,23 +2071,20 @@ impl Qwen4Model {
                 }
             }
 
-            // 3. Attention Hyper-Connection inject
+            // 3+4. Fused Attention Hyper-Connection inject + MLP Hyper-Connection pre-mix -> MoE
             let th1 = if prof { Some(std::time::Instant::now()) } else { None };
-            unsafe {
-                launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
-            }
-
-            // 4. MLP Hyper-Connection pre-mix -> MoE -> inject
-            self.run_hc_pre(ws, &layer.mlp_hc, t)?;
+            self.run_hc_pre_with_inject(ws, &layer.mlp_hc, t, true)?;
             if let Some(s0) = th1 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
             let tm0 = if prof { Some(std::time::Instant::now()) } else { None };
             self.run_moe(ws, layer, t)?;
             if let Some(s0) = tm0 { sync()?; ms_moe += s0.elapsed().as_secs_f64() * 1000.0; }
-            let th2 = if prof { Some(std::time::Instant::now()) } else { None };
-            unsafe {
-                launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
+            if l + 1 == self.layers.len() {
+                let th2 = if prof { Some(std::time::Instant::now()) } else { None };
+                unsafe {
+                    launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
+                }
+                if let Some(s0) = th2 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
             }
-            if let Some(s0) = th2 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
         }
         if prof {
             let tot = ms_hc + ms_gdn_proj + ms_gdn_rec + ms_qsa_proj + ms_qsa_attn + ms_moe;

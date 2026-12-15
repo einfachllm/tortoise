@@ -69,6 +69,7 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 | 16 | **Extending QSA sparse per-token loop from `T <= 8` to `T <= 16`** | Contributed to `structured` regression (`195.2 → 135.8 tok/s`) on `--suffix` `T=9..16` matches | Launching 4 kernels per token (`64` launches at `T=16`) is slower than the single fused kernel. Keep `T <= 8`. |
 | 17 | **NVFP4 `hc_mix_up_streams_nvfp4_kernel` (static `M=1..8`)** | `nsys`: `13.8 / 19.8 / 24.6 µs` at `M=2/3/4` vs FP8 `13.4 / 16.4 / 18.3 µs` | `mix_up` weight is only `1 MB` (100% L2-resident on GB10), so FP4 dequant + SMEM bank conflicts make it compute-bound vs FP8. Keep FP8 `mix_up` inside `--hc-dtype dual`. |
 | 18 | **`ld.global.cs.v4.u32` (L2 cache-bypass) on MoE experts** | `nsys`: `moe_nvfp4_gate_up` `118.3 → 125.7 µs` (+6.3%), `moe_nvfp4_down` `71.0 → 76.5 µs` (+7.7%) | Hot experts reuse the 24 MB L2 across consecutive verify steps; bypassing L2 hurts MoE. Reverted on MoE, kept on Dense + HC `mix_down` (§2F). |
+| 19 | **Wide-M `cublaslt_gemm_fp8_nt` (removing `4*M < 3*K` guard at `M=8192`)** | 30K cold prefill regressed `5,099 → 5,025 tok/s` (`-1.4%`) | `sm_121` cuBLASLt FP8 does not support fused `OUTER_VEC` epilogue on wide `M=8192`, falling back to `scale_outer_bf16_kernel` (`268 MB` extra DRAM). Reverted. |
 
 ---
 
@@ -96,6 +97,13 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
   - RigMark Decode: **`131.2`** code (+7.5%, peak `138.0`) / **`82.9`** prose (+7.4%, peak `87.8`) / **`204.3`** structured (+10.4%, peak `207.6`)
   - RigMark Concurrency: **`117.1`** C2 (+14.9%) / **`170.0`** C4 (+6.9%) / **`218.6`** C8 (peak **`230.8`**)
   - Staggered C4: **`31.59 s`** median (best `31.21 s`, max gap **`0.55 s`** across all 4 rounds, 4/4 full)
+
+### G. Fused `hc_inject + group_rmsnorm` (128-bit `uint4`, 1-pass `ws.hyper`) + 16K Prefill Chunks
+- **Change:** Fused `launch_hc_inject_bf16` + `launch_group_rmsnorm_1pw_bf16` into `hc_inject_and_group_rmsnorm_1pw_h2048_bf16_kernel` (eliminating 79 full-tensor `ws.hyper` passes = `~10.6 GB` DRAM saved per 8K prefill + 79 fewer kernel launches/step in decode; 100% bit-exact) and raised `MAX_PREFILL_BATCH_TOKENS` to `16384`.
+- **Silicon Verification (uninstrumented 30K cold prefill + 256-tok code decode):**
+  - 30K cold prefill (`8192` chunks): `5,099 → 5,202 tok/s` (`-117 ms`, **+2.0%**)
+  - 30K cold prefill (`16384` chunks): **`5,328 tok/s`** (`-252 ms` total, **+4.5%**)
+  - Code decode (same prompt): `93.9 → 97.2 tok/s` (**+3.5%**, now **+22.3%** over `v0.1.14`'s `79.5 tok/s`)
 
 ---
 
