@@ -16,7 +16,7 @@
 use anyhow::{bail, Result};
 use tracing::info;
 
-use crate::model::{Qwen4Model, SessionCache, Workspace, PREFILL_CHUNK, VOCAB_SIZE};
+use crate::arch::{EngineCache, EngineModel, EngineWorkspace, PREFILL_CHUNK, VOCAB_SIZE};
 use crate::tokenizer::Qwen4Tokenizer;
 
 const SELFTEST_CTX: usize = 8192;
@@ -65,10 +65,10 @@ fn build_prompts(tok: &Qwen4Tokenizer) -> Vec<Vec<i32>> {
     vec![p0, p1, p2, p3]
 }
 
-fn logits_to_host(ws: &Workspace) -> Result<Vec<f32>> {
+fn logits_to_host(ws: &EngineWorkspace) -> Result<Vec<f32>> {
     let mut v = vec![0f32; VOCAB_SIZE];
     let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, VOCAB_SIZE * 4) };
-    ws.logits.copy_to_host(b)?;
+    ws.logits().copy_to_host(b)?;
     Ok(v)
 }
 
@@ -84,7 +84,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
 }
 
 /// Greedy-decode `DECODE_STEPS` tokens after `first` on `cache` (uses the slot's T=1 CUDA graph).
-fn greedy_continue(model: &Qwen4Model, ws: &mut Workspace, cache: &mut SessionCache, slot: usize, first: i32) -> Result<Vec<i32>> {
+fn greedy_continue(model: &EngineModel, ws: &mut EngineWorkspace, cache: &mut EngineCache, slot: usize, first: i32) -> Result<Vec<i32>> {
     let mut out = vec![first];
     let mut tok = first;
     for _ in 0..DECODE_STEPS {
@@ -95,17 +95,17 @@ fn greedy_continue(model: &Qwen4Model, ws: &mut Workspace, cache: &mut SessionCa
     Ok(out)
 }
 
-pub fn run(model: &Qwen4Model, tokenizer: &Qwen4Tokenizer) -> Result<()> {
+pub fn run(model: &EngineModel, tokenizer: &Qwen4Tokenizer) -> Result<()> {
     crate::cuda::init_device(0)?;
     let prompts = build_prompts(tokenizer);
     let n = prompts.len();
-    let mut ws = Workspace::new(&model.config, 2 * PREFILL_CHUNK, 4096)?;
+    let mut ws = model.new_workspace(2 * PREFILL_CHUNK, 4096)?;
 
     // A) Sequential reference (slots 0..n)
     let mut ref_logits = Vec::new();
     let mut ref_tokens = Vec::new();
     for (i, p) in prompts.iter().enumerate() {
-        let mut cache = SessionCache::new(&model.config, SELFTEST_CTX)?;
+        let mut cache = model.new_cache(SELFTEST_CTX)?;
         let mut off = 0;
         while off < p.len() {
             let end = (off + PREFILL_CHUNK).min(p.len());
@@ -118,7 +118,7 @@ pub fn run(model: &Qwen4Model, tokenizer: &Qwen4Tokenizer) -> Result<()> {
     }
 
     // B) Batched (slots n..2n, distinct from A because decode graphs are captured per slot)
-    let mut caches: Vec<SessionCache> = (0..n).map(|_| SessionCache::new(&model.config, SELFTEST_CTX)).collect::<Result<_>>()?;
+    let mut caches: Vec<EngineCache> = (0..n).map(|_| model.new_cache(SELFTEST_CTX)).collect::<Result<_>>()?;
     let mut offs = vec![0usize; n];
     let mut bat_logits: Vec<Option<Vec<f32>>> = vec![None; n];
     let mut bat_first: Vec<Option<i32>> = vec![None; n];
@@ -136,8 +136,8 @@ pub fn run(model: &Qwen4Model, tokenizer: &Qwen4Tokenizer) -> Result<()> {
             }
         }
         {
-            let mut refs: Vec<&mut SessionCache> = Vec::new();
-            let mut rest: &mut [SessionCache] = &mut caches;
+            let mut refs: Vec<&mut EngineCache> = Vec::new();
+            let mut rest: &mut [EngineCache] = &mut caches;
             let mut base = 0;
             for &(i, _, _) in &plan {
                 let (_, tail) = std::mem::take(&mut rest).split_at_mut(i - base);

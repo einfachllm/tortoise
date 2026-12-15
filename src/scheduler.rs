@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot, DFlash2Workspace, DFLASH_BLOCK_SIZE, DFLASH_SLIDING_WINDOW};
-use crate::model::{CacheSnapshot, Qwen4Model, SessionCache, Workspace, H, HC_DIM, PREFILL_CHUNK};
+use crate::arch::{EngineCache, EngineModel, EngineSnapshot, PREFILL_CHUNK};
 use crate::mtp::{MtpCache, MtpModel, MtpSnapshot, MtpWorkspace};
 use crate::responses_api::{ResponseObject, ResponseStore, StoredResponse};
 use crate::suffix::SuffixAutomaton;
@@ -43,7 +43,7 @@ pub enum JobEvent {
 }
 
 pub struct FinalizeHandle {
-    pub snapshot: Option<CacheSnapshot>,
+    pub snapshot: Option<EngineSnapshot>,
 }
 
 struct ActiveJob {
@@ -117,7 +117,7 @@ impl Default for SchedulerConfig {
 }
 
 struct GpuSlot {
-    cache: SessionCache,
+    cache: EngineCache,
     df_cache: Option<DFlash2Cache>,
     mtp_cache: Option<MtpCache>,
     sam: SuffixAutomaton,
@@ -129,7 +129,7 @@ struct GpuSlot {
 struct PrefixEntry {
     tokens: Vec<i32>,
     salt: Option<String>,
-    snapshot: CacheSnapshot,
+    snapshot: EngineSnapshot,
     df_snapshot: Option<DFlash2Snapshot>,
     mtp_snapshot: Option<MtpSnapshot>,
     last_used: u64,
@@ -147,7 +147,7 @@ fn insert_system_prefix(
     sys_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     salt: Option<String>,
-    snapshot: CacheSnapshot,
+    snapshot: EngineSnapshot,
     df_snapshot: Option<DFlash2Snapshot>,
     mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
@@ -181,7 +181,7 @@ fn insert_turn_prefix(
     turn_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     salt: Option<String>,
-    snapshot: CacheSnapshot,
+    snapshot: EngineSnapshot,
     df_snapshot: Option<DFlash2Snapshot>,
     mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
@@ -224,7 +224,7 @@ fn insert_turn_prefix(
 
     // Enforce count & memory budget (LRU eviction)
     loop {
-        let total_bytes: usize = turn_cache.iter().map(|e| e.snapshot.data.len_bytes()).sum();
+        let total_bytes: usize = turn_cache.iter().map(|e| e.snapshot.len_bytes()).sum();
         if turn_cache.len() <= MAX_TURN_PREFIXES && (total_bytes <= MAX_TURN_PREFIX_BYTES || turn_cache.len() <= 1) {
             break;
         }
@@ -242,7 +242,7 @@ pub struct BatchSchedulerHandle {
 }
 
 pub fn spawn_scheduler(
-    model: Qwen4Model,
+    model: EngineModel,
     dflash: Option<(DFlash2Model, usize)>,
     mtp: Option<(MtpModel, usize)>,
     max_context: usize,
@@ -274,25 +274,25 @@ pub fn spawn_scheduler(
     let store_bg = store.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
 
-    let mut workspace = Workspace::new(&model.config, prefill_batch_tokens, max_context)?;
+    let mut workspace = model.new_workspace(prefill_batch_tokens, max_context)?;
     let mut df_ws = if let Some((ref df, _)) = dflash {
         Some(DFlash2Workspace::new(&df.config, prefill_batch_tokens, df.hot_vocab)?)
     } else {
         None
     };
-    let model_h = model.config.hidden_size;
-    let hc_dim = model.config.hc_dim();
+    let model_h = model.hidden_size();
+    let hc_dim = model.hc_dim();
     let mtp_ws = if mtp.is_some() {
-        Some(MtpWorkspace::new(&model.config, PREFILL_CHUNK)?)
+        Some(MtpWorkspace::new(model.config(), PREFILL_CHUNK)?)
     } else {
         None
     };
     let mut slots = Vec::with_capacity(max_slots);
     for _ in 0..max_slots {
         slots.push(GpuSlot {
-            cache: SessionCache::new(&model.config, max_context)?,
+            cache: model.new_cache(max_context)?,
             df_cache: if let Some((ref df, _)) = dflash { Some(DFlash2Cache::new(&df.config)?) } else { None },
-            mtp_cache: if mtp.is_some() { Some(MtpCache::new(&model.config, max_context)?) } else { None },
+            mtp_cache: if mtp.is_some() { Some(MtpCache::new(model.config(), max_context)?) } else { None },
             sam: SuffixAutomaton::new(if use_suffix { 65536 } else { 16 }),
             busy: false,
             resident_resp_id: None,
@@ -575,7 +575,7 @@ pub fn spawn_scheduler(
                         let slot = &mut slots[p.slot_idx];
                         let total = p.job.delta_tokens.len();
                         let is_last = end == total;
-                        let chunk_start = slot.cache.seq_len;
+                        let chunk_start = slot.cache.seq_len();
                         let df_keep_start = total.saturating_sub(DFLASH_SLIDING_WINDOW);
                         let need_dflash_taps = p.use_dflash && end > df_keep_start;
                         let r = model.forward_chunk(
@@ -591,8 +591,8 @@ pub fn spawn_scheduler(
                                 let ingest_start = off.max(df_keep_start);
                                 let ingest_n = end - ingest_start;
                                 let tap_row_off = ingest_start - off;
-                                let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * model_h * 2) as *const std::ffi::c_void };
-                                let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off);
+                                let taps_ptr = unsafe { (workspace.dflash_taps().as_ptr() as *const u8).add(tap_row_off * 5 * model_h * 2) as *const std::ffi::c_void };
+                                let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, taps_ptr, ingest_n, chunk_start + tap_row_off);
                             }
                         }
                         if r.is_ok() && p.use_mtp {
@@ -600,7 +600,7 @@ pub fn spawn_scheduler(
                                 let n = end - off;
                                 let mut ok = true;
                                 if chunk_start > 0 {
-                                    if m.forward(&model, &workspace.dequant_scratch, mws, mc, mc.pending_hyper.as_ptr(), &p.job.delta_tokens[off..off + 1], chunk_start - 1, false).is_err() {
+                                    if m.forward(&model, workspace.dequant_scratch(), mws, mc, mc.pending_hyper.as_ptr(), &p.job.delta_tokens[off..off + 1], chunk_start - 1, false).is_err() {
                                         ok = false;
                                     }
                                 }
@@ -608,8 +608,8 @@ pub fn spawn_scheduler(
                                     let mut sub = 0usize;
                                     while sub < n - 1 {
                                         let step = (n - 1 - sub).min(PREFILL_CHUNK);
-                                        let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add(sub * hc_dim * 2) as *const std::ffi::c_void };
-                                        if m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], chunk_start + sub, false).is_err() {
+                                        let h_ptr = unsafe { (workspace.hyper().as_ptr() as *const u8).add(sub * hc_dim * 2) as *const std::ffi::c_void };
+                                        if m.forward(&model, workspace.dequant_scratch(), mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], chunk_start + sub, false).is_err() {
                                             ok = false;
                                             break;
                                         }
@@ -617,7 +617,7 @@ pub fn spawn_scheduler(
                                     }
                                 }
                                 if ok && n > 0 {
-                                    let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((n - 1) * hc_dim * 2) as *const std::ffi::c_void };
+                                    let last_src = unsafe { (workspace.hyper().as_ptr() as *const u8).add((n - 1) * hc_dim * 2) as *const std::ffi::c_void };
                                     let _ = mc.pending_hyper.copy_from_raw_device(last_src, hc_dim * 2);
                                 }
                             }
@@ -625,14 +625,14 @@ pub fn spawn_scheduler(
                         r
                     } else {
                         // Every job owns a distinct slot, so these mutable cache borrows never alias.
-                        let mut cache_ptrs: Vec<*mut SessionCache> = plan
+                        let mut cache_ptrs: Vec<*mut EngineCache> = plan
                             .iter()
-                            .map(|&(pi, _, _)| &mut slots[prefilling[pi].slot_idx].cache as *mut SessionCache)
+                            .map(|&(pi, _, _)| &mut slots[prefilling[pi].slot_idx].cache as *mut EngineCache)
                             .collect();
-                        let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+                        let mut cache_refs: Vec<&mut EngineCache> = cache_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
                         let chunks: Vec<&[i32]> = plan.iter().map(|&(pi, off, end)| &prefilling[pi].job.delta_tokens[off..end]).collect();
                         let need_logits: Vec<bool> = plan.iter().map(|&(pi, _, end)| end == prefilling[pi].job.delta_tokens.len()).collect();
-                        let chunk_starts: Vec<usize> = plan.iter().map(|&(pi, _, _)| slots[prefilling[pi].slot_idx].cache.seq_len).collect();
+                        let chunk_starts: Vec<usize> = plan.iter().map(|&(pi, _, _)| slots[prefilling[pi].slot_idx].cache.seq_len()).collect();
                         let need_any_dflash_taps = plan.iter().any(|&(pi, _, end)| {
                             let p = &prefilling[pi];
                             let total = p.job.delta_tokens.len();
@@ -652,8 +652,8 @@ pub fn spawn_scheduler(
                                             let ingest_start = off.max(df_keep_start);
                                             let ingest_n = end - ingest_start;
                                             let tap_row_off = row_off + (ingest_start - off);
-                                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add(tap_row_off * 5 * model_h * 2) as *const std::ffi::c_void };
-                                            let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, ingest_n, chunk_starts[k] + (ingest_start - off));
+                                            let taps_ptr = unsafe { (workspace.dflash_taps().as_ptr() as *const u8).add(tap_row_off * 5 * model_h * 2) as *const std::ffi::c_void };
+                                            let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, taps_ptr, ingest_n, chunk_starts[k] + (ingest_start - off));
                                         }
                                     }
                                     row_off += n;
@@ -671,7 +671,7 @@ pub fn spawn_scheduler(
                                             let cs = chunk_starts[k];
                                             let mut ok = true;
                                             if cs > 0 {
-                                                if m.forward(&model, &workspace.dequant_scratch, mws, mc, mc.pending_hyper.as_ptr(), &p.job.delta_tokens[off..off + 1], cs - 1, false).is_err() {
+                                                if m.forward(&model, workspace.dequant_scratch(), mws, mc, mc.pending_hyper.as_ptr(), &p.job.delta_tokens[off..off + 1], cs - 1, false).is_err() {
                                                     ok = false;
                                                 }
                                             }
@@ -679,8 +679,8 @@ pub fn spawn_scheduler(
                                                 let mut sub = 0usize;
                                                 while sub < n - 1 {
                                                     let step = (n - 1 - sub).min(PREFILL_CHUNK);
-                                                    let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + sub) * hc_dim * 2) as *const std::ffi::c_void };
-                                                    if m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], cs + sub, false).is_err() {
+                                                    let h_ptr = unsafe { (workspace.hyper().as_ptr() as *const u8).add((row_off + sub) * hc_dim * 2) as *const std::ffi::c_void };
+                                                    if m.forward(&model, workspace.dequant_scratch(), mws, mc, h_ptr, &p.job.delta_tokens[off + 1 + sub..off + 1 + sub + step], cs + sub, false).is_err() {
                                                         ok = false;
                                                         break;
                                                     }
@@ -688,7 +688,7 @@ pub fn spawn_scheduler(
                                                 }
                                             }
                                             if ok {
-                                                let last_src = unsafe { (workspace.hyper.as_ptr() as *const u8).add((row_off + n - 1) * hc_dim * 2) as *const std::ffi::c_void };
+                                                let last_src = unsafe { (workspace.hyper().as_ptr() as *const u8).add((row_off + n - 1) * hc_dim * 2) as *const std::ffi::c_void };
                                                 let _ = mc.pending_hyper.copy_from_raw_device(last_src, hc_dim * 2);
                                             }
                                         }
@@ -830,15 +830,15 @@ pub fn spawn_scheduler(
                                         let mut mtp_drafts = Vec::new();
                                         if use_mtp {
                                             if let (Some((ref m, mtp_k)), Some(ref mws), Some(ref mut mc)) = (&mtp, &mtp_ws, &mut slot.mtp_cache) {
-                                                let pos = slot.cache.seq_len;
-                                                if pos > 0 && pos + mtp_k + 1 <= slot.cache.max_ctx {
-                                                    match m.forward(&model, &workspace.dequant_scratch, mws, mc, mc.pending_hyper.as_ptr(), &[first_tok], pos - 1, true) {
+                                                let pos = slot.cache.seq_len();
+                                                if pos > 0 && pos + mtp_k + 1 <= slot.cache.max_ctx() {
+                                                    match m.forward(&model, workspace.dequant_scratch(), mws, mc, mc.pending_hyper.as_ptr(), &[first_tok], pos - 1, true) {
                                                         Ok(Some(d1)) => {
                                                             mtp_drafts.push(first_tok);
                                                             mtp_drafts.push(d1);
                                                             let mut prev_d = d1;
                                                             for step in 1..*mtp_k {
-                                                                if let Ok(Some(dn)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[prev_d], pos + step - 1, true) {
+                                                                if let Ok(Some(dn)) = m.forward(&model, workspace.dequant_scratch(), mws, mc, mws.last_hyper.as_ptr(), &[prev_d], pos + step - 1, true) {
                                                                     mtp_drafts.push(dn);
                                                                     prev_d = dn;
                                                                 } else {
@@ -916,12 +916,12 @@ pub fn spawn_scheduler(
                                 toks.truncate(7);
                             }
                             (mlen, toks)
-                        }).filter(|(_, toks)| slot.cache.seq_len + 1 + toks.len() <= slot.cache.max_ctx)
+                        }).filter(|(_, toks)| slot.cache.seq_len() + 1 + toks.len() <= slot.cache.max_ctx())
                     } else {
                         None
                     };
                     if let Some((_mlen, sam_toks)) = sam_proposal {
-                        let anchor_pos = slot.cache.seq_len;
+                        let anchor_pos = slot.cache.seq_len();
                         let mut draft_blk = Vec::with_capacity(1 + sam_toks.len());
                         draft_blk.push(a.next_tok);
                         draft_blk.extend_from_slice(&sam_toks);
@@ -948,7 +948,7 @@ pub fn spawn_scheduler(
                         let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
                         if a.use_dflash {
                             if let (Some((ref df, _)), Some(ref mut dws), Some(ref mut dc)) = (&dflash, &mut df_ws, &mut slot.df_cache) {
-                                let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, workspace.dflash_taps.as_ptr(), n_accept, anchor_pos);
+                                let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), n_accept, anchor_pos);
                             }
                         }
 
@@ -985,14 +985,14 @@ pub fn spawn_scheduler(
                                 if let (Some((ref m, mtp_k)), Some(ref mws), Some(ref mut mc)) = (&mtp, &mtp_ws, &mut slot.mtp_cache) {
                                     // If the next step ALSO has a suffix match, only update MTP KV cache (~0.1 ms, skip MoE/LM-head!).
                                     let next_has_sam = slot.sam.draft(sam_min_match, 7).is_some();
-                                    match m.forward(&model, &workspace.dequant_scratch, mws, mc, workspace.hyper.as_ptr(), &acc_toks, anchor_pos, !next_has_sam) {
+                                    match m.forward(&model, workspace.dequant_scratch(), mws, mc, workspace.hyper().as_ptr(), &acc_toks, anchor_pos, !next_has_sam) {
                                         Ok(Some(next_d1)) => {
                                             a.mtp_drafts.clear();
                                             a.mtp_drafts.push(bonus);
                                             a.mtp_drafts.push(next_d1);
                                             let mut prev_d = next_d1;
                                             for step in 1..*mtp_k {
-                                                if let Ok(Some(next_dn)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[prev_d], anchor_pos + n_accept + step - 1, true) {
+                                                if let Ok(Some(next_dn)) = m.forward(&model, workspace.dequant_scratch(), mws, mc, mws.last_hyper.as_ptr(), &[prev_d], anchor_pos + n_accept + step - 1, true) {
                                                     a.mtp_drafts.push(next_dn);
                                                     prev_d = next_dn;
                                                 } else {
@@ -1021,9 +1021,9 @@ pub fn spawn_scheduler(
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
-                    } else if a.use_dflash && dflash.as_ref().is_some_and(|_| slot.cache.seq_len + 2 <= slot.cache.max_ctx) {
+                    } else if a.use_dflash && dflash.as_ref().is_some_and(|_| slot.cache.seq_len() + 2 <= slot.cache.max_ctx()) {
                         let (ref df, df_blk_sz) = dflash.as_ref().unwrap();
-                        let max_avail = slot.cache.max_ctx - slot.cache.seq_len;
+                        let max_avail = slot.cache.max_ctx() - slot.cache.seq_len();
                         let draft_sz = if df_trim_thresh > 0.0 {
                             DFLASH_BLOCK_SIZE.min(max_avail)
                         } else {
@@ -1031,11 +1031,11 @@ pub fn spawn_scheduler(
                         };
                         let dws = df_ws.as_mut().unwrap();
                         let dc = slot.df_cache.as_mut().unwrap();
-                        let anchor_pos = slot.cache.seq_len;
+                        let anchor_pos = slot.cache.seq_len();
                         let draft_blk = match if df_trim_thresh > 0.0 {
-                            df.draft_block_adaptive(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, draft_sz, df_trim_thresh, Some(a.slot_idx))
+                            df.draft_block_adaptive(&model, workspace.dequant_scratch(), dws, dc, a.next_tok, anchor_pos, draft_sz, df_trim_thresh, Some(a.slot_idx))
                         } else {
-                            df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, anchor_pos, draft_sz, Some(a.slot_idx))
+                            df.draft_block(&model, workspace.dequant_scratch(), dws, dc, a.next_tok, anchor_pos, draft_sz, Some(a.slot_idx))
                         } {
                             Ok(blk) => blk,
                             Err(e) => {
@@ -1078,7 +1078,7 @@ pub fn spawn_scheduler(
                         a.df_acc_total += n_accept;
 
                         let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
-                        let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, workspace.dflash_taps.as_ptr(), n_accept, anchor_pos);
+                        let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), n_accept, anchor_pos);
 
                         let mut done = false;
                         let mut hit_eos = false;
@@ -1121,11 +1121,11 @@ pub fn spawn_scheduler(
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
-                    } else if a.use_mtp && a.mtp_drafts.len() >= 2 && a.temperature <= 1e-5 && slot.cache.seq_len + a.mtp_drafts.len() <= slot.cache.max_ctx {
+                    } else if a.use_mtp && a.mtp_drafts.len() >= 2 && a.temperature <= 1e-5 && slot.cache.seq_len() + a.mtp_drafts.len() <= slot.cache.max_ctx() {
                         let (ref m, mtp_k) = mtp.as_ref().unwrap();
                         let mws = mtp_ws.as_ref().unwrap();
                         let mc = slot.mtp_cache.as_mut().unwrap();
-                        let anchor_pos = slot.cache.seq_len;
+                        let anchor_pos = slot.cache.seq_len();
                         let k_draft = a.mtp_drafts.len() - 1;
                         let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &a.mtp_drafts, Some(a.slot_idx), false) {
                             Ok(v) => v,
@@ -1177,14 +1177,14 @@ pub fn spawn_scheduler(
                             }
                         }
                         if !done {
-                            match m.forward(&model, &workspace.dequant_scratch, mws, mc, workspace.hyper.as_ptr(), &mtp_toks, anchor_pos, true) {
+                            match m.forward(&model, workspace.dequant_scratch(), mws, mc, workspace.hyper().as_ptr(), &mtp_toks, anchor_pos, true) {
                                 Ok(Some(next_d1)) => {
                                     a.mtp_drafts.clear();
                                     a.mtp_drafts.push(bonus);
                                     a.mtp_drafts.push(next_d1);
                                     let mut prev_d = next_d1;
                                     for step in 1..*mtp_k {
-                                        if let Ok(Some(next_dn)) = m.forward(&model, &workspace.dequant_scratch, mws, mc, mws.last_hyper.as_ptr(), &[prev_d], anchor_pos + n_accept + step - 1, true) {
+                                        if let Ok(Some(next_dn)) = m.forward(&model, workspace.dequant_scratch(), mws, mc, mws.last_hyper.as_ptr(), &[prev_d], anchor_pos + n_accept + step - 1, true) {
                                             a.mtp_drafts.push(next_dn);
                                             prev_d = next_dn;
                                         } else {
@@ -1243,7 +1243,7 @@ pub fn spawn_scheduler(
                     && dflash.is_some()
                     && active.iter().all(|a| {
                         let blk_sz = df_batch_blk_override.unwrap_or_else(|| if b <= 4 { 4usize } else { 3usize }).min(32 / b);
-                        blk_sz >= 2 && a.use_dflash && slots[a.slot_idx].cache.seq_len + blk_sz <= slots[a.slot_idx].cache.max_ctx
+                        blk_sz >= 2 && a.use_dflash && slots[a.slot_idx].cache.seq_len() + blk_sz <= slots[a.slot_idx].cache.max_ctx()
                     })
                 {
                     // Batched DFlash2 speculative decode for B = 2..8: ONE batched draft pass + ONE batched verify!
@@ -1252,7 +1252,7 @@ pub fn spawn_scheduler(
                     let (ref df, _) = dflash.as_ref().unwrap();
                     let blk_sz = df_batch_blk_override.unwrap_or_else(|| if b <= 4 { 4usize } else { 3usize }).min(32 / b);
                     let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
-                    let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len).collect();
+                    let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len()).collect();
                     let anchor_toks: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
                     let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
                     let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
@@ -1262,7 +1262,7 @@ pub fn spawn_scheduler(
                         let mut ok = true;
                         for (i, a) in active.iter().enumerate() {
                             let dc = slots[a.slot_idx].df_cache.as_ref().unwrap();
-                            match df.draft_block(&model, &workspace.dequant_scratch, dws, dc, a.next_tok, start_positions[i], blk_sz, Some(a.slot_idx)) {
+                            match df.draft_block(&model, workspace.dequant_scratch(), dws, dc, a.next_tok, start_positions[i], blk_sz, Some(a.slot_idx)) {
                                 Ok(blk) => v.push(blk),
                                 Err(e) => {
                                     error!("Batched DFlash2 draft error (slot {}): {:?}", a.slot_idx, e);
@@ -1282,7 +1282,7 @@ pub fn spawn_scheduler(
                             .map(|&idx| slots[idx].df_cache.as_ref().unwrap())
                             .collect();
                         match df.draft_batch(
-                            &model, &workspace.dequant_scratch, dws, &df_cache_refs,
+                            &model, workspace.dequant_scratch(), dws, &df_cache_refs,
                             &slot_indices, &anchor_toks, &start_positions, blk_sz,
                         ) {
                             Ok(d) => d,
@@ -1294,11 +1294,11 @@ pub fn spawn_scheduler(
                         }
                     };
 
-                    let mut cache_ptrs: Vec<*mut SessionCache> = slot_indices
+                    let mut cache_ptrs: Vec<*mut EngineCache> = slot_indices
                         .iter()
-                        .map(|&idx| &mut slots[idx].cache as *mut SessionCache)
+                        .map(|&idx| &mut slots[idx].cache as *mut EngineCache)
                         .collect();
-                    let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs
+                    let mut cache_refs: Vec<&mut EngineCache> = cache_ptrs
                         .iter_mut()
                         .map(|p| unsafe { &mut **p })
                         .collect();
@@ -1328,8 +1328,8 @@ pub fn spawn_scheduler(
                             let _ = model.rollback_batch_dflash_slot(&workspace, &mut slot.cache, i, blk_sz, start_positions[i], n_accept, old_ples[i], &drafts[i]);
                         }
                         if let Some(ref mut dc) = slot.df_cache {
-                            let taps_ptr = unsafe { (workspace.dflash_taps.as_ptr() as *const u8).add((i * blk_sz) * 5 * model_h * 2) as *const std::ffi::c_void };
-                            let _ = df.ingest_context_ptr(&model.cublas, &workspace.dequant_scratch, dws, dc, taps_ptr, n_accept, start_positions[i]);
+                            let taps_ptr = unsafe { (workspace.dflash_taps().as_ptr() as *const u8).add((i * blk_sz) * 5 * model_h * 2) as *const std::ffi::c_void };
+                            let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, taps_ptr, n_accept, start_positions[i]);
                         }
 
                         let mut done = false;
@@ -1375,22 +1375,22 @@ pub fn spawn_scheduler(
                     active = still_active;
                 } else if b <= 2
                     && mtp.is_some()
-                    && active.iter().all(|a| a.use_mtp && a.mtp_drafts.len() >= 2 && slots[a.slot_idx].cache.seq_len + 2 <= slots[a.slot_idx].cache.max_ctx)
+                    && active.iter().all(|a| a.use_mtp && a.mtp_drafts.len() >= 2 && slots[a.slot_idx].cache.seq_len() + 2 <= slots[a.slot_idx].cache.max_ctx())
                 {
                     // Batched MTP=1 speculative decode for B = 2..4 concurrent agents (T = 2*B <= 8)!
                     let (ref m, _) = mtp.as_ref().unwrap();
                     let mws = mtp_ws.as_ref().unwrap();
                     let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
-                    let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len).collect();
+                    let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len()).collect();
                     let drafts: Vec<[i32; 2]> = active.iter().map(|a| [a.mtp_drafts[0], a.mtp_drafts[1]]).collect();
                     let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
                     let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
 
-                    let mut cache_ptrs: Vec<*mut SessionCache> = slot_indices
+                    let mut cache_ptrs: Vec<*mut EngineCache> = slot_indices
                         .iter()
-                        .map(|&idx| &mut slots[idx].cache as *mut SessionCache)
+                        .map(|&idx| &mut slots[idx].cache as *mut EngineCache)
                         .collect();
-                    let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs
+                    let mut cache_refs: Vec<&mut EngineCache> = cache_ptrs
                         .iter_mut()
                         .map(|p| unsafe { &mut **p })
                         .collect();
@@ -1448,8 +1448,8 @@ pub fn spawn_scheduler(
                         }
                         if !done {
                             let mc = slot.mtp_cache.as_mut().unwrap();
-                            let h_ptr = unsafe { (workspace.hyper.as_ptr() as *const u8).add((i * 2) * hc_dim * 2) as *const std::ffi::c_void };
-                            match m.forward(&model, &workspace.dequant_scratch, mws, mc, h_ptr, &mtp_toks, start_positions[i], true) {
+                            let h_ptr = unsafe { (workspace.hyper().as_ptr() as *const u8).add((i * 2) * hc_dim * 2) as *const std::ffi::c_void };
+                            match m.forward(&model, workspace.dequant_scratch(), mws, mc, h_ptr, &mtp_toks, start_positions[i], true) {
                                 Ok(Some(next_d1)) => {
                                     a.mtp_drafts.clear();
                                     a.mtp_drafts.push(bonus);
@@ -1476,11 +1476,11 @@ pub fn spawn_scheduler(
                     // TRUE CONTINUOUS BATCHING across all B active parallel coding agents!
                     let batch_tokens: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
                     let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
-                    let mut cache_ptrs: Vec<*mut SessionCache> = slot_indices
+                    let mut cache_ptrs: Vec<*mut EngineCache> = slot_indices
                         .iter()
-                        .map(|&idx| &mut slots[idx].cache as *mut SessionCache)
+                        .map(|&idx| &mut slots[idx].cache as *mut EngineCache)
                         .collect();
-                    let mut cache_refs: Vec<&mut SessionCache> = cache_ptrs
+                    let mut cache_refs: Vec<&mut EngineCache> = cache_ptrs
                         .iter_mut()
                         .map(|p| unsafe { &mut **p })
                         .collect();
