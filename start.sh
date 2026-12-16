@@ -21,7 +21,7 @@ MODELS_DIR="${MODELS_DIR:-$HOME/models}"
 pick_dir() { for d in "$@"; do [[ -d "$d" ]] && { echo "$d"; return; }; done; echo "${@: -1}"; }
 
 # --- Model catalog -----------------------------------------------------------
-QWEN4_NAME="Qwen4-35B-A3B-NVFP4";        QWEN4_REPO="RadixArk/Qwen4-35B-A3B-NVFP4"
+QWEN4_NAME="Qwen4-35B-A3B-NVFP4";        QWEN4_REPO="nvidia/Qwen4-35B-A3B-NVFP4"
 DRAFT_NAME="Qwen4-35B-A3B-Dflash2";      DRAFT_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
 FLASH_NAME="Qwen3.8-Flash-Next-NVFP4";   FLASH_REPO="nvidia/Qwen3.8-Flash-Next-NVFP4"
 FLASH_DRAFT_NAME="Qwen3.8-Flash-Next-DFlash2"; FLASH_DRAFT_REPO="incoai/Qwen3.8-Flash-Next-DFlash2"
@@ -135,7 +135,7 @@ and downloads it for you.
 
 Download one of the supported models:
   Qwen4-35B-A3B (fast, ~47 GB):
-    hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
+    hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
     hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
 
   Qwen3.8-Flash-Next (larger, ~136 GB):
