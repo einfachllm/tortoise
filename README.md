@@ -61,12 +61,12 @@ One `tortoise` binary runs both models (auto-detected from `config.json`). All n
 | **CLI command** | `tortoise run qwen4` | `tortoise run flash-next` |
 | **Weights (HF repo)** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · **~47 GB** disk | [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) · **~136 GB** disk |
 | **Drafter (auto-installed)** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · **~0.8 GB** | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) · **~1.2 GB** |
-| **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~97 GiB** *(~25 GiB free on 128 GB Spark)* |
-| **Context window** | **270,336** (~264K) default · up to **1M** | **65,536** (64K) default · up to **256K** |
+| **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~108 GiB** *(~13 GiB free on 128 GB Spark, 4 slots @ 256K)* |
+| **Context window** | **270,336** (~264K) default · up to **1M** | **262,144** (256K, full native max) default |
 | **Loading time** | **~20 s** | **~75–84 s** |
-| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **58–70 tok/s** code · **65** structured |
-| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **83 C2** · **133 C4 tok/s** |
-| **Prefill speed** | **5,165 tok/s** cold (32K) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | Fast cached replay |
+| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **56–67 tok/s** code · **82** prose *(peak 87)* · **99** structured *(peak 101)* |
+| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **67 C2** · **86–88 C4 tok/s** |
+| **Prefill speed** | **5,165 tok/s** cold (32K) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **3,184 tok/s** cold (32K) · **0.04 s** cached replay (**728K tok/s** @ 32K) |
 | **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | — |
 
 ---

@@ -265,6 +265,19 @@ impl ShardedSafeTensors {
             .advise_range(memmap2::Advice::WillNeed, loc.1, loc.2 - loc.1)
     }
 
+    /// Advise the OS kernel to asynchronously prefetch a sub-range `[off..off+len)` of a tensor (`MADV_WILLNEED`).
+    pub fn advise_willneed_slice(&self, loc: (usize, usize, usize), off: usize, len: usize) -> std::io::Result<()> {
+        let base = loc.1.saturating_add(off);
+        let end = base.saturating_add(len).min(loc.2);
+        if end > base {
+            self.shards[loc.0]
+                .mmap
+                .advise_range(memmap2::Advice::WillNeed, base, end - base)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn upload_device(&self, name: &str) -> Result<DeviceBuf> {
         let (bytes, _) = self.get_bytes(name)?;
         DeviceBuf::from_bytes(bytes)

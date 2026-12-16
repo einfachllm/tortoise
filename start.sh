@@ -157,11 +157,11 @@ if grep -q '"qwen4_exp"' "$MODEL_DIR/config.json"; then
 fi
 
 if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
-  MAX_CONTEXT="${MAX_CONTEXT:-65536}"
+  MAX_CONTEXT="${MAX_CONTEXT:-262144}"
   MAX_SLOTS="${MAX_SLOTS:-4}"
-  DENSE_DTYPE="${DENSE_DTYPE:-fp8}"
-  HC_DTYPE="${HC_DTYPE:-fp8}"
-  LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-fp8}"
+  DENSE_DTYPE="${DENSE_DTYPE:-dual}"
+  HC_DTYPE="${HC_DTYPE:-dual}"
+  LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
   DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$FLASH_DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-3}")
   if [[ -z "${MTP:-}" && -f "$DRAFT_DIR/config.json" ]]; then

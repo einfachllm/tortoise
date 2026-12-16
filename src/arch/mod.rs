@@ -278,6 +278,12 @@ impl EngineModel {
         }
     }
 
+    pub fn prefault_ple_token(&self, cache: &EngineCache, tok: i32) {
+        match (self, cache) {
+            (Self::Qwen4(m), EngineCache::Qwen4(c)) => m.prefault_ple_token(c, tok),
+        }
+    }
+
     pub fn verify_block_k(
         &self,
         ws: &mut EngineWorkspace,
