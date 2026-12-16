@@ -42,7 +42,7 @@ tortoise
 | Model | Default `MAX_CONTEXT` | Model native max | Notes |
 | :--- | ---: | ---: | :--- |
 | `Qwen4-35B-A3B-NVFP4` | **270,336** (~264K) | 1,048,576 (1M) | Default caps at ~264K for memory/speed |
-| `Qwen3.8-Flash-Next-NVFP4` | **65,536** (64K) | 262,144 (256K) | Conservative default; Flash-Next already uses ~86 GiB |
+| `Qwen3.8-Flash-Next-NVFP4` | **262,144** (256K) | 262,144 (256K) | Full native max by default (`4` slots); lower `--max-slots` or `--max-context` if you want extra RAM headroom |
 
 Override with `MAX_CONTEXT`:
 
@@ -58,7 +58,7 @@ Larger context = larger KV cache = more memory. On Flash-Next, raising context m
 | Model | Disk | GPU/unified RAM at load | Headroom on 128 GB Spark |
 | :--- | ---: | ---: | ---: |
 | `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~47 GiB** | ~79 GiB free |
-| `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~97 GiB** (full resident + DFlash2 + 16K prefill) | ~24 GiB free |
+| `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~108 GiB** (full resident + DFlash2 + dual dense/HC + Q2 LM-head, 4 slots @ 256K) | ~13 GiB free |
 
 Why the 136 GB model fits in ~86 GiB: the 51 GB n-gram PLE table stays zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 MoE experts fit resident in unified memory. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
 

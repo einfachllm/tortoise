@@ -124,6 +124,9 @@ void launch_hc_inject_bf16(
 void launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
     void* hyper, const void* block_out, const void* inj_pre, const void* norm_w, void* out_norm, int T, float eps
 );
+void launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+    void* hyper, const void* block_out, const void* inj_pre, const void* norm_w, void* out_norm, int T, float eps
+);
 void launch_hc_mix_down_silu_inject_nvfp4(
     const void* hyper_norm_bf16,
     const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
@@ -136,6 +139,35 @@ void launch_hc_mix_up_streams_nvfp4(
     const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
     void* out_bf16,
     int M
+);
+void launch_hc_mix_down_silu_inject_nvfp4_h2560(
+    const void* hyper_norm_bf16,
+    const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
+    const void* inj_w_bf16,
+    void* out_mid_bf16, void* out_inj_bf16,
+    int M
+);
+void launch_hc_mix_up_streams_nvfp4_h2560(
+    const void* mid_bf16, const void* normed_bf16,
+    const uint8_t* W_fp4, const uint8_t* W_scale_fp8, const float* W_row_scale,
+    void* out_bf16,
+    int M
+);
+void launch_hc_mix_down_silu_inject_fp8_h2560(
+    const void* x_bf16,
+    const uint8_t* W_fp8, const float* W_scale,
+    const void* inj_w_bf16,
+    void* out_mid_bf16, void* out_inj_bf16,
+    int M
+);
+void launch_hc_mix_up_streams_fp8_h2560(
+    const void* mid_bf16, const void* normed_bf16,
+    const uint8_t* W_fp8, const float* W_scale,
+    void* out_bf16, int M
+);
+void launch_q2_bf16_lmhead_rescore_k2560(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, float* y_f32, int M, int N
 );
 
 // PLE Layer (Layer 1)
@@ -359,6 +391,11 @@ void launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
     uint8_t* dst_fp4, uint8_t* dst_scale_swizzled, int T, float eps
 );
 void launch_gdn_chunked_wy_bf16(
+    const void* qkv, const void* a_in, const void* b_in,
+    const void* a_log, const void* dt_bias, void* ssm_state_fp16, void* out,
+    void* scratch, int T
+);
+void launch_gdn_chunked_wy_v48_bf16(
     const void* qkv, const void* a_in, const void* b_in,
     const void* a_log, const void* dt_bias, void* ssm_state_fp16, void* out,
     void* scratch, int T

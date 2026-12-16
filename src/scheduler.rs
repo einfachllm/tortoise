@@ -1032,6 +1032,7 @@ pub fn spawn_scheduler(
                         let dws = df_ws.as_mut().unwrap();
                         let dc = slot.df_cache.as_mut().unwrap();
                         let anchor_pos = slot.cache.seq_len();
+                        model.prefault_ple_token(&slot.cache, a.next_tok);
                         let draft_blk = match if df_trim_thresh > 0.0 {
                             df.draft_block_adaptive(&model, workspace.dequant_scratch(), dws, dc, a.next_tok, anchor_pos, draft_sz, df_trim_thresh, Some(a.slot_idx))
                         } else {

@@ -57,6 +57,10 @@ extern "C" {
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
     );
+    pub fn launch_q2_bf16_lmhead_rescore_k2560(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
+    );
     pub fn launch_quantize_bf16_to_nvfp4_group16(
         src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_fp8: *mut u8, dst_row_scale: *mut f32, n: i32, k: i32,
     );
@@ -143,6 +147,9 @@ extern "C" {
     pub fn launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
         hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, norm_w: *const c_void, out_norm: *mut c_void, t: i32, eps: f32,
     );
+    pub fn launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+        hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, norm_w: *const c_void, out_norm: *mut c_void, t: i32, eps: f32,
+    );
     pub fn launch_hc_mix_down_silu_inject_nvfp4(
         hyper_norm_bf16: *const c_void,
         w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
@@ -162,6 +169,29 @@ extern "C" {
         m: i32,
     );
     pub fn launch_hc_mix_up_streams_fp8(
+        mid_bf16: *const c_void, normed_bf16: *const c_void,
+        w_fp8: *const u8, w_scale: *const f32, out_bf16: *mut c_void,
+        m: i32,
+    );
+    pub fn launch_hc_mix_down_silu_inject_nvfp4_h2560(
+        hyper_norm_bf16: *const c_void,
+        w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
+        inj_w_bf16: *const c_void,
+        out_mid_bf16: *mut c_void, out_inj_bf16: *mut c_void,
+        m: i32,
+    );
+    pub fn launch_hc_mix_up_streams_nvfp4_h2560(
+        mid_bf16: *const c_void, normed_bf16: *const c_void,
+        w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
+        out_bf16: *mut c_void,
+        m: i32,
+    );
+    pub fn launch_hc_mix_down_silu_inject_fp8_h2560(
+        x_bf16: *const c_void, w_fp8: *const u8, w_scale: *const f32,
+        inj_w_bf16: *const c_void, out_mid_bf16: *mut c_void, out_inj_bf16: *mut c_void,
+        m: i32,
+    );
+    pub fn launch_hc_mix_up_streams_fp8_h2560(
         mid_bf16: *const c_void, normed_bf16: *const c_void,
         w_fp8: *const u8, w_scale: *const f32, out_bf16: *mut c_void,
         m: i32,
@@ -399,6 +429,11 @@ extern "C" {
         a_log: *const c_void, dt_bias: *const c_void, ssm_state_fp16: *mut c_void, out: *mut c_void,
         scratch: *mut c_void, t: i32,
     );
+    pub fn launch_gdn_chunked_wy_v48_bf16(
+        qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
+        a_log: *const c_void, dt_bias: *const c_void, ssm_state_fp16: *mut c_void, out: *mut c_void,
+        scratch: *mut c_void, t: i32,
+    );
 }
 
 pub fn init_device(device_id: i32) -> Result<()> {
@@ -604,23 +639,36 @@ impl CublasHandle {
                 // Q2 screen + BF16 rescore is optimal for M=1..8 (single pass over 127 MB Q2 weights).
                 // For M>8 (batched DFlash2 verify at T=12..32), a single cuBLAS BF16 Tensor-Core GEMM
                 // reads the 1.0 GB BF16 LM-head once (~4 ms) vs 12-18 ms for chunked Q2 passes.
-                if out_f32 && *k == 2048 && (1..=8).contains(&m) {
+                if out_f32 && (*k == 2048 || *k == 2560) && (1..=16).contains(&m) {
                     let mut off = 0i32;
                     while off < m {
                         let chunk = (m - off).min(8);
                         let a_ptr = unsafe { (a as *const u8).add((off as usize) * (*k as usize) * 2) as *const c_void };
                         let c_ptr = unsafe { (c as *mut f32).add((off as usize) * (*n as usize)) };
                         unsafe {
-                            launch_q2_bf16_lmhead_rescore(
-                                a_ptr,
-                                q2_data.as_u8_ptr(),
-                                q2_scale.as_ptr(),
-                                bf16_data.as_ptr(),
-                                scratch_bf16.as_mut_i32_ptr(),
-                                c_ptr,
-                                chunk,
-                                *n,
-                            );
+                            if *k == 2048 {
+                                launch_q2_bf16_lmhead_rescore(
+                                    a_ptr,
+                                    q2_data.as_u8_ptr(),
+                                    q2_scale.as_ptr(),
+                                    bf16_data.as_ptr(),
+                                    scratch_bf16.as_mut_i32_ptr(),
+                                    c_ptr,
+                                    chunk,
+                                    *n,
+                                );
+                            } else {
+                                launch_q2_bf16_lmhead_rescore_k2560(
+                                    a_ptr,
+                                    q2_data.as_u8_ptr(),
+                                    q2_scale.as_ptr(),
+                                    bf16_data.as_ptr(),
+                                    scratch_bf16.as_mut_i32_ptr(),
+                                    c_ptr,
+                                    chunk,
+                                    *n,
+                                );
+                            }
                         }
                         off += chunk;
                     }

@@ -809,6 +809,32 @@ impl Qwen4Model {
         }
     }
 
+    /// Non-blocking `MADV_WILLNEED` prefetch of the 16 PLE n-gram mmap pages for `tok`
+    /// so NVMe DMA overlaps with GPU DFlash2 drafting (~5 ms free window).
+    pub fn prefault_ple_token(&self, cache: &SessionCache, tok: i32) {
+        let mut prev = cache.ple_prev_tokens;
+        let mut mixes = Vec::with_capacity(1);
+        self.compute_ple_mixes(&[tok], &mut prev, &mut mixes);
+        if let Some(&(mix2, mix3)) = mixes.first() {
+            let shard_rows = self.ple.shard_rows;
+            let head_dim = self.ple.head_dim;
+            let sizes = &self.ple.head_vocab_sizes;
+            let offs = &self.ple.head_offsets;
+            for h in 0..16usize {
+                let mixed = if h < 8 { mix2 } else { mix3 };
+                let rem = mixed.rem_euclid(sizes[h]);
+                let global_row = (rem + offs[h]) as usize;
+                let shard_id = global_row / shard_rows;
+                let local_row = global_row % shard_rows;
+                let _ = self.safetensors.advise_willneed_slice(
+                    self.ple.shard_locs[shard_id],
+                    local_row * head_dim,
+                    head_dim,
+                );
+            }
+        }
+    }
+
     /// Gather `mixes.len()` rows of PLE n-gram embeddings into `ws.ple_emb` (rows `0..T`)
     /// using the parallel CPU mmap worker pool.
     pub fn load_ple_embeddings(&self, ws: &mut Workspace, mixes: &[(i64, i64)]) -> Result<()> {
@@ -1303,6 +1329,102 @@ impl Qwen4Model {
         let hc_lowrank = self.config.hc_lowrank;
         let hc_count = self.config.hc_count;
         let is_h2048 = h == 2048 && hc_lowrank == 256;
+        let is_h2560 = h == 2560 && hc_lowrank == 320;
+
+        if is_h2560 {
+            if t <= 8 {
+                if let (LinearWeight::Dual { nvfp4: md, .. }, LinearWeight::Dual { fp8: mu_fp8, .. }) = (&hc.mix_down, &hc.mix_up) {
+                    unsafe {
+                        if pending_inject {
+                            launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                                ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                            );
+                        } else {
+                            launch_group_rmsnorm_1pw_bf16(
+                                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                ti, hc_dim as i32, h as i32, RMS_EPS,
+                            );
+                        }
+                    }
+                    let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                    unsafe {
+                        launch_hc_mix_down_silu_inject_nvfp4_h2560(
+                            ws.hyper_norm.as_ptr(),
+                            md.data.as_u8_ptr(), md.scale_fp8.as_u8_ptr(), md.row_scale.as_f32_ptr(),
+                            inj_ptr, ws.hc_mid.as_mut_ptr(), ws.hc_inj_pre.as_mut_ptr(), ti,
+                        );
+                        launch_hc_mix_up_streams_fp8_h2560(
+                            ws.hc_mid.as_ptr(), ws.hyper_norm.as_ptr(),
+                            mu_fp8.data.as_u8_ptr(), mu_fp8.scale.as_f32_ptr(),
+                            ws.block_in.as_mut_ptr(), ti,
+                        );
+                    }
+                    return Ok(());
+                }
+                if let (LinearWeight::Nvfp4(md), LinearWeight::Nvfp4(mu)) = (&hc.mix_down, &hc.mix_up) {
+                    unsafe {
+                        if pending_inject {
+                            launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                                ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                            );
+                        } else {
+                            launch_group_rmsnorm_1pw_bf16(
+                                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                ti, hc_dim as i32, h as i32, RMS_EPS,
+                            );
+                        }
+                    }
+                    let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                    unsafe {
+                        launch_hc_mix_down_silu_inject_nvfp4_h2560(
+                            ws.hyper_norm.as_ptr(),
+                            md.data.as_u8_ptr(), md.scale_fp8.as_u8_ptr(), md.row_scale.as_f32_ptr(),
+                            inj_ptr, ws.hc_mid.as_mut_ptr(), ws.hc_inj_pre.as_mut_ptr(), ti,
+                        );
+                        launch_hc_mix_up_streams_nvfp4_h2560(
+                            ws.hc_mid.as_ptr(), ws.hyper_norm.as_ptr(),
+                            mu.data.as_u8_ptr(), mu.scale_fp8.as_u8_ptr(), mu.row_scale.as_f32_ptr(),
+                            ws.block_in.as_mut_ptr(), ti,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            if t <= 7 {
+                if let (LinearWeight::Fp8(md), LinearWeight::Fp8(mu)) = (&hc.mix_down, &hc.mix_up) {
+                    unsafe {
+                        if pending_inject {
+                            launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                                ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                            );
+                        } else {
+                            launch_group_rmsnorm_1pw_bf16(
+                                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                ti, hc_dim as i32, h as i32, RMS_EPS,
+                            );
+                        }
+                    }
+                    let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                    unsafe {
+                        launch_hc_mix_down_silu_inject_fp8_h2560(
+                            ws.hyper_norm.as_ptr(),
+                            md.data.as_u8_ptr(), md.scale.as_f32_ptr(),
+                            inj_ptr, ws.hc_mid.as_mut_ptr(), ws.hc_inj_pre.as_mut_ptr(),
+                            ti,
+                        );
+                        launch_hc_mix_up_streams_fp8_h2560(
+                            ws.hc_mid.as_ptr(), ws.hyper_norm.as_ptr(),
+                            mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
+                            ws.block_in.as_mut_ptr(), ti,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
 
         if is_h2048 {
             // Dual-resident HC: 4-warp static-M NVFP4 mix_down (10.0 us vs 12.9 us FP8, -22.5%)
@@ -1494,13 +1616,20 @@ impl Qwen4Model {
                     let hyp_ptr = unsafe { ws.hyper.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void };
                     let blk_ptr = unsafe { (ws.block_in.as_mut_u8_ptr()).add(off * h * 2) as *mut c_void };
                     unsafe {
-                        if pending_inject && is_h2048 {
+                        if pending_inject && (is_h2048 || is_h2560) {
                             let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
                             let inj_in_ptr = (ws.hc_inj_pre.as_ptr() as *const u8).add(off * hc_count * 2) as *const c_void;
-                            launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
-                                hyp_ptr, bout_ptr, inj_in_ptr, hc.hc_norm.as_ptr(),
-                                ws.hyper_norm.as_mut_ptr(), cur_i, RMS_EPS,
-                            );
+                            if is_h2048 {
+                                launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                    hyp_ptr, bout_ptr, inj_in_ptr, hc.hc_norm.as_ptr(),
+                                    ws.hyper_norm.as_mut_ptr(), cur_i, RMS_EPS,
+                                );
+                            } else {
+                                launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                                    hyp_ptr, bout_ptr, inj_in_ptr, hc.hc_norm.as_ptr(),
+                                    ws.hyper_norm.as_mut_ptr(), cur_i, RMS_EPS,
+                                );
+                            }
                         } else {
                             if pending_inject {
                                 let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
@@ -1533,11 +1662,18 @@ impl Qwen4Model {
 
         // Generic NVFP4 / FP8 / BF16 Hyper-Connection path
         unsafe {
-            if pending_inject && is_h2048 {
-                launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
-                    ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
-                    hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
-                );
+            if pending_inject && (is_h2048 || is_h2560) {
+                if is_h2048 {
+                    launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                        ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                        hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                    );
+                } else {
+                    launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                        ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
+                        hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                    );
+                }
             } else {
                 if pending_inject {
                     launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
@@ -2005,18 +2141,29 @@ impl Qwen4Model {
                                 );
                             } else if s.len >= 64
                                 && gdn_k_heads == 16
-                                && gdn_v_heads == 32
+                                && (gdn_v_heads == 32 || gdn_v_heads == 48)
                                 && ws.dequant_scratch.len_bytes() >= 58 * 1024 * 1024
                                 && std::env::var("TORTOISE_GDN_CHUNKED").as_deref() != Ok("0")
                             {
-                                crate::cuda::launch_gdn_chunked_wy_bf16(
-                                    bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
-                                    bf16_row(&ws.a_buf, s.row, gdn_v_heads),
-                                    bf16_row(&ws.b_buf, s.row, gdn_v_heads),
-                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
-                                    ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
-                                    ws.dequant_scratch.as_mut_ptr(), s.len as i32,
-                                );
+                                if gdn_v_heads == 32 {
+                                    crate::cuda::launch_gdn_chunked_wy_bf16(
+                                        bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
+                                        bf16_row(&ws.a_buf, s.row, gdn_v_heads),
+                                        bf16_row(&ws.b_buf, s.row, gdn_v_heads),
+                                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                        ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
+                                        ws.dequant_scratch.as_mut_ptr(), s.len as i32,
+                                    );
+                                } else {
+                                    crate::cuda::launch_gdn_chunked_wy_v48_bf16(
+                                        bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
+                                        bf16_row(&ws.a_buf, s.row, gdn_v_heads),
+                                        bf16_row(&ws.b_buf, s.row, gdn_v_heads),
+                                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                        ssm_state.as_mut_ptr(), bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
+                                        ws.dequant_scratch.as_mut_ptr(), s.len as i32,
+                                    );
+                                }
                             } else {
                                 launch_gdn_recurrent_bf16(
                                     bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
@@ -2851,7 +2998,8 @@ impl Qwen4Model {
         if let Some(slot_idx) = graph_slot.filter(|&s| !self.uses_ssd_experts() && s < ws.verify_graphs.len() && k_blk <= MAX_VERIFY_K) {
             let pos_i32 = start_pos as i32;
             ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
-            if ws.verify_graphs[slot_idx][k_blk].is_none() {
+            let mut use_graph = ws.verify_graphs[slot_idx][k_blk].is_some();
+            if !use_graph {
                 sync()?;
                 CudaGraphExec::begin_capture()?;
                 let res = (|| -> Result<()> {
@@ -2869,11 +3017,33 @@ impl Qwen4Model {
                     }
                     Ok(())
                 })();
-                let graph = CudaGraphExec::end_capture()?;
-                res?;
-                ws.verify_graphs[slot_idx][k_blk] = Some(graph);
+                match CudaGraphExec::end_capture() {
+                    Ok(graph) => {
+                        res?;
+                        ws.verify_graphs[slot_idx][k_blk] = Some(graph);
+                        use_graph = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!("verify_block_k(k={}) graph capture failed ({}), falling back to eager", k_blk, e);
+                    }
+                }
             }
-            ws.verify_graphs[slot_idx][k_blk].as_ref().unwrap().launch()?;
+            if use_graph {
+                ws.verify_graphs[slot_idx][k_blk].as_ref().unwrap().launch()?;
+            } else {
+                ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
+                let mut gdn_idx = 0usize;
+                for l in &cache.layers {
+                    if let LayerState::Gdn { conv_state, .. } = l {
+                        ws.gdn_conv_backup[gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                        gdn_idx += 1;
+                    }
+                }
+                self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, record_taps, true)?;
+                unsafe {
+                    launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+                }
+            }
         } else {
             ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
             let mut gdn_idx = 0usize;
