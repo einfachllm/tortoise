@@ -223,6 +223,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
     } else {
         None
     };
+    let is_flash_next = model.config().model_type == "qwen4_exp";
     let scheduler = spawn_scheduler(
         model,
         dflash,
@@ -244,7 +245,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "qwen4-35b-a3b-nvfp4".to_string());
-    let state = Arc::new(AppState { scheduler, tokenizer, model_name: model_name.clone() });
+    let state = Arc::new(AppState { scheduler, tokenizer, model_name: model_name.clone(), is_flash_next });
     let app = build_router(state);
 
     let addr = format!("{}:{}", args.host, args.port);
