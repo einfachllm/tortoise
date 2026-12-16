@@ -3989,6 +3989,163 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     );
 }
 
+// Fused BF16 Tensor-Core HC mix_up + sigmoid stream reduction for prefill.
+// Eliminates the [T, 4*H] hc_mix_pre intermediate buffer (64 GB DRAM traffic / 16K prefill on Flash-Next!).
+// Grid: (H_CONST / 64, (T + 63) / 64), Block: 128 threads (4 warps, each owns 16x64 output tile).
+template <int H_CONST, int K_MID>
+__global__ void hc_mix_up_streams_tc_bf16_kernel(
+    const __nv_bfloat16* __restrict__ hc_mid,     // [T, K_MID] bf16
+    const __nv_bfloat16* __restrict__ mu_w,       // [4*H_CONST, K_MID] bf16
+    const __nv_bfloat16* __restrict__ hyper_norm, // [T, 4*H_CONST] bf16
+    __nv_bfloat16* __restrict__ block_in,         // [T, H_CONST] bf16
+    int T
+) {
+    constexpr int HC_DIM = 4 * H_CONST;
+    constexpr int A_STRIDE = K_MID + 8; // +8 bf16 padding to avoid SMEM bank conflicts
+    constexpr int B_STRIDE = 40;        // 32 + 8 bf16 padding
+    __shared__ __nv_bfloat16 s_A[64][A_STRIDE];
+    __shared__ __nv_bfloat16 s_B[64][B_STRIDE];
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2; // 0..7
+    const int tid4 = lane & 3;   // 0..3
+
+    const int h0 = blockIdx.x * 64;
+    const int m0 = blockIdx.y * 64;
+
+    // 1. Load [64, K_MID] tile of hc_mid into s_A ONCE for all 4 streams (128-bit uint4 = 8 bf16)
+    constexpr int A_VEC_PER_ROW = K_MID / 8;
+    constexpr int A_TOTAL_VECS = 64 * A_VEC_PER_ROW;
+    for (int idx = tid; idx < A_TOTAL_VECS; idx += 128) {
+        int r = idx / A_VEC_PER_ROW;
+        int c8 = (idx - r * A_VEC_PER_ROW) * 8;
+        int gm = m0 + r;
+        uint4 v = (gm < T)
+            ? *reinterpret_cast<const uint4*>(hc_mid + (size_t)gm * K_MID + c8)
+            : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&s_A[r][c8]) = v;
+    }
+    __syncthreads();
+
+    float out_acc[8][4];
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        out_acc[ni][0] = 0.0f; out_acc[ni][1] = 0.0f;
+        out_acc[ni][2] = 0.0f; out_acc[ni][3] = 0.0f;
+    }
+
+    const int wm0 = wid * 16;
+    const int gm_r0 = m0 + wm0 + group;
+    const int gm_r1 = gm_r0 + 8;
+
+    // 2. Loop over 4 HC streams: compute [16, 64] mix_pre via BF16 TC MMA and immediately reduce with hyper_norm
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float acc[8][4];
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            acc[ni][0] = 0.0f; acc[ni][1] = 0.0f;
+            acc[ni][2] = 0.0f; acc[ni][3] = 0.0f;
+        }
+
+        const __nv_bfloat16* w_s = mu_w + (size_t)(s * H_CONST + h0) * K_MID;
+
+        for (int k0 = 0; k0 < K_MID; k0 += 32) {
+            // Load [64, 32] of mu_w into s_B (64 * 4 = 256 uint4s -> 2 per thread)
+            #pragma unroll
+            for (int iter = 0; iter < 2; ++iter) {
+                int idx = tid + iter * 128;
+                int r = idx >> 2;
+                int c8 = (idx & 3) << 3;
+                uint4 v = *reinterpret_cast<const uint4*>(w_s + (size_t)r * K_MID + k0 + c8);
+                *reinterpret_cast<uint4*>(&s_B[r][c8]) = v;
+            }
+            __syncthreads();
+
+            // 2 MMA steps of K=16 each
+            #pragma unroll
+            for (int kk = 0; kk < 32; kk += 16) {
+                const int ka = k0 + kk;
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A[wm0 + group    ][ka + tid4 * 2]);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A[wm0 + group + 8][ka + tid4 * 2]);
+                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A[wm0 + group    ][ka + tid4 * 2 + 8]);
+                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A[wm0 + group + 8][ka + tid4 * 2 + 8]);
+
+                #pragma unroll
+                for (int ni = 0; ni < 8; ++ni) {
+                    int n_row = ni * 8 + group;
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_B[n_row][kk + tid4 * 2]);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_B[n_row][kk + tid4 * 2 + 8]);
+                    mma_m16n8k16_bf16(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3], a0, a1, a2, a3, b0, b1);
+                }
+            }
+            __syncthreads();
+        }
+
+        // Fuse sigmoid(acc) * hyper_norm directly in registers (zero hc_mix_pre DRAM write!)
+        const size_t s_off = (size_t)s * H_CONST + h0;
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            int hc = ni * 8 + tid4 * 2;
+            if (gm_r0 < T) {
+                __nv_bfloat162 nm0 = *reinterpret_cast<const __nv_bfloat162*>(
+                    hyper_norm + (size_t)gm_r0 * HC_DIM + s_off + hc
+                );
+                float2 nmf0 = __bfloat1622float2(nm0);
+                float w0 = 1.0f / (1.0f + expf(-acc[ni][0]));
+                float w1 = 1.0f / (1.0f + expf(-acc[ni][1]));
+                out_acc[ni][0] = fmaf(w0, nmf0.x, out_acc[ni][0]);
+                out_acc[ni][1] = fmaf(w1, nmf0.y, out_acc[ni][1]);
+            }
+            if (gm_r1 < T) {
+                __nv_bfloat162 nm1 = *reinterpret_cast<const __nv_bfloat162*>(
+                    hyper_norm + (size_t)gm_r1 * HC_DIM + s_off + hc
+                );
+                float2 nmf1 = __bfloat1622float2(nm1);
+                float w2 = 1.0f / (1.0f + expf(-acc[ni][2]));
+                float w3 = 1.0f / (1.0f + expf(-acc[ni][3]));
+                out_acc[ni][2] = fmaf(w2, nmf1.x, out_acc[ni][2]);
+                out_acc[ni][3] = fmaf(w3, nmf1.y, out_acc[ni][3]);
+            }
+        }
+    }
+
+    // 3. Write 0.25 * out_acc to block_in [T, H_CONST]
+    #pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+        int hc = h0 + ni * 8 + tid4 * 2;
+        if (gm_r0 < T) {
+            *reinterpret_cast<__nv_bfloat162*>(block_in + (size_t)gm_r0 * H_CONST + hc) =
+                __floats2bfloat162_rn(out_acc[ni][0] * 0.25f, out_acc[ni][1] * 0.25f);
+        }
+        if (gm_r1 < T) {
+            *reinterpret_cast<__nv_bfloat162*>(block_in + (size_t)gm_r1 * H_CONST + hc) =
+                __floats2bfloat162_rn(out_acc[ni][2] * 0.25f, out_acc[ni][3] * 0.25f);
+        }
+    }
+}
+
+extern "C" void launch_hc_mix_up_streams_tc_bf16(
+    const void* hc_mid, const void* mu_w, const void* hyper_norm, void* block_in,
+    int T, int H, int K_mid
+) {
+    if (T <= 0) return;
+    dim3 grid(H / 64, (T + 63) / 64);
+    if (H == 2560 && K_mid == 320) {
+        hc_mix_up_streams_tc_bf16_kernel<2560, 320><<<grid, 128, 0, g_stream>>>(
+            (const __nv_bfloat16*)hc_mid, (const __nv_bfloat16*)mu_w,
+            (const __nv_bfloat16*)hyper_norm, (__nv_bfloat16*)block_in, T
+        );
+    } else if (H == 2048 && K_mid == 256) {
+        hc_mix_up_streams_tc_bf16_kernel<2048, 256><<<grid, 128, 0, g_stream>>>(
+            (const __nv_bfloat16*)hc_mid, (const __nv_bfloat16*)mu_w,
+            (const __nv_bfloat16*)hyper_norm, (__nv_bfloat16*)block_in, T
+        );
+    }
+}
+
 // Coalesced Skinny-MMA W8A16 FP8 Tensor-Core GEMM (264 GB/s = 96.7% GB10 peak BW!)
 // K_TILE=64 with 128-bit uint4 loads + warp-shuffle B distribution (zero SMEM for B, zero DRAM dequant!)
 template <int M_TILES, int WARPS>
