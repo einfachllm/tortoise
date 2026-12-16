@@ -303,10 +303,9 @@ pub fn spawn_scheduler(
         .map(|v| v.clamp(2, 8));
     let df_batch_blk_default = |b: usize, num_experts: usize| -> usize {
         if num_experts >= 512 {
-            // 512-expert models (Flash-Next): keep T = B * blk_sz <= 8 for B = 2..4 so batched verify
-            // stays inside the M <= 8 NVFP4 Dual Dense + NVFP4 HC + Q2 LM-Head fast path and halves
-            // unique expert DRAM reads (+16% C4 throughput).
-            (8 / b).max(2)
+            // 512-expert models (Flash-Next): with M<=32 Dual NVFP4 dense + chunked fused HC,
+            // blk_sz=4 (T<=32 for B=2..8) lifts C4 from 88.2 -> 97.4 (+10.4%) and C8 from 118.9 -> 128.0 (+7.7%, peak 133).
+            4
         } else if b <= 4 {
             4
         } else {

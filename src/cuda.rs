@@ -637,7 +637,14 @@ impl CublasHandle {
             LinearWeight::Nvfp4(nw) => self.linear_nvfp4_nt(m, nw, a, c, out_f32, scratch_bf16),
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
             LinearWeight::Dual { fp8, nvfp4 } => {
-                if m <= 8 {
+                static DUAL_NVFP4_MAX_M: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+                let max_m = *DUAL_NVFP4_MAX_M.get_or_init(|| {
+                    std::env::var("TORTOISE_DUAL_NVFP4_MAX_M")
+                        .ok()
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .unwrap_or(32)
+                });
+                if m <= max_m {
                     self.linear_nvfp4_nt(m, nvfp4, a, c, out_f32, scratch_bf16)
                 } else {
                     self.linear_fp8_nt(m, fp8, a, c, out_f32, scratch_bf16)
