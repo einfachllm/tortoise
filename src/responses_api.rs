@@ -70,6 +70,7 @@ pub struct AppState {
     pub tokenizer: Arc<Qwen4Tokenizer>,
     pub model_name: String,
     pub is_flash_next: bool,
+    pub telemetry: Arc<crate::telemetry::Telemetry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -543,8 +544,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/tokenize", post(crate::chat_completions::tokenize_text))
         .route("/v1/models", get(list_models))
         .route("/models", get(list_models))
+        .route("/v1/telemetry", get(get_telemetry))
+        .route("/telemetry", get(get_telemetry))
         .route("/health", get(health))
         .with_state(state)
+}
+
+async fn get_telemetry(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.telemetry.snapshot())
 }
 
 async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -668,6 +675,8 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
                     );
                 }
                 info!("resp={} cached={} delta={} prefill={:.1}ms out={} decode={:.1} tok/s", resp_id, cached_tokens + prefix_cached, delta_len, prefill_ms, out_n, decode_tok_s);
+                let status = if !output_items.is_empty() { "Tool calls" } else if eos { "Done" } else { "Limit" };
+                state.telemetry.record_completed_request("responses", status, cached_tokens + delta_len, cached_tokens + prefix_cached, out_n, decode_tok_s, prefill_ms);
                 break;
             }
             JobEvent::Error(m) => return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({"error": {"message": m}}))),
@@ -915,6 +924,8 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
                     resp_id, delta_len, prefill_ms, out_n, decode_tok_s,
                     parser.thinking_accum.len(), parser.text_accum.len(), tool_summaries
                 );
+                let status = if !tool_summaries.is_empty() { "Tool calls" } else if eos { "Done" } else { "Limit" };
+                state.telemetry.record_completed_request("responses", status, cached_tokens + delta_len, cached_tokens + prefix_cached, out_n, decode_tok_s, prefill_ms);
                 break;
             }
             JobEvent::Error(m) => {

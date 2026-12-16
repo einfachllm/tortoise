@@ -13,8 +13,8 @@ use crate::safetensors::{Fp8Weight, LinearWeight};
 
 pub const DFLASH_LAYERS: usize = 5;
 pub const DFLASH_BLOCK_SIZE: usize = 8;
-pub const DFLASH_MAX_BATCH_T: usize = 32;
-pub const DFLASH_MAX_BATCH_SLOTS: usize = 24;
+pub const DFLASH_MAX_BATCH_T: usize = 64;
+pub const DFLASH_MAX_BATCH_SLOTS: usize = 56;
 pub const DFLASH_MASK_TOKEN_ID: i32 = 248077;
 pub const DFLASH_SLIDING_WINDOW: usize = 2048;
 pub const DFLASH_SELECTOR_RANK: usize = 256;
@@ -456,6 +456,66 @@ impl DFlash2Model {
         Ok(())
     }
 
+    /// Batched context ingest for `B` slots whose target taps live contiguously in `taps_base_ptr`
+    /// (`[total_t, 5 * H]`). Reads `fc` and `k_proj`/`v_proj` weights ONCE instead of `B` times!
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_context_batch(
+        &self,
+        cublas: &CublasHandle,
+        scratch: &DeviceBuf,
+        ws: &DFlash2Workspace,
+        caches: &mut [&mut DFlash2Cache],
+        taps_base_ptr: *const c_void,
+        row_offsets: &[usize],
+        n_accepts: &[usize],
+        start_positions: &[usize],
+        total_t: usize,
+    ) -> Result<()> {
+        let b = caches.len();
+        if b == 0 || total_t == 0 { return Ok(()); }
+        let ti = total_t as i32;
+        let h = self.config.hidden_size as i32;
+        let kv_dim = self.config.kv_dim();
+        let kv_dim_i = kv_dim as i32;
+        let q_heads = self.config.num_attention_heads as i32;
+        let kv_heads = self.config.num_key_value_heads as i32;
+        let eps = self.config.rms_norm_eps;
+        let rope_theta = self.config.rope_theta;
+        let win = self.config.sliding_window as i32;
+
+        cublas.linear_fp8_nt(ti, &self.fc, taps_base_ptr, ws.ctx_proj.as_mut_ptr(), false, scratch)?;
+        unsafe {
+            launch_rmsnorm_plain_bf16(ws.ctx_proj.as_ptr(), self.hidden_norm.as_ptr(), ws.ctx_proj.as_mut_ptr(), ti, h, eps);
+        }
+        for (l, layer) in self.layers.iter().enumerate() {
+            cublas.linear_bf16_nt(ti, kv_dim_i, h, ws.ctx_proj.as_ptr(), layer.k_proj.as_ptr(), ws.ctx_k.as_mut_ptr(), false)?;
+            cublas.linear_bf16_nt(ti, kv_dim_i, h, ws.ctx_proj.as_ptr(), layer.v_proj.as_ptr(), ws.ctx_v.as_mut_ptr(), false)?;
+            for i in 0..b {
+                let n = n_accepts[i];
+                if n == 0 { continue; }
+                let off_bytes = row_offsets[i] * kv_dim * 2;
+                unsafe {
+                    let k_ptr = (ws.ctx_k.as_mut_ptr() as *mut u8).add(off_bytes) as *mut c_void;
+                    let v_ptr = (ws.ctx_v.as_ptr() as *const u8).add(off_bytes) as *const c_void;
+                    launch_dflash_qk_norm_rope_bf16(
+                        std::ptr::null_mut(), k_ptr,
+                        std::ptr::null(), layer.k_norm.as_ptr(),
+                        n as i32, q_heads, kv_heads, start_positions[i] as i32, std::ptr::null(), eps, rope_theta,
+                    );
+                    launch_dflash_kv_write_bf16(
+                        k_ptr as *const c_void, v_ptr,
+                        caches[i].k_caches[l].as_mut_ptr(), caches[i].v_caches[l].as_mut_ptr(),
+                        n as i32, kv_dim_i, start_positions[i] as i32, win,
+                    );
+                }
+            }
+        }
+        for i in 0..b {
+            caches[i].ctx_len = start_positions[i] + n_accepts[i];
+        }
+        Ok(())
+    }
+
     fn execute_draft_ops(
         &self,
         target: &EngineModel,
@@ -837,13 +897,14 @@ impl DFlash2Model {
             0
         };
 
-        if use_graph && (ws.batch_draft_graphs.contains_key(&key) || hits >= 2) {
+        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 4 };
+        if use_graph && (ws.batch_draft_graphs.contains_key(&key) || hits >= capture_min) {
             let pos_bytes = unsafe { std::slice::from_raw_parts(pos_i32.as_ptr() as *const u8, b * 4) };
             let ctx_bytes = unsafe { std::slice::from_raw_parts(ctx_i32.as_ptr() as *const u8, b * 4) };
             ws.d_pos.copy_from_host_async(pos_bytes)?;
             ws.d_ctx_len.copy_from_host_async(ctx_bytes)?;
             if !ws.batch_draft_graphs.contains_key(&key) {
-                if ws.batch_draft_graphs.len() >= 24 {
+                if ws.batch_draft_graphs.len() >= 48 {
                     ws.batch_draft_graphs.clear();
                     ws.batch_draft_hits.clear();
                 }
@@ -866,5 +927,55 @@ impl DFlash2Model {
             out.push(flat_ids[i * blk_sz..(i + 1) * blk_sz].to_vec());
         }
         Ok(out)
+    }
+
+    /// Confidence-trimmed batched draft: runs `draft_batch(..., max_block_size)`, reads the top-16
+    /// draft logits (`<= 3.5 KB`), and computes each slot's confident verify length `2..=max_block_size`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_batch_adaptive(
+        &self,
+        target: &EngineModel,
+        target_deq_scratch: &DeviceBuf,
+        ws: &mut DFlash2Workspace,
+        caches: &[&DFlash2Cache],
+        slot_indices: &[usize],
+        anchor_toks: &[i32],
+        anchor_positions: &[usize],
+        max_block_size: usize,
+        trim_thresh: f32,
+    ) -> Result<(Vec<Vec<i32>>, Vec<usize>)> {
+        let b = caches.len();
+        let max_blk = max_block_size.clamp(2, DFLASH_BLOCK_SIZE);
+        let drafts = self.draft_batch(
+            target, target_deq_scratch, ws, caches,
+            slot_indices, anchor_toks, anchor_positions, max_blk,
+        )?;
+        let slots_per = max_blk - 1;
+        let total_slots = b * slots_per;
+        let mut topk_vals = vec![0.0f32; total_slots * DFLASH_SELECTOR_TOPK];
+        let v_bytes = unsafe { std::slice::from_raw_parts_mut(topk_vals.as_mut_ptr() as *mut u8, topk_vals.len() * 4) };
+        ws.topk_vals.copy_to_host(v_bytes)?;
+
+        let mut lens = Vec::with_capacity(b);
+        for i in 0..b {
+            let mut cum_p = 1.0f32;
+            let mut keep = 1usize; // anchor token
+            for s in 0..slots_per {
+                let row = &topk_vals[(i * slots_per + s) * DFLASH_SELECTOR_TOPK..(i * slots_per + s + 1) * DFLASH_SELECTOR_TOPK];
+                let mut max_v = f32::NEG_INFINITY;
+                for &v in row { if v > max_v { max_v = v; } }
+                let mut sum_e = 0.0f32;
+                for &v in row { sum_e += (v - max_v).exp(); }
+                let p_top1 = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+                cum_p *= p_top1;
+                if keep == 1 || cum_p >= trim_thresh {
+                    keep += 1;
+                } else {
+                    break;
+                }
+            }
+            lens.push(keep.clamp(2, max_blk));
+        }
+        Ok((drafts, lens))
     }
 }

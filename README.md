@@ -38,7 +38,7 @@
 - **Blackwell-native NVFP4 & MXFP8 kernels** — Custom `sm_121` / `sm_120` CUDA kernels with dual-resident NVFP4/FP8 weights for high-speed decode while preserving FP8 NLL fidelity.
 - **Built-in speculative decoding** — Auto-installed **DFlash2** drafters + CPU **Suffix Automaton** (and native MTP), CUDA-graphed for both single-stream (`B=1`) and multi-agent (`B=2..8`) serving.
 - **Long context & instant prefix replay** — **270K** default context (up to **1M** on `Qwen4-35B-A3B`), **~6,000 tok/s** cold prefill, and **0.03–0.08 s** cached replay (**3.15M–4.95M tok/s** @ 262K).
-- **Zero-config guided CLI** — One `tortoise` binary handles model selection, Hugging Face downloads, hardware diagnostics (`tortoise doctor`), and server launch.
+- **Zero-config guided CLI & Rosa terminal dashboard** — One `tortoise` binary handles model selection, Hugging Face downloads, hardware diagnostics (`tortoise doctor`), and launches a live **Rosa** terminal dashboard (throughput & speculative sparklines, GPU/RAM/CPU, KV sessions, recent requests; attach from another terminal via `tortoise monitor`, or disable with `--no-tui`).
 - **Drop-in OpenAI-compatible API** — Works out of the box with coding tools and chat apps (Claude Code, Kilo Code, OpenAI SDK, etc.) via `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/models`.
 
 ## Performance
@@ -49,7 +49,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | :--- | :--- | :--- |
 | **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
 | **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **76.7 tok/s** code *(peak 81.3)* · **45.0** prose · **106.0** structured (`15/15` gates) |
-| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **69.8 C2** · **100.7 C4** · **128.3 C8 tok/s** *(peak 133, 8 tiered slots)* |
+| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **72.8 C2** · **112.6 C4** *(peak 114.7)* · **148.2 C8 tok/s** *(peak 148.4, 8 tiered slots)* |
 | **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **~3,299–3,365 tok/s** cold (32K–262K; 262K in 79.5 s) · **0.08 s** cached replay (**3.15M tok/s** @ 262K) |
 | **Loading time** | **~20 s** | **~75–84 s** |
 | **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, 8 tiered slots: 4×270K + 4×32K)* |
@@ -107,6 +107,7 @@ curl http://localhost:8089/v1/models
 | `tortoise models` | List supported models, sizes, and local download status |
 | `tortoise pull qwen4` | Download a model and its DFlash2 drafter without starting the server |
 | `tortoise doctor` | Check GPU, memory, disk space, Hugging Face CLI, and port |
+| `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (`--url`, `--demo`) |
 | `tortoise config` | View or update saved settings (`--models-dir`, `--host`, `--port`, `--reset`) |
 | `tortoise serve ...` | Advanced: pass raw low-level engine flags directly |
 
@@ -138,8 +139,8 @@ pip install -U huggingface_hub
 hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
 
-# Headless / systemd (never prompts):
-TORTOISE_NO_PROMPT=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
+# Headless / systemd (never prompts, disables TUI):
+TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 ```
 
 `tortoise-start` and environment variables (`MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `EXPERT_CACHE_GB`, `TORTOISE_NO_PROMPT=1`) remain fully supported. Full reference: [`docs/RUNNING.md`](docs/RUNNING.md).
