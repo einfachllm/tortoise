@@ -371,6 +371,31 @@ impl EngineModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_batch_dflash(
+        &self,
+        ws: &mut EngineWorkspace,
+        caches: &mut [&mut EngineCache],
+        slot_indices: &[usize],
+        blk_sz: usize,
+        start_positions: &[usize],
+        n_accepts: &[usize],
+        old_ples: &[[i32; 2]],
+        drafts: &[Vec<i32>],
+    ) -> Result<()> {
+        match (self, ws) {
+            (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => {
+                let mut inner: Vec<&mut qwen4::SessionCache> = caches
+                    .iter_mut()
+                    .map(|c| match c {
+                        EngineCache::Qwen4(sc) => sc,
+                    })
+                    .collect();
+                m.rollback_batch_dflash(w, &mut inner, slot_indices, blk_sz, start_positions, n_accepts, old_ples, drafts)
+            }
+        }
+    }
+
     pub fn verify_batch_mtp1(
         &self,
         ws: &mut EngineWorkspace,

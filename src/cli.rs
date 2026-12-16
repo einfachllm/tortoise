@@ -33,6 +33,8 @@ pub enum CliCommand {
     Models(ModelsArgs),
     /// Check GPU, memory, disk space, Hugging Face CLI, and port availability
     Doctor,
+    /// Open the live Rosa terminal dashboard attached to a running Tortoise server
+    Monitor(MonitorArgs),
     /// View or update saved Tortoise preferences (~/.config/tortoise/config.json)
     Config(ConfigArgs),
     /// Advanced: start the engine directly with raw low-level flags
@@ -70,6 +72,19 @@ pub struct RunArgs {
     /// Never ask interactive questions (auto-download if missing)
     #[arg(long)]
     pub no_prompt: bool,
+    /// Disable the live Rosa terminal dashboard (print standard logs instead)
+    #[arg(long)]
+    pub no_tui: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct MonitorArgs {
+    /// Server base URL or telemetry endpoint (default: http://127.0.0.1:8089)
+    #[arg(long, default_value = "http://127.0.0.1:8089")]
+    pub url: String,
+    /// Preview the Rosa dashboard with sample telemetry (no running server required)
+    #[arg(long)]
+    pub demo: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -776,6 +791,7 @@ pub fn build_serve_args_for_dir(
         selftest_prefill: false,
         expert_cache_gb,
         print_config: false,
+        no_tui: false,
     })
 }
 

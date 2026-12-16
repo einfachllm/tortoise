@@ -229,6 +229,80 @@ extern "C" {
         ssm_in_fp16: *const c_void, ssm_out_fp16: *mut c_void, ssm_backup_fp16: *mut c_void,
         out: *mut c_void, t: i32, k_heads: i32, v_heads: i32,
     );
+    pub fn launch_dilated_conv1d_rollback_bf16(
+        x: *const c_void, state_in: *const c_void, state_out: *mut c_void,
+        d_n_accept: *const i32, blk_sz: i32, c: i32, kernel_size: i32, dilation: i32,
+    );
+    pub fn launch_causal_conv1d_rollback_bf16(
+        x: *const c_void, state_in: *const c_void, state_out: *mut c_void,
+        d_n_accept: *const i32, blk_sz: i32, c: i32,
+    );
+    pub fn launch_gdn_recurrent_bf16_rollback(
+        qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
+        a_log: *const c_void, dt_bias: *const c_void,
+        ssm_in_fp16: *const c_void, ssm_out_fp16: *mut c_void,
+        d_n_accept: *const i32, blk_sz: i32, k_heads: i32, v_heads: i32,
+    );
+    pub fn launch_dilated_conv1d_silu_bf16_varlen(
+        x_base: *const c_void, weight: *const c_void, state: *mut c_void, out_base: *mut c_void,
+        d_row: *const i32, d_len: *const i32, c: i32, kernel_size: i32, dilation: i32,
+    );
+    pub fn launch_dilated_conv1d_rollback_bf16_varlen(
+        x_base: *const c_void, state_in: *const c_void, state_out: *mut c_void,
+        d_row: *const i32, d_len: *const i32, d_n_accept: *const i32,
+        c: i32, kernel_size: i32, dilation: i32,
+    );
+    pub fn launch_causal_conv1d_silu_bf16_varlen(
+        x_base: *const c_void, weight: *const c_void, state: *mut c_void, out_base: *mut c_void,
+        d_row: *const i32, d_len: *const i32, c: i32,
+    );
+    pub fn launch_causal_conv1d_rollback_bf16_varlen(
+        x_base: *const c_void, state_in: *const c_void, state_out: *mut c_void,
+        d_row: *const i32, d_len: *const i32, d_n_accept: *const i32, c: i32,
+    );
+    pub fn launch_gdn_recurrent_bf16_io_varlen(
+        qkv_base: *const c_void, a_base: *const c_void, b_base: *const c_void,
+        a_log: *const c_void, dt_bias: *const c_void,
+        ssm_in_fp16: *const c_void, ssm_out_fp16: *mut c_void, ssm_backup_fp16: *mut c_void, out_base: *mut c_void,
+        d_row: *const i32, d_len: *const i32, k_heads: i32, v_heads: i32,
+    );
+    pub fn launch_gdn_recurrent_bf16_rollback_varlen(
+        qkv_base: *const c_void, a_base: *const c_void, b_base: *const c_void,
+        a_log: *const c_void, dt_bias: *const c_void,
+        ssm_in_fp16: *const c_void, ssm_out_fp16: *mut c_void,
+        d_row: *const i32, d_len: *const i32, d_n_accept: *const i32,
+        k_heads: i32, v_heads: i32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_fp8_varlen(
+        q_base: *mut c_void, k_base: *const c_void, v_base: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_cache_fp8: *mut u8, v_cache_fp8: *mut u8, k_scale: *mut f32, v_scale: *mut f32,
+        max_blk: i32, num_q_heads: i32, d_pos: *const i32, d_row: *const i32, d_len: *const i32,
+        eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_idx_q_norm_rope_and_k_compress_fp8_varlen(
+        qk_base: *const c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
+        out_q_base: *mut c_void, pending_k_bf16: *mut c_void, idx_k_cache: *mut u8, idx_k_scale: *mut f32,
+        max_blk: i32, d_pos: *const i32, d_row: *const i32, d_len: *const i32,
+        eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_attention_sparse_fp8_varlen(
+        q_base: *const c_void, q_idx_base: *const c_void,
+        k_cache_fp8: *const u8, v_cache_fp8: *const u8,
+        k_scale: *const f32, v_scale: *const f32,
+        idx_k_cache: *const u8, idx_k_scale: *const f32,
+        idx_scores: *mut f32, idx_top_blocks: *mut i32,
+        out_base: *mut c_void, max_blk: i32, num_q_heads: i32,
+        d_pos: *const i32, d_row: *const i32, d_len: *const i32,
+    );
+    pub fn launch_moe_nvfp4_grouped_small_t_varlen(
+        x: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
+        w_gate: *const u8, s_gate: *const u8, s2_gate: *const f32,
+        w_up: *const u8, s_up: *const u8, s2_up: *const f32,
+        w_down: *const u8, s_down: *const u8, s2_down: *const f32,
+        group_buf: *mut i32, out_inter: *mut c_void, acc_f32: *mut f32, out: *mut c_void,
+        t_bucket: i32, d_active_t: *const i32, top_k: i32, h: i32, inter_dim: i32,
+    );
     pub fn launch_rmsnorm_gated_sigmoid_bf16(
         x: *const c_void, z: *const c_void, weight: *const c_void, out: *mut c_void,
         t: i32, num_heads: i32, head_dim: i32, eps: f32,
@@ -646,7 +720,7 @@ impl CublasHandle {
                     std::env::var("TORTOISE_DUAL_NVFP4_MAX_M")
                         .ok()
                         .and_then(|v| v.parse::<i32>().ok())
-                        .unwrap_or(32)
+                        .unwrap_or(64)
                 });
                 if m <= max_m {
                     self.linear_nvfp4_nt(m, nvfp4, a, c, out_f32, scratch_bf16)
@@ -656,9 +730,9 @@ impl CublasHandle {
             }
             LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
             LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
-                // Q2 screen + BF16 rescore is optimal for M=1..8 (single pass over 127 MB Q2 weights).
-                // For M>8 (batched DFlash2 verify at T=12..32), a single cuBLAS BF16 Tensor-Core GEMM
-                // reads the 1.0 GB BF16 LM-head once (~4 ms) vs 12-18 ms for chunked Q2 passes.
+                // Q2 screen + BF16 rescore is optimal for M=1..16 (single pass over 127 MB Q2 weights).
+                // For M>16 (batched DFlash2 verify at T=24..48), a single cuBLAS BF16 Tensor-Core GEMM
+                // beats chunked Q2 and FP8 (which needs a separate scale_outer_f32 pass on 248K vocab).
                 if out_f32 && (*k == 2048 || *k == 2560) && (1..=16).contains(&m) {
                     let mut off = 0i32;
                     while off < m {

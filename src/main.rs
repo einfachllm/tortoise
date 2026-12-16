@@ -11,11 +11,15 @@ mod safetensors;
 mod scheduler;
 mod selftest;
 mod suffix;
+mod telemetry;
 mod tokenizer;
+mod tui;
 
 use anyhow::Result;
 use clap::Parser;
+use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::info;
 
@@ -27,7 +31,29 @@ use crate::mtp::MtpModel;
 use crate::responses_api::{build_router, AppState};
 use crate::safetensors::{DenseSchedule, LinearDtype};
 use crate::scheduler::{spawn_scheduler, SchedulerConfig};
+use crate::telemetry::Telemetry;
 use crate::tokenizer::Qwen4Tokenizer;
+
+static LOG_MUTED: AtomicBool = AtomicBool::new(false);
+
+struct GatedStdout;
+
+impl io::Write for GatedStdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if LOG_MUTED.load(Ordering::Relaxed) {
+            Ok(buf.len())
+        } else {
+            io::stdout().write(buf)
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if LOG_MUTED.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            io::stdout().flush()
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "qwen4-engine", about = "Dedicated Rust+CUDA inference engine for Qwen4 / Qwen3.8-Flash-Next (OpenAI Responses & Chat API)")]
@@ -85,6 +111,9 @@ pub struct ServeArgs {
     /// Parse config.json and print architecture + MoE memory/SSD cache plan, then exit without loading weights.
     #[arg(long)]
     pub print_config: bool,
+    /// Disable the live Rosa terminal dashboard (print standard logs instead).
+    #[arg(long)]
+    pub no_tui: bool,
 }
 
 #[tokio::main]
@@ -104,11 +133,14 @@ async fn main() -> Result<()> {
     match parsed.command {
         Some(cli::CliCommand::Models(a)) => cli::run_models_cmd(a),
         Some(cli::CliCommand::Doctor) => cli::run_doctor_cmd(),
+        Some(cli::CliCommand::Monitor(a)) => tui::run_remote_monitor(a.url, a.demo).await,
         Some(cli::CliCommand::Config(a)) => cli::run_config_cmd(a),
         Some(cli::CliCommand::Pull(a)) => cli::run_pull_cmd(a),
         Some(cli::CliCommand::Serve(args)) => run_server(args, false).await,
         Some(cli::CliCommand::Run(run_args)) => {
-            if let Some(args) = cli::resolve_guided_or_run(Some(run_args))? {
+            let no_tui = run_args.no_tui;
+            if let Some(mut args) = cli::resolve_guided_or_run(Some(run_args))? {
+                args.no_tui = no_tui;
                 run_server(args, true).await
             } else {
                 Ok(())
@@ -126,6 +158,7 @@ async fn main() -> Result<()> {
 
 async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
     let _ = tracing_subscriber::fmt()
+        .with_writer(|| GatedStdout)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .try_init();
 
@@ -224,6 +257,29 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         None
     };
     let is_flash_next = model.config().model_type == "qwen4_exp";
+    let model_name = args
+        .model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "qwen4-35b-a3b-nvfp4".to_string());
+    let (drafter_label, drafter_max_k) = match (&dflash, &mtp, args.suffix) {
+        (Some((_, blk)), _, true) => ("DFlash2 + SAM".to_string(), blk.saturating_sub(1)),
+        (Some((_, blk)), _, false) => ("DFlash2".to_string(), blk.saturating_sub(1)),
+        (None, Some((_, k)), true) => (format!("MTP-{} + SAM", k), *k),
+        (None, Some((_, k)), false) => (format!("MTP-{}", k), *k),
+        (None, None, true) => ("SAM".to_string(), 7),
+        (None, None, false) => ("None".to_string(), 0),
+    };
+    let telemetry = Telemetry::new(
+        model_name.clone(),
+        drafter_label,
+        drafter_max_k,
+        args.host.clone(),
+        args.port,
+        args.max_slots.clamp(1, 8),
+        args.max_context,
+    );
     let scheduler = spawn_scheduler(
         model,
         dflash,
@@ -237,23 +293,50 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             prefill_batch_tokens: args.prefill_batch_tokens,
             use_suffix: args.suffix,
         },
+        telemetry.clone(),
     )?;
 
-    let model_name = args
-        .model_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "qwen4-35b-a3b-nvfp4".to_string());
-    let state = Arc::new(AppState { scheduler, tokenizer, model_name: model_name.clone(), is_flash_next });
+    let state = Arc::new(AppState {
+        scheduler,
+        tokenizer,
+        model_name: model_name.clone(),
+        is_flash_next,
+        telemetry: telemetry.clone(),
+    });
     let app = build_router(state);
 
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     info!("qwen4-engine listening on http://{} (OpenAI Responses API: POST /v1/responses, Chat Completions: POST /v1/chat/completions)", addr);
-    if show_ready_card {
-        cli::print_ready_card(&args.host, args.port, &model_name);
+
+    let env_no_tui = std::env::var("TORTOISE_NO_TUI")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false);
+    let use_tui = show_ready_card && !args.no_tui && !env_no_tui && tui::is_tty_stdout();
+
+    if use_tui {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_tui = shutdown.clone();
+        let sh_srv = shutdown.clone();
+        LOG_MUTED.store(true, Ordering::Relaxed);
+        let tui_task = tokio::spawn(async move {
+            tui::run_live_tui(telemetry, sh_tui).await;
+        });
+        let server_res = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                sh_srv.store(true, Ordering::Relaxed);
+            })
+            .await;
+        shutdown.store(true, Ordering::Relaxed);
+        let _ = tui_task.await;
+        LOG_MUTED.store(false, Ordering::Relaxed);
+        server_res?;
+    } else {
+        if show_ready_card {
+            cli::print_ready_card(&args.host, args.port, &model_name);
+        }
+        axum::serve(listener, app).await?;
     }
-    axum::serve(listener, app).await?;
     Ok(())
 }

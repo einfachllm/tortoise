@@ -27,7 +27,7 @@ pub const HC_DIM: usize = H * HC_COUNT; // 8192
 pub const HC_LOWRANK: usize = 256;
 pub const NUM_LAYERS: usize = 40;
 pub const VOCAB_SIZE: usize = 248320;
-pub const MAX_BATCH_VERIFY_T: usize = 32;
+pub const MAX_BATCH_VERIFY_T: usize = 64;
 pub const MAX_VERIFY_K: usize = 16;
 pub const RMS_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10_000_000.0;
@@ -1090,6 +1090,9 @@ pub(crate) struct PrefillSeg<'a> {
     pub start_pos: usize,
     /// Device position pointer (CUDA-graph decode) or null to use `start_pos`
     pub d_pos: *const i32,
+    /// Optional device row offset & length pointers for variable-length CUDA-graphed verify
+    pub d_row: *const i32,
+    pub d_len: *const i32,
 }
 
 pub struct Workspace {
@@ -1097,12 +1100,22 @@ pub struct Workspace {
     pub token_ids: DeviceBuf,
     pub d_pos: DeviceBuf,
     pub d_batch_pos: DeviceBuf,      // [8] i32
+    pub d_batch_row: DeviceBuf,      // [8] i32
+    pub d_batch_len: DeviceBuf,      // [8] i32
+    pub d_batch_active_t: DeviceBuf, // [1] i32
+    pub d_batch_n_accept: DeviceBuf, // [8] i32
     pub batch_ptrs_dev: DeviceBuf,   // [(1 + NUM_LAYERS * 4) * 8] u64
     pub decode_graphs: Vec<Option<CudaGraphExec>>,       // 1 persistent CUDA graph per slot (T=1)
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
     pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=8 speculative verify CUDA Graph [slot][k_blk]
     pub batch_verify_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>, // persistent batched DFlash2 verify graphs keyed by (slot_indices, blk_sz)
     pub batch_verify_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,            // hit counts so 1-step tail transitions don't waste capture time
+    pub batch_rollback_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>,
+    pub batch_rollback_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,
+    pub batch_varlen_graphs: std::collections::HashMap<(Vec<usize>, usize, usize), CudaGraphExec>, // (slot_indices, t_bucket, max_blk)
+    pub batch_varlen_hits: std::collections::HashMap<(Vec<usize>, usize, usize), u32>,
+    pub batch_varlen_rollback_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>,
+    pub batch_varlen_rollback_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,
     pub ple_host_buf: Vec<u8>,       // reusable host scratch for PLE gather (zero allocs!)
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
@@ -1227,12 +1240,22 @@ impl Workspace {
             token_ids: DeviceBuf::alloc(max_t * 4)?,
             d_pos: DeviceBuf::alloc(4)?,
             d_batch_pos: DeviceBuf::alloc(8 * 4)?,
+            d_batch_row: DeviceBuf::alloc(8 * 4)?,
+            d_batch_len: DeviceBuf::alloc(8 * 4)?,
+            d_batch_active_t: DeviceBuf::alloc(4)?,
+            d_batch_n_accept: DeviceBuf::alloc(8 * 4)?,
             batch_ptrs_dev: DeviceBuf::alloc((1 + num_layers * 7) * 8 * 8)?,
             decode_graphs: (0..8).map(|_| None).collect(),
             batch_decode_graphs: (0..9).map(|_| None).collect(),
             verify_graphs: (0..8).map(|_| (0..=MAX_VERIFY_K).map(|_| None).collect()).collect(),
             batch_verify_graphs: std::collections::HashMap::new(),
             batch_verify_hits: std::collections::HashMap::new(),
+            batch_rollback_graphs: std::collections::HashMap::new(),
+            batch_rollback_hits: std::collections::HashMap::new(),
+            batch_varlen_graphs: std::collections::HashMap::new(),
+            batch_varlen_hits: std::collections::HashMap::new(),
+            batch_varlen_rollback_graphs: std::collections::HashMap::new(),
+            batch_varlen_rollback_hits: std::collections::HashMap::new(),
             ple_host_buf: Vec::with_capacity(max_t * h * 2),
 
             hyper: DeviceBuf::alloc(max_t * hc_dim * 2)?,
@@ -1341,7 +1364,14 @@ impl Qwen4Model {
         let is_h2560 = h == 2560 && hc_lowrank == 320;
 
         if is_h2560 {
-            if t <= 32 {
+            static HC_CHUNK_MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let hc_chunk_max_t = *HC_CHUNK_MAX_T.get_or_init(|| {
+                std::env::var("TORTOISE_HC_CHUNK_MAX_T")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(8)
+            });
+            if t <= hc_chunk_max_t {
                 if let (LinearWeight::Dual { nvfp4: md, .. }, LinearWeight::Dual { fp8: mu_fp8, .. }) = (&hc.mix_down, &hc.mix_up) {
                     let mut off = 0usize;
                     while off < t {
@@ -1904,6 +1934,7 @@ impl Qwen4Model {
         s2_down: &DeviceBuf,
         t: usize,
         slot_remap: Option<&FxHashMap<usize, usize>>,
+        d_active_t: *const i32,
     ) -> Result<()> {
         let ti = t as i32;
         let h = self.config.hidden_size;
@@ -1916,15 +1947,27 @@ impl Qwen4Model {
 
         if (2..=64).contains(&t) {
             unsafe {
-                launch_moe_nvfp4_grouped_small_t(
-                    ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
-                    w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(), s2_gate.as_f32_ptr(),
-                    w_gate_up.as_u8_ptr().add(gw_bytes), s_gate_up.as_u8_ptr().add(gs_bytes), s2_up.as_f32_ptr(),
-                    w_down.as_u8_ptr(), s_down.as_u8_ptr(), s2_down.as_f32_ptr(),
-                    ws.moe_group_buf.as_mut_i32_ptr(), ws.moe_inter.as_mut_ptr(),
-                    ws.moe_acc_f32.as_mut_f32_ptr(), ws.block_out.as_mut_ptr(),
-                    ti, top_k as i32, h as i32, moe_inter as i32,
-                );
+                if !d_active_t.is_null() {
+                    launch_moe_nvfp4_grouped_small_t_varlen(
+                        ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                        w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(), s2_gate.as_f32_ptr(),
+                        w_gate_up.as_u8_ptr().add(gw_bytes), s_gate_up.as_u8_ptr().add(gs_bytes), s2_up.as_f32_ptr(),
+                        w_down.as_u8_ptr(), s_down.as_u8_ptr(), s2_down.as_f32_ptr(),
+                        ws.moe_group_buf.as_mut_i32_ptr(), ws.moe_inter.as_mut_ptr(),
+                        ws.moe_acc_f32.as_mut_f32_ptr(), ws.block_out.as_mut_ptr(),
+                        ti, d_active_t, top_k as i32, h as i32, moe_inter as i32,
+                    );
+                } else {
+                    launch_moe_nvfp4_grouped_small_t(
+                        ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                        w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(), s2_gate.as_f32_ptr(),
+                        w_gate_up.as_u8_ptr().add(gw_bytes), s_gate_up.as_u8_ptr().add(gs_bytes), s2_up.as_f32_ptr(),
+                        w_down.as_u8_ptr(), s_down.as_u8_ptr(), s2_down.as_f32_ptr(),
+                        ws.moe_group_buf.as_mut_i32_ptr(), ws.moe_inter.as_mut_ptr(),
+                        ws.moe_acc_f32.as_mut_f32_ptr(), ws.block_out.as_mut_ptr(),
+                        ti, top_k as i32, h as i32, moe_inter as i32,
+                    );
+                }
             }
         } else if t <= 64 {
             unsafe {
@@ -2147,7 +2190,7 @@ impl Qwen4Model {
         Ok(())
     }
 
-    fn run_moe(&self, ws: &Workspace, layer: &LayerWeights, t: usize) -> Result<()> {
+    fn run_moe(&self, ws: &Workspace, layer: &LayerWeights, t: usize, d_active_t: *const i32) -> Result<()> {
         let ti = t as i32;
         let h = self.config.hidden_size;
         let num_experts = self.config.num_experts;
@@ -2167,7 +2210,7 @@ impl Qwen4Model {
                     ws,
                     &exp.w_gate_up, &exp.s_gate_up, &exp.s_gate_up_swz, &exp.s2_gate, &exp.s2_up,
                     &exp.w_down, &exp.s_down, &exp.s_down_swz, &exp.s2_down,
-                    t, None,
+                    t, None, d_active_t,
                 )?;
             }
             LayerExperts::SsdTiered { layer_idx } => {
@@ -2205,6 +2248,7 @@ impl Qwen4Model {
                     &bufs.w_down, &bufs.s_down, &bufs.s_down_swz, &bufs.s2_down,
                     t,
                     if t > 64 { Some(&remap) } else { None },
+                    d_active_t,
                 );
                 // Ensure GPU kernels finish reading pinned slots before unpinning for the next layer.
                 let sync_res = sync();
@@ -2233,8 +2277,8 @@ impl Qwen4Model {
         start_pos: usize, d_pos: *const i32, compute_logits: bool,
         record_taps: bool, record_rollback: bool,
     ) -> Result<()> {
-        let segs = [PrefillSeg { cache, row: 0, len: t, start_pos, d_pos }];
-        self.execute_forward_ops_segs(ws, &segs, t, compute_logits, None, record_taps, record_rollback)
+        let segs = [PrefillSeg { cache, row: 0, len: t, start_pos, d_pos, d_row: std::ptr::null(), d_len: std::ptr::null() }];
+        self.execute_forward_ops_segs(ws, &segs, t, compute_logits, None, record_taps, record_rollback, std::ptr::null())
     }
 
     /// Forward pass over `t` packed tokens belonging to one or more sequences (`segs`).
@@ -2250,10 +2294,10 @@ impl Qwen4Model {
     fn execute_forward_ops_segs(
         &self, ws: &Workspace, segs: &[PrefillSeg], t: usize,
         compute_logits: bool, seg_logits: Option<&[usize]>,
-        record_taps: bool, record_rollback: bool,
+        record_taps: bool, record_rollback: bool, d_active_t: *const i32,
     ) -> Result<()> {
         debug_assert!(!segs.is_empty());
-        debug_assert_eq!(segs.iter().map(|s| s.len).sum::<usize>(), t);
+        debug_assert!(!d_active_t.is_null() || segs.iter().map(|s| s.len).sum::<usize>() == t);
         debug_assert!(segs.len() == 1 || !record_rollback || t <= MAX_BATCH_VERIFY_T);
         let ti = t as i32;
         let h = self.config.hidden_size;
@@ -2301,10 +2345,17 @@ impl Qwen4Model {
                 }
                 for s in segs {
                     unsafe {
-                        launch_dilated_conv1d_silu_bf16(
-                            bf16_row(&ws.hyper_norm, s.row, hc_dim), self.ple.conv1d_w.as_ptr(), s.cache.ple_conv_state.as_mut_ptr(),
-                            bf16_row(&ws.ple_conv_out, s.row, hc_dim), s.len as i32, hc_dim as i32, 4, 3,
-                        );
+                        if !s.d_len.is_null() {
+                            launch_dilated_conv1d_silu_bf16_varlen(
+                                ws.hyper_norm.as_ptr(), self.ple.conv1d_w.as_ptr(), s.cache.ple_conv_state.as_mut_ptr(),
+                                ws.ple_conv_out.as_mut_ptr(), s.d_row, s.d_len, hc_dim as i32, 4, 3,
+                            );
+                        } else {
+                            launch_dilated_conv1d_silu_bf16(
+                                bf16_row(&ws.hyper_norm, s.row, hc_dim), self.ple.conv1d_w.as_ptr(), s.cache.ple_conv_state.as_mut_ptr(),
+                                bf16_row(&ws.ple_conv_out, s.row, hc_dim), s.len as i32, hc_dim as i32, 4, 3,
+                            );
+                        }
                     }
                 }
                 unsafe {
@@ -2357,10 +2408,17 @@ impl Qwen4Model {
                     for s in segs {
                         let LayerState::Gdn { conv_state, .. } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
-                            launch_causal_conv1d_silu_bf16(
-                                bf16_row(&ws.qkv_buf, s.row, gdn_qkv_dim), gdn.conv1d_w.as_ptr(), conv_state.as_mut_ptr(),
-                                bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim), s.len as i32, gdn_qkv_dim as i32,
-                            );
+                            if !s.d_len.is_null() {
+                                launch_causal_conv1d_silu_bf16_varlen(
+                                    ws.qkv_buf.as_ptr(), gdn.conv1d_w.as_ptr(), conv_state.as_mut_ptr(),
+                                    ws.qkv_conv.as_mut_ptr(), s.d_row, s.d_len, gdn_qkv_dim as i32,
+                                );
+                            } else {
+                                launch_causal_conv1d_silu_bf16(
+                                    bf16_row(&ws.qkv_buf, s.row, gdn_qkv_dim), gdn.conv1d_w.as_ptr(), conv_state.as_mut_ptr(),
+                                    bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim), s.len as i32, gdn_qkv_dim as i32,
+                                );
+                            }
                         }
                     }
                     if record_rollback {
@@ -2377,16 +2435,26 @@ impl Qwen4Model {
                                 } else {
                                     ws.gdn_ssm_backup[gdn_idx].as_mut_ptr()
                                 };
-                                launch_gdn_recurrent_bf16_io(
-                                    bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
-                                    bf16_row(&ws.a_buf, s.row, gdn_v_heads),
-                                    bf16_row(&ws.b_buf, s.row, gdn_v_heads),
-                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
-                                    ssm_state.as_ptr(), ssm_state.as_mut_ptr(),
-                                    backup_ptr,
-                                    bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
-                                    s.len as i32, gdn_k_heads as i32, gdn_v_heads as i32,
-                                );
+                                if !s.d_len.is_null() {
+                                    launch_gdn_recurrent_bf16_io_varlen(
+                                        ws.qkv_conv.as_ptr(), ws.a_buf.as_ptr(), ws.b_buf.as_ptr(),
+                                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                        ssm_state.as_ptr(), ssm_state.as_mut_ptr(), backup_ptr,
+                                        ws.gdn_out.as_mut_ptr(), s.d_row, s.d_len,
+                                        gdn_k_heads as i32, gdn_v_heads as i32,
+                                    );
+                                } else {
+                                    launch_gdn_recurrent_bf16_io(
+                                        bf16_row(&ws.qkv_conv, s.row, gdn_qkv_dim),
+                                        bf16_row(&ws.a_buf, s.row, gdn_v_heads),
+                                        bf16_row(&ws.b_buf, s.row, gdn_v_heads),
+                                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                        ssm_state.as_ptr(), ssm_state.as_mut_ptr(),
+                                        backup_ptr,
+                                        bf16_row(&ws.gdn_out, s.row, gdn_v_dim),
+                                        s.len as i32, gdn_k_heads as i32, gdn_v_heads as i32,
+                                    );
+                                }
                             } else if s.len >= 64
                                 && gdn_k_heads == 16
                                 && (gdn_v_heads == 32 || gdn_v_heads == 48)
@@ -2451,41 +2519,66 @@ impl Qwen4Model {
                     for s in segs {
                         let LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
-                            launch_qsa_qk_norm_rope_cache_fp8(
-                                bf16_row(&ws.z_buf, s.row, qsa_q_dim),
-                                bf16_row(&ws.k_buf, s.row, qsa_kv_dim),
-                                bf16_row(&ws.v_buf, s.row, qsa_kv_dim),
-                                qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
-                                k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
-                                k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
-                                s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
-                            );
-                            let need_idx_q = !dense_qsa && (s.len <= MAX_VERIFY_K || !s.d_pos.is_null() || (s.start_pos + s.len > 2048));
-                            launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
-                                bf16_row(&ws.idx_qk_buf, s.row, qsa_idx_qk_dim),
-                                qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
-                                if need_idx_q { bf16_row(&ws.idx_q_buf, s.row, qsa_idx_q_dim) } else { std::ptr::null_mut() },
-                                idx_pending_k.as_mut_ptr(),
-                                idx_k_cache.as_mut_u8_ptr(), idx_k_scale.as_mut_f32_ptr(),
-                                s.len as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
-                            );
-                            if need_idx_q {
-                                launch_qsa_attention_sparse_fp8(
-                                    bf16_row(&ws.z_buf, s.row, qsa_q_dim),
-                                    bf16_row(&ws.idx_q_buf, s.row, qsa_idx_q_dim),
+                            if !s.d_len.is_null() {
+                                launch_qsa_qk_norm_rope_cache_fp8_varlen(
+                                    ws.z_buf.as_mut_ptr(), ws.k_buf.as_ptr(), ws.v_buf.as_ptr(),
+                                    qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                    k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
+                                    k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
+                                    s.len as i32, qsa_q_heads as i32, s.d_pos, s.d_row, s.d_len, RMS_EPS, ROPE_THETA,
+                                );
+                                launch_qsa_idx_q_norm_rope_and_k_compress_fp8_varlen(
+                                    ws.idx_qk_buf.as_ptr(), qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
+                                    ws.idx_q_buf.as_mut_ptr(), idx_pending_k.as_mut_ptr(),
+                                    idx_k_cache.as_mut_u8_ptr(), idx_k_scale.as_mut_f32_ptr(),
+                                    s.len as i32, s.d_pos, s.d_row, s.d_len, RMS_EPS, ROPE_THETA,
+                                );
+                                launch_qsa_attention_sparse_fp8_varlen(
+                                    ws.z_buf.as_ptr(), ws.idx_q_buf.as_ptr(),
                                     k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
                                     k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
                                     idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
-                                    ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
-                                    bf16_row(&ws.gdn_normed, s.row, qsa_q_dim), s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos,
+                                    ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(),
+                                    ws.gdn_normed.as_mut_ptr(), s.len as i32, qsa_q_heads as i32,
+                                    s.d_pos, s.d_row, s.d_len,
                                 );
                             } else {
-                                launch_qsa_attention_fp8(
+                                launch_qsa_qk_norm_rope_cache_fp8(
                                     bf16_row(&ws.z_buf, s.row, qsa_q_dim),
-                                    k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
-                                    k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
-                                    bf16_row(&ws.gdn_normed, s.row, qsa_q_dim), s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos,
+                                    bf16_row(&ws.k_buf, s.row, qsa_kv_dim),
+                                    bf16_row(&ws.v_buf, s.row, qsa_kv_dim),
+                                    qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                    k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
+                                    k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
+                                    s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
                                 );
+                                let need_idx_q = !dense_qsa && (s.len <= MAX_VERIFY_K || !s.d_pos.is_null() || (s.start_pos + s.len > 2048));
+                                launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
+                                    bf16_row(&ws.idx_qk_buf, s.row, qsa_idx_qk_dim),
+                                    qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
+                                    if need_idx_q { bf16_row(&ws.idx_q_buf, s.row, qsa_idx_q_dim) } else { std::ptr::null_mut() },
+                                    idx_pending_k.as_mut_ptr(),
+                                    idx_k_cache.as_mut_u8_ptr(), idx_k_scale.as_mut_f32_ptr(),
+                                    s.len as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
+                                );
+                                if need_idx_q {
+                                    launch_qsa_attention_sparse_fp8(
+                                        bf16_row(&ws.z_buf, s.row, qsa_q_dim),
+                                        bf16_row(&ws.idx_q_buf, s.row, qsa_idx_q_dim),
+                                        k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                        k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                        idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
+                                        ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
+                                        bf16_row(&ws.gdn_normed, s.row, qsa_q_dim), s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos,
+                                    );
+                                } else {
+                                    launch_qsa_attention_fp8(
+                                        bf16_row(&ws.z_buf, s.row, qsa_q_dim),
+                                        k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                        k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                        bf16_row(&ws.gdn_normed, s.row, qsa_q_dim), s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2504,7 +2597,7 @@ impl Qwen4Model {
             self.run_hc_pre_with_inject(ws, &layer.mlp_hc, t, true)?;
             if let Some(s0) = th1 { sync()?; ms_hc += s0.elapsed().as_secs_f64() * 1000.0; }
             let tm0 = if prof { Some(std::time::Instant::now()) } else { None };
-            self.run_moe(ws, layer, t)?;
+            self.run_moe(ws, layer, t, d_active_t)?;
             if let Some(s0) = tm0 { sync()?; ms_moe += s0.elapsed().as_secs_f64() * 1000.0; }
             if l + 1 == self.layers.len() {
                 let th2 = if prof { Some(std::time::Instant::now()) } else { None };
@@ -2600,11 +2693,11 @@ impl Qwen4Model {
         let mut segs = Vec::with_capacity(n);
         let mut row = 0usize;
         for (i, c) in chunks.iter().enumerate() {
-            segs.push(PrefillSeg { cache: &*caches[i], row, len: c.len(), start_pos: caches[i].seq_len, d_pos: std::ptr::null() });
+            segs.push(PrefillSeg { cache: &*caches[i], row, len: c.len(), start_pos: caches[i].seq_len, d_pos: std::ptr::null(), d_row: std::ptr::null(), d_len: std::ptr::null() });
             row += c.len();
         }
         let logit_segs: Vec<usize> = (0..n).filter(|&i| need_logits[i]).collect();
-        let res = self.execute_forward_ops_segs(ws, &segs, t, false, Some(&logit_segs), record_taps, false);
+        let res = self.execute_forward_ops_segs(ws, &segs, t, false, Some(&logit_segs), record_taps, false, std::ptr::null());
         // Async H2D copies above read `ple_all` / `tokens`: keep them alive until the stream is done.
         let synced = sync();
         drop(segs);
@@ -2782,9 +2875,9 @@ impl Qwen4Model {
 
         let mut segs = Vec::with_capacity(b);
         for i in 0..b {
-            segs.push(PrefillSeg { cache: &*caches[i], row: i * 2, len: 2, start_pos: caches[i].seq_len, d_pos: std::ptr::null() });
+            segs.push(PrefillSeg { cache: &*caches[i], row: i * 2, len: 2, start_pos: caches[i].seq_len, d_pos: std::ptr::null(), d_row: std::ptr::null(), d_len: std::ptr::null() });
         }
-        let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, false, true);
+        let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, false, true, std::ptr::null());
         drop(segs);
         res?;
 
@@ -2951,24 +3044,42 @@ impl Qwen4Model {
             bail!("verify_batch_dflash: invalid batch size {}", b);
         }
         let blk_sz = drafts[0].len();
-        let t = b * blk_sz;
-        if blk_sz < 2 || t > MAX_BATCH_VERIFY_T {
-            bail!("verify_batch_dflash: invalid block size {} for B={} (T={})", blk_sz, b, t);
+        let is_varlen = drafts.iter().any(|d| d.len() != blk_sz);
+        let max_blk = drafts.iter().map(|d| d.len()).max().unwrap_or(0);
+        let active_t: usize = drafts.iter().map(|d| d.len()).sum();
+        let t = if is_varlen {
+            ((active_t + 7) / 8 * 8).clamp(8, MAX_BATCH_VERIFY_T)
+        } else {
+            active_t
+        };
+        if max_blk < 2 || drafts.iter().any(|d| d.is_empty()) || active_t > MAX_BATCH_VERIFY_T {
+            bail!("verify_batch_dflash: invalid block sizes (B={}, active_t={}, max_blk={})", b, active_t, max_blk);
         }
 
         let mut old_ples = Vec::with_capacity(b);
         let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(t);
         let mut flat_toks: Vec<i32> = Vec::with_capacity(t);
         let mut positions = [0i32; 8];
+        let mut row_offsets = [0i32; 8];
+        let mut seg_lens = [0i32; 8];
 
+        let mut cur_row = 0usize;
         for i in 0..b {
-            if caches[i].seq_len + blk_sz > caches[i].max_ctx {
+            let slen = drafts[i].len();
+            if caches[i].seq_len + slen > caches[i].max_ctx {
                 bail!("Context exceeds max_ctx during verify_batch_dflash (slot {})", i);
             }
             old_ples.push(caches[i].ple_prev_tokens);
             positions[i] = caches[i].seq_len as i32;
+            row_offsets[i] = cur_row as i32;
+            seg_lens[i] = slen as i32;
             self.compute_ple_mixes(&drafts[i], &mut caches[i].ple_prev_tokens, &mut mixes);
             flat_toks.extend_from_slice(&drafts[i]);
+            cur_row += slen;
+        }
+        while flat_toks.len() < t {
+            flat_toks.push(drafts[0][0]);
+            mixes.push(mixes[0]);
         }
 
         self.load_ple_embeddings(ws, &mixes)?;
@@ -2980,83 +3091,162 @@ impl Qwen4Model {
             std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
         });
 
-        let key = (slot_indices.to_vec(), blk_sz);
-        let hits = if use_graph {
-            let h = ws.batch_verify_hits.entry(key.clone()).or_insert(0);
-            *h = h.saturating_add(1);
-            *h
-        } else {
-            0
-        };
-
-        if use_graph && (ws.batch_verify_graphs.contains_key(&key) || hits >= 2) {
+        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 4 };
+        if is_varlen {
             let pos_bytes = unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, b * 4) };
+            let row_bytes = unsafe { std::slice::from_raw_parts(row_offsets.as_ptr() as *const u8, b * 4) };
+            let len_bytes = unsafe { std::slice::from_raw_parts(seg_lens.as_ptr() as *const u8, b * 4) };
+            let act_i32 = active_t as i32;
             ws.d_batch_pos.copy_from_host_async(pos_bytes)?;
-            if !ws.batch_verify_graphs.contains_key(&key) {
-                if ws.batch_verify_graphs.len() >= 24 {
-                    ws.batch_verify_graphs.clear();
-                    ws.batch_verify_hits.clear();
+            ws.d_batch_row.copy_from_host_async(row_bytes)?;
+            ws.d_batch_len.copy_from_host_async(len_bytes)?;
+            ws.d_batch_active_t.copy_from_host_async(&act_i32.to_le_bytes())?;
+
+            let vkey = (slot_indices.to_vec(), t, max_blk);
+            let hits = if use_graph {
+                let h = ws.batch_varlen_hits.entry(vkey.clone()).or_insert(0);
+                *h = h.saturating_add(1);
+                *h
+            } else {
+                0
+            };
+            if use_graph && (ws.batch_varlen_graphs.contains_key(&vkey) || hits >= capture_min) {
+                if !ws.batch_varlen_graphs.contains_key(&vkey) {
+                    if ws.batch_varlen_graphs.len() >= 48 {
+                        ws.batch_varlen_graphs.clear();
+                        ws.batch_varlen_hits.clear();
+                    }
+                    let mut segs = Vec::with_capacity(b);
+                    for i in 0..b {
+                        let d_pos = unsafe { ws.d_batch_pos.as_i32_ptr().add(i) };
+                        let d_row = unsafe { ws.d_batch_row.as_i32_ptr().add(i) };
+                        let d_len = unsafe { ws.d_batch_len.as_i32_ptr().add(i) };
+                        segs.push(PrefillSeg { cache: &*caches[i], row: 0, len: max_blk, start_pos: 0, d_pos, d_row, d_len });
+                    }
+                    sync()?;
+                    CudaGraphExec::begin_capture()?;
+                    let res = (|| -> Result<()> {
+                        for i in 0..b {
+                            ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+                            let mut gdn_idx = 0usize;
+                            for l in &caches[i].layers {
+                                if let LayerState::Gdn { conv_state, .. } = l {
+                                    ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                                    gdn_idx += 1;
+                                }
+                            }
+                        }
+                        self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true, ws.d_batch_active_t.as_i32_ptr())
+                    })();
+                    let graph = CudaGraphExec::end_capture()?;
+                    drop(segs);
+                    res?;
+                    ws.batch_varlen_graphs.insert(vkey.clone(), graph);
+                    info!("Captured varlen batched DFlash2 verify CUDA Graph (slots={:?}, T_bucket={}, max_blk={})", slot_indices, t, max_blk);
+                }
+                ws.batch_varlen_graphs.get(&vkey).unwrap().launch()?;
+            } else {
+                for i in 0..b {
+                    ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+                    let mut gdn_idx = 0usize;
+                    for l in &caches[i].layers {
+                        if let LayerState::Gdn { conv_state, .. } = l {
+                            ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                            gdn_idx += 1;
+                        }
+                    }
                 }
                 let mut segs = Vec::with_capacity(b);
                 for i in 0..b {
                     let d_pos = unsafe { ws.d_batch_pos.as_i32_ptr().add(i) };
-                    segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: 0, d_pos });
+                    let d_row = unsafe { ws.d_batch_row.as_i32_ptr().add(i) };
+                    let d_len = unsafe { ws.d_batch_len.as_i32_ptr().add(i) };
+                    segs.push(PrefillSeg { cache: &*caches[i], row: 0, len: max_blk, start_pos: 0, d_pos, d_row, d_len });
                 }
-                sync()?;
-                CudaGraphExec::begin_capture()?;
-                let res = (|| -> Result<()> {
-                    for i in 0..b {
-                        ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
-                        let mut gdn_idx = 0usize;
-                        for l in &caches[i].layers {
-                            if let LayerState::Gdn { conv_state, .. } = l {
-                                ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                                gdn_idx += 1;
-                            }
-                        }
-                    }
-                    self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true)
-                })();
-                let graph = CudaGraphExec::end_capture()?;
+                let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true, ws.d_batch_active_t.as_i32_ptr());
                 drop(segs);
                 res?;
-                ws.batch_verify_graphs.insert(key.clone(), graph);
-                info!("Captured batched DFlash2 verify CUDA Graph (slots={:?}, blk_sz={}, T={})", slot_indices, blk_sz, t);
             }
-            ws.batch_verify_graphs.get(&key).unwrap().launch()?;
         } else {
-            for i in 0..b {
-                ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
-                let mut gdn_idx = 0usize;
-                for l in &caches[i].layers {
-                    if let LayerState::Gdn { conv_state, .. } = l {
-                        ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
-                        gdn_idx += 1;
+            let key = (slot_indices.to_vec(), blk_sz);
+            let hits = if use_graph {
+                let h = ws.batch_verify_hits.entry(key.clone()).or_insert(0);
+                *h = h.saturating_add(1);
+                *h
+            } else {
+                0
+            };
+
+            if use_graph && (ws.batch_verify_graphs.contains_key(&key) || hits >= capture_min) {
+                let pos_bytes = unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, b * 4) };
+                ws.d_batch_pos.copy_from_host_async(pos_bytes)?;
+                if !ws.batch_verify_graphs.contains_key(&key) {
+                    if ws.batch_verify_graphs.len() >= 48 {
+                        ws.batch_verify_graphs.clear();
+                        ws.batch_verify_hits.clear();
+                    }
+                    let mut segs = Vec::with_capacity(b);
+                    for i in 0..b {
+                        let d_pos = unsafe { ws.d_batch_pos.as_i32_ptr().add(i) };
+                        segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: 0, d_pos, d_row: std::ptr::null(), d_len: std::ptr::null() });
+                    }
+                    sync()?;
+                    CudaGraphExec::begin_capture()?;
+                    let res = (|| -> Result<()> {
+                        for i in 0..b {
+                            ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+                            let mut gdn_idx = 0usize;
+                            for l in &caches[i].layers {
+                                if let LayerState::Gdn { conv_state, .. } = l {
+                                    ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                                    gdn_idx += 1;
+                                }
+                            }
+                        }
+                        self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true, std::ptr::null())
+                    })();
+                    let graph = CudaGraphExec::end_capture()?;
+                    drop(segs);
+                    res?;
+                    ws.batch_verify_graphs.insert(key.clone(), graph);
+                    info!("Captured batched DFlash2 verify CUDA Graph (slots={:?}, blk_sz={}, T={})", slot_indices, blk_sz, t);
+                }
+                ws.batch_verify_graphs.get(&key).unwrap().launch()?;
+            } else {
+                for i in 0..b {
+                    ws.batch_ple_backup[i].copy_from_raw_device(caches[i].ple_conv_state.as_ptr(), caches[i].ple_conv_state.len_bytes())?;
+                    let mut gdn_idx = 0usize;
+                    for l in &caches[i].layers {
+                        if let LayerState::Gdn { conv_state, .. } = l {
+                            ws.batch_gdn_conv_backup[i][gdn_idx].copy_from_raw_device(conv_state.as_ptr(), conv_state.len_bytes())?;
+                            gdn_idx += 1;
+                        }
                     }
                 }
+                let mut segs = Vec::with_capacity(b);
+                for i in 0..b {
+                    segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: caches[i].seq_len, d_pos: std::ptr::null(), d_row: std::ptr::null(), d_len: std::ptr::null() });
+                }
+                let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true, std::ptr::null());
+                drop(segs);
+                res?;
             }
-            let mut segs = Vec::with_capacity(b);
-            for i in 0..b {
-                segs.push(PrefillSeg { cache: &*caches[i], row: i * blk_sz, len: blk_sz, start_pos: caches[i].seq_len, d_pos: std::ptr::null() });
-            }
-            let res = self.execute_forward_ops_segs(ws, &segs, t, true, None, true, true);
-            drop(segs);
-            res?;
         }
 
         let all_greedy = temps.iter().all(|&temp| temp <= 1e-5);
         let mut out = Vec::with_capacity(b);
         if all_greedy {
             unsafe {
-                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), t as i32, VOCAB_SIZE as i32);
+                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), active_t as i32, VOCAB_SIZE as i32);
             }
-            let mut verified = vec![0i32; t];
-            let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, t * 4) };
+            let mut verified = vec![0i32; active_t];
+            let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, active_t * 4) };
             ws.verify_argmax.copy_to_host(v_bytes)?;
             for i in 0..b {
-                let base = i * blk_sz;
+                let base = row_offsets[i] as usize;
+                let slen = drafts[i].len();
                 let mut k = 0usize;
-                while k < blk_sz - 1 && verified[base + k] == drafts[i][k + 1] {
+                while k < slen - 1 && verified[base + k] == drafts[i][k + 1] {
                     k += 1;
                 }
                 out.push((k + 1, verified[base + k]));
@@ -3067,22 +3257,23 @@ impl Qwen4Model {
                     ws.verify_logits.as_f32_ptr(),
                     ws.topk20_ids_dev.as_mut_i32_ptr(),
                     ws.topk20_vals_dev.as_mut_f32_ptr(),
-                    t as i32,
+                    active_t as i32,
                     VOCAB_SIZE as i32,
                 );
             }
-            let mut ids = vec![0i32; t * 20];
-            let mut vals = vec![0.0f32; t * 20];
+            let mut ids = vec![0i32; active_t * 20];
+            let mut vals = vec![0.0f32; active_t * 20];
             ws.topk20_ids_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) })?;
             ws.topk20_vals_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) })?;
             let mut rng = rand::thread_rng();
             for i in 0..b {
-                let base = i * blk_sz;
+                let base = row_offsets[i] as usize;
+                let slen = drafts[i].len();
                 let temp = temps[i];
                 let top_p = top_ps[i];
                 if temp <= 1e-5 {
                     let mut k = 0usize;
-                    while k < blk_sz - 1 && ids[(base + k) * 20] == drafts[i][k + 1] {
+                    while k < slen - 1 && ids[(base + k) * 20] == drafts[i][k + 1] {
                         k += 1;
                     }
                     out.push((k + 1, ids[(base + k) * 20]));
@@ -3124,7 +3315,7 @@ impl Qwen4Model {
                 let mut k = 0usize;
                 let mut bonus = 0i32;
                 let mut rejected = false;
-                while k < blk_sz - 1 {
+                while k < slen - 1 {
                     let (r_ids, p, cut) = build_dist(base + k);
                     let draft_tok = drafts[i][k + 1];
                     let p_draft = r_ids[..cut].iter().position(|&id| id == draft_tok).map(|idx| p[idx]).unwrap_or(0.0);
@@ -3155,7 +3346,7 @@ impl Qwen4Model {
         }
 
         for i in 0..b {
-            caches[i].seq_len += blk_sz;
+            caches[i].seq_len += drafts[i].len();
         }
         Ok((out, old_ples))
     }
@@ -3214,6 +3405,199 @@ impl Qwen4Model {
             }
         }
         cache.seq_len = start_pos + n_accept;
+        Ok(())
+    }
+
+    /// Batched CUDA-graphed rollback across all `B` slots in ONE graph launch (zero `conv_state` restore memcpys,
+    /// zero per-slot ungraphed launches; slots with `n_accept >= blk_sz` early-exit on GPU!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_batch_dflash(
+        &self,
+        ws: &mut Workspace,
+        caches: &mut [&mut SessionCache],
+        slot_indices: &[usize],
+        blk_sz: usize,
+        start_positions: &[usize],
+        n_accepts: &[usize],
+        old_ples: &[[i32; 2]],
+        drafts: &[Vec<i32>],
+    ) -> Result<()> {
+        let b = caches.len();
+        let is_varlen = drafts.iter().any(|d| d.len() != blk_sz);
+        let max_blk = drafts.iter().map(|d| d.len()).max().unwrap_or(blk_sz);
+        let mut any_rollback = false;
+        let mut n_acc_i32 = [0i32; 8];
+        for i in 0..b {
+            let n_acc = n_accepts[i];
+            let slen = drafts[i].len();
+            n_acc_i32[i] = n_acc as i32;
+            if n_acc < slen {
+                any_rollback = true;
+                let mut ple_prev = old_ples[i];
+                for &tok in &drafts[i][..n_acc] {
+                    ple_prev = [ple_prev[1], tok];
+                }
+                caches[i].ple_prev_tokens = ple_prev;
+                caches[i].seq_len = start_positions[i] + n_acc;
+            }
+        }
+        if !any_rollback {
+            return Ok(());
+        }
+
+        let acc_bytes = unsafe { std::slice::from_raw_parts(n_acc_i32.as_ptr() as *const u8, b * 4) };
+        ws.d_batch_n_accept.copy_from_host_async(acc_bytes)?;
+
+        static USE_BATCH_ROLLBACK_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_graph = *USE_BATCH_ROLLBACK_GRAPH.get_or_init(|| {
+            std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
+        });
+        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 4 };
+
+        if is_varlen {
+            let vkey = (slot_indices.to_vec(), max_blk);
+            let hits = if use_graph {
+                let h = ws.batch_varlen_rollback_hits.entry(vkey.clone()).or_insert(0);
+                *h = h.saturating_add(1);
+                *h
+            } else {
+                0
+            };
+            let run_rb_varlen = |ws_ref: &Workspace, caches_ref: &[&mut SessionCache]| {
+                let hc_dim = self.config.hc_dim();
+                let gdn_qkv_dim = self.config.gdn_qkv_dim();
+                let gdn_v_heads = self.config.gdn_v_heads;
+                let gdn_k_heads = self.config.gdn_k_heads;
+                for i in 0..b {
+                    let d_row = unsafe { ws_ref.d_batch_row.as_i32_ptr().add(i) };
+                    let d_len = unsafe { ws_ref.d_batch_len.as_i32_ptr().add(i) };
+                    let d_na = unsafe { ws_ref.d_batch_n_accept.as_i32_ptr().add(i) };
+                    unsafe {
+                        launch_dilated_conv1d_rollback_bf16_varlen(
+                            ws_ref.ple_conv_in_hist.as_ptr(), ws_ref.batch_ple_backup[i].as_ptr(),
+                            caches_ref[i].ple_conv_state.as_mut_ptr(),
+                            d_row, d_len, d_na, hc_dim as i32, 4, 3,
+                        );
+                    }
+                }
+                let mut gdn_idx = 0usize;
+                for l in 0..self.config.num_layers {
+                    if let AttnBlockWeights::Gdn(gdn) = &self.layers[l].attn {
+                        for i in 0..b {
+                            let LayerState::Gdn { conv_state, ssm_state } = &caches_ref[i].layers[l] else { unreachable!() };
+                            let d_row = unsafe { ws_ref.d_batch_row.as_i32_ptr().add(i) };
+                            let d_len = unsafe { ws_ref.d_batch_len.as_i32_ptr().add(i) };
+                            let d_na = unsafe { ws_ref.d_batch_n_accept.as_i32_ptr().add(i) };
+                            unsafe {
+                                launch_causal_conv1d_rollback_bf16_varlen(
+                                    ws_ref.gdn_qkv_in_hist[gdn_idx].as_ptr(),
+                                    ws_ref.batch_gdn_conv_backup[i][gdn_idx].as_ptr(),
+                                    conv_state.as_mut_ptr(),
+                                    d_row, d_len, d_na, gdn_qkv_dim as i32,
+                                );
+                                launch_gdn_recurrent_bf16_rollback_varlen(
+                                    ws_ref.gdn_qkv_conv_hist[gdn_idx].as_ptr(),
+                                    ws_ref.gdn_a_hist[gdn_idx].as_ptr(),
+                                    ws_ref.gdn_b_hist[gdn_idx].as_ptr(),
+                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                    ws_ref.batch_gdn_ssm_backup[i][gdn_idx].as_ptr(),
+                                    ssm_state.as_mut_ptr(),
+                                    d_row, d_len, d_na, gdn_k_heads as i32, gdn_v_heads as i32,
+                                );
+                            }
+                        }
+                        gdn_idx += 1;
+                    }
+                }
+            };
+            if use_graph && (ws.batch_varlen_rollback_graphs.contains_key(&vkey) || hits >= capture_min) {
+                if !ws.batch_varlen_rollback_graphs.contains_key(&vkey) {
+                    if ws.batch_varlen_rollback_graphs.len() >= 48 {
+                        ws.batch_varlen_rollback_graphs.clear();
+                        ws.batch_varlen_rollback_hits.clear();
+                    }
+                    sync()?;
+                    CudaGraphExec::begin_capture()?;
+                    run_rb_varlen(ws, caches);
+                    let graph = CudaGraphExec::end_capture()?;
+                    ws.batch_varlen_rollback_graphs.insert(vkey.clone(), graph);
+                }
+                ws.batch_varlen_rollback_graphs.get(&vkey).unwrap().launch()?;
+            } else {
+                run_rb_varlen(ws, caches);
+            }
+            return Ok(());
+        }
+
+        let key = (slot_indices.to_vec(), blk_sz);
+        let hits = if use_graph {
+            let h = ws.batch_rollback_hits.entry(key.clone()).or_insert(0);
+            *h = h.saturating_add(1);
+            *h
+        } else {
+            0
+        };
+
+        let run_rb = |ws_ref: &Workspace, caches_ref: &[&mut SessionCache]| {
+            let hc_dim = self.config.hc_dim();
+            let gdn_qkv_dim = self.config.gdn_qkv_dim();
+            let gdn_v_heads = self.config.gdn_v_heads;
+            let gdn_k_heads = self.config.gdn_k_heads;
+            for i in 0..b {
+                let row = i * blk_sz;
+                let d_na = unsafe { ws_ref.d_batch_n_accept.as_i32_ptr().add(i) };
+                let ple_in = unsafe { (ws_ref.ple_conv_in_hist.as_ptr() as *const u8).add(row * hc_dim * 2) as *const c_void };
+                unsafe {
+                    launch_dilated_conv1d_rollback_bf16(
+                        ple_in, ws_ref.batch_ple_backup[i].as_ptr(), caches_ref[i].ple_conv_state.as_mut_ptr(),
+                        d_na, blk_sz as i32, hc_dim as i32, 4, 3,
+                    );
+                }
+            }
+            let mut gdn_idx = 0usize;
+            for l in 0..self.config.num_layers {
+                if let AttnBlockWeights::Gdn(gdn) = &self.layers[l].attn {
+                    for i in 0..b {
+                        let LayerState::Gdn { conv_state, ssm_state } = &caches_ref[i].layers[l] else { unreachable!() };
+                        let row = i * blk_sz;
+                        let d_na = unsafe { ws_ref.d_batch_n_accept.as_i32_ptr().add(i) };
+                        let qkv_in = unsafe { (ws_ref.gdn_qkv_in_hist[gdn_idx].as_ptr() as *const u8).add(row * gdn_qkv_dim * 2) as *const c_void };
+                        let qkv_conv = unsafe { (ws_ref.gdn_qkv_conv_hist[gdn_idx].as_ptr() as *const u8).add(row * gdn_qkv_dim * 2) as *const c_void };
+                        let a_in = unsafe { (ws_ref.gdn_a_hist[gdn_idx].as_ptr() as *const u8).add(row * gdn_v_heads * 2) as *const c_void };
+                        let b_in = unsafe { (ws_ref.gdn_b_hist[gdn_idx].as_ptr() as *const u8).add(row * gdn_v_heads * 2) as *const c_void };
+                        unsafe {
+                            launch_causal_conv1d_rollback_bf16(
+                                qkv_in, ws_ref.batch_gdn_conv_backup[i][gdn_idx].as_ptr(), conv_state.as_mut_ptr(),
+                                d_na, blk_sz as i32, gdn_qkv_dim as i32,
+                            );
+                            launch_gdn_recurrent_bf16_rollback(
+                                qkv_conv, a_in, b_in, gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                ws_ref.batch_gdn_ssm_backup[i][gdn_idx].as_ptr(), ssm_state.as_mut_ptr(),
+                                d_na, blk_sz as i32, gdn_k_heads as i32, gdn_v_heads as i32,
+                            );
+                        }
+                    }
+                    gdn_idx += 1;
+                }
+            }
+        };
+
+        if use_graph && (ws.batch_rollback_graphs.contains_key(&key) || hits >= capture_min) {
+            if !ws.batch_rollback_graphs.contains_key(&key) {
+                if ws.batch_rollback_graphs.len() >= 48 {
+                    ws.batch_rollback_graphs.clear();
+                    ws.batch_rollback_hits.clear();
+                }
+                sync()?;
+                CudaGraphExec::begin_capture()?;
+                run_rb(ws, caches);
+                let graph = CudaGraphExec::end_capture()?;
+                ws.batch_rollback_graphs.insert(key.clone(), graph);
+            }
+            ws.batch_rollback_graphs.get(&key).unwrap().launch()?;
+        } else {
+            run_rb(ws, caches);
+        }
         Ok(())
     }
 
@@ -3364,6 +3748,7 @@ impl Qwen4Model {
         cache.seq_len = start_pos + n_accept;
         Ok(())
     }
+
 
     /// Lossless 8-token DFlash2 verification with automatic GDN+PLE backup for sub-ms rollback!
     pub fn verify_block_8(
@@ -3599,6 +3984,7 @@ impl Qwen4Model {
         Ok(())
     }
 
+
     pub fn sample_next_token(&self, ws: &mut Workspace, temperature: f32, top_p: f32) -> Result<i32> {
         if temperature <= 1e-5 {
             unsafe {
@@ -3769,7 +4155,7 @@ impl Qwen4Model {
                 launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), bi, h as i32);
             }
             self.run_hc_pre(ws, &layer.mlp_hc, b)?;
-            self.run_moe(ws, layer, b)?;
+            self.run_moe(ws, layer, b, std::ptr::null())?;
             unsafe {
                 launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), bi, h as i32);
             }

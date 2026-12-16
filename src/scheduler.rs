@@ -11,6 +11,7 @@ use crate::arch::{EngineCache, EngineModel, EngineSnapshot, PREFILL_CHUNK};
 use crate::mtp::{MtpCache, MtpModel, MtpSnapshot, MtpWorkspace};
 use crate::responses_api::{ResponseObject, ResponseStore, StoredResponse};
 use crate::suffix::SuffixAutomaton;
+use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 use crate::tokenizer::{ENDOFTEXT_ID, IM_END_ID};
 
 pub struct InferenceJob {
@@ -282,6 +283,7 @@ pub fn spawn_scheduler(
     max_slots: usize,
     max_stored_responses: usize,
     config: SchedulerConfig,
+    telemetry: Arc<Telemetry>,
 ) -> Result<BatchSchedulerHandle> {
     let max_slots = max_slots.clamp(1, 8);
     let prefill_batch_tokens = config.prefill_batch_tokens.clamp(PREFILL_CHUNK, MAX_PREFILL_BATCH_TOKENS);
@@ -303,9 +305,10 @@ pub fn spawn_scheduler(
         .map(|v| v.clamp(2, 8));
     let df_batch_blk_default = |b: usize, num_experts: usize| -> usize {
         if num_experts >= 512 {
-            // 512-expert models (Flash-Next): with M<=32 Dual NVFP4 dense + chunked fused HC,
-            // blk_sz=4 (T<=32 for B=2..8) lifts C4 from 88.2 -> 97.4 (+10.4%) and C8 from 118.9 -> 128.0 (+7.7%, peak 133).
-            4
+            // 512-expert models (Flash-Next):
+            // - B=3..=4: per-slot varlen adaptive drafting up to blk_sz=6 (T<=24) lifts C4 from 100.7 -> 112.6 tok/s (+11.8%, peak 114.7).
+            // - B=2 and B>=5: fixed blk_sz=4 (T<=32) with 1-pass HC + batched ingest + graphed rollback lifts C8 from 128.3 -> 148.2 tok/s (+15.5%).
+            if (3..=4).contains(&b) { 6 } else { 4 }
         } else if b <= 4 {
             4
         } else {
@@ -387,14 +390,65 @@ pub fn spawn_scheduler(
             let mut tick: u64 = 0;
             // Prefill credit in ms: decode steps earn it, prefill chunks spend it (only while agents decode).
             let mut prefill_credit_ms: f64 = 0.0;
+            let mut last_tel_push = Instant::now();
+
+            let push_tel = |slots: &[GpuSlot], active: &[ActiveJob], prefilling: &[PrefillJob], pending: &VecDeque<InferenceJob>| {
+                let state = if !active.is_empty() {
+                    "decoding"
+                } else if !prefilling.is_empty() {
+                    "prefilling"
+                } else {
+                    "idle"
+                };
+                let (out_toks, max_out, elapsed_s) = if let Some(a) = active.first() {
+                    (a.output_tokens, a.max_output_tokens, a.decode_t0.elapsed().as_secs_f64())
+                } else if let Some(p) = prefilling.first() {
+                    (p.off, p.job.delta_tokens.len(), p.admitted_at.elapsed().as_secs_f64())
+                } else {
+                    (0, 0, 0.0)
+                };
+                let slot_snaps: Vec<SlotSnapshot> = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let act = active.iter().find(|a| a.slot_idx == i);
+                        SlotSnapshot {
+                            id: i + 1,
+                            busy: s.busy,
+                            seq_len: s.cache.seq_len(),
+                            max_ctx: s.cache.max_ctx(),
+                            resp_id: act.map(|a| a.resp_id.clone()).or_else(|| s.resident_resp_id.clone()),
+                            output_tokens: act.map(|a| a.output_tokens).unwrap_or(0),
+                            max_output_tokens: act.map(|a| a.max_output_tokens).unwrap_or(0),
+                        }
+                    })
+                    .collect();
+                telemetry.update_scheduler_state(
+                    active.len() + prefilling.len(),
+                    pending.len(),
+                    ActiveBanner {
+                        state: state.to_string(),
+                        output_tokens: out_toks,
+                        max_output_tokens: max_out,
+                        active_sessions: active.len() + prefilling.len(),
+                        elapsed_s,
+                    },
+                    slot_snaps,
+                );
+            };
 
             loop {
                 // 1. Wait if idle, else drain all newly arrived concurrent requests
                 if active.is_empty() && pending.is_empty() && prefilling.is_empty() {
+                    push_tel(&slots, &active, &prefilling, &pending);
+                    last_tel_push = Instant::now();
                     match job_rx.blocking_recv() {
                         Some(j) => pending.push_back(j),
                         None => break,
                     }
+                } else if last_tel_push.elapsed().as_millis() >= 150 {
+                    push_tel(&slots, &active, &prefilling, &pending);
+                    last_tel_push = Instant::now();
                 }
                 while let Ok(j) = job_rx.try_recv() {
                     pending.push_back(j);
@@ -786,6 +840,9 @@ pub fn spawn_scheduler(
                         res = crate::cuda::sync();
                     }
                     let step_ms = ct0.elapsed().as_secs_f64() * 1000.0;
+                    if res.is_ok() {
+                        telemetry.record_prefill_tokens(step_tokens, step_ms);
+                    }
                     if decoders_waiting {
                         prefill_credit_ms -= step_ms;
                     }
@@ -1030,6 +1087,8 @@ pub fn spawn_scheduler(
                         let bonus = verified[k];
                         a.sam_steps += 1;
                         a.sam_acc_total += n_accept;
+                        telemetry.record_decode_tokens(n_accept);
+                        telemetry.record_spec_round(n_accept, k_draft);
 
                         let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
                         if a.use_dflash {
@@ -1163,6 +1222,8 @@ pub fn spawn_scheduler(
                         let n_accept = k + 1;
                         a.df_steps += 1;
                         a.df_acc_total += n_accept;
+                        telemetry.record_decode_tokens(n_accept);
+                        telemetry.record_spec_round(n_accept, actual_blk.saturating_sub(1));
 
                         let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, n_accept);
                         let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), n_accept, anchor_pos);
@@ -1232,12 +1293,16 @@ pub fn spawn_scheduler(
                         let bonus = verified[k];
                         a.mtp_steps += 1;
                         a.mtp_acc_total += n_accept;
+                        telemetry.record_decode_tokens(n_accept);
+                        telemetry.record_spec_round(n_accept, k_draft);
 
                         let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &a.mtp_drafts, n_accept);
 
                         let mut done = false;
                         let mut hit_eos = false;
                         let mut mtp_toks = Vec::with_capacity(n_accept);
+                        telemetry.record_decode_tokens(n_accept);
+                        telemetry.record_spec_round(n_accept, 1);
                         for idx in 0..k {
                             let tok = a.mtp_drafts[idx + 1];
                             mtp_toks.push(tok);
@@ -1314,6 +1379,7 @@ pub fn spawn_scheduler(
                         if use_suffix { slot.sam.push(next_tok); }
                         a.output_tokens += 1;
                         a.next_tok = next_tok;
+                        telemetry.record_decode_tokens(1);
                         let _ = a.token_tx.send(JobEvent::Token(next_tok));
                         let hit_eos = !a.ignore_eos && (next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID);
                         if hit_eos || a.output_tokens >= a.max_output_tokens {
@@ -1329,7 +1395,7 @@ pub fn spawn_scheduler(
                 } else if b <= df_max_batch
                     && dflash.is_some()
                     && active.iter().all(|a| {
-                        let blk_sz = df_batch_blk_override.unwrap_or_else(|| df_batch_blk_default(b, df_num_experts)).min(32 / b);
+                        let blk_sz = df_batch_blk_override.unwrap_or_else(|| df_batch_blk_default(b, df_num_experts)).min(64 / b);
                         blk_sz >= 2 && a.use_dflash && slots[a.slot_idx].cache.seq_len() + blk_sz <= slots[a.slot_idx].cache.max_ctx()
                     })
                 {
@@ -1337,14 +1403,18 @@ pub fn spawn_scheduler(
                     // Sort active by slot_idx so CUDA graph cache keys are canonical regardless of arrival order.
                     active.sort_by_key(|a| a.slot_idx);
                     let (ref df, _) = dflash.as_ref().unwrap();
-                    let blk_sz = df_batch_blk_override.unwrap_or_else(|| df_batch_blk_default(b, df_num_experts)).min(32 / b);
+                    let blk_sz = df_batch_blk_override.unwrap_or_else(|| df_batch_blk_default(b, df_num_experts)).min(64 / b);
                     let slot_indices: Vec<usize> = active.iter().map(|a| a.slot_idx).collect();
                     let start_positions: Vec<usize> = slot_indices.iter().map(|&idx| slots[idx].cache.seq_len()).collect();
                     let anchor_toks: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
                     let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
                     let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
                     let dws = df_ws.as_mut().unwrap();
-                    let drafts = if b == 2 {
+                    let adapt_mode: usize = std::env::var("TORTOISE_DFLASH_BATCH_ADAPT")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or_else(|| if df_num_experts >= 512 && (3..=4).contains(&b) { 4 } else { 0 });
+                    let (blk_sz, drafts) = if b == 2 {
                         let mut v = Vec::with_capacity(2);
                         let mut ok = true;
                         for (i, a) in active.iter().enumerate() {
@@ -1362,7 +1432,7 @@ pub fn spawn_scheduler(
                             for a in &mut active { a.use_dflash = false; }
                             continue;
                         }
-                        v
+                        (blk_sz, v)
                     } else {
                         for a in &active {
                             model.prefault_ple_token(&slots[a.slot_idx].cache, a.next_tok);
@@ -1371,15 +1441,53 @@ pub fn spawn_scheduler(
                             .iter()
                             .map(|&idx| slots[idx].df_cache.as_ref().unwrap())
                             .collect();
-                        match df.draft_batch(
-                            &model, workspace.dequant_scratch(), dws, &df_cache_refs,
-                            &slot_indices, &anchor_toks, &start_positions, blk_sz,
-                        ) {
-                            Ok(d) => d,
-                            Err(e) => {
-                                error!("Batched DFlash2 draft_batch error (B={}): {:?}", b, e);
-                                for a in &mut active { a.use_dflash = false; }
-                                continue;
+                        if adapt_mode > 0 {
+                            match df.draft_batch_adaptive(
+                                &model, workspace.dequant_scratch(), dws, &df_cache_refs,
+                                &slot_indices, &anchor_toks, &start_positions, blk_sz, df_trim_thresh,
+                            ) {
+                                Ok((mut d, mut lens)) => {
+                                    if adapt_mode == 4 {
+                                        // True per-slot variable-length adaptive trimming!
+                                        for (row, &l) in d.iter_mut().zip(lens.iter()) {
+                                            row.truncate(l.clamp(2, blk_sz));
+                                        }
+                                        (blk_sz, d)
+                                    } else {
+                                        let eff = match adapt_mode {
+                                            1 => {
+                                                let sum: usize = lens.iter().sum();
+                                                ((sum + b - 1) / b).clamp(2, blk_sz)
+                                            }
+                                            2 => {
+                                                lens.sort_unstable();
+                                                lens[(b * 3) / 4].clamp(2, blk_sz)
+                                            }
+                                            _ => *lens.iter().max().unwrap_or(&blk_sz),
+                                        };
+                                        for row in &mut d {
+                                            row.truncate(eff);
+                                        }
+                                        (eff, d)
+                                    }
+                                }
+                                Err(e) => {
+                                    error!("Batched DFlash2 draft_batch_adaptive error (B={}): {:?}", b, e);
+                                    for a in &mut active { a.use_dflash = false; }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            match df.draft_batch(
+                                &model, workspace.dequant_scratch(), dws, &df_cache_refs,
+                                &slot_indices, &anchor_toks, &start_positions, blk_sz,
+                            ) {
+                                Ok(d) => (blk_sz, d),
+                                Err(e) => {
+                                    error!("Batched DFlash2 draft_batch error (B={}): {:?}", b, e);
+                                    for a in &mut active { a.use_dflash = false; }
+                                    continue;
+                                }
                             }
                         }
                     };
@@ -1406,21 +1514,59 @@ pub fn spawn_scheduler(
                     };
                     let (results, old_ples) = verified;
 
+                    // Batched CUDA-graphed rollback across all B slots in ONE graph launch!
+                    {
+                        let n_accepts: Vec<usize> = results.iter().map(|r| r.0).collect();
+                        let mut cache_ptrs: Vec<*mut EngineCache> = slot_indices
+                            .iter()
+                            .map(|&idx| &mut slots[idx].cache as *mut EngineCache)
+                            .collect();
+                        let mut cache_refs: Vec<&mut EngineCache> = cache_ptrs
+                            .iter_mut()
+                            .map(|p| unsafe { &mut **p })
+                            .collect();
+                        let _ = model.rollback_batch_dflash(
+                            &mut workspace, &mut cache_refs, &slot_indices, blk_sz,
+                            &start_positions, &n_accepts, &old_ples, &drafts,
+                        );
+                    }
+
+                    // Batch DFlash2 context ingest ONCE across all B slots (reads fc & k/v_proj 1x instead of Bx!)
+                    {
+                        let mut df_ptrs: Vec<*mut DFlash2Cache> = Vec::with_capacity(b);
+                        let mut row_offsets: Vec<usize> = Vec::with_capacity(b);
+                        let mut n_accepts: Vec<usize> = Vec::with_capacity(b);
+                        let mut ing_starts: Vec<usize> = Vec::with_capacity(b);
+                        let mut cur_off = 0usize;
+                        for i in 0..b {
+                            let slen = drafts[i].len();
+                            if let Some(ref mut dc) = slots[slot_indices[i]].df_cache {
+                                df_ptrs.push(dc as *mut DFlash2Cache);
+                                row_offsets.push(cur_off);
+                                n_accepts.push(results[i].0);
+                                ing_starts.push(start_positions[i]);
+                            }
+                            cur_off += slen;
+                        }
+                        if !df_ptrs.is_empty() {
+                            let mut df_refs: Vec<&mut DFlash2Cache> = df_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+                            let _ = df.ingest_context_batch(
+                                model.cublas(), workspace.dequant_scratch(), dws, &mut df_refs,
+                                workspace.dflash_taps().as_ptr(), &row_offsets, &n_accepts, &ing_starts, cur_off,
+                            );
+                        }
+                    }
+
                     let mut still_active = Vec::with_capacity(b);
                     for (i, mut a) in active.into_iter().enumerate() {
                         let (n_accept, bonus) = results[i];
                         let k = n_accept - 1;
                         a.df_steps += 1;
                         a.df_acc_total += n_accept;
+                        telemetry.record_decode_tokens(n_accept);
+                        telemetry.record_spec_round(n_accept, blk_sz.saturating_sub(1));
 
                         let slot = &mut slots[a.slot_idx];
-                        if n_accept < blk_sz {
-                            let _ = model.rollback_batch_dflash_slot(&workspace, &mut slot.cache, i, blk_sz, start_positions[i], n_accept, old_ples[i], &drafts[i]);
-                        }
-                        if let Some(ref mut dc) = slot.df_cache {
-                            let taps_ptr = unsafe { (workspace.dflash_taps().as_ptr() as *const u8).add((i * blk_sz) * 5 * model_h * 2) as *const std::ffi::c_void };
-                            let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, taps_ptr, n_accept, start_positions[i]);
-                        }
 
                         let mut done = false;
                         let mut hit_eos = false;
@@ -1513,6 +1659,8 @@ pub fn spawn_scheduler(
                         let mut done = false;
                         let mut hit_eos = false;
                         let mut mtp_toks = Vec::with_capacity(n_accept);
+                        telemetry.record_decode_tokens(n_accept);
+                        telemetry.record_spec_round(n_accept, 1);
                         if k == 1 {
                             let tok = drafts[i][1];
                             mtp_toks.push(tok);
@@ -1605,6 +1753,7 @@ pub fn spawn_scheduler(
                     };
 
                     let mut still_active = Vec::with_capacity(active.len());
+                    telemetry.record_decode_tokens(b);
                     for (mut a, next_tok) in active.into_iter().zip(sampled.into_iter()) {
                         if use_suffix { slots[a.slot_idx].sam.push(next_tok); }
                         a.output_tokens += 1;
