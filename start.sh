@@ -157,8 +157,8 @@ if grep -q '"qwen4_exp"' "$MODEL_DIR/config.json"; then
 fi
 
 if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
-  MAX_CONTEXT="${MAX_CONTEXT:-262144}"
-  MAX_SLOTS="${MAX_SLOTS:-4}"
+  MAX_CONTEXT="${MAX_CONTEXT:-270336}"
+  MAX_SLOTS="${MAX_SLOTS:-8}"
   DENSE_DTYPE="${DENSE_DTYPE:-dual}"
   HC_DTYPE="${HC_DTYPE:-dual}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"

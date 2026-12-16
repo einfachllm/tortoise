@@ -699,10 +699,10 @@ pub fn build_serve_args_for_dir(
             (
                 max_context_override
                     .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
-                    .unwrap_or(262144),
+                    .unwrap_or(270336),
                 max_slots_override
                     .or_else(|| env_opt("MAX_SLOTS").and_then(|v| v.parse().ok()))
-                    .unwrap_or(4),
+                    .unwrap_or(8),
                 env_opt("DENSE_DTYPE").unwrap_or_else(|| "dual".to_string()),
                 env_opt("HC_DTYPE").unwrap_or_else(|| "dual".to_string()),
                 env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
