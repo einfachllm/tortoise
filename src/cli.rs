@@ -299,12 +299,97 @@ pub enum DownloadStatus {
     NotDownloaded,
 }
 
-pub fn resolve_model_folder(models_dir: &Path, folder_name: &str) -> PathBuf {
+fn is_ready_model_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("config.json").is_file() && !dir.join(".tortoise-downloading").exists()
+}
+
+fn resolve_hf_cache_snapshot(hf_repo: &str) -> Option<PathBuf> {
+    let env_nonempty = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let hub_root = if let Some(hub) = env_nonempty("HF_HUB_CACHE") {
+        expand_tilde(&hub)
+    } else if let Some(hf_home) = env_nonempty("HF_HOME") {
+        expand_tilde(&hf_home).join("hub")
+    } else {
+        home_dir().join(".cache/huggingface/hub")
+    };
+    let repo_cache = hub_root.join(format!("models--{}", hf_repo.replace('/', "--")));
+    let snapshots_dir = repo_cache.join("snapshots");
+    if !snapshots_dir.is_dir() {
+        return None;
+    }
+    if let Ok(rev) = fs::read_to_string(repo_cache.join("refs/main")) {
+        let rev = rev.trim();
+        if !rev.is_empty() {
+            let candidate = snapshots_dir.join(rev);
+            if is_ready_model_dir(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(&snapshots_dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    entries.into_iter().find(|p| is_ready_model_dir(p))
+}
+
+/// Locate an existing model folder across common layouts:
+/// 1) `./<folder_name>` or `./<hf_repo>`
+/// 2) `<models_dir>/<folder_name>` (flat)
+/// 3) `<models_dir>/<hf_repo>` (org-grouped, e.g. `~/models/nvidia/<folder>`)
+/// 4) `<models_dir>/*/<folder_name>` (any 1-level org subfolder)
+/// 5) Standard Hugging Face Hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`)
+/// Falls back to `<models_dir>/<folder_name>` as the default download target.
+pub fn resolve_model_folder(
+    models_dir: &Path,
+    folder_name: &str,
+    hf_repo: Option<&str>,
+) -> PathBuf {
     let local = PathBuf::from(".").join(folder_name);
-    if local.is_dir() && local.join("config.json").is_file() {
+    if is_ready_model_dir(&local) {
         return local;
     }
-    models_dir.join(folder_name)
+    if let Some(repo) = hf_repo {
+        let local_repo = PathBuf::from(".").join(repo);
+        if is_ready_model_dir(&local_repo) {
+            return local_repo;
+        }
+    }
+
+    let flat = models_dir.join(folder_name);
+    if is_ready_model_dir(&flat) {
+        return flat;
+    }
+
+    if let Some(repo) = hf_repo {
+        let org_grouped = models_dir.join(repo);
+        if is_ready_model_dir(&org_grouped) {
+            return org_grouped;
+        }
+    }
+
+    if let Ok(read_dir) = fs::read_dir(models_dir) {
+        let mut subdirs: Vec<PathBuf> = read_dir
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            let candidate = sub.join(folder_name);
+            if is_ready_model_dir(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    if let Some(repo) = hf_repo {
+        if let Some(snap) = resolve_hf_cache_snapshot(repo) {
+            return snap;
+        }
+    }
+
+    flat
 }
 
 pub fn model_status(dir: &Path) -> DownloadStatus {
@@ -600,7 +685,16 @@ pub fn build_serve_args_for_dir(
 
     let env_opt = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
 
-    let (max_context, max_slots, dense_dtype, hc_dtype, lm_head_dtype, default_draft_folder, default_mtp) =
+    let (
+        max_context,
+        max_slots,
+        dense_dtype,
+        hc_dtype,
+        lm_head_dtype,
+        default_draft_folder,
+        default_draft_repo,
+        default_mtp,
+    ) =
         if is_flash_next {
             (
                 max_context_override
@@ -613,6 +707,7 @@ pub fn build_serve_args_for_dir(
                 env_opt("HC_DTYPE").unwrap_or_else(|| "dual".to_string()),
                 env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
                 MODEL_CATALOG[1].draft_folder_name,
+                MODEL_CATALOG[1].draft_hf_repo,
                 3usize,
             )
         } else {
@@ -627,6 +722,7 @@ pub fn build_serve_args_for_dir(
                 env_opt("HC_DTYPE").unwrap_or_else(|| "dual".to_string()),
                 env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
                 MODEL_CATALOG[0].draft_folder_name,
+                MODEL_CATALOG[0].draft_hf_repo,
                 1usize,
             )
         };
@@ -634,7 +730,9 @@ pub fn build_serve_args_for_dir(
     let explicit_mtp = env_opt("MTP").and_then(|v| v.parse::<usize>().ok());
     let draft_dir_candidate = env_opt("DRAFT_DIR")
         .map(|s| expand_tilde(&s))
-        .unwrap_or_else(|| resolve_model_folder(models_dir, default_draft_folder));
+        .unwrap_or_else(|| {
+            resolve_model_folder(models_dir, default_draft_folder, Some(default_draft_repo))
+        });
 
     let use_draft = !no_draft
         && !(is_flash_next && explicit_mtp.is_some())
@@ -704,6 +802,10 @@ pub fn print_loading_banner(args: &ServeArgs) {
     println!("  {} {}", st.bold("Starting"), st.cyan(model_folder));
     println!(
         "  {}",
+        st.dim(&format!("Weights: {}", display_path(&args.model_dir)))
+    );
+    println!(
+        "  {}",
         st.dim(&format!(
             "Context {} · {} slots · {} · loads in {}",
             args.max_context, args.max_slots, spec_label, eta
@@ -759,9 +861,10 @@ pub fn run_models_cmd(args: ModelsArgs) -> Result<()> {
     println!();
 
     for (i, spec) in MODEL_CATALOG.iter().enumerate() {
-        let dir = resolve_model_folder(&models_dir, spec.folder_name);
+        let dir = resolve_model_folder(&models_dir, spec.folder_name, Some(spec.hf_repo));
         let status = model_status(&dir);
-        let draft_dir = resolve_model_folder(&models_dir, spec.draft_folder_name);
+        let draft_dir =
+            resolve_model_folder(&models_dir, spec.draft_folder_name, Some(spec.draft_hf_repo));
         let draft_ready = model_status(&draft_dir) == DownloadStatus::Ready;
         println!(
             "    {}) {} {}",
@@ -769,11 +872,16 @@ pub fn run_models_cmd(args: ModelsArgs) -> Result<()> {
             st.bold(&format!("{:<20}", spec.display_name)),
             st.status_pill(status, draft_ready)
         );
+        let source_line = if status == DownloadStatus::Ready {
+            format!("local: {}", display_path(&dir))
+        } else {
+            format!("hf: {}", spec.hf_repo)
+        };
         println!(
             "       {}",
             st.dim(&format!(
-                "id: {} · {} GB disk · {} GiB RAM",
-                spec.id, spec.disk_gb, spec.ram_gib
+                "id: {} · {} GB disk · {} GiB RAM · {}",
+                spec.id, spec.disk_gb, spec.ram_gib, source_line
             ))
         );
         println!();
@@ -886,7 +994,7 @@ pub fn run_doctor_cmd() -> Result<()> {
     println!();
     println!("  {}", st.bold("Models"));
     for spec in MODEL_CATALOG {
-        let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name);
+        let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name, Some(spec.hf_repo));
         let status = model_status(&dir);
         let fit = match hw.effective_gpu_ram_gib() {
             Some(avail) if avail >= spec.ram_gib + 8 => "fits comfortably",
@@ -971,7 +1079,7 @@ pub fn run_pull_cmd(args: PullArgs) -> Result<()> {
     let mut prompter = if interactive { Prompter::open().ok() } else { None };
     let hf_bin = ensure_hf_cli(interactive, prompter.as_mut())?;
 
-    let model_dir = models_dir.join(spec.folder_name);
+    let model_dir = resolve_model_folder(&models_dir, spec.folder_name, Some(spec.hf_repo));
     if model_status(&model_dir) != DownloadStatus::Ready {
         download_repo(&hf_bin, spec.hf_repo, &model_dir, &format!("~{} GB", spec.disk_gb))?;
     } else {
@@ -979,7 +1087,8 @@ pub fn run_pull_cmd(args: PullArgs) -> Result<()> {
     }
 
     if !args.no_draft {
-        let draft_dir = models_dir.join(spec.draft_folder_name);
+        let draft_dir =
+            resolve_model_folder(&models_dir, spec.draft_folder_name, Some(spec.draft_hf_repo));
         if model_status(&draft_dir) != DownloadStatus::Ready {
             download_repo(&hf_bin, spec.draft_hf_repo, &draft_dir, spec.draft_size_label)?;
         }
@@ -1020,7 +1129,10 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             .unwrap_or_else(|| "qwen4".to_string());
 
         let (model_dir, spec_opt) = if let Some(spec) = lookup_model(&target) {
-            (resolve_model_folder(&models_dir, spec.folder_name), Some(spec))
+            (
+                resolve_model_folder(&models_dir, spec.folder_name, Some(spec.hf_repo)),
+                Some(spec),
+            )
         } else {
             (expand_tilde(&target), None)
         };
@@ -1036,7 +1148,11 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                     &format!("~{} GB", spec.disk_gb),
                 )?;
                 if !ra.no_draft {
-                    let draft_dir = models_dir.join(spec.draft_folder_name);
+                    let draft_dir = resolve_model_folder(
+                        &models_dir,
+                        spec.draft_folder_name,
+                        Some(spec.draft_hf_repo),
+                    );
                     if model_status(&draft_dir) != DownloadStatus::Ready {
                         download_repo(
                             &hf_bin,
@@ -1082,7 +1198,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                 .or_else(|| cfg.last_model.clone())
                 .unwrap_or_else(|| "qwen4".to_string());
             let spec = lookup_model(&model_key).unwrap_or(&MODEL_CATALOG[0]);
-            resolve_model_folder(&models_dir, spec.folder_name)
+            resolve_model_folder(&models_dir, spec.folder_name, Some(spec.hf_repo))
         };
         let serve = build_serve_args_for_dir(
             model_dir,
@@ -1121,7 +1237,8 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     if cfg.setup_completed {
         if let Some(ref last_id) = cfg.last_model {
             if let Some(spec) = lookup_model(last_id) {
-                let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name);
+                let dir =
+                    resolve_model_folder(&cfg.models_dir, spec.folder_name, Some(spec.hf_repo));
                 if model_status(&dir) == DownloadStatus::Ready {
                     let host = env_host.clone().unwrap_or_else(|| cfg.host.clone());
                     let port = env_port.unwrap_or(cfg.port);
@@ -1131,6 +1248,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                         st.bold(spec.display_name),
                         st.dim(&format!("http://localhost:{port}/v1"))
                     );
+                    println!("  {}", st.dim(&format!("local: {}", display_path(&dir))));
                     println!();
                     println!("    {}  Start {}", st.bold("[Enter]"), spec.display_name);
                     println!("    {}      Change model or settings", st.dim("[c]"));
@@ -1167,23 +1285,32 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     }
 
     // Step 1: Pick a model
-    let qwen4_ready =
-        model_status(&resolve_model_folder(&cfg.models_dir, MODEL_CATALOG[0].folder_name))
-            == DownloadStatus::Ready;
-    let flash_ready =
-        model_status(&resolve_model_folder(&cfg.models_dir, MODEL_CATALOG[1].folder_name))
-            == DownloadStatus::Ready;
+    let qwen4_ready = model_status(&resolve_model_folder(
+        &cfg.models_dir,
+        MODEL_CATALOG[0].folder_name,
+        Some(MODEL_CATALOG[0].hf_repo),
+    )) == DownloadStatus::Ready;
+    let flash_ready = model_status(&resolve_model_folder(
+        &cfg.models_dir,
+        MODEL_CATALOG[1].folder_name,
+        Some(MODEL_CATALOG[1].hf_repo),
+    )) == DownloadStatus::Ready;
     let default_idx = if !qwen4_ready && flash_ready { "2" } else { "1" };
 
     println!();
     println!("  {}  {}", st.bold("Choose a model"), st.dim("(1/3)"));
     println!();
     for (i, spec) in MODEL_CATALOG.iter().enumerate() {
-        let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name);
+        let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name, Some(spec.hf_repo));
         let status = model_status(&dir);
         let ram_note = match hw.effective_gpu_ram_gib() {
             Some(avail) if avail < spec.ram_gib => " · tight RAM",
             _ => "",
+        };
+        let source_line = if status == DownloadStatus::Ready {
+            format!("local: {}", display_path(&dir))
+        } else {
+            format!("hf: {}", spec.hf_repo)
         };
         println!(
             "    {}) {} {}",
@@ -1193,7 +1320,10 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         );
         println!(
             "       {}",
-            st.dim(&format!("{} · {} GB{}", spec.tagline, spec.disk_gb, ram_note))
+            st.dim(&format!(
+                "{} · {} GB{} · {}",
+                spec.tagline, spec.disk_gb, ram_note, source_line
+            ))
         );
         println!();
     }
@@ -1228,7 +1358,11 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         cfg.models_dir = expand_tilde(&raw_dir);
 
         if let Some(free) = free_disk_gb(&cfg.models_dir) {
-            let model_dir_check = resolve_model_folder(&cfg.models_dir, chosen_spec.folder_name);
+            let model_dir_check = resolve_model_folder(
+                &cfg.models_dir,
+                chosen_spec.folder_name,
+                Some(chosen_spec.hf_repo),
+            );
             if model_status(&model_dir_check) != DownloadStatus::Ready && free < chosen_spec.disk_gb + 2 {
                 println!(
                     "  {} only {free} GB free in {}, but {} needs ~{} GB.",
@@ -1266,7 +1400,11 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     }
 
     // Download model (+ DFlash2 drafter) if missing
-    let model_dir = resolve_model_folder(&cfg.models_dir, chosen_spec.folder_name);
+    let model_dir = resolve_model_folder(
+        &cfg.models_dir,
+        chosen_spec.folder_name,
+        Some(chosen_spec.hf_repo),
+    );
     if model_status(&model_dir) != DownloadStatus::Ready {
         println!();
         let action = if model_status(&model_dir) == DownloadStatus::Incomplete {
@@ -1294,7 +1432,11 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             &format!("~{} GB", chosen_spec.disk_gb),
         )?;
 
-        let draft_dir = cfg.models_dir.join(chosen_spec.draft_folder_name);
+        let draft_dir = resolve_model_folder(
+            &cfg.models_dir,
+            chosen_spec.draft_folder_name,
+            Some(chosen_spec.draft_hf_repo),
+        );
         if model_status(&draft_dir) != DownloadStatus::Ready {
             download_repo(
                 &hf_bin,

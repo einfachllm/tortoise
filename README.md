@@ -115,7 +115,7 @@ TORTOISE_NO_PROMPT=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 | Check GPU, RAM, disk, or port | Run `tortoise doctor` |
 | Out of memory | Use fewer slots (`tortoise run qwen4 --max-slots 2`) or SSD tiering (`tortoise run flash-next --expert-cache-gb 60`) |
 | Port 8089 already in use | `tortoise run qwen4 --port 9000` (or `tortoise config --port 9000`) |
-| Use a model folder elsewhere | `tortoise run /path/to/model` (or `tortoise config --models-dir /big/disk`) |
+| Use a model folder elsewhere | `tortoise run /path/to/model`, `tortoise config --models-dir /big/disk`, or place under `~/models/<org>/<model>` / standard HF cache (`~/.cache/huggingface/hub`) — auto-detected |
 
 ---
 
