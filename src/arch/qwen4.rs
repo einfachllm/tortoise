@@ -1804,28 +1804,45 @@ impl Qwen4Model {
                     unsafe {
                         launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (cur * hc_lowrank) as i32, 0.25);
                     }
-                    self.cublas.linear_bf16_nt(cur_i, hc_dim as i32, hc_lowrank as i32, ws.hc_mid.as_ptr(), mu_w, ws.hc_mix_pre.as_mut_ptr(), false)?;
-                    if fuse_inj && (is_h2048 || is_h2560) {
-                        let (inj_w_ptr, inj_out_ptr) = match &hc.block_inject {
-                            Some(inj_w) => (
-                                inj_w.as_ptr(),
-                                unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void },
-                            ),
-                            None => (std::ptr::null(), std::ptr::null_mut()),
-                        };
-                        unsafe {
-                            launch_hc_mix_streams_and_inject_bf16(
-                                ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(),
-                                inj_w_ptr, blk_ptr, inj_out_ptr, cur_i, h as i32,
-                            );
-                        }
-                    } else {
-                        unsafe {
-                            launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), blk_ptr, cur_i, h as i32);
-                        }
+                    static HC_FUSE_UP_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let fuse_up = *HC_FUSE_UP_ENV.get_or_init(|| {
+                        std::env::var("TORTOISE_HC_FUSE_UP").map(|v| v != "0").unwrap_or(true)
+                    });
+                    if fuse_up && (is_h2048 || is_h2560) {
                         if let Some(ref inj_w) = hc.block_inject {
                             let inj_out = unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void };
                             self.cublas.linear_bf16_nt(cur_i, hc_count as i32, hc_dim as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), inj_out, false)?;
+                        }
+                        unsafe {
+                            launch_hc_mix_up_streams_tc_bf16(
+                                ws.hc_mid.as_ptr(), mu_w, ws.hyper_norm.as_ptr(), blk_ptr,
+                                cur_i, h as i32, hc_lowrank as i32,
+                            );
+                        }
+                    } else {
+                        self.cublas.linear_bf16_nt(cur_i, hc_dim as i32, hc_lowrank as i32, ws.hc_mid.as_ptr(), mu_w, ws.hc_mix_pre.as_mut_ptr(), false)?;
+                        if fuse_inj && (is_h2048 || is_h2560) {
+                            let (inj_w_ptr, inj_out_ptr) = match &hc.block_inject {
+                                Some(inj_w) => (
+                                    inj_w.as_ptr(),
+                                    unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void },
+                                ),
+                                None => (std::ptr::null(), std::ptr::null_mut()),
+                            };
+                            unsafe {
+                                launch_hc_mix_streams_and_inject_bf16(
+                                    ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(),
+                                    inj_w_ptr, blk_ptr, inj_out_ptr, cur_i, h as i32,
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), blk_ptr, cur_i, h as i32);
+                            }
+                            if let Some(ref inj_w) = hc.block_inject {
+                                let inj_out = unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void };
+                                self.cublas.linear_bf16_nt(cur_i, hc_count as i32, hc_dim as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), inj_out, false)?;
+                            }
                         }
                     }
                     off += cur;
