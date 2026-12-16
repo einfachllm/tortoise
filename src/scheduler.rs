@@ -141,7 +141,39 @@ const MAX_PREFILL_SEQS: usize = 8;
 /// Upper bound for the packed prefill workspace (MoE activation scratch is sized for this).
 const MAX_PREFILL_BATCH_TOKENS: usize = 16384;
 const MAX_TURN_PREFIXES: usize = 24;
-const MAX_TURN_PREFIX_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap (safe for 16+ agents on 128 GB GB10)
+const MAX_TURN_PREFIX_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap (auto-scaled down when host RAM is tight)
+
+fn read_mem_available_bytes() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+/// Evict LRU turn-prefix entries BEFORE allocating a new large snapshot so host RAM never spikes past `max_bytes`.
+fn evict_turn_prefix_before_snapshot(
+    turn_cache: &mut Vec<PrefixEntry>,
+    seq_len: usize,
+    max_bytes: usize,
+) {
+    // Conservative upper bound (~16 KiB/tok FP8 QSA KV + 64 MiB SSM/metadata)
+    let est_new_bytes = seq_len.saturating_mul(16 * 1024).saturating_add(64 * 1024 * 1024);
+    loop {
+        let total_bytes: usize = turn_cache.iter().map(|e| e.snapshot.len_bytes()).sum();
+        if turn_cache.is_empty() || total_bytes.saturating_add(est_new_bytes) <= max_bytes {
+            break;
+        }
+        if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            turn_cache.remove(lru);
+        } else {
+            break;
+        }
+    }
+}
 
 fn insert_system_prefix(
     sys_cache: &mut Vec<PrefixEntry>,
@@ -185,6 +217,7 @@ fn insert_turn_prefix(
     df_snapshot: Option<DFlash2Snapshot>,
     mtp_snapshot: Option<MtpSnapshot>,
     tick: u64,
+    max_bytes: usize,
 ) {
     if let Some(e) = turn_cache.iter_mut().find(|e| e.salt == salt && e.tokens == tokens) {
         e.last_used = tick;
@@ -225,7 +258,7 @@ fn insert_turn_prefix(
     // Enforce count & memory budget (LRU eviction)
     loop {
         let total_bytes: usize = turn_cache.iter().map(|e| e.snapshot.len_bytes()).sum();
-        if turn_cache.len() <= MAX_TURN_PREFIXES && (total_bytes <= MAX_TURN_PREFIX_BYTES || turn_cache.len() <= 1) {
+        if turn_cache.len() <= MAX_TURN_PREFIXES && (total_bytes <= max_bytes || turn_cache.len() <= 1) {
             break;
         }
         if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
@@ -300,22 +333,48 @@ pub fn spawn_scheduler(
     } else {
         None
     };
+    let is_flash_next = model.config().num_experts >= 512;
+    let short_slot_ctx = 32768usize.min(max_context);
+    let full_slots = if is_flash_next && max_context > short_slot_ctx && max_slots > 4 {
+        4
+    } else {
+        max_slots
+    };
     let mut slots = Vec::with_capacity(max_slots);
-    for _ in 0..max_slots {
+    for slot_i in 0..max_slots {
+        let slot_ctx = if slot_i < full_slots { max_context } else { short_slot_ctx };
         slots.push(GpuSlot {
-            cache: model.new_cache(max_context)?,
+            cache: model.new_cache(slot_ctx)?,
             df_cache: if let Some((ref df, _)) = dflash { Some(DFlash2Cache::new(&df.config)?) } else { None },
-            mtp_cache: if mtp.is_some() { Some(MtpCache::new(model.config(), max_context)?) } else { None },
+            mtp_cache: if mtp.is_some() { Some(MtpCache::new(model.config(), slot_ctx)?) } else { None },
             sam: SuffixAutomaton::new(if use_suffix { 65536 } else { 16 }),
             busy: false,
             resident_resp_id: None,
             last_used: 0,
         });
     }
-    info!(
-        "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots (max_context={}, chunked+batched prefill: batch_tokens={}, busy_tokens={}, share={:.2})",
-        max_slots, max_context, prefill_batch_tokens, prefill_chunk_busy, prefill_share
-    );
+    let max_turn_prefix_bytes = match read_mem_available_bytes() {
+        Some(avail) => {
+            // Keep at least 6 GiB of host RAM headroom so 256K snapshots never trigger OOM on 128 GB UMA.
+            let headroom = 6 * 1024 * 1024 * 1024usize;
+            avail
+                .saturating_sub(headroom)
+                .clamp(4 * 1024 * 1024 * 1024, MAX_TURN_PREFIX_BYTES)
+        }
+        None => MAX_TURN_PREFIX_BYTES,
+    };
+    if full_slots < max_slots {
+        info!(
+            "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots ({}x{} + {}x{} tiered KV, prefix_cache_cap={:.1} GiB, chunked+batched prefill: batch_tokens={}, busy_tokens={}, share={:.2})",
+            max_slots, full_slots, max_context, max_slots - full_slots, short_slot_ctx,
+            max_turn_prefix_bytes as f64 / (1024.0 * 1024.0 * 1024.0), prefill_batch_tokens, prefill_chunk_busy, prefill_share
+        );
+    } else {
+        info!(
+            "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots (max_context={}, prefix_cache_cap={:.1} GiB, chunked+batched prefill: batch_tokens={}, busy_tokens={}, share={:.2})",
+            max_slots, max_context, max_turn_prefix_bytes as f64 / (1024.0 * 1024.0 * 1024.0), prefill_batch_tokens, prefill_chunk_busy, prefill_share
+        );
+    }
 
     std::thread::Builder::new()
         .name("qwen4-gpu-scheduler".to_string())
@@ -342,9 +401,19 @@ pub fn spawn_scheduler(
                     pending.push_back(j);
                 }
 
-                // 2. Admit all pending jobs into free GPU slots
-                while !pending.is_empty() {
-                    if !slots.iter().any(|s| !s.busy) {
+                // 2. Admit all pending jobs into free GPU slots (capacity-aware for tiered KV slots)
+                while let Some(front) = pending.front() {
+                    let needed_ctx = if front.prompt_logprobs_tx.is_some() {
+                        front.delta_tokens.len().saturating_add(16).min(max_context)
+                    } else {
+                        front
+                            .delta_tokens
+                            .len()
+                            .saturating_add(front.max_output_tokens.min(8192))
+                            .saturating_add(64)
+                            .min(max_context)
+                    };
+                    if !slots.iter().any(|s| !s.busy && s.cache.max_ctx() >= needed_ctx) {
                         break;
                     }
                     let mut job = pending.pop_front().unwrap();
@@ -358,17 +427,18 @@ pub fn spawn_scheduler(
                         slots
                             .iter()
                             .enumerate()
-                            .find(|(_, s)| !s.busy && s.resident_resp_id.as_deref() == Some(prev_id.as_str()))
+                            .find(|(_, s)| !s.busy && s.cache.max_ctx() >= needed_ctx && s.resident_resp_id.as_deref() == Some(prev_id.as_str()))
                             .map(|(i, _)| i)
                     } else {
                         None
                     }
                     .unwrap_or_else(|| {
+                        // Prefer smallest-capacity free slot that fits (keeps full-256K slots free for long prompts)
                         slots
                             .iter()
                             .enumerate()
-                            .filter(|(_, s)| !s.busy)
-                            .min_by_key(|(_, s)| s.last_used)
+                            .filter(|(_, s)| !s.busy && s.cache.max_ctx() >= needed_ctx)
+                            .min_by_key(|(_, s)| (s.cache.max_ctx(), s.last_used))
                             .map(|(i, _)| i)
                             .unwrap()
                     });
@@ -747,6 +817,9 @@ pub fn spawn_scheduler(
                             let total = p.job.delta_tokens.len();
                             p.compute_ms += step_ms * (end - off) as f64 / step_tokens.max(1) as f64;
                             if p.want_sys_snap && end == p.job.system_prefix_len {
+                                if p.job.cache_salt.is_some() {
+                                    evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, slot.cache.seq_len(), max_turn_prefix_bytes);
+                                }
                                 if let Ok(snap) = slot.cache.snapshot() {
                                     let df_snap = if p.use_dflash {
                                         slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok())
@@ -760,7 +833,7 @@ pub fn spawn_scheduler(
                                     };
                                     if p.job.cache_salt.is_some() {
                                         info!("prefix_cache_save resp={} kind=salted_replay tokens={}", p.job.resp_id, end);
-                                        insert_turn_prefix(&mut turn_prefix_cache, p.job.delta_tokens[..end].to_vec(), p.job.cache_salt.clone(), snap, df_snap, mtp_snap, tick);
+                                        insert_turn_prefix(&mut turn_prefix_cache, p.job.delta_tokens[..end].to_vec(), p.job.cache_salt.clone(), snap, df_snap, mtp_snap, tick, max_turn_prefix_bytes);
                                     } else {
                                         info!("prefix_cache_save resp={} kind=system_tools tokens={} (pinned)", p.job.resp_id, end);
                                         insert_system_prefix(&mut sys_prefix_cache, p.job.delta_tokens[..end].to_vec(), None, snap, df_snap, mtp_snap, tick);
@@ -794,6 +867,7 @@ pub fn spawn_scheduler(
                                 && job.delta_tokens.len() > job.system_prefix_len + 128
                                 && prefix_matched < job.delta_tokens.len()
                             {
+                                evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, slot.cache.seq_len(), max_turn_prefix_bytes);
                                 if let Ok(snap) = slot.cache.snapshot() {
                                     let df_snap = if use_dflash {
                                         slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok())
@@ -805,7 +879,7 @@ pub fn spawn_scheduler(
                                     } else {
                                         None
                                     };
-                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), job.cache_salt.clone(), snap, df_snap, mtp_snap, tick);
+                                    insert_turn_prefix(&mut turn_prefix_cache, job.delta_tokens.clone(), job.cache_salt.clone(), snap, df_snap, mtp_snap, tick, max_turn_prefix_bytes);
                                 }
                             }
 

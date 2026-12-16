@@ -17,8 +17,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
 
 use crate::responses_api::{
-    default_model, extract_text_content, format_json_python_style, gen_id, map_effort,
-    render_tools_block, unix_now,
+    default_model, extract_text_content, format_json_python_style, format_reasoning_instruction,
+    gen_id, map_effort, render_tools_block, render_tools_block_flash_next, unix_now,
     AppState, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
 };
 use crate::scheduler::{InferenceJob, JobEvent};
@@ -84,13 +84,16 @@ fn prepare_chat_tokens(
     state: &AppState,
     req: &ChatCompletionRequest,
 ) -> (Vec<i32>, usize, bool) {
+    if state.is_flash_next {
+        return prepare_chat_tokens_flash_next(state, req);
+    }
     let tok = &state.tokenizer;
     let effort = resolve_effort(req);
     let thinking_open = effort != "off";
 
     let mut ids: Vec<i32> = Vec::new();
     ids.extend(tok.encode_segment("<|im_start|>system\n", true));
-    ids.extend(tok.encode_segment(&format!("Reasoning effort is set to {}.", effort), false));
+    ids.extend(tok.encode_segment(format_reasoning_instruction(effort, false), false));
     if let Some(ref tools) = req.tools {
         if !tools.is_empty() {
             ids.extend(tok.encode_segment("\n\n", true));
@@ -178,6 +181,155 @@ fn prepare_chat_tokens(
     ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>", true));
     if !thinking_open {
         ids.extend(tok.encode_segment("</think>", true));
+    }
+
+    (ids, system_prefix_len, thinking_open)
+}
+
+/// Exact `chat_template.jinja` renderer for `Qwen3.8-Flash-Next` (`qwen4_exp`).
+fn prepare_chat_tokens_flash_next(
+    state: &AppState,
+    req: &ChatCompletionRequest,
+) -> (Vec<i32>, usize, bool) {
+    let tok = &state.tokenizer;
+    let effort = resolve_effort(req);
+    let thinking_open = effort != "off";
+    let r_inst = format_reasoning_instruction(effort, true);
+    let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+
+    // Collect leading system/developer message text (merged into the single system turn)
+    let mut leading_sys_parts: Vec<String> = Vec::new();
+    let mut first_non_sys = 0usize;
+    for msg in &req.messages {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        if role == "system" || role == "developer" {
+            let t = msg.get("content").map(extract_text_content).unwrap_or_default();
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                leading_sys_parts.push(trimmed.to_string());
+            }
+            first_non_sys += 1;
+        } else {
+            break;
+        }
+    }
+    let leading_sys = leading_sys_parts.join("\n\n");
+
+    let mut ids: Vec<i32> = Vec::new();
+    if has_tools || !r_inst.is_empty() || !leading_sys.is_empty() {
+        ids.extend(tok.encode_segment("<|im_start|>system\n", true));
+        let mut need_sep = false;
+        if !r_inst.is_empty() {
+            ids.extend(tok.encode_segment(r_inst, false));
+            need_sep = true;
+        }
+        if has_tools {
+            if need_sep {
+                ids.extend(tok.encode_segment("\n\n", true));
+            }
+            render_tools_block_flash_next(tok, req.tools.as_ref().unwrap(), &mut ids);
+            need_sep = true;
+        }
+        if !leading_sys.is_empty() {
+            if need_sep {
+                ids.extend(tok.encode_segment("\n\n", true));
+            }
+            ids.extend(tok.encode_segment(&leading_sys, false));
+        }
+        ids.extend(tok.encode_segment("<|im_end|>\n", true));
+    }
+
+    let system_prefix_len = ids.len();
+    let rest = &req.messages[first_non_sys..];
+    for (i, msg) in rest.iter().enumerate() {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let text = msg.get("content").map(extract_text_content).unwrap_or_default();
+        let trimmed = text.trim();
+        match role {
+            "system" | "developer" => {
+                ids.extend(tok.encode_segment("<|im_start|>system\n", true));
+                ids.extend(tok.encode_segment(trimmed, false));
+                ids.extend(tok.encode_segment("<|im_end|>\n", true));
+            }
+            "assistant" => {
+                let reasoning = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>\n", true));
+                if !reasoning.is_empty() {
+                    ids.extend(tok.encode_segment(reasoning, false));
+                }
+                ids.extend(tok.encode_segment("\n</think>\n\n", true));
+                if !trimmed.is_empty() {
+                    ids.extend(tok.encode_segment(trimmed, false));
+                }
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for (tc_idx, tc) in tcs.iter().enumerate() {
+                        let func = tc.get("function").unwrap_or(tc);
+                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let args_val: Value = match func.get("arguments") {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(v) => v.clone(),
+                            None => json!({}),
+                        };
+                        if tc_idx == 0 {
+                            if !trimmed.is_empty() {
+                                ids.extend(tok.encode_segment("\n\n<tool_call>\n", true));
+                            } else {
+                                ids.extend(tok.encode_segment("<tool_call>\n", true));
+                            }
+                        } else {
+                            ids.extend(tok.encode_segment("\n<tool_call>\n", true));
+                        }
+                        let mut body = format!("<function={}>\n", name);
+                        if let Some(obj) = args_val.as_object() {
+                            for (k, v) in obj {
+                                let vs = v
+                                    .as_str()
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| serde_json::to_string(v).unwrap_or_default());
+                                body.push_str(&format!("<parameter={}>\n{}\n</parameter>\n", k, vs));
+                            }
+                        }
+                        body.push_str("</function>\n");
+                        ids.extend(tok.encode_segment(&body, false));
+                        ids.extend(tok.encode_segment("</tool_call>", true));
+                    }
+                }
+                ids.extend(tok.encode_segment("<|im_end|>\n", true));
+            }
+            "tool" => {
+                let prev_is_tool = i > 0
+                    && rest[i - 1].get("role").and_then(|v| v.as_str()) == Some("tool");
+                let next_is_tool = i + 1 < rest.len()
+                    && rest[i + 1].get("role").and_then(|v| v.as_str()) == Some("tool");
+                if !prev_is_tool {
+                    ids.extend(tok.encode_segment("<|im_start|>user", true));
+                }
+                ids.extend(tok.encode_segment("\n<tool_response>\n", true));
+                ids.extend(tok.encode_segment(trimmed, false));
+                ids.extend(tok.encode_segment("\n</tool_response>", true));
+                if !next_is_tool {
+                    ids.extend(tok.encode_segment("<|im_end|>\n", true));
+                }
+            }
+            _ => {
+                ids.extend(tok.encode_segment("<|im_start|>user\n", true));
+                ids.extend(tok.encode_segment(trimmed, false));
+                ids.extend(tok.encode_segment("<|im_end|>\n", true));
+            }
+        }
+    }
+
+    if thinking_open {
+        ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>\n", true));
+    } else {
+        ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>\n\n</think>\n\n", true));
     }
 
     (ids, system_prefix_len, thinking_open)

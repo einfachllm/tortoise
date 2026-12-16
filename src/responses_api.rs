@@ -69,6 +69,7 @@ pub struct AppState {
     pub scheduler: BatchSchedulerHandle,
     pub tokenizer: Arc<Qwen4Tokenizer>,
     pub model_name: String,
+    pub is_flash_next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,8 +175,26 @@ pub(crate) fn map_effort(effort: Option<&str>) -> &'static str {
     match effort {
         Some("none") | Some("off") => "off",
         Some("low") => "low",
+        Some("medium") => "medium",
         Some("xhigh") => "xhigh",
         _ => "high",
+    }
+}
+
+pub(crate) fn format_reasoning_instruction(effort: &str, is_flash_next: bool) -> &'static str {
+    if is_flash_next {
+        match effort {
+            "off" | "medium" => "",
+            "low" => "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.",
+            _ => "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",
+        }
+    } else {
+        match effort {
+            "off" => "Reasoning effort is set to off.",
+            "low" => "Reasoning effort is set to low.",
+            "xhigh" => "Reasoning effort is set to xhigh.",
+            _ => "Reasoning effort is set to high.",
+        }
     }
 }
 
@@ -277,6 +296,51 @@ pub(crate) fn render_tools_block(tok: &Qwen4Tokenizer, tools: &[Value], out: &mu
     out.extend(tok.encode_segment("</tool_call>", true));
 }
 
+pub(crate) fn render_tools_block_flash_next(tok: &Qwen4Tokenizer, tools: &[Value], out: &mut Vec<i32>) {
+    out.extend(tok.encode_segment(
+        "# Tools\n\nYou have access to the following functions:\n\n<tools>",
+        true,
+    ));
+    for t in tools {
+        let normalized = if t.get("type").and_then(|v| v.as_str()) == Some("function") && t.get("function").is_some() {
+            t.clone()
+        } else if let Some(obj) = t.as_object() {
+            let mut inner = obj.clone();
+            inner.remove("type");
+            json!({ "type": "function", "function": Value::Object(inner) })
+        } else {
+            json!({ "type": "function", "function": t })
+        };
+        let s = serde_json::to_string(&normalized).unwrap_or_default();
+        out.extend(tok.encode_segment("\n", true));
+        out.extend(tok.encode_segment(&s, false));
+    }
+    out.extend(tok.encode_segment(
+        "\n</tools>\n\n\
+         If you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+         <tool_call>\n\
+         <function=example_function_name>\n\
+         <parameter=example_parameter_1>\n\
+         value_1\n\
+         </parameter>\n\
+         <parameter=example_parameter_2>\n\
+         This is the value for the second parameter\n\
+         that can span\n\
+         multiple lines\n\
+         </parameter>\n\
+         </function>\n\
+         </tool_call>\n\n\
+         <IMPORTANT>\n\
+         Reminder:\n\
+         - Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n\
+         - Required parameters MUST be specified\n\
+         - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
+         - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n\
+         </IMPORTANT>",
+        true,
+    ));
+}
+
 fn prepare_delta_tokens(
     state: &AppState,
     req: &CreateResponseRequest,
@@ -312,13 +376,22 @@ fn prepare_delta_tokens(
     let mut system_prefix_len: usize = 0;
 
     if !is_continuation {
-        // 1. Leading system turn: reasoning effort + tools (exact Qwen4ChatEncoder format!)
+        // 1. Leading system turn: reasoning effort + tools
+        let r_inst = format_reasoning_instruction(effort, state.is_flash_next);
         ids.extend(tok.encode_segment("<|im_start|>system\n", true));
-        ids.extend(tok.encode_segment(&format!("Reasoning effort is set to {}.", effort), false));
+        if !r_inst.is_empty() {
+            ids.extend(tok.encode_segment(r_inst, false));
+        }
         if let Some(ref tools) = req.tools {
             if !tools.is_empty() {
-                ids.extend(tok.encode_segment("\n\n", true));
-                render_tools_block(tok, tools, &mut ids);
+                if !r_inst.is_empty() {
+                    ids.extend(tok.encode_segment("\n\n", true));
+                }
+                if state.is_flash_next {
+                    render_tools_block_flash_next(tok, tools, &mut ids);
+                } else {
+                    render_tools_block(tok, tools, &mut ids);
+                }
             }
         }
         ids.extend(tok.encode_segment("<|im_end|>\n", true));
