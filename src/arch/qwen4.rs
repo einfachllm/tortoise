@@ -65,6 +65,12 @@ pub const PLE_CONV_STATE_LEN: usize = 9; // (4 - 1) * 3
 
 pub const PREFILL_CHUNK: usize = 1024;
 
+/// `TORTOISE_MOE_CPU_ROUTE=1`: build prefill MoE routing with the old host counting sort (A/B testing).
+fn moe_cpu_route() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("TORTOISE_MOE_CPU_ROUTE").is_some())
+}
+
 #[inline]
 pub fn is_full_attn_layer(layer_idx: usize) -> bool {
     layer_idx % 4 == 3
@@ -1127,7 +1133,7 @@ pub struct Workspace {
     pub idx_qk_buf: DeviceBuf,     // [max_t, 640] bf16
     pub idx_q_buf: DeviceBuf,      // [max_t, 512] bf16
     pub idx_max_blocks: usize,     // dynamic: max((max_ctx + 3) / 4, 65536) (supports up to 1M+ ctx)
-    pub idx_scores: DeviceBuf,     // [8, idx_max_blocks] f32
+    pub idx_scores: DeviceBuf,     // [48, idx_max_blocks] f32 (prefill scores 48 tiles per launch; batched decode uses <= 8 rows)
     pub idx_top_blocks: DeviceBuf, // [max(8, ceil(max_t/16)), 512] i32
 
     // MoE scratch
@@ -1159,6 +1165,7 @@ pub struct Workspace {
     pub moe_group_buf: DeviceBuf,  // [1 + 64 + 64 + 512] i32 for small-T GPU expert grouping
     pub moe_tok_idx: DeviceBuf,    // [max_t] i32
     pub moe_tok_w: DeviceBuf,      // [max_t] f32
+    pub moe_route_scratch: DeviceBuf, // GPU prefill MoE routing: [counts E][offsets E][pad_offsets E][chunk bases] i32
 
     // Dequant scratch for FP8/NVFP4 dense prefill (max = 8192 x 2048 = 32 MB)
     pub dequant_scratch: DeviceBuf,
@@ -1254,7 +1261,8 @@ impl Workspace {
             idx_qk_buf: DeviceBuf::alloc(max_t * qsa_idx_qk_dim * 2)?,
             idx_q_buf: DeviceBuf::alloc(max_t * qsa_idx_q_dim * 2)?,
             idx_max_blocks,
-            idx_scores: DeviceBuf::alloc(8 * idx_max_blocks * 4)?,
+            // Must match IDX_PREFILL_TILE_BATCH in cuda/kernels.cu (>= 8 for batched decode)
+            idx_scores: DeviceBuf::alloc(48 * idx_max_blocks * 4)?,
             idx_top_blocks: DeviceBuf::alloc(idx_top_rows * 512 * 4)?,
 
             router_logits: DeviceBuf::alloc(max_t * num_experts * 4)?,
@@ -1284,6 +1292,7 @@ impl Workspace {
             moe_group_buf: DeviceBuf::alloc(moe_group_buf_elems.max(5121) * 4)?,
             moe_tok_idx: DeviceBuf::alloc(max_t * top_k * 4)?,
             moe_tok_w: DeviceBuf::alloc(max_t * top_k * 4)?,
+            moe_route_scratch: DeviceBuf::alloc(unsafe { moe_route_scratch_ints((max_t * top_k) as i32, num_experts as i32) } as usize * 4)?,
 
             dequant_scratch: DeviceBuf::alloc(
                 (max_t * hc_dim + max_t * 4 + 4096)
@@ -1751,37 +1760,63 @@ impl Qwen4Model {
             }
         } else {
             // Native Blackwell sm_121 FP4 Tensor-Core Expert-Grouped Prefill MoE (fused gate+up!)
-            let mut idx_host = vec![0i32; t * top_k];
-            let idx_b = unsafe { std::slice::from_raw_parts_mut(idx_host.as_mut_ptr() as *mut u8, t * top_k * 4) };
-            ws.topk_idx.copy_to_host(idx_b)?;
-
+            // Expert routing (counts, per-expert packed token list, inverse row map). Default: built on the GPU,
+            // only the per-expert counts (num_experts i32) come back to the host for the cuBLASLt launch plan.
+            // The CPU counting sort is kept for SSD-tiered experts (needs host ids for slot remap) and for A/B
+            // (`TORTOISE_MOE_CPU_ROUTE=1`). Both produce identical tok_idx / inv_row.
+            let gpu_route = slot_remap.is_none() && !moe_cpu_route();
+            let mut idx_host: Vec<i32> = Vec::new();
             let mut counts = vec![0usize; num_experts];
-            for &e in &idx_host {
-                counts[e as usize] += 1;
-            }
             let mut offsets = vec![0usize; num_experts + 1];
             let mut pad_offsets = vec![0usize; num_experts + 1];
-            for e in 0..num_experts {
-                offsets[e + 1] = offsets[e] + counts[e];
-                let pad_c = (counts[e] + 31) & !31;
-                pad_offsets[e + 1] = pad_offsets[e] + pad_c;
-            }
-            let mut cursors = offsets.clone();
-            let mut packed_tok = vec![0i32; t * top_k];
-            let mut inv_row = vec![0i32; t * top_k];
-            for tok in 0..t {
-                for k in 0..top_k {
-                    let e = idx_host[tok * top_k + k] as usize;
-                    let pos = cursors[e];
-                    cursors[e] += 1;
-                    packed_tok[pos] = tok as i32;
-                    inv_row[tok * top_k + k] = (pad_offsets[e] + (pos - offsets[e])) as i32;
+            if gpu_route {
+                let rc = unsafe {
+                    launch_moe_route_build(
+                        ws.topk_idx.as_i32_ptr(), (t * top_k) as i32, top_k as i32, num_experts as i32,
+                        ws.moe_route_scratch.as_mut_i32_ptr(), ws.moe_tok_idx.as_mut_i32_ptr(), ws.moe_inv_row.as_mut_i32_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    bail!("launch_moe_route_build failed: {}", rc);
                 }
+                let mut counts_i32 = vec![0i32; num_experts];
+                let cb = unsafe { std::slice::from_raw_parts_mut(counts_i32.as_mut_ptr() as *mut u8, num_experts * 4) };
+                ws.moe_route_scratch.copy_to_host(cb)?;
+                for e in 0..num_experts {
+                    counts[e] = counts_i32[e] as usize;
+                    offsets[e + 1] = offsets[e] + counts[e];
+                    pad_offsets[e + 1] = pad_offsets[e] + ((counts[e] + 31) & !31);
+                }
+            } else {
+                idx_host = vec![0i32; t * top_k];
+                let idx_b = unsafe { std::slice::from_raw_parts_mut(idx_host.as_mut_ptr() as *mut u8, t * top_k * 4) };
+                ws.topk_idx.copy_to_host(idx_b)?;
+
+                for &e in &idx_host {
+                    counts[e as usize] += 1;
+                }
+                for e in 0..num_experts {
+                    offsets[e + 1] = offsets[e] + counts[e];
+                    let pad_c = (counts[e] + 31) & !31;
+                    pad_offsets[e + 1] = pad_offsets[e] + pad_c;
+                }
+                let mut cursors = offsets.clone();
+                let mut packed_tok = vec![0i32; t * top_k];
+                let mut inv_row = vec![0i32; t * top_k];
+                for tok in 0..t {
+                    for k in 0..top_k {
+                        let e = idx_host[tok * top_k + k] as usize;
+                        let pos = cursors[e];
+                        cursors[e] += 1;
+                        packed_tok[pos] = tok as i32;
+                        inv_row[tok * top_k + k] = (pad_offsets[e] + (pos - offsets[e])) as i32;
+                    }
+                }
+                let pt_b = unsafe { std::slice::from_raw_parts(packed_tok.as_ptr() as *const u8, packed_tok.len() * 4) };
+                let ir_b = unsafe { std::slice::from_raw_parts(inv_row.as_ptr() as *const u8, inv_row.len() * 4) };
+                ws.moe_tok_idx.copy_from_host(pt_b)?;
+                ws.moe_inv_row.copy_from_host(ir_b)?;
             }
-            let pt_b = unsafe { std::slice::from_raw_parts(packed_tok.as_ptr() as *const u8, packed_tok.len() * 4) };
-            let ir_b = unsafe { std::slice::from_raw_parts(inv_row.as_ptr() as *const u8, inv_row.len() * 4) };
-            ws.moe_tok_idx.copy_from_host(pt_b)?;
-            ws.moe_inv_row.copy_from_host(ir_b)?;
 
             let gs_swz_bytes = layout.gate_s_swz_bytes;
             let dw_bytes = layout.down_w_bytes;

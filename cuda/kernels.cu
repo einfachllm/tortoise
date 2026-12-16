@@ -979,6 +979,112 @@ void launch_quantize_bf16_to_nvfp4_linear(
     );
 }
 
+// ----------------------------------------------------------------------------
+// GPU-side prefill MoE routing (replaces the host D2H + counting sort + 2x H2D).
+// Produces exactly the host algorithm's output: entries i = tok * top_k + k are placed per expert in
+// increasing i order (stable), so tok_idx / inv_row are bit-identical to the CPU version.
+// scratch layout (i32): [counts E][offsets E][pad_offsets E][block_base nblk * E]
+// ----------------------------------------------------------------------------
+#define MOE_ROUTE_CHUNK 1024
+#define MOE_ROUTE_MAX_E 1024
+
+// 1 warp per chunk of MOE_ROUTE_CHUNK entries: per-chunk expert histogram -> block_base[b][e]
+__global__ void moe_route_hist_kernel(const int32_t* __restrict__ topk_idx, int n, int E, int32_t* __restrict__ block_base) {
+    __shared__ int32_t hist[MOE_ROUTE_MAX_E];
+    for (int e = threadIdx.x; e < E; e += 32) hist[e] = 0;
+    __syncwarp();
+    int i0 = blockIdx.x * MOE_ROUTE_CHUNK;
+    int i1 = min(i0 + MOE_ROUTE_CHUNK, n);
+    for (int i = i0 + threadIdx.x; i < i1; i += 32) atomicAdd(&hist[topk_idx[i]], 1);
+    __syncwarp();
+    int32_t* out = block_base + (size_t)blockIdx.x * E;
+    for (int e = threadIdx.x; e < E; e += 32) out[e] = hist[e];
+}
+
+// 1 block, E threads: per-expert totals, exclusive scans (plain and 32-padded), per-chunk bases
+__global__ void moe_route_scan_kernel(int nblk, int E, int32_t* __restrict__ scratch) {
+    __shared__ int32_t s_cnt[MOE_ROUTE_MAX_E];
+    __shared__ int32_t s_pad[MOE_ROUTE_MAX_E];
+    int32_t* counts = scratch;
+    int32_t* offsets = scratch + E;
+    int32_t* pad_offsets = scratch + 2 * E;
+    int32_t* block_base = scratch + 3 * E;
+    int e = threadIdx.x;
+    int total = 0;
+    if (e < E) {
+        for (int b = 0; b < nblk; ++b) {
+            int c = block_base[(size_t)b * E + e];
+            block_base[(size_t)b * E + e] = total;  // rank of this chunk's first entry within expert e
+            total += c;
+        }
+        counts[e] = total;
+        s_cnt[e] = total;
+        s_pad[e] = (total + 31) & ~31;
+    }
+    __syncthreads();
+    if (e == 0) {
+        int run = 0, run_pad = 0;
+        for (int x = 0; x < E; ++x) {
+            int c = s_cnt[x], p = s_pad[x];
+            s_cnt[x] = run; s_pad[x] = run_pad;
+            run += c; run_pad += p;
+        }
+    }
+    __syncthreads();
+    if (e < E) {
+        offsets[e] = s_cnt[e];
+        pad_offsets[e] = s_pad[e];
+    }
+}
+
+// 1 warp per chunk, entries processed in order, warp-level ranking with __match_any_sync -> stable order
+__global__ void moe_route_scatter_kernel(const int32_t* __restrict__ topk_idx, int n, int E, int top_k,
+                                         const int32_t* __restrict__ scratch,
+                                         int32_t* __restrict__ tok_idx, int32_t* __restrict__ inv_row) {
+    __shared__ int32_t cursor[MOE_ROUTE_MAX_E];
+    const int32_t* offsets = scratch + E;
+    const int32_t* pad_offsets = scratch + 2 * E;
+    const int32_t* base = scratch + 3 * E + (size_t)blockIdx.x * E;
+    for (int e = threadIdx.x; e < E; e += 32) cursor[e] = base[e];
+    __syncwarp();
+    int lane = threadIdx.x;
+    int i0 = blockIdx.x * MOE_ROUTE_CHUNK;
+    int i1 = min(i0 + MOE_ROUTE_CHUNK, n);
+    for (int s = i0; s < i1; s += 32) {
+        int i = s + lane;
+        bool valid = i < i1;
+        int e = valid ? topk_idx[i] : -1 - lane;  // invalid lanes never match a real expert or each other
+        unsigned peers = __match_any_sync(0xffffffffu, e);
+        int rank = __popc(peers & ((1u << lane) - 1u));
+        int start = valid ? cursor[e] : 0;
+        __syncwarp();
+        if (valid) {
+            int r = start + rank;  // rank within expert e
+            tok_idx[offsets[e] + r] = i / top_k;
+            inv_row[i] = pad_offsets[e] + r;
+            if (rank == 0) cursor[e] = start + __popc(peers);
+        }
+        __syncwarp();
+    }
+}
+
+int moe_route_scratch_ints(int max_entries, int num_experts) {
+    int nblk = (max_entries + MOE_ROUTE_CHUNK - 1) / MOE_ROUTE_CHUNK;
+    return 3 * num_experts + nblk * num_experts;
+}
+
+// Returns 0 on success; counts (first num_experts ints of scratch) are ready once the stream reaches here.
+int launch_moe_route_build(const int32_t* topk_idx, int n_entries, int top_k, int num_experts,
+                           int32_t* scratch, int32_t* tok_idx, int32_t* inv_row) {
+    if (num_experts > MOE_ROUTE_MAX_E || n_entries <= 0) return -1;
+    int nblk = (n_entries + MOE_ROUTE_CHUNK - 1) / MOE_ROUTE_CHUNK;
+    int32_t* block_base = scratch + 3 * num_experts;
+    moe_route_hist_kernel<<<nblk, 32, 0, g_stream>>>(topk_idx, n_entries, num_experts, block_base);
+    moe_route_scan_kernel<<<1, num_experts, 0, g_stream>>>(nblk, num_experts, scratch);
+    moe_route_scatter_kernel<<<nblk, 32, 0, g_stream>>>(topk_idx, n_entries, num_experts, top_k, scratch, tok_idx, inv_row);
+    return (int)cudaGetLastError();
+}
+
 void launch_moe_gather_nvfp4_swizzle_batched(
     const uint8_t* src_fp4, const uint8_t* src_scale, const int32_t* tok_indices,
     const int32_t* expert_meta, uint8_t* dst_fp4_all, uint8_t* dst_scale_swz_all,
@@ -8497,6 +8603,143 @@ __global__ void qsa_idx_score_prefill_tiles_fp8_kernel(
     }
 }
 
+// Tensor-Core prefill indexer scoring (replaces the SIMT warp-shuffle kernel above).
+// Same math as qsa_idx_score_prefill_tiles_fp8_kernel: for each 16-token tile, the 4-token-averaged index
+// queries form a [16 = 4 groups x 4 heads, 128] matrix A; score[blk] = max_g sum_h relu(A[g,h] . K[blk] * ks[blk]).
+//  - A is split into BF16 hi + lo parts (two MMAs into one FP32 accumulator, ~16-bit mantissa), K is FP8 E4M3
+//    (exact in BF16), so results match the FP32 SIMT kernel to FP32 rounding.
+//  - The K dimension is permuted so each lane loads 32 contiguous key bytes (2x uint4) and 8 contiguous
+//    bytes of A per k-step (one conflict-free 64-bit LDS); a dot product does not depend on the order of k.
+//  - Each CTA scores IDX_TC_TILES_PER_CTA tiles, so each key fragment is loaded/converted once per 4 tiles.
+#define IDX_TC_TILES_PER_CTA 4
+#define IDX_TC_ROW_ELEMS 144  // 128 bf16 + 16 pad (72 words: rows land on distinct banks for 64-bit loads)
+#define IDX_PREFILL_TILE_BATCH 48  // tiles scored per launch; ws.idx_scores must hold this many rows
+
+__global__ void __launch_bounds__(256) qsa_idx_score_prefill_tiles_tc_kernel(
+    const __nv_bfloat16* __restrict__ q_idx,   // [T, 4, 128]
+    const uint8_t* __restrict__ idx_k_cache,   // [max_blocks, 128]
+    const float* __restrict__ idx_k_scale,     // [max_blocks]
+    float* __restrict__ scores_batched,        // [batch_tiles, max_blocks]
+    int max_blocks, int T, int start_pos, int tile_base, int batch_tiles
+) {
+    __shared__ __align__(16) __nv_bfloat16 s_hi[IDX_TC_TILES_PER_CTA][16 * IDX_TC_ROW_ELEMS];
+    __shared__ __align__(16) __nv_bfloat16 s_lo[IDX_TC_TILES_PER_CTA][16 * IDX_TC_ROW_ELEMS];
+
+    const int lt0 = blockIdx.y * IDX_TC_TILES_PER_CTA;
+    const int n_t = min(IDX_TC_TILES_PER_CTA, batch_tiles - lt0);
+    if (n_t <= 0) return;
+
+    int nb[IDX_TC_TILES_PER_CTA];
+    int nb_max = 0;
+    #pragma unroll
+    for (int i = 0; i < IDX_TC_TILES_PER_CTA; ++i) {
+        int t_first = (tile_base + lt0 + i) * 16;
+        int n = (i < n_t && t_first < T) ? ((start_pos + t_first) >> 2) : 0;
+        if (n <= 512) n = 0;           // the top-k kernel ignores such tiles (dense attention window)
+        if (n > max_blocks) n = max_blocks;
+        nb[i] = n;
+        nb_max = max(nb_max, n);
+    }
+    if (nb_max == 0) return;
+
+    // Stage the 4-token-averaged queries as BF16 hi/lo in the permuted, padded layout.
+    for (int i = threadIdx.x; i < IDX_TC_TILES_PER_CTA * 16 * 128; i += blockDim.x) {
+        int lt = i >> 11;
+        int row = (i >> 7) & 15;
+        int d = i & 127;
+        int g = row >> 2, h = row & 3;
+        float acc = 0.0f;
+        int t_first = (tile_base + lt0 + lt) * 16;
+        if (nb[lt] > 0) {
+            int t_cnt = min(16, T - t_first);
+            int dt0 = g * 4;
+            int dt1 = min(dt0 + 4, t_cnt);
+            if (dt0 < dt1) {
+                const __nv_bfloat16* q_src = q_idx + (size_t)t_first * 512 + h * 128 + d;
+                for (int dt = dt0; dt < dt1; ++dt) acc += __bfloat162float(q_src[(size_t)dt * 512]);
+                acc = acc * (1.0f / (float)(dt1 - dt0));
+            }
+        }
+        __nv_bfloat16 hi = __float2bfloat16_rn(acc);
+        __nv_bfloat16 lo = __float2bfloat16_rn(acc - __bfloat162float(hi));
+        int idx = row * IDX_TC_ROW_ELEMS + ((d >> 2) & 7) * 16 + (d >> 5) * 4 + (d & 3);
+        s_hi[lt][idx] = hi;
+        s_lo[lt][idx] = lo;
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2;   // MMA groupID: key column n for B, row for A/C
+    const int c = lane & 3;    // thread-in-group
+    const int warps_total = gridDim.x * (blockDim.x >> 5);
+
+    for (int kb = (blockIdx.x * (blockDim.x >> 5) + warp) * 8; kb < nb_max; kb += warps_total * 8) {
+        // B fragments: key (kb + g), physical bytes [c*32, c*32+32) -> 8 k-steps x 2 regs
+        uint32_t kw[8];
+        int key = kb + g;
+        if (key < nb_max) {
+            const uint4* p = reinterpret_cast<const uint4*>(idx_k_cache + (size_t)key * 128 + c * 32);
+            uint4 u0 = __ldg(p), u1 = __ldg(p + 1);
+            kw[0] = u0.x; kw[1] = u0.y; kw[2] = u0.z; kw[3] = u0.w;
+            kw[4] = u1.x; kw[5] = u1.y; kw[6] = u1.z; kw[7] = u1.w;
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) kw[i] = 0u;
+        }
+        uint32_t b[8][2];
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            float f0, f1, f2, f3;
+            unpack_fp8_u32(kw[ks], f0, f1, f2, f3);
+            __nv_bfloat162 p01 = __floats2bfloat162_rn(f0, f1);
+            __nv_bfloat162 p23 = __floats2bfloat162_rn(f2, f3);
+            b[ks][0] = *reinterpret_cast<uint32_t*>(&p01);
+            b[ks][1] = *reinterpret_cast<uint32_t*>(&p23);
+        }
+        int k0i = kb + 2 * c;
+        float ks0 = (k0i < nb_max) ? __ldg(idx_k_scale + k0i) : 0.0f;
+        float ks1 = (k0i + 1 < nb_max) ? __ldg(idx_k_scale + k0i + 1) : 0.0f;
+
+        #pragma unroll
+        for (int lt = 0; lt < IDX_TC_TILES_PER_CTA; ++lt) {
+            if (kb >= nb[lt]) continue;  // warp-uniform
+            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+            const __nv_bfloat16* ah = s_hi[lt] + g * IDX_TC_ROW_ELEMS + c * 4;
+            const __nv_bfloat16* al = s_lo[lt] + g * IDX_TC_ROW_ELEMS + c * 4;
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint2 r0 = *reinterpret_cast<const uint2*>(ah + ks * 16);
+                uint2 r1 = *reinterpret_cast<const uint2*>(ah + 8 * IDX_TC_ROW_ELEMS + ks * 16);
+                mma_m16n8k16_bf16(d0, d1, d2, d3, r0.x, r1.x, r0.y, r1.y, b[ks][0], b[ks][1]);
+                uint2 l0 = *reinterpret_cast<const uint2*>(al + ks * 16);
+                uint2 l1 = *reinterpret_cast<const uint2*>(al + 8 * IDX_TC_ROW_ELEMS + ks * 16);
+                mma_m16n8k16_bf16(d0, d1, d2, d3, l0.x, l1.x, l0.y, l1.y, b[ks][0], b[ks][1]);
+            }
+            // rows: g = grp*4 + head (d0/d1) and g+8 (d2/d3); cols: keys k0i, k0i+1
+            float v0 = fmaxf(d0 * ks0, 0.0f), v1 = fmaxf(d1 * ks1, 0.0f);
+            float v2 = fmaxf(d2 * ks0, 0.0f), v3 = fmaxf(d3 * ks1, 0.0f);
+            // sum over the 4 heads (lane bits 2..3)
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 4); v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 4); v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+            v2 += __shfl_xor_sync(0xffffffffu, v2, 4); v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
+            v3 += __shfl_xor_sync(0xffffffffu, v3, 4); v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
+            // max over the 4 groups (groups lane>>4 and lane>>4 + 2)
+            float m0 = fmaxf(v0, v2), m1 = fmaxf(v1, v3);
+            m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 16));
+            m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 16));
+            if (lane < 4) {
+                float* scores = scores_batched + (size_t)(lt0 + lt) * max_blocks;
+                if (k0i + 1 < nb[lt]) {
+                    *reinterpret_cast<float2*>(scores + k0i) = make_float2(m0, m1);
+                } else if (k0i < nb[lt]) {
+                    scores[k0i] = m0;
+                }
+            }
+        }
+    }
+}
+
 // Exact Top-512 block selector via 4-pass 8-bit radix select on non-negative FP32 scores (1 block = ~20 us!)
 // Modes:
 //   tile_step > 0: prefill tile batch (blockIdx.x = local_tb, pos_offset = tile_base,
@@ -8685,15 +8928,27 @@ void launch_qsa_attention_sparse_fp8(
         }
     } else if (d_pos == nullptr && (start_pos + T) > 2048 && q_idx != nullptr && (num_q_heads == 16 || num_q_heads == 24)) {
         int num_tiles = (T + 15) / 16;
-        for (int tile_base = 0; tile_base < num_tiles; tile_base += 8) {
-            int batch_tiles = min(8, num_tiles - tile_base);
+        static const bool use_simt = getenv("TORTOISE_IDX_SIMT") != nullptr;
+        const int tile_batch = use_simt ? 8 : IDX_PREFILL_TILE_BATCH;
+        for (int tile_base = 0; tile_base < num_tiles; tile_base += tile_batch) {
+            int batch_tiles = min(tile_batch, num_tiles - tile_base);
             int last_t_first = (tile_base + batch_tiles - 1) * 16;
             if (((start_pos + last_t_first) >> 2) <= 512) continue;
-            dim3 score_grid(128, batch_tiles);
-            qsa_idx_score_prefill_tiles_fp8_kernel<<<score_grid, 256, 0, g_stream>>>(
-                (const __nv_bfloat16*)q_idx, idx_k_cache, idx_k_scale,
-                idx_scores, max_blocks, T, start_pos, tile_base
-            );
+            if (use_simt) {
+                dim3 score_grid(128, batch_tiles);
+                qsa_idx_score_prefill_tiles_fp8_kernel<<<score_grid, 256, 0, g_stream>>>(
+                    (const __nv_bfloat16*)q_idx, idx_k_cache, idx_k_scale,
+                    idx_scores, max_blocks, T, start_pos, tile_base
+                );
+            } else {
+                int nb_last = min((start_pos + last_t_first) >> 2, max_blocks);
+                int gx = min(8, max(1, (nb_last + 2047) / 2048));  // ~2 CTAs/SM with 12 tile groups (tuned on GB10)
+                dim3 score_grid(gx, (batch_tiles + IDX_TC_TILES_PER_CTA - 1) / IDX_TC_TILES_PER_CTA);
+                qsa_idx_score_prefill_tiles_tc_kernel<<<score_grid, 256, 0, g_stream>>>(
+                    (const __nv_bfloat16*)q_idx, idx_k_cache, idx_k_scale,
+                    idx_scores, max_blocks, T, start_pos, tile_base, batch_tiles
+                );
+            }
             qsa_idx_topk512_kernel<<<batch_tiles, 256, 0, g_stream>>>(
                 idx_scores, idx_top_blocks, max_blocks, start_pos, nullptr, tile_base, false, 16
             );
