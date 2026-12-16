@@ -118,6 +118,9 @@ void launch_hc_scale_silu_bf16(void* x, int n, float inv_hc);
 void launch_hc_mix_streams_bf16(
     const void* mix_pre, const void* normed, void* out, int T, int H
 );
+void launch_hc_mix_streams_and_inject_bf16(
+    const void* mix_pre, const void* normed, const void* inj_w, void* out, void* inj_out, int T, int H
+);
 void launch_hc_inject_bf16(
     void* hyper, const void* block_out, const void* inj_pre, int T, int H
 );
