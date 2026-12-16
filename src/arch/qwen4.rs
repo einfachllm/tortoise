@@ -1341,36 +1341,48 @@ impl Qwen4Model {
         let is_h2560 = h == 2560 && hc_lowrank == 320;
 
         if is_h2560 {
-            if t <= 8 {
+            if t <= 32 {
                 if let (LinearWeight::Dual { nvfp4: md, .. }, LinearWeight::Dual { fp8: mu_fp8, .. }) = (&hc.mix_down, &hc.mix_up) {
-                    unsafe {
-                        if pending_inject {
-                            launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
-                                ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(),
-                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(), ti, RMS_EPS,
+                    let mut off = 0usize;
+                    while off < t {
+                        let cur = (t - off).min(8);
+                        let cur_i = cur as i32;
+                        unsafe {
+                            let hyp_ptr = ws.hyper.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void;
+                            let hnorm_ptr = ws.hyper_norm.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void;
+                            let hmid_ptr = ws.hc_mid.as_mut_u8_ptr().add(off * hc_lowrank * 2) as *mut c_void;
+                            let blk_in_ptr = ws.block_in.as_mut_u8_ptr().add(off * h * 2) as *mut c_void;
+                            let inj_out_ptr = ws.hc_inj_pre.as_mut_u8_ptr().add(off * hc_count * 2) as *mut c_void;
+                            if pending_inject {
+                                let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
+                                launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                                    hyp_ptr, bout_ptr, inj_out_ptr as *const c_void,
+                                    hc.hc_norm.as_ptr(), hnorm_ptr, cur_i, RMS_EPS,
+                                );
+                            } else {
+                                launch_group_rmsnorm_1pw_bf16(
+                                    hyp_ptr as *const c_void, hc.hc_norm.as_ptr(), hnorm_ptr,
+                                    cur_i, hc_dim as i32, h as i32, RMS_EPS,
+                                );
+                            }
+                            let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                            launch_hc_mix_down_silu_inject_nvfp4_h2560(
+                                hnorm_ptr as *const c_void,
+                                md.data.as_u8_ptr(), md.scale_fp8.as_u8_ptr(), md.row_scale.as_f32_ptr(),
+                                inj_ptr, hmid_ptr, inj_out_ptr, cur_i,
                             );
-                        } else {
-                            launch_group_rmsnorm_1pw_bf16(
-                                ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                                ti, hc_dim as i32, h as i32, RMS_EPS,
+                            launch_hc_mix_up_streams_fp8_h2560(
+                                hmid_ptr as *const c_void, hnorm_ptr as *const c_void,
+                                mu_fp8.data.as_u8_ptr(), mu_fp8.scale.as_f32_ptr(),
+                                blk_in_ptr, cur_i,
                             );
                         }
-                    }
-                    let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
-                    unsafe {
-                        launch_hc_mix_down_silu_inject_nvfp4_h2560(
-                            ws.hyper_norm.as_ptr(),
-                            md.data.as_u8_ptr(), md.scale_fp8.as_u8_ptr(), md.row_scale.as_f32_ptr(),
-                            inj_ptr, ws.hc_mid.as_mut_ptr(), ws.hc_inj_pre.as_mut_ptr(), ti,
-                        );
-                        launch_hc_mix_up_streams_fp8_h2560(
-                            ws.hc_mid.as_ptr(), ws.hyper_norm.as_ptr(),
-                            mu_fp8.data.as_u8_ptr(), mu_fp8.scale.as_f32_ptr(),
-                            ws.block_in.as_mut_ptr(), ti,
-                        );
+                        off += cur;
                     }
                     return Ok(());
                 }
+            }
+            if t <= 8 {
                 if let (LinearWeight::Nvfp4(md), LinearWeight::Nvfp4(mu)) = (&hc.mix_down, &hc.mix_up) {
                     unsafe {
                         if pending_inject {
