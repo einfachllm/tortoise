@@ -66,7 +66,7 @@ One `tortoise` binary runs both models (auto-detected from `config.json`). All n
 | **Loading time** | **~20 s** | **~75–84 s** |
 | **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **56–67 tok/s** code · **82** prose *(peak 87)* · **99** structured *(peak 101)* |
 | **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **67 C2** · **86–88 C4 tok/s** |
-| **Prefill speed** | **5,165 tok/s** cold (32K) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **3,184 tok/s** cold (32K) · **0.04 s** cached replay (**728K tok/s** @ 32K) |
+| **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **3,184 tok/s** cold (32K) · **0.04 s** cached replay (**728K tok/s** @ 32K) |
 | **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | — |
 
 ---
