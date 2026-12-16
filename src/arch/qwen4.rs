@@ -1596,8 +1596,136 @@ impl Qwen4Model {
         }
 
         // L2-cache-tiled prefill HC path (t >= 512): keeps hyper_norm_tile + hc_mix_pre_tile
-        // + dequantized mix_down/mix_up resident in GB10's 24 MB L2 cache -> cuts DRAM traffic ~5x!
+        // + mix_down/mix_up resident in GB10's 24 MB L2 cache -> cuts DRAM traffic ~5x!
         if t >= 512 {
+            // Optional native sm_121 MXFP8 (VEC32_UE8M0) path for H=2560: halves weight L2 footprint
+            // (13.1 MB BF16 -> 6.55 MB MXFP8) and uses 172 TFLOPS MXFP8 Tensor Cores for mix_down/mix_up.
+            static HC_MXFP8_ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            let use_hc_mxfp8 = (*HC_MXFP8_ENV.get_or_init(|| {
+                std::env::var("TORTOISE_HC_MXFP8").ok().map(|v| v != "0")
+            }))
+            .unwrap_or(false);
+            if use_hc_mxfp8 && (hc_dim & 31) == 0 && (hc_lowrank & 31) == 0 {
+                let mx_pair = match (&hc.mix_down, &hc.mix_up) {
+                    (LinearWeight::Fp8(md), LinearWeight::Fp8(mu))
+                    | (LinearWeight::Dual { fp8: md, .. }, LinearWeight::Dual { fp8: mu, .. }) => {
+                        match (&md.mx_data, &md.mx_scale, &mu.mx_data, &mu.mx_scale) {
+                            (Some(md_w), Some(md_s), Some(mu_w), Some(mu_s)) => Some((md_w, md_s, mu_w, mu_s)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((md_w, md_s, mu_w, mu_s)) = mx_pair {
+                    static HC_TILE_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                    let hc_tile = (*HC_TILE_ENV.get_or_init(|| {
+                        std::env::var("TORTOISE_HC_TILE").ok().and_then(|v| v.parse::<usize>().ok())
+                    }))
+                    .unwrap_or(512)
+                    .max(64);
+                    static HC_FUSE_INJ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let fuse_inj = *HC_FUSE_INJ.get_or_init(|| {
+                        std::env::var("TORTOISE_HC_FUSE_INJ").map(|v| v != "0").unwrap_or(true)
+                    });
+                    let base = ws.dequant_scratch.as_mut_u8_ptr();
+                    let md_act_bytes = ((hc_tile * hc_dim) + 255) & !255;
+                    let mu_act_bytes = ((hc_tile * hc_lowrank) + 255) & !255;
+                    let md_act_fp8 = base;
+                    let md_act_sc = unsafe { base.add(md_act_bytes) };
+                    let mu_act_fp8 = base;
+                    let mu_act_sc = unsafe { base.add(mu_act_bytes) };
+
+                    let mut off = 0usize;
+                    while off < t {
+                        let cur = (t - off).min(hc_tile);
+                        let cur_i = cur as i32;
+                        let hyp_ptr = unsafe { ws.hyper.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void };
+                        let blk_ptr = unsafe { (ws.block_in.as_mut_u8_ptr()).add(off * h * 2) as *mut c_void };
+                        unsafe {
+                            if pending_inject && (is_h2048 || is_h2560) {
+                                let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
+                                let inj_in_ptr = (ws.hc_inj_pre.as_ptr() as *const u8).add(off * hc_count * 2) as *const c_void;
+                                if is_h2048 {
+                                    launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                        hyp_ptr, bout_ptr, inj_in_ptr, hc.hc_norm.as_ptr(),
+                                        ws.hyper_norm.as_mut_ptr(), cur_i, RMS_EPS,
+                                    );
+                                } else {
+                                    launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                                        hyp_ptr, bout_ptr, inj_in_ptr, hc.hc_norm.as_ptr(),
+                                        ws.hyper_norm.as_mut_ptr(), cur_i, RMS_EPS,
+                                    );
+                                }
+                            } else {
+                                if pending_inject {
+                                    let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
+                                    let inj_in_ptr = (ws.hc_inj_pre.as_ptr() as *const u8).add(off * hc_count * 2) as *const c_void;
+                                    launch_hc_inject_bf16(hyp_ptr, bout_ptr, inj_in_ptr, cur_i, h as i32);
+                                }
+                                launch_group_rmsnorm_1pw_bf16(
+                                    hyp_ptr as *const c_void, hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                    cur_i, hc_dim as i32, h as i32, RMS_EPS,
+                                );
+                            }
+                        }
+                        if cur >= 32 {
+                            unsafe {
+                                launch_quantize_bf16_to_mxfp8_swizzle(ws.hyper_norm.as_ptr(), md_act_fp8, md_act_sc, cur_i, hc_dim as i32);
+                                let e1 = cublaslt_gemm_mxfp8_nt(
+                                    cur_i, hc_lowrank as i32, hc_dim as i32,
+                                    md_act_fp8, md_act_sc, md_w.as_u8_ptr(), md_s.as_u8_ptr(),
+                                    ws.hc_mid.as_mut_ptr(), 0,
+                                );
+                                if e1 != 0 {
+                                    bail!("cublaslt_gemm_mxfp8_nt HC mix_down failed: {}", e1);
+                                }
+                                launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (cur * hc_lowrank) as i32, 0.25);
+                                launch_quantize_bf16_to_mxfp8_swizzle(ws.hc_mid.as_ptr(), mu_act_fp8, mu_act_sc, cur_i, hc_lowrank as i32);
+                                let e2 = cublaslt_gemm_mxfp8_nt(
+                                    cur_i, hc_dim as i32, hc_lowrank as i32,
+                                    mu_act_fp8, mu_act_sc, mu_w.as_u8_ptr(), mu_s.as_u8_ptr(),
+                                    ws.hc_mix_pre.as_mut_ptr(), 0,
+                                );
+                                if e2 != 0 {
+                                    bail!("cublaslt_gemm_mxfp8_nt HC mix_up failed: {}", e2);
+                                }
+                            }
+                        } else {
+                            self.cublas.linear_weight_nt(cur_i, &hc.mix_down, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                            unsafe {
+                                launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (cur * hc_lowrank) as i32, 0.25);
+                            }
+                            self.cublas.linear_weight_nt(cur_i, &hc.mix_up, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                        }
+                        if fuse_inj && (is_h2048 || is_h2560) {
+                            let (inj_w_ptr, inj_out_ptr) = match &hc.block_inject {
+                                Some(inj_w) => (
+                                    inj_w.as_ptr(),
+                                    unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void },
+                                ),
+                                None => (std::ptr::null(), std::ptr::null_mut()),
+                            };
+                            unsafe {
+                                launch_hc_mix_streams_and_inject_bf16(
+                                    ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(),
+                                    inj_w_ptr, blk_ptr, inj_out_ptr, cur_i, h as i32,
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), blk_ptr, cur_i, h as i32);
+                            }
+                            if let Some(ref inj_w) = hc.block_inject {
+                                let inj_out = unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void };
+                                self.cublas.linear_bf16_nt(cur_i, hc_count as i32, hc_dim as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), inj_out, false)?;
+                            }
+                        }
+                        off += cur;
+                    }
+                    return Ok(());
+                }
+            }
+
             // Pre-dequantize mix_down and mix_up once if FP8 (stays hot in L2 across all tiles!)
             let (md_bf16, mu_bf16) = match (&hc.mix_down, &hc.mix_up) {
                 (LinearWeight::Fp8(md), LinearWeight::Fp8(mu))
@@ -1617,10 +1745,19 @@ impl Qwen4Model {
                 _ => (None, None),
             };
             if let (Some(md_w), Some(mu_w)) = (md_bf16, mu_bf16) {
-                const HC_TILE: usize = 512;
+                static HC_TILE_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                let hc_tile = (*HC_TILE_ENV.get_or_init(|| {
+                    std::env::var("TORTOISE_HC_TILE").ok().and_then(|v| v.parse::<usize>().ok())
+                }))
+                .unwrap_or(512)
+                .max(64);
+                static HC_FUSE_INJ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let fuse_inj = *HC_FUSE_INJ.get_or_init(|| {
+                    std::env::var("TORTOISE_HC_FUSE_INJ").map(|v| v != "0").unwrap_or(true)
+                });
                 let mut off = 0usize;
                 while off < t {
-                    let cur = (t - off).min(HC_TILE);
+                    let cur = (t - off).min(hc_tile);
                     let cur_i = cur as i32;
                     let hyp_ptr = unsafe { ws.hyper.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void };
                     let blk_ptr = unsafe { (ws.block_in.as_mut_u8_ptr()).add(off * h * 2) as *mut c_void };
@@ -1656,12 +1793,28 @@ impl Qwen4Model {
                         launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (cur * hc_lowrank) as i32, 0.25);
                     }
                     self.cublas.linear_bf16_nt(cur_i, hc_dim as i32, hc_lowrank as i32, ws.hc_mid.as_ptr(), mu_w, ws.hc_mix_pre.as_mut_ptr(), false)?;
-                    unsafe {
-                        launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), blk_ptr, cur_i, h as i32);
-                    }
-                    if let Some(ref inj_w) = hc.block_inject {
-                        let inj_out = unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void };
-                        self.cublas.linear_bf16_nt(cur_i, hc_count as i32, hc_dim as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), inj_out, false)?;
+                    if fuse_inj && (is_h2048 || is_h2560) {
+                        let (inj_w_ptr, inj_out_ptr) = match &hc.block_inject {
+                            Some(inj_w) => (
+                                inj_w.as_ptr(),
+                                unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void },
+                            ),
+                            None => (std::ptr::null(), std::ptr::null_mut()),
+                        };
+                        unsafe {
+                            launch_hc_mix_streams_and_inject_bf16(
+                                ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(),
+                                inj_w_ptr, blk_ptr, inj_out_ptr, cur_i, h as i32,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), blk_ptr, cur_i, h as i32);
+                        }
+                        if let Some(ref inj_w) = hc.block_inject {
+                            let inj_out = unsafe { (ws.hc_inj_pre.as_mut_u8_ptr()).add(off * hc_count * 2) as *mut c_void };
+                            self.cublas.linear_bf16_nt(cur_i, hc_count as i32, hc_dim as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), inj_out, false)?;
+                        }
                     }
                     off += cur;
                 }
@@ -1873,48 +2026,79 @@ impl Qwen4Model {
                 let inter_fp4_all = ws.moe_prefill_inter_fp4.as_mut_u8_ptr();
                 let inter_sc_all = ws.moe_prefill_inter_sc.as_mut_u8_ptr();
 
-                unsafe {
-                    // 1) Single batched gather + scale swizzle across ALL active experts!
-                    launch_moe_gather_nvfp4_swizzle_batched(
-                        pre_fp4, pre_sc, ws.moe_tok_idx.as_i32_ptr(),
-                        ws.moe_prefill_meta.as_i32_ptr(),
-                        act_fp4_all, act_sc_all,
-                        num_active as i32, max_m_pad as i32, h as i32,
-                    );
-                    // 2) Gate+Up Blackwell FP4 Tensor Core GEMMs overlapped across 4 CUDA streams!
-                    let e1 = cublaslt_gemm_nvfp4_nt_moe_multi(
-                        num_active as i32, (2 * moe_inter) as i32, h as i32,
-                        slots_host.as_ptr(), ci_pads_host.as_ptr(),
-                        pad_offs_host.as_ptr(), sc_row_offs_host.as_ptr(),
-                        act_fp4_all, act_sc_all, h_sc_stride,
-                        w_gate_up.as_u8_ptr(), 2 * gw_bytes,
-                        s_gate_up_swz.as_u8_ptr(), 2 * gs_swz_bytes,
-                        eg_all,
-                    );
-                    if e1 != 0 {
-                        bail!("cublaslt_gemm_nvfp4_nt_moe_multi MoE gate_up failed: {}", e1);
+                // L2-resident expert-batching: keeps act_fp4 + eg + inter_fp4 inside GB10's 24 MB L2
+                // instead of spilling 419 MB of eg_all to DRAM on 512-expert 16K prefill.
+                static MOE_L2_ROWS_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+                let l2_row_budget = (*MOE_L2_ROWS_ENV.get_or_init(|| {
+                    std::env::var("TORTOISE_MOE_L2_ROWS").ok().and_then(|v| v.parse::<usize>().ok())
+                }))
+                .unwrap_or(if num_experts >= 512 && t >= 2048 { 6144 } else { 0 });
+
+                let mut b_start = 0usize;
+                while b_start < num_active {
+                    let (b_end, b_max_m) = if l2_row_budget == 0 {
+                        (num_active, max_m_pad)
+                    } else {
+                        let mut end = b_start;
+                        let mut rows_acc = 0usize;
+                        let mut max_m = 0usize;
+                        while end < num_active {
+                            let m = ci_pads_host[end] as usize;
+                            if end > b_start && rows_acc + m > l2_row_budget {
+                                break;
+                            }
+                            rows_acc += m;
+                            if m > max_m { max_m = m; }
+                            end += 1;
+                        }
+                        (end, max_m)
+                    };
+                    let b_cnt = (b_end - b_start) as i32;
+                    unsafe {
+                        let meta_ptr = ws.moe_prefill_meta.as_i32_ptr().add(b_start * 5);
+                        // 1) Batched gather + scale swizzle for this L2-resident expert group
+                        launch_moe_gather_nvfp4_swizzle_batched(
+                            pre_fp4, pre_sc, ws.moe_tok_idx.as_i32_ptr(),
+                            meta_ptr,
+                            act_fp4_all, act_sc_all,
+                            b_cnt, b_max_m as i32, h as i32,
+                        );
+                        // 2) Gate+Up Blackwell FP4 Tensor Core GEMMs overlapped across CUDA streams
+                        let e1 = cublaslt_gemm_nvfp4_nt_moe_multi(
+                            b_cnt, (2 * moe_inter) as i32, h as i32,
+                            slots_host.as_ptr().add(b_start), ci_pads_host.as_ptr().add(b_start),
+                            pad_offs_host.as_ptr().add(b_start), sc_row_offs_host.as_ptr().add(b_start),
+                            act_fp4_all, act_sc_all, h_sc_stride,
+                            w_gate_up.as_u8_ptr(), 2 * gw_bytes,
+                            s_gate_up_swz.as_u8_ptr(), 2 * gs_swz_bytes,
+                            eg_all,
+                        );
+                        if e1 != 0 {
+                            bail!("cublaslt_gemm_nvfp4_nt_moe_multi MoE gate_up failed: {}", e1);
+                        }
+                        // 3) Batched SiLU(gate)*up + NVFP4 quantize (reads eg_all hot from L2!)
+                        launch_moe_silu_mul_quantize_nvfp4_batched(
+                            eg_all as *const c_void,
+                            s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
+                            meta_ptr,
+                            inter_fp4_all, inter_sc_all,
+                            b_cnt, b_max_m as i32, moe_inter as i32,
+                        );
+                        // 4) Down Blackwell FP4 Tensor Core GEMMs (reads inter_fp4_all hot from L2!)
+                        let e3 = cublaslt_gemm_nvfp4_nt_moe_multi(
+                            b_cnt, h as i32, moe_inter as i32,
+                            slots_host.as_ptr().add(b_start), ci_pads_host.as_ptr().add(b_start),
+                            pad_offs_host.as_ptr().add(b_start), sc_row_offs_host.as_ptr().add(b_start),
+                            inter_fp4_all, inter_sc_all, i_sc_stride,
+                            w_down.as_u8_ptr(), dw_bytes,
+                            s_down_swz.as_u8_ptr(), ds_swz_bytes,
+                            ws.moe_ed_all.as_mut_ptr(),
+                        );
+                        if e3 != 0 {
+                            bail!("cublaslt_gemm_nvfp4_nt_moe_multi MoE down failed: {}", e3);
+                        }
                     }
-                    // 3) Single batched SiLU(gate)*up + NVFP4 quantize across ALL active experts!
-                    launch_moe_silu_mul_quantize_nvfp4_batched(
-                        eg_all as *const c_void,
-                        s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
-                        ws.moe_prefill_meta.as_i32_ptr(),
-                        inter_fp4_all, inter_sc_all,
-                        num_active as i32, max_m_pad as i32, moe_inter as i32,
-                    );
-                    // 4) Down Blackwell FP4 Tensor Core GEMMs overlapped across 4 CUDA streams!
-                    let e3 = cublaslt_gemm_nvfp4_nt_moe_multi(
-                        num_active as i32, h as i32, moe_inter as i32,
-                        slots_host.as_ptr(), ci_pads_host.as_ptr(),
-                        pad_offs_host.as_ptr(), sc_row_offs_host.as_ptr(),
-                        inter_fp4_all, inter_sc_all, i_sc_stride,
-                        w_down.as_u8_ptr(), dw_bytes,
-                        s_down_swz.as_u8_ptr(), ds_swz_bytes,
-                        ws.moe_ed_all.as_mut_ptr(),
-                    );
-                    if e3 != 0 {
-                        bail!("cublaslt_gemm_nvfp4_nt_moe_multi MoE down failed: {}", e3);
-                    }
+                    b_start = b_end;
                 }
             }
             if let Some(map) = slot_remap {
