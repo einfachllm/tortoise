@@ -127,7 +127,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         display_name: "Qwen4-35B-A3B",
         tagline: "Fast coding (recommended)",
         folder_name: "Qwen4-35B-A3B-NVFP4",
-        hf_repo: "RadixArk/Qwen4-35B-A3B-NVFP4",
+        hf_repo: "nvidia/Qwen4-35B-A3B-NVFP4",
         draft_folder_name: "Qwen4-35B-A3B-Dflash2",
         draft_hf_repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
         disk_gb: 47,

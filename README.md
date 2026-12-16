@@ -59,7 +59,7 @@ One `tortoise` binary runs both models (auto-detected from `config.json`). All n
 | :--- | :--- | :--- |
 | **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
 | **CLI command** | `tortoise run qwen4` | `tortoise run flash-next` |
-| **Weights (HF repo)** | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · **~47 GB** disk | [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) · **~136 GB** disk |
+| **Weights (HF repo)** | [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) · **~47 GB** disk | [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) · **~136 GB** disk |
 | **Drafter (auto-installed)** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · **~0.8 GB** | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) · **~1.2 GB** |
 | **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~108 GiB** *(~13 GiB free on 128 GB Spark, 4 slots @ 256K)* |
 | **Context window** | **270,336** (~264K) default · up to **1M** | **262,144** (256K, full native max) default |
@@ -94,7 +94,7 @@ Use `tortoise doctor` anytime to check your hardware, free disk space, and which
 ```bash
 # Manual download with Hugging Face CLI:
 pip install -U huggingface_hub
-hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
+hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
 
 # Headless / systemd (never prompts):
