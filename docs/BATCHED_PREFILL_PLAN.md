@@ -104,7 +104,7 @@ Decode tokens are just sequences of length 1 in the varlen batch, so one forward
 
 ### Phase 4 — Prefill kernel efficiency (independent, in profiler order)
 
-1. **GPU-side MoE routing:** replace `copy_to_host` + CPU counting sort with a device histogram + prefix-sum + permute kernel. Removes 40 host syncs per forward and makes the prefill path CUDA-graph capturable.
+1. **GPU-side MoE routing** *(done — `launch_moe_route_build`, see `EXPERIMENTS.md` §2M; one 1 KB counts readback per layer remains until 4.2 lands)*: replace `copy_to_host` + CPU counting sort with a device histogram + prefix-sum + permute kernel. Removes 40 host syncs per forward and makes the prefill path CUDA-graph capturable.
 2. **Grouped expert GEMM:** one grouped NVFP4 GEMM launch per projection (CUTLASS grouped GEMM or a cuBLASLt grouped API if available for FP4) instead of a loop over up to 256 experts. Fuse gather + quantize where possible.
 3. **Chunkwise-parallel GDN:** replace the token-sequential recurrence with the chunked gated-delta-rule formulation (intra-chunk via tensor-core matmuls, inter-chunk state passing), as used by flash-linear-attention.
 

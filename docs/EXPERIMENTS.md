@@ -137,6 +137,25 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
   - **Official Staggered C4:** `31.54 s` (`v0.1.15`) → **`28.01 s` median** (best **`27.75 s`**, **-3.53 s / -11.2%**, max visible gap **`0.48–0.49 s`** across all 4 rounds, 4/4 full!)
   - **Official Fidelity NLL:** `short = 1.32757` (`4.000/4.0`), `32k = 0.61891` (`4.000/4.0`), `overall = 0.92703`, `0` non-finite, wall **`48.98 s`** — **exact `8.0/8.0` NLL!**
 
+### L. Tensor-Core Prefill Indexer Scoring + 48-Tile Batches (`qsa_idx_score_prefill_tiles_tc_kernel`)
+- **Change:** Replaced the SIMT FP32 indexer scorer (4 FMAs + a 5-step warp-shuffle reduction per (block, group, head)) with BF16 `mma.m16n8k16`: the 4-token-averaged index queries are split into BF16 hi + lo parts (two MMAs into one FP32 accumulator), FP8 E4M3 keys are exact in BF16, and the K dimension is permuted so each lane does 2× `uint4` key loads and one conflict-free 64-bit LDS per k-step. Each CTA scores 4 tiles per key fragment; launches now cover 48 tiles instead of 8 (`ws.idx_scores` grows to `[48, idx_max_blocks]`, ~13 MB at 270K ctx), so `qsa_idx_topk512_kernel` fills the GPU. Grid width tuned to 8 (≈2 CTAs/SM). Old path: `TORTOISE_IDX_SIMT=1`.
+- **Microbench** (16K chunk at `start_pos = 245,760`): score + top-k `131.0 → 11.7 ms` per QSA layer (score alone `116.8 → 8.5 ms`, **~11×**); scores within `3.6e-6` abs / `2.5e-4` rel of the FP32 kernel; top-512 selections differ in **1 / 524,288** blocks (near-tie).
+
+### M. GPU-Side Prefill MoE Routing (`launch_moe_route_build`)
+- **Change:** The `t > 64` MoE path no longer downloads `T × top_k` expert ids, counting-sorts on the CPU and uploads `moe_tok_idx` / `moe_inv_row` with blocking copies (512 KB down + 1 MB up per layer at 16K). Three tiny kernels (per-chunk histogram, scan, stable warp-ranked scatter via `__match_any_sync`) build the same arrays on the GPU in **35 µs**; only the per-expert counts (1 KB) come back for the cuBLASLt launch plan. Output is **bit-identical** to the CPU sort (32/32 randomized cases, incl. skewed routing and `top_k = 10` / 512 experts). SSD-tiered experts keep the CPU path (they need host ids for slot remap). Old path: `TORTOISE_MOE_CPU_ROUTE=1`.
+
+**L + M silicon A/B** (same binary, fresh server per config, server-reported prefill compute, cold prompts, 2 runs each; baseline = `TORTOISE_IDX_SIMT=1 TORTOISE_MOE_CPU_ROUTE=1`):
+
+| Prompt | Baseline | L only | M only | L + M |
+| ---: | ---: | ---: | ---: | ---: |
+| 32K | 5,430–5,788 tok/s | 5,988–6,006 | 5,853–5,861 | **6,020–6,027** (+8%) |
+| 128K | 4,763–5,103 tok/s | 5,969–5,976 | 5,387–5,391 | **5,991–5,993** (+20%) |
+| 262K | 4,828–4,853 tok/s (54.2 s) | 5,916–5,935 | 4,834–4,853 | **5,937–5,958** (44.1 s, +23%) |
+
+- Prefill throughput is now flat (~6,000 tok/s) from 32K to 262K. Almost all of the gain is L; M is within noise once L is in (its value is removing the host sort and being the prerequisite for a single-launch grouped MoE GEMM).
+- **Fidelity** (SparkModelBench `fidelity.py`): short NLL `1.32757` (identical), 32K NLL `0.618171 → 0.617955`, `0` non-finite. `--selftest-prefill` output identical to the old paths.
+- **Benchmark hygiene:** a concurrent `hf download` or a large `cp` of model files evicts the 19 GiB PLE page cache and makes runs 20–100% slower; on the same build, back-to-back 262K runs drifted from 54 s to 110 s. Benchmark on a quiet machine with a fresh server.
+
 ---
 
 ## 4. Benchmarking & Process Lessons

@@ -401,6 +401,11 @@ extern "C" {
         src_bf16: *const c_void, tok_indices: *const i32,
         dst_fp4: *mut u8, dst_scale_swizzled: *mut u8, m: i32, k: i32,
     );
+    pub fn moe_route_scratch_ints(max_entries: i32, num_experts: i32) -> i32;
+    pub fn launch_moe_route_build(
+        topk_idx: *const i32, n_entries: i32, top_k: i32, num_experts: i32,
+        scratch: *mut i32, tok_idx: *mut i32, inv_row: *mut i32,
+    ) -> i32;
     pub fn launch_moe_gather_nvfp4_swizzle_batched(
         src_fp4: *const u8, src_scale: *const u8, tok_indices: *const i32,
         expert_meta: *const i32, dst_fp4_all: *mut u8, dst_scale_swz_all: *mut u8,

@@ -367,6 +367,9 @@ void launch_moe_gather_quantize_nvfp4(
     const void* src_bf16, const int32_t* tok_indices,
     uint8_t* dst_fp4, uint8_t* dst_scale_swizzled, int M, int K
 );
+int moe_route_scratch_ints(int max_entries, int num_experts);
+int launch_moe_route_build(const int32_t* topk_idx, int n_entries, int top_k, int num_experts,
+                           int32_t* scratch, int32_t* tok_idx, int32_t* inv_row);
 void launch_moe_gather_nvfp4_swizzle_batched(
     const uint8_t* src_fp4, const uint8_t* src_scale, const int32_t* tok_indices,
     const int32_t* expert_meta, uint8_t* dst_fp4_all, uint8_t* dst_scale_swz_all,
