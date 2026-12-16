@@ -145,6 +145,10 @@ extern "C" {
         mix_pre: *const c_void, normed: *const c_void, inj_w: *const c_void,
         out: *mut c_void, inj_out: *mut c_void, t: i32, h: i32,
     );
+    pub fn launch_hc_mix_up_streams_tc_bf16(
+        hc_mid: *const c_void, mu_w: *const c_void, hyper_norm: *const c_void,
+        block_in: *mut c_void, t: i32, h: i32, k_mid: i32,
+    );
     pub fn launch_hc_inject_bf16(
         hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, t: i32, h: i32,
     );
