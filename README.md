@@ -1,11 +1,61 @@
-![Tortoise — Rust + Blackwell CUDA Inference Engine](assets/tortoise-banner.png)
+<p align="center">
+  <img alt="Tortoise — Rust + Blackwell CUDA Inference Engine" src="assets/tortoise-banner.png" width="100%">
+</p>
 
-# Tortoise
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2d6a4f" alt="Apache-2.0 License"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20(aarch64%20%7C%20x86__64)%20%7C%20WSL2-555" alt="Linux aarch64, Linux x86_64, and WSL2">
+  <img src="https://img.shields.io/badge/CUDA-13.0%2B%20%C2%B7%20Blackwell%20sm__120%20%7C%20sm__121-76B900" alt="CUDA 13.0+ Blackwell sm_120 and sm_121">
+  <a href="https://github.com/einfachllm/tortoise/releases"><img src="https://img.shields.io/github/v/release/einfachllm/tortoise?label=release&color=1f6feb" alt="Latest Release"></a>
+</p>
 
-**Fast, private local AI coding assistant for NVIDIA Blackwell GPUs.** No cloud, no subscription — your code stays on your machine.
+<p align="center">
+  <a href="#news">News</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#supported-models--hardware">Models &amp; Hardware</a> ·
+  <a href="docs/RUNNING.md">CLI &amp; API</a> ·
+  <a href="benchmarks/PERFORMANCE_LOG.md">Benchmarks</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
 
-- **Supported platforms:** **Linux only** — tested on **NVIDIA DGX Spark / GB10** (Linux `aarch64`, `sm_121`, 128 GB); prebuilt **Linux `x86_64`** (`sm_120`) binary also provided for Blackwell GPUs *(no Windows)*.
-- **OpenAI-compatible API:** Works out of the box with coding tools and chat apps (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`).
+---
+
+**Tortoise** is a fast, private Rust + Blackwell CUDA inference engine for local AI coding assistants and multi-agent workflows. Built for **NVIDIA Blackwell GPUs** (tested on **DGX Spark / GB10 `sm_121`**, with prebuilt **Linux `x86_64` `sm_120`** binaries; **Linux & WSL2 only**, no native Windows binary), it serves NVFP4 models with built-in speculative decoding over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`).
+
+## News
+
+- **`v0.1.18`** — `Qwen3.8-Flash-Next` reaches **71.3** on SparkModelBench (**#3/10** in `tp1-128gb`), adding `M<=32` Dual NVFP4 decode, chunked fused HC (+10% C4, +8% C8), and fused BF16 TC HC prefill (`3,299–3,365 tok/s`).
+- **`v0.1.17`** — Exact `chat_template.jinja` parity for `Flash-Next`, tiered 8-slot KV cache (`4×270K + 4×32K`), dynamic prefix cache cap, and universal local model path discovery.
+- **`v0.1.16`** — Full `Flash-Next` kernel parity (`H=2560` fused HC, `K=2560` Q2 LM-head, GQA-12 TC sparse QSA, V48 Chunk-64 WY GDN) + unified guided `tortoise` CLI (`run`, `models`, `pull`, `doctor`, `config`).
+- **`v0.1.15`** — Dual-resident NVFP4/FP8 Dense & HC, fused HC-inject+RMSNorm, 16K prefill chunks, and CUDA-graphed batched DFlash2 (**69.4** SparkModelBench on `Qwen4-35B-A3B`, **222.9 tok/s** C8).
+- **`v0.1.14`** — `encoding_qwen4.py` tool-JSON parity (`20/20` Fidelity) + zero-atomic grouped MoE down & fused GDN SSM rollback.
+- **`v0.1.9`–`v0.1.10`** — Unified `Qwen4-35B-A3B` + `Qwen3.8-Flash-Next` binary, 3× faster load, 16-thread `MADV_RANDOM` PLE gather, native MTP-3, and Suffix Automaton speculative decoding.
+- **`v0.1.2`** — QSA sparse attention, up to 1M native context, native MTP, fused HC, and grouped MoE kernels.
+
+## Key Features
+
+- **Blackwell-native NVFP4 & MXFP8 kernels** — Custom `sm_121` / `sm_120` CUDA kernels with dual-resident NVFP4/FP8 weights for high-speed decode while preserving FP8 NLL fidelity.
+- **Built-in speculative decoding** — Auto-installed **DFlash2** drafters + CPU **Suffix Automaton** (and native MTP), CUDA-graphed for both single-stream (`B=1`) and multi-agent (`B=2..8`) serving.
+- **Long context & instant prefix replay** — **270K** default context (up to **1M** on `Qwen4-35B-A3B`), **~6,000 tok/s** cold prefill, and **0.03–0.08 s** cached replay (**3.15M–4.95M tok/s** @ 262K).
+- **Zero-config guided CLI** — One `tortoise` binary handles model selection, Hugging Face downloads, hardware diagnostics (`tortoise doctor`), and server launch.
+- **Drop-in OpenAI-compatible API** — Works out of the box with coding tools and chat apps (Claude Code, Kilo Code, OpenAI SDK, etc.) via `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/models`.
+
+## Performance
+
+All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** using a single `tortoise` binary (model architecture is auto-detected from `config.json`):
+
+| Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` |
+| :--- | :--- | :--- |
+| **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
+| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **76.7 tok/s** code *(peak 81.3)* · **45.0** prose · **106.0** structured (`15/15` gates) |
+| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **69.8 C2** · **100.7 C4** · **128.3 C8 tok/s** *(peak 133, 8 tiered slots)* |
+| **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **~3,299–3,365 tok/s** cold (32K–262K; 262K in 79.5 s) · **0.08 s** cached replay (**3.15M tok/s** @ 262K) |
+| **Loading time** | **~20 s** | **~75–84 s** |
+| **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, 8 tiered slots: 4×270K + 4×32K)* |
+| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | **71.3** (**#3/10** in `tp1-128gb`, `10/12` Quality, `18.9/20` Fidelity, `0.6161` 32K NLL) |
+
+<sub>Full versioned history, progression charts, and throughput-interactivity curves: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md).</sub>
 
 ---
 
@@ -31,9 +81,7 @@ tortoise
 
 and press **Enter** to launch your last model.
 
----
-
-## Connect Your App
+### Connect Your App
 
 Add an **OpenAI-compatible** provider in your editor or app (Claude Code, Kilo Code, OpenAI SDK, etc.):
 
@@ -49,29 +97,7 @@ Quick check in another terminal:
 curl http://localhost:8089/v1/models
 ```
 
----
-
-## Supported Models — Which One Should I Pick?
-
-One `tortoise` binary runs both models (auto-detected from `config.json`). All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)**:
-
-| Characteristic | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` |
-| :--- | :--- | :--- |
-| **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
-| **CLI command** | `tortoise run qwen4` | `tortoise run flash-next` |
-| **Weights (HF repo)** | [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) · **~47 GB** disk | [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) · **~136 GB** disk |
-| **Drafter (auto-installed)** | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) · **~0.8 GB** | [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) · **~1.2 GB** |
-| **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, 8 tiered slots: 4×270K + 4×32K)* |
-| **Context window** | **270,336** (~264K) default · up to **1M** | **270,336** (264K, full 256K + 8K output reserve) default |
-| **Loading time** | **~20 s** | **~75–84 s** |
-| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **76.7 tok/s** code *(peak 81.3)* · **45.0** prose · **106.0** structured (`15/15` gates) |
-| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **69.8 C2** · **100.7 C4** · **128.3 C8 tok/s** *(peak 133, 8 tiered slots)* |
-| **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **~3,299–3,365 tok/s** cold (32K–262K; 262K in 79.5 s) · **0.08 s** cached replay (**3.15M tok/s** @ 262K) |
-| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | **71.3** (**#3/10** in `tp1-128gb`, `10/12` Quality, `18.9/20` Fidelity, `0.6161` 32K NLL) |
-
----
-
-## Everyday CLI Commands
+### Everyday CLI Commands
 
 | Command | What it does |
 | :--- | :--- |
@@ -89,7 +115,22 @@ Use `tortoise doctor` anytime to check your hardware, free disk space, and which
 ![Tortoise doctor output](assets/cli-doctor.png)
 
 <details>
-<summary>Manual download & scripting options</summary>
+<summary><b>Build from source</b> (Linux / WSL2, Rust stable, CUDA 13.0+)</summary>
+
+```bash
+git clone https://github.com/einfachllm/tortoise.git
+cd tortoise
+# Defaults to sm_121 on aarch64 and sm_120 on x86_64; override with TORTOISE_CUDA_ARCH if needed
+cargo build --release
+./target/release/qwen4-engine --help
+```
+
+> **WSL2 note:** Keep repositories and model weights on the Linux filesystem (`~/models`); `/mnt/<drive>` degrades model load times severely.
+
+</details>
+
+<details>
+<summary><b>Manual download &amp; scripting options</b></summary>
 
 ```bash
 # Manual download with Hugging Face CLI:
@@ -107,6 +148,19 @@ TORTOISE_NO_PROMPT=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 
 ---
 
+## Supported Models & Hardware
+
+| Dimension | Supported | Notes |
+| :--- | :--- | :--- |
+| **Models** | **`Qwen4-35B-A3B`** (`tortoise run qwen4`, [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), ~47 GB disk)<br>**`Qwen3.8-Flash-Next`** (`tortoise run flash-next`, [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), ~136 GB disk) | Auto-detected from `config.json`; supports flat, org-grouped, and Hugging Face cache directories |
+| **Speculative drafters** | **DFlash2** ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) ~0.8 GB; [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) ~1.2 GB), CPU **Suffix Automaton**, native **MTP** | DFlash2 drafters are downloaded and attached automatically |
+| **Precision & quantization** | NVFP4, dual-resident NVFP4/FP8 Dense & HC, native MXFP8 prefill, Q2/BF16 rescore LM-head | Tuned for Blackwell Tensor Cores |
+| **Context window** | **270,336** (~264K) default · up to **1M** (`Qwen4-35B-A3B`)<br>**270,336** (264K, full 256K + 8K output reserve) default (`Qwen3.8-Flash-Next`) | `Flash-Next` runs 8 tiered slots (`4×270K + 4×32K`) on 128 GB Spark; optional SSD expert tiering via `--expert-cache-gb` |
+| **GPUs** | **NVIDIA Blackwell** — **DGX Spark / GB10** (`sm_121`, tested) and **Blackwell `x86_64`** (`sm_120`, prebuilt binary) | Requires CUDA 13.0+ |
+| **Platforms** | **Linux `aarch64`** (DGX Spark `sm_121`), **Linux `x86_64`** (Blackwell `sm_120`), and **WSL2** for Windows | Prebuilt tarballs on [GitHub Releases](https://github.com/einfachllm/tortoise/releases); *no native Windows binary* |
+
+---
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -119,10 +173,13 @@ TORTOISE_NO_PROMPT=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 
 ---
 
-## Benchmarks
+## Documentation
 
-Full benchmark history: **[`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**.
+- **Run & Configure:** [`docs/RUNNING.md`](docs/RUNNING.md)
+- **Performance & Benchmarks:** [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md)
+- **Engineering & Research Notes:** [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) · [`docs/BATCHED_PREFILL_PLAN.md`](docs/BATCHED_PREFILL_PLAN.md)
+- **Releases & Support:** [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · [GitHub Issues](https://github.com/einfachllm/tortoise/issues) · [`AGENTS.md`](AGENTS.md)
 
 ## License
 
-[Apache License 2.0](LICENSE)
+Licensed under the [Apache License 2.0](LICENSE).
