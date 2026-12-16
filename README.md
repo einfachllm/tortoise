@@ -49,7 +49,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | :--- | :--- | :--- |
 | **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
 | **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **76.7 tok/s** code *(peak 81.3)* · **45.0** prose · **106.0** structured (`15/15` gates) |
-| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **71.7 C2** *(peak 76.4)* · **106.2 C4** *(peak 114.7)* · **142.7 C8 tok/s** *(peak 148.4, 8 tiered slots)* |
+| **Multi-agent throughput** | **138 C2** *(peak 140)* · **178 C4** *(peak 207)* · **228 C8 tok/s** *(peak 248)* | **71.7 C2** *(peak 76.4)* · **106.2 C4** *(peak 114.7)* · **142.7 C8 tok/s** *(peak 148.4, 8 tiered slots)* |
 | **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **~3,299–3,365 tok/s** cold (32K–262K; 262K in 79.5 s) · **0.08 s** cached replay (**3.15M tok/s** @ 262K) |
 | **Loading time** | **~20 s** | **~75–84 s** |
 | **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, 8 tiered slots: 4×270K + 4×32K)* |

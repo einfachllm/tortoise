@@ -401,7 +401,8 @@ impl Qwen4Model {
     ) -> Result<Self> {
         let config = ModelConfig::from_model_dir(model_dir).unwrap_or_else(|_| ModelConfig::qwen4_35b_a3b());
         init_device(0)?;
-        let cublas = CublasHandle::new()?;
+        let mut cublas = CublasHandle::new()?;
+        cublas.set_dual_nvfp4_max_m(if config.hidden_size >= 2560 { 64 } else { 8 });
         info!(
             "Opening {} sharded safetensors in {:?} (layers={}, H={}, experts={}, top_k={}, dense={:?}, lm_head={:?}, hc={:?}, storage={:?})",
             config.model_type, model_dir, config.num_layers, config.hidden_size, config.num_experts, config.top_k, dense_sched, lm_head_dtype, hc_dtype, expert_storage
