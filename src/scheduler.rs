@@ -306,13 +306,17 @@ pub fn spawn_scheduler(
     let df_batch_blk_default = |b: usize, num_experts: usize| -> usize {
         if num_experts >= 512 {
             // 512-expert models (Flash-Next):
-            // - B=3..=4: per-slot varlen adaptive drafting up to blk_sz=6 (T<=24) lifts C4 from 100.7 -> 112.6 tok/s (+11.8%, peak 114.7).
-            // - B=2 and B>=5: fixed blk_sz=4 (T<=32) with 1-pass HC + batched ingest + graphed rollback lifts C8 from 128.3 -> 148.2 tok/s (+15.5%).
+            // - B=3..=4: per-slot varlen adaptive drafting up to blk_sz=6 (T<=24) lifts C4 from 100.7 -> 112.6 tok/s.
+            // - B=2 and B>=5: fixed blk_sz=4 (T<=32) lifts C8 from 128.3 -> 142.7-148.2 tok/s.
             if (3..=4).contains(&b) { 6 } else { 4 }
-        } else if b <= 4 {
+        } else if b <= 2 {
             4
+        } else if b <= 4 {
+            // Qwen4-35B-A3B: per-slot varlen adaptive up to blk_sz=8 at B=3..4 lifts C4 to 190.0 tok/s (peak 206.8)!
+            8
         } else {
-            3
+            // Qwen4-35B-A3B: per-slot varlen adaptive up to blk_sz=6 at B=5..8 lifts C8 to 241.9 tok/s (peak 247.4)!
+            6
         }
     };
     let df_num_experts = model.config().num_experts;
@@ -1413,7 +1417,15 @@ pub fn spawn_scheduler(
                     let adapt_mode: usize = std::env::var("TORTOISE_DFLASH_BATCH_ADAPT")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or_else(|| if df_num_experts >= 512 && (3..=4).contains(&b) { 4 } else { 0 });
+                        .unwrap_or_else(|| {
+                            if df_num_experts >= 512 {
+                                if (3..=4).contains(&b) { 4 } else { 0 }
+                            } else if b >= 3 {
+                                4
+                            } else {
+                                0
+                            }
+                        });
                     let (blk_sz, drafts) = if b == 2 {
                         let mut v = Vec::with_capacity(2);
                         let mut ok = true;

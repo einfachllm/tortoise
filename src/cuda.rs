@@ -675,6 +675,7 @@ impl Drop for DeviceBuf {
 
 pub struct CublasHandle {
     ptr: *mut c_void,
+    dual_nvfp4_max_m: i32,
 }
 unsafe impl Send for CublasHandle {}
 unsafe impl Sync for CublasHandle {}
@@ -683,7 +684,11 @@ impl CublasHandle {
     pub fn new() -> Result<Self> {
         let ptr = unsafe { cublas_create_handle() };
         if ptr.is_null() { bail!("cublasCreate failed"); }
-        Ok(Self { ptr })
+        Ok(Self { ptr, dual_nvfp4_max_m: 8 })
+    }
+
+    pub fn set_dual_nvfp4_max_m(&mut self, max_m: i32) {
+        self.dual_nvfp4_max_m = max_m;
     }
 
     pub fn linear_bf16_nt(
@@ -715,13 +720,13 @@ impl CublasHandle {
             LinearWeight::Nvfp4(nw) => self.linear_nvfp4_nt(m, nw, a, c, out_f32, scratch_bf16),
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
             LinearWeight::Dual { fp8, nvfp4 } => {
-                static DUAL_NVFP4_MAX_M: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-                let max_m = *DUAL_NVFP4_MAX_M.get_or_init(|| {
+                static DUAL_NVFP4_MAX_M_ENV: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+                let max_m = (*DUAL_NVFP4_MAX_M_ENV.get_or_init(|| {
                     std::env::var("TORTOISE_DUAL_NVFP4_MAX_M")
                         .ok()
                         .and_then(|v| v.parse::<i32>().ok())
-                        .unwrap_or(64)
-                });
+                }))
+                .unwrap_or(self.dual_nvfp4_max_m);
                 if m <= max_m {
                     self.linear_nvfp4_nt(m, nvfp4, a, c, out_f32, scratch_bf16)
                 } else {
