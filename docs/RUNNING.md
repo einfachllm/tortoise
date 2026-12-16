@@ -36,6 +36,8 @@ tortoise
 | `tortoise run qwen4 --max-context 524288` | Override context window (see below) |
 | `tortoise run /path/to/model` | Use a model folder elsewhere |
 | `tortoise models` / `tortoise doctor` | Check downloaded models or GPU/memory/disk/port |
+| `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (`--url http://127.0.0.1:8089`, or `--demo` to preview) |
+| `tortoise run qwen4 --no-tui` | Start with standard logs instead of the live terminal dashboard (`TORTOISE_NO_TUI=1` also disables it) |
 
 ## 3. Context window
 

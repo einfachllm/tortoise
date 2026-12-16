@@ -457,6 +457,8 @@ async fn run_chat_non_streaming(
                     "chat_done id={} prompt={} cached={} prefill={:.1}ms out={} decode={:.1} tok/s",
                     id, prompt_tokens, prefix_cached, prefill_ms, output_tokens, decode_tok_s
                 );
+                let status = if !tool_calls.is_empty() { "Tool calls" } else if eos { "Done" } else { "Limit" };
+                state.telemetry.record_completed_request("chat", status, prompt_tokens, prefix_cached, output_tokens, decode_tok_s, prefill_ms);
                 break;
             }
             JobEvent::Error(m) => {
@@ -713,6 +715,8 @@ async fn run_chat_streaming(
                     "chat_stream_done id={} prompt={} cached={} prefill={:.1}ms out={} decode={:.1} tok/s",
                     id, prompt_tokens, prefix_cached, prefill_ms, output_tokens, decode_tok_s
                 );
+                let status = if tool_call_index > 0 { "Tool calls" } else if eos { "Done" } else { "Limit" };
+                state.telemetry.record_completed_request("chat", status, prompt_tokens, prefix_cached, output_tokens, decode_tok_s, prefill_ms);
                 break;
             }
             JobEvent::Error(m) => {
@@ -979,9 +983,11 @@ pub async fn create_completion(
                         )
                         .await;
                     }
-                    JobEvent::Done { hit_eos: eos, prefix_cached, .. } => {
+                    JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens, prefix_cached } => {
                         hit_eos = hit_eos || eos;
                         prefix_cached_tokens = prefix_cached;
+                        let status = if hit_eos { "Done" } else { "Limit" };
+                        state.telemetry.record_completed_request("completions", status, prompt_tokens, prefix_cached, output_tokens, decode_tok_s, prefill_ms);
                         break;
                     }
                     JobEvent::Error(e) => {
@@ -1078,9 +1084,11 @@ pub async fn create_completion(
                 }
                 out_ids.push(tok_id);
             }
-            JobEvent::Done { hit_eos: eos, prefix_cached, .. } => {
+            JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens, prefix_cached } => {
                 hit_eos = hit_eos || eos;
                 prefix_cached_tokens = prefix_cached;
+                let status = if hit_eos { "Done" } else { "Limit" };
+                state.telemetry.record_completed_request("completions", status, prompt_tokens, prefix_cached, output_tokens, decode_tok_s, prefill_ms);
                 break;
             }
             JobEvent::Error(e) => {
