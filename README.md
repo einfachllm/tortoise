@@ -64,10 +64,10 @@ One `tortoise` binary runs both models (auto-detected from `config.json`). All n
 | **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, 8 tiered slots: 4×270K + 4×32K)* |
 | **Context window** | **270,336** (~264K) default · up to **1M** | **270,336** (264K, full 256K + 8K output reserve) default |
 | **Loading time** | **~20 s** | **~75–84 s** |
-| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **76.3 tok/s** code *(peak 81.3)* · **44.4** prose · **108.4** structured (`15/15` gates) |
-| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **68.5 C2** · **87.7 C4** · **89.0 C8 tok/s** *(4 slots)* |
-| **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **~3,335 tok/s** cold (32K–262K; 262K in 78.6 s) · **0.08 s** cached replay (**3.18M tok/s** @ 262K) |
-| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | **69.1** (**#2** in `tp1-128gb`, `10/12` Quality, `23/24` Needles, `0.6177` 32K NLL) |
+| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **74.7 tok/s** code *(peak 77.9)* · **45.7** prose · **105.5** structured (`15/15` gates) |
+| **Multi-agent throughput** | **123 C2** · **188 C4** · **223 C8 tok/s** *(peak 234)* | **72.4 C2** · **88.2 C4** · **118.9 C8 tok/s** *(8 tiered slots)* |
+| **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **~3,317 tok/s** cold (32K–262K; 262K in 79.0 s) · **0.08 s** cached replay (**3.17M tok/s** @ 262K) |
+| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | **67.8** (**#2** in `tp1-128gb`, `9/12` Quality, `23/24` Needles, `0.6197` 32K NLL) |
 
 ---
 
