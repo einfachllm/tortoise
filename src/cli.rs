@@ -788,6 +788,8 @@ pub fn build_serve_args_for_dir(
         dense_dtype,
         lm_head_dtype,
         hc_dtype,
+        ple_dtype: env_opt("PLE_DTYPE").unwrap_or_else(|| "nf4".to_string()),
+        kv_dtype: env_opt("KV_DTYPE").unwrap_or_else(|| "fp8".to_string()),
         selftest_prefill: false,
         expert_cache_gb,
         print_config: false,

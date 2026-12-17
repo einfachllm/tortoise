@@ -331,6 +331,23 @@ extern "C" {
         t: i32, num_experts: i32, top_k: i32,
     );
     pub fn launch_silu_mul_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n: i32);
+    pub fn launch_decision_embed_bf16(
+        token_ids: *const i32, embed_weight: *const c_void, out: *mut c_void, t: i32, h: i32,
+    );
+    pub fn launch_decision_rmsnorm_bf16(
+        x: *const c_void, weight: *const c_void, out: *mut c_void, t: i32, h: i32, eps: f32,
+    );
+    pub fn launch_decision_rope_llama4_bf16(
+        q: *mut c_void, k: *mut c_void, cos_table: *const f32, sin_table: *const f32,
+        t: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, llama4_beta: f32, orig_max_pos: f32,
+    );
+    pub fn launch_decision_bidir_attn_d128_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void, block_ids: *const i32,
+        out: *mut c_void, t: i32, n_q_heads: i32, n_kv_heads: i32,
+    );
+    pub fn launch_decision_gather_rows_bf16(
+        src: *const c_void, row_indices: *const i32, dst: *mut c_void, num_rows: i32, h: i32,
+    );
     pub fn launch_shared_expert_gate_add_bf16(
         moe_out: *mut c_void, shared_out: *const c_void, gate_logit: *const c_void, t: i32, h: i32,
     );
@@ -464,6 +481,62 @@ extern "C" {
     pub fn launch_qsa_attention_sparse_batched_slots_fp8(
         q: *const c_void, q_idx: *const c_void,
         k_caches_fp8: *const *mut c_void, v_caches_fp8: *const *mut c_void,
+        k_scales: *const *mut f32, v_scales: *const *mut f32,
+        idx_kc_ptrs: *const *mut c_void, idx_ks_ptrs: *const *mut f32,
+        idx_scores_batched: *mut f32, idx_top_blocks_batched: *mut i32, max_blocks: i32,
+        out: *mut c_void, b: i32, num_q_heads: i32, d_positions: *const i32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_q4(
+        q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_cache_q4: *mut u8, v_cache_q4: *mut u8, k_scale: *mut f32, v_scale: *mut f32,
+        t: i32, num_q_heads: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_q4_varlen(
+        q_base: *mut c_void, k_base: *const c_void, v_base: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_cache_q4: *mut u8, v_cache_q4: *mut u8, k_scale: *mut f32, v_scale: *mut f32,
+        max_blk: i32, num_q_heads: i32, d_pos: *const i32, d_row: *const i32, d_len: *const i32,
+        eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_attention_q4(
+        q: *const c_void, k_cache_q4: *const u8, v_cache_q4: *const u8,
+        k_scale: *const f32, v_scale: *const f32, out: *mut c_void,
+        t: i32, num_q_heads: i32, start_pos: i32, d_pos: *const i32,
+    );
+    pub fn launch_qsa_attention_sparse_q4(
+        q: *const c_void, q_idx: *const c_void,
+        k_cache_q4: *const u8, v_cache_q4: *const u8,
+        k_scale: *const f32, v_scale: *const f32,
+        idx_k_cache: *const u8, idx_k_scale: *const f32,
+        idx_scores: *mut f32, idx_top_blocks: *mut i32, max_blocks: i32,
+        out: *mut c_void, t: i32, num_q_heads: i32, start_pos: i32, d_pos: *const i32,
+    );
+    pub fn launch_qsa_attention_sparse_q4_varlen(
+        q_base: *const c_void, q_idx_base: *const c_void,
+        k_cache_q4: *const u8, v_cache_q4: *const u8,
+        k_scale: *const f32, v_scale: *const f32,
+        idx_k_cache: *const u8, idx_k_scale: *const f32,
+        idx_scores: *mut f32, idx_top_blocks: *mut i32,
+        out_base: *mut c_void, max_blk: i32, num_q_heads: i32,
+        d_pos: *const i32, d_row: *const i32, d_len: *const i32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_batched_slots_q4(
+        q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_caches_q4: *const *mut c_void, v_caches_q4: *const *mut c_void,
+        k_scales: *const *mut f32, v_scales: *const *mut f32,
+        b: i32, num_q_heads: i32, d_positions: *const i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_attention_batched_slots_q4(
+        q: *const c_void,
+        k_caches_q4: *const *mut c_void, v_caches_q4: *const *mut c_void,
+        k_scales: *const *mut f32, v_scales: *const *mut f32,
+        out: *mut c_void, b: i32, num_q_heads: i32, d_positions: *const i32,
+    );
+    pub fn launch_qsa_attention_sparse_batched_slots_q4(
+        q: *const c_void, q_idx: *const c_void,
+        k_caches_q4: *const *mut c_void, v_caches_q4: *const *mut c_void,
         k_scales: *const *mut f32, v_scales: *const *mut f32,
         idx_kc_ptrs: *const *mut c_void, idx_ks_ptrs: *const *mut f32,
         idx_scores_batched: *mut f32, idx_top_blocks_batched: *mut i32, max_blocks: i32,

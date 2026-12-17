@@ -89,7 +89,7 @@ fn greedy_continue(model: &EngineModel, ws: &mut EngineWorkspace, cache: &mut En
     let mut tok = first;
     for _ in 0..DECODE_STEPS {
         model.forward_chunk(ws, cache, slot, &[tok], true, false)?;
-        tok = model.sample_next_token(ws, 0.0, 1.0)?;
+        tok = model.sample_next_token(ws, 0.0, 1.0, 0.0, None)?;
         out.push(tok);
     }
     Ok(out)
@@ -113,7 +113,7 @@ pub fn run(model: &EngineModel, tokenizer: &Qwen4Tokenizer) -> Result<()> {
             off = end;
         }
         ref_logits.push(logits_to_host(&ws)?);
-        let first = model.sample_next_token(&mut ws, 0.0, 1.0)?;
+        let first = model.sample_next_token(&mut ws, 0.0, 1.0, 0.0, None)?;
         ref_tokens.push(greedy_continue(model, &mut ws, &mut cache, i, first)?);
     }
 
@@ -154,7 +154,7 @@ pub fn run(model: &EngineModel, tokenizer: &Qwen4Tokenizer) -> Result<()> {
         for &(i, _, e) in &plan {
             offs[i] = e;
             if e == prompts[i].len() {
-                bat_first[i] = Some(model.sample_logits_row(&mut ws, row, 0.0, 1.0)?);
+                bat_first[i] = Some(model.sample_logits_row(&mut ws, row, 0.0, 1.0, 0.0, None)?);
                 bat_logits[i] = Some(logits_to_host(&ws)?); // sample_logits_row copied the row into ws.logits
                 row += 1;
             }

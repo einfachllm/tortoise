@@ -99,6 +99,7 @@ pub struct CreateResponseRequest {
 }
 
 pub(crate) fn default_model() -> String { "qwen4-35b-a3b-nvfp4".to_string() }
+pub(crate) fn default_presence_penalty(_temperature: f32) -> f32 { 0.0 }
 fn default_store() -> bool { true }
 pub(crate) const DEFAULT_TEMPERATURE: f32 = 0.7;
 pub(crate) const DEFAULT_TOP_P: f32 = 0.95;
@@ -622,6 +623,7 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         max_output_tokens: max_new,
         temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+        presence_penalty: 0.0,
         store: req.store,
         ignore_eos: false,
         cache_prompt: true,
@@ -783,6 +785,7 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         max_output_tokens: max_new,
         temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
         top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+        presence_penalty: 0.0,
         store: req.store,
         ignore_eos: false,
         cache_prompt: true,

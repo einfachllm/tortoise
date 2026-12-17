@@ -25,6 +25,7 @@
 
 ## News
 
+- **`v0.1.19`** — `Qwen4-35B-A3B` reaches **71.4** on SparkModelBench (`10/12` Quality, **20.0/20** Fidelity, **133.9 tok/s** code / **198.3** structured): **4-bit NF4 PLE Engram** (`--ple-dtype nf4`, default, `-9.24 GiB` Qwen4 / `-23.25 GiB` Flash-Next RAM, lossless NLL), tuned DFlash2 `trim_thresh=0.50` for `Qwen4-35B-A3B` (`+14.6%` code, `+32.6%` structured), and opt-in **TurboQuant-style Hadamard-rotated 4-bit Lloyd-Max QSA KV cache** (`--kv-dtype q4`, `-50%` KV VRAM, `24/24` Needles up to `128K`, enabling `~5.5 GiB`/slot `1M` context on `Qwen4-35B-A3B` and full `8×270K` slots on `Flash-Next`; default remains `--kv-dtype fp8` for peak Quality & decode speed).
 - **`v0.1.18`** — `Qwen3.8-Flash-Next` reaches **71.3** on SparkModelBench (**#3/10** in `tp1-128gb`), adding `M<=32` Dual NVFP4 decode, chunked fused HC (+10% C4, +8% C8), and fused BF16 TC HC prefill (`3,299–3,365 tok/s`).
 - **`v0.1.17`** — Exact `chat_template.jinja` parity for `Flash-Next`, tiered 8-slot KV cache (`4×270K + 4×32K`), dynamic prefix cache cap, and universal local model path discovery.
 - **`v0.1.16`** — Full `Flash-Next` kernel parity (`H=2560` fused HC, `K=2560` Q2 LM-head, GQA-12 TC sparse QSA, V48 Chunk-64 WY GDN) + unified guided `tortoise` CLI (`run`, `models`, `pull`, `doctor`, `config`).
@@ -35,7 +36,7 @@
 
 ## Key Features
 
-- **Blackwell-native NVFP4 & MXFP8 kernels** — Custom `sm_121` / `sm_120` CUDA kernels with dual-resident NVFP4/FP8 weights for high-speed decode while preserving FP8 NLL fidelity.
+- **Blackwell-native NVFP4, MXFP8 & 4-bit PLE/KV** — Custom `sm_121` / `sm_120` CUDA kernels with dual-resident NVFP4/FP8 weights, default 4-bit NF4 PLE Engram table (`-48%` PLE RAM, lossless NLL), and opt-in Hadamard-rotated 4-bit Lloyd-Max QSA KV cache (`--kv-dtype q4`, `-50%` KV VRAM, `24/24` Needles).
 - **Built-in speculative decoding** — Auto-installed **DFlash2** drafters + CPU **Suffix Automaton** (and native MTP), CUDA-graphed for both single-stream (`B=1`) and multi-agent (`B=2..8`) serving.
 - **Long context & instant prefix replay** — **270K** default context (up to **1M** on `Qwen4-35B-A3B`), **~6,000 tok/s** cold prefill, and **0.03–0.08 s** cached replay (**3.15M–4.95M tok/s** @ 262K).
 - **Zero-config guided CLI & Rosa terminal dashboard** — One `tortoise` binary handles model selection, Hugging Face downloads, hardware diagnostics (`tortoise doctor`), and launches a live **Rosa** terminal dashboard (throughput & speculative sparklines, GPU/RAM/CPU, KV sessions, recent requests; attach from another terminal via `tortoise monitor`, or disable with `--no-tui`).
@@ -48,12 +49,12 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` |
 | :--- | :--- | :--- |
 | **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
-| **Decode speed (`B=1`)** | **125 tok/s** code *(peak 146)* · **82** prose · **152–212** structured · **284** edit | **76.7 tok/s** code *(peak 81.3)* · **45.0** prose · **106.0** structured (`15/15` gates) |
-| **Multi-agent throughput** | **138 C2** *(peak 140)* · **178 C4** *(peak 207)* · **228 C8 tok/s** *(peak 248)* | **71.7 C2** *(peak 76.4)* · **106.2 C4** *(peak 114.7)* · **142.7 C8 tok/s** *(peak 148.4, 8 tiered slots)* |
-| **Prefill speed** | **~6,000 tok/s** cold (32K–262K; 262K in ~44 s) · **0.03 s** cached replay (**4.95M tok/s** @ 262K) | **~3,299–3,365 tok/s** cold (32K–262K; 262K in 79.5 s) · **0.08 s** cached replay (**3.15M tok/s** @ 262K) |
-| **Loading time** | **~20 s** | **~75–84 s** |
-| **GPU RAM at load** | **~47 GiB** *(~79 GiB free on 128 GB Spark)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, 8 tiered slots: 4×270K + 4×32K)* |
-| **SparkModelBench** | **69.4** (#16, `10/12` Quality, `19.5/20` Fidelity) | **71.3** (**#3/10** in `tp1-128gb`, `10/12` Quality, `18.9/20` Fidelity, `0.6161` 32K NLL) |
+| **Decode speed (`B=1`)** | **133.9 tok/s** code *(peak 148.0)* · **84.6** prose · **198.3** structured *(peak 206.0, `15/15` gates)* | **76.7 tok/s** code *(peak 81.3)* · **45.0** prose · **106.0** structured (`15/15` gates) |
+| **Multi-agent throughput** | **144.6–176.6 C4** *(peak 183.1)* · **225.7 C8 tok/s** *(peak 251.3)* · **28.61 s** staggered C4 | **71.7 C2** *(peak 76.4)* · **106.2 C4** *(peak 114.7)* · **142.7 C8 tok/s** *(peak 148.4, 8 tiered slots)* |
+| **Prefill speed** | **~6,109–6,149 tok/s** cold (32K–262K; 262K in ~42.9 s) · **0.05–0.06 s** cached replay (**4.49M–4.99M tok/s** @ 262K) | **~3,299–3,365 tok/s** cold (32K–262K; 262K in 79.5 s) · **0.08 s** cached replay (**3.15M tok/s** @ 262K) |
+| **Loading time** | **~7–20 s** *(~7 s with cached NF4 PLE)* | **~75–84 s** |
+| **GPU RAM at load** | **~38 GiB** *(~88 GiB free on 128 GB Spark, with default NF4 PLE)* | **~87 GiB** *(~34 GiB free on 128 GB Spark, with default NF4 PLE & 8 tiered slots)* |
+| **SparkModelBench** | **71.4** (`10/12` Quality, **20.0/20** Fidelity, `24/24` Needles, `0.9270` NLL) | **71.3** (**#3/10** in `tp1-128gb`, `10/12` Quality, `18.9/20` Fidelity, `0.6161` 32K NLL) |
 
 <sub>Full versioned history, progression charts, and throughput-interactivity curves: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md).</sub>
 
@@ -155,8 +156,8 @@ TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --por
 | :--- | :--- | :--- |
 | **Models** | **`Qwen4-35B-A3B`** (`tortoise run qwen4`, [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), ~47 GB disk)<br>**`Qwen3.8-Flash-Next`** (`tortoise run flash-next`, [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), ~136 GB disk) | Auto-detected from `config.json`; supports flat, org-grouped, and Hugging Face cache directories |
 | **Speculative drafters** | **DFlash2** ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) ~0.8 GB; [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) ~1.2 GB), CPU **Suffix Automaton**, native **MTP** | DFlash2 drafters are downloaded and attached automatically |
-| **Precision & quantization** | NVFP4, dual-resident NVFP4/FP8 Dense & HC, native MXFP8 prefill, Q2/BF16 rescore LM-head | Tuned for Blackwell Tensor Cores |
-| **Context window** | **270,336** (~264K) default · up to **1M** (`Qwen4-35B-A3B`)<br>**270,336** (264K, full 256K + 8K output reserve) default (`Qwen3.8-Flash-Next`) | `Flash-Next` runs 8 tiered slots (`4×270K + 4×32K`) on 128 GB Spark; optional SSD expert tiering via `--expert-cache-gb` |
+| **Precision & quantization** | NVFP4, dual-resident NVFP4/FP8 Dense & HC, native MXFP8 prefill, Q2/BF16 rescore LM-head, **4-bit NF4 PLE Engram** (`--ple-dtype nf4`, default), FP8 QSA KV (`--kv-dtype fp8`, default; opt-in `--kv-dtype q4` Hadamard 4-bit Lloyd-Max) | Tuned for Blackwell Tensor Cores |
+| **Context window** | **270,336** (~264K) default · up to **1M** (`Qwen4-35B-A3B`; `~5.5 GiB`/slot with `--kv-dtype q4`)<br>**270,336** (264K, full 256K + 8K output reserve) default (`Qwen3.8-Flash-Next`) | `Flash-Next` runs 8 tiered slots (`4×270K + 4×32K`) on 128 GB Spark by default, or full `8×270K` with `--kv-dtype q4`; optional SSD expert tiering via `--expert-cache-gb` |
 | **GPUs** | **NVIDIA Blackwell** — **DGX Spark / GB10** (`sm_121`, tested) and **Blackwell `x86_64`** (`sm_120`, prebuilt binary) | Requires CUDA 13.0+ |
 | **Platforms** | **Linux `aarch64`** (DGX Spark `sm_121`), **Linux `x86_64`** (Blackwell `sm_120`), and **WSL2** for Windows | Prebuilt tarballs on [GitHub Releases](https://github.com/einfachllm/tortoise/releases); *no native Windows binary* |
 

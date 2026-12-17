@@ -406,6 +406,60 @@ void launch_gdn_chunked_wy_v48_bf16(
     const void* a_log, const void* dt_bias, void* ssm_state_fp16, void* out,
     void* scratch, int T
 );
+void launch_qsa_qk_norm_rope_cache_q4(
+    void* q, const void* k_in, const void* v_in,
+    const void* q_norm_w, const void* k_norm_w,
+    uint8_t* k_cache_q4, uint8_t* v_cache_q4, float* k_scale, float* v_scale,
+    int T, int num_q_heads, int start_pos, const int32_t* d_pos, float eps, float rope_theta
+);
+void launch_qsa_qk_norm_rope_cache_q4_varlen(
+    void* q_base, const void* k_base, const void* v_base,
+    const void* q_norm_w, const void* k_norm_w,
+    uint8_t* k_cache_q4, uint8_t* v_cache_q4, float* k_scale, float* v_scale,
+    int max_blk, int num_q_heads, const int32_t* d_pos, const int32_t* d_row, const int32_t* d_len,
+    float eps, float rope_theta
+);
+void launch_qsa_attention_q4(
+    const void* q, const uint8_t* k_cache_q4, const uint8_t* v_cache_q4,
+    const float* k_scale, const float* v_scale, void* out,
+    int T, int num_q_heads, int start_pos, const int32_t* d_pos
+);
+void launch_qsa_attention_sparse_q4(
+    const void* q, const void* q_idx,
+    const uint8_t* k_cache_q4, const uint8_t* v_cache_q4,
+    const float* k_scale, const float* v_scale,
+    const uint8_t* idx_k_cache, const float* idx_k_scale,
+    float* idx_scores, int32_t* idx_top_blocks, int max_blocks,
+    void* out, int T, int num_q_heads, int start_pos, const int32_t* d_pos
+);
+void launch_qsa_attention_sparse_q4_varlen(
+    const void* q_base, const void* q_idx_base,
+    const uint8_t* k_cache_q4, const uint8_t* v_cache_q4,
+    const float* k_scale, const float* v_scale,
+    const uint8_t* idx_k_cache, const float* idx_k_scale,
+    float* idx_scores, int32_t* idx_top_blocks,
+    void* out_base, int max_blk, int num_q_heads,
+    const int32_t* d_pos, const int32_t* d_row, const int32_t* d_len
+);
+void launch_qsa_qk_norm_rope_cache_batched_slots_q4(
+    void* q, const void* k_in, const void* v_in,
+    const void* q_norm_w, const void* k_norm_w,
+    void* const* k_caches_q4, void* const* v_caches_q4,
+    float* const* k_scales, float* const* v_scales,
+    int B, int num_q_heads, const int32_t* d_positions, float eps, float rope_theta
+);
+void launch_qsa_attention_batched_slots_q4(
+    const void* q, void* const* k_caches_q4, void* const* v_caches_q4,
+    float* const* k_scales, float* const* v_scales, void* out, int B, int num_q_heads, const int32_t* d_positions
+);
+void launch_qsa_attention_sparse_batched_slots_q4(
+    const void* q, const void* q_idx,
+    void* const* k_caches_q4, void* const* v_caches_q4,
+    float* const* k_scales, float* const* v_scales,
+    void* const* idx_kc_ptrs, float* const* idx_ks_ptrs,
+    float* idx_scores_batched, int32_t* idx_top_blocks_batched, int max_blocks,
+    void* out, int B, int num_q_heads, const int32_t* d_positions
+);
 
 #ifdef __cplusplus
 }

@@ -137,21 +137,44 @@ pub fn swizzled_scale_bytes(rows: usize, k_blks: usize) -> usize {
 impl ShardedSafeTensors {
     pub fn open(model_dir: &Path) -> Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
-        let idx_str = std::fs::read_to_string(&index_path)
-            .with_context(|| format!("Failed to read {:?}", index_path))?;
-        let index: SafetensorsIndex = serde_json::from_str(&idx_str)?;
+        let (shard_names, index_weight_map): (Vec<String>, Option<FxHashMap<String, String>>) =
+            if index_path.is_file() {
+                let idx_str = std::fs::read_to_string(&index_path)
+                    .with_context(|| format!("Failed to read {:?}", index_path))?;
+                let index: SafetensorsIndex = serde_json::from_str(&idx_str)?;
+                let mut seen: FxHashMap<String, usize> = FxHashMap::default();
+                let mut names: Vec<String> = Vec::new();
+                for sf in index.weight_map.values() {
+                    if !seen.contains_key(sf) {
+                        seen.insert(sf.clone(), names.len());
+                        names.push(sf.clone());
+                    }
+                }
+                names.sort();
+                (names, Some(index.weight_map))
+            } else {
+                let mut names: Vec<String> = Vec::new();
+                if model_dir.join("model.safetensors").is_file() {
+                    names.push("model.safetensors".to_string());
+                } else {
+                    for entry in std::fs::read_dir(model_dir)
+                        .with_context(|| format!("Failed to read {:?}", model_dir))?
+                    {
+                        let entry = entry?;
+                        let fname = entry.file_name().to_string_lossy().into_owned();
+                        if fname.ends_with(".safetensors") {
+                            names.push(fname);
+                        }
+                    }
+                    names.sort();
+                }
+                if names.is_empty() {
+                    bail!("No model.safetensors.index.json or *.safetensors found in {:?}", model_dir);
+                }
+                (names, None)
+            };
 
         let mut shard_name_to_id: FxHashMap<String, usize> = FxHashMap::default();
-        let mut shard_names: Vec<String> = Vec::new();
-        for sf in index.weight_map.values() {
-            if !shard_name_to_id.contains_key(sf) {
-                let id = shard_names.len();
-                shard_name_to_id.insert(sf.clone(), id);
-                shard_names.push(sf.clone());
-            }
-        }
-        shard_names.sort();
-        shard_name_to_id.clear();
         for (i, s) in shard_names.iter().enumerate() {
             shard_name_to_id.insert(s.clone(), i);
         }
@@ -186,9 +209,17 @@ impl ShardedSafeTensors {
         }
 
         let mut tensor_to_shard = FxHashMap::default();
-        for (k, sf) in index.weight_map {
-            let sid = shard_name_to_id[&sf];
-            tensor_to_shard.insert(k, sid);
+        if let Some(wm) = index_weight_map {
+            for (k, sf) in wm {
+                let sid = shard_name_to_id[&sf];
+                tensor_to_shard.insert(k, sid);
+            }
+        } else {
+            for (sid, shard) in shards.iter().enumerate() {
+                for k in shard.tensors.keys() {
+                    tensor_to_shard.insert(k.clone(), sid);
+                }
+            }
         }
 
         Ok(Self {
@@ -412,6 +443,86 @@ impl ShardedSafeTensors {
                 let nvfp4 = self.upload_device_nvfp4(name)?;
                 Ok(LinearWeight::Dual { fp8, nvfp4 })
             }
+        }
+    }
+
+    /// Load a ModelOpt pre-quantized linear projection (`prefix.weight`):
+    /// auto-detects `U8` (NVFP4 + `weight_scale` + `weight_scale_2`), `F8_E4M3` (FP8 + `weight_scale`), or `BF16`.
+    pub fn upload_device_linear_prequant(&self, prefix: &str) -> Result<LinearWeight> {
+        let w_name = format!("{}.weight", prefix);
+        let (bytes, meta) = self.get_bytes(&w_name)?;
+        if meta.shape.len() != 2 {
+            bail!("Expected 2D weight for {}, got {:?}", w_name, meta.shape);
+        }
+        match meta.dtype.as_str() {
+            "U8" => {
+                // ModelOpt NVFP4: weight is [N, K/2] U8, weight_scale is [N, K/16] F8_E4M3, weight_scale_2 is F32 scalar
+                let n = meta.shape[0] as i32;
+                let k = (meta.shape[1] * 2) as i32;
+                let data = DeviceBuf::from_bytes(bytes)?;
+                let (sc_bytes, sc_meta) = self.get_bytes(&format!("{}.weight_scale", prefix))?;
+                if sc_meta.dtype != "F8_E4M3" {
+                    bail!("Expected F8_E4M3 weight_scale for {}, got {}", prefix, sc_meta.dtype);
+                }
+                let scale_fp8 = DeviceBuf::from_bytes(sc_bytes)?;
+                let scale_fp8_swz = DeviceBuf::alloc(swizzled_scale_bytes(n as usize, k as usize / 16))?;
+                unsafe {
+                    launch_swizzle_fp8_scales(
+                        scale_fp8.as_u8_ptr(),
+                        scale_fp8_swz.as_mut_u8_ptr(),
+                        n,
+                        k / 16,
+                    );
+                }
+                let s2 = self.read_f32_scalar(&format!("{}.weight_scale_2", prefix)).unwrap_or(1.0);
+                let row_scales = vec![s2; n as usize];
+                let row_scale = DeviceBuf::from_slice(&row_scales)?;
+                crate::cuda::sync()?;
+                Ok(LinearWeight::Nvfp4(Nvfp4Weight {
+                    data,
+                    scale_fp8,
+                    scale_fp8_swz,
+                    row_scale,
+                    n,
+                    k,
+                }))
+            }
+            "F8_E4M3" => {
+                // ModelOpt FP8: weight is [N, K] F8_E4M3, weight_scale is F32 scalar (or [N] per-row)
+                let n = meta.shape[0] as i32;
+                let k = meta.shape[1] as i32;
+                let data = DeviceBuf::from_bytes(bytes)?;
+                let sc_name = format!("{}.weight_scale", prefix);
+                let scale = if let Ok((sc_bytes, sc_meta)) = self.get_bytes(&sc_name) {
+                    if sc_meta.shape.iter().product::<usize>() == n as usize && sc_meta.dtype == "F32" {
+                        DeviceBuf::from_bytes(sc_bytes)?
+                    } else {
+                        let s = self.read_f32_scalar(&sc_name)?;
+                        let row_scales = vec![s; n as usize];
+                        DeviceBuf::from_slice(&row_scales)?
+                    }
+                } else {
+                    let row_scales = vec![1.0f32; n as usize];
+                    DeviceBuf::from_slice(&row_scales)?
+                };
+                Ok(LinearWeight::Fp8(Fp8Weight {
+                    data,
+                    scale,
+                    mx_data: None,
+                    mx_scale: None,
+                    n,
+                    k,
+                }))
+            }
+            "BF16" => {
+                let data = DeviceBuf::from_bytes(bytes)?;
+                Ok(LinearWeight::Bf16 {
+                    data,
+                    n: meta.shape[0] as i32,
+                    k: meta.shape[1] as i32,
+                })
+            }
+            other => bail!("Unsupported prequant weight dtype '{}' for {}", other, w_name),
         }
     }
 
