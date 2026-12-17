@@ -14,12 +14,14 @@ use axum::{
 use std::convert::Infallible;
 use tokio_stream::wrappers::ReceiverStream;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 
 use crate::arch::nemochonk::{NemoChonkModel, NemoSessionCache, NemoWorkspace};
 use crate::cuda::{self, CublasHandle};
+use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 use crate::tekken::{TekkenTokenizer, TEKKEN_EOS_ID, TEKKEN_THINK_END_ID, TEKKEN_THINK_START_ID};
 
 pub struct NemoServerInner {
@@ -33,6 +35,8 @@ pub struct NemoAppState {
     pub inner: Mutex<NemoServerInner>,
     pub tokenizer: TekkenTokenizer,
     pub model_name: String,
+    pub telemetry: Arc<Telemetry>,
+    pub in_flight: AtomicUsize,
 }
 
 #[derive(Deserialize)]
@@ -239,6 +243,10 @@ async fn handle_models(State(st): State<Arc<NemoAppState>>) -> impl IntoResponse
     })
 }
 
+async fn handle_telemetry(State(st): State<Arc<NemoAppState>>) -> impl IntoResponse {
+    Json(st.telemetry.snapshot())
+}
+
 async fn handle_chat(
     State(st): State<Arc<NemoAppState>>,
     Json(req): Json<ChatReq>,
@@ -269,18 +277,38 @@ async fn handle_chat(
     if req.stream {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
         let st_bg = st.clone();
+        let req_short_id = cmpl_id.clone();
         tokio::spawn(async move {
+            let queued_now = st_bg.in_flight.fetch_add(1, Ordering::Relaxed);
+            if queued_now > 0 {
+                st_bg.telemetry.update_scheduler_state(
+                    1,
+                    queued_now,
+                    ActiveBanner {
+                        state: "decoding".to_string(),
+                        output_tokens: 0,
+                        max_output_tokens: max_new,
+                        active_sessions: 1,
+                        elapsed_s: 0.0,
+                    },
+                    Vec::new(),
+                );
+            }
             let mut guard = st_bg.inner.lock().await;
             let inner: &mut NemoServerInner = &mut *guard;
+            let req_t0 = Instant::now();
             if inner.cache.reset().is_err() {
+                st_bg.in_flight.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
             let chunk_sz = inner.ws.max_t;
             let total = prompt_ids.len();
+            let max_ctx = inner.cache.max_ctx;
             let mut off = 0usize;
             while off < total {
                 let end = (off + chunk_sz).min(total);
                 let is_last = end == total;
+                let ct0 = Instant::now();
                 if inner.model.forward_chunk(
                     &inner.cublas,
                     &mut inner.cache,
@@ -288,6 +316,7 @@ async fn handle_chat(
                     &prompt_ids[off..end],
                     is_last,
                 ).is_err() {
+                    st_bg.in_flight.fetch_sub(1, Ordering::Relaxed);
                     return;
                 }
                 let mtp_end = end.min(total.saturating_sub(1));
@@ -299,9 +328,36 @@ async fn handle_chat(
                         &prompt_ids[off + 1..mtp_end + 1],
                     );
                 }
+                st_bg.telemetry.record_prefill_tokens(end - off, ct0.elapsed().as_secs_f64() * 1000.0);
+                let cur_q = st_bg.in_flight.load(Ordering::Relaxed).saturating_sub(1);
+                st_bg.telemetry.update_scheduler_state(
+                    1,
+                    cur_q,
+                    ActiveBanner {
+                        state: "prefilling".to_string(),
+                        output_tokens: 0,
+                        max_output_tokens: max_new,
+                        active_sessions: 1,
+                        elapsed_s: req_t0.elapsed().as_secs_f64(),
+                    },
+                    vec![SlotSnapshot {
+                        id: 0,
+                        busy: true,
+                        seq_len: inner.cache.seq_len,
+                        max_ctx,
+                        resp_id: Some(req_short_id.clone()),
+                        output_tokens: 0,
+                        max_output_tokens: max_new,
+                    }],
+                );
                 off = end;
             }
-            let Ok(mut next_tok) = inner.model.argmax_last(&inner.ws) else { return };
+            let Ok(mut next_tok) = inner.model.argmax_last(&inner.ws) else {
+                st_bg.in_flight.fetch_sub(1, Ordering::Relaxed);
+                return;
+            };
+            let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
+            let dec_t0 = Instant::now();
 
             let use_mtp = inner.model.weights.mtp.is_some()
                 && std::env::var("NEMO_NO_MTP").map(|v| v != "1").unwrap_or(true);
@@ -347,7 +403,7 @@ async fn handle_chat(
                 gen_count += 1;
                 if let Some(payload) = emit_token(next_tok, &mut in_think) {
                     if tx.send(Ok(Event::default().data(payload))).await.is_err() {
-                        return;
+                        break;
                     }
                 }
                 if gen_count >= max_new || inner.cache.seq_len + 1 >= inner.cache.max_ctx {
@@ -370,6 +426,8 @@ async fn handle_chat(
                             break;
                         }
                     }
+                    st_bg.telemetry.record_decode_tokens(1 + accepted);
+                    st_bg.telemetry.record_spec_round(1 + accepted, drafts.len());
                     let mut hit_eos = false;
                     for j in 0..accepted {
                         let tok = drafts[j];
@@ -380,7 +438,7 @@ async fn handle_chat(
                         gen_count += 1;
                         if let Some(payload) = emit_token(tok, &mut in_think) {
                             if tx.send(Ok(Event::default().data(payload))).await.is_err() {
-                                return;
+                                break 'gen_loop;
                             }
                         }
                         if gen_count >= max_new {
@@ -397,6 +455,27 @@ async fn handle_chat(
                             break;
                         }
                     }
+                    let cur_q = st_bg.in_flight.load(Ordering::Relaxed).saturating_sub(1);
+                    st_bg.telemetry.update_scheduler_state(
+                        1,
+                        cur_q,
+                        ActiveBanner {
+                            state: "decoding".to_string(),
+                            output_tokens: gen_count,
+                            max_output_tokens: max_new,
+                            active_sessions: 1,
+                            elapsed_s: req_t0.elapsed().as_secs_f64(),
+                        },
+                        vec![SlotSnapshot {
+                            id: 0,
+                            busy: true,
+                            seq_len: inner.cache.seq_len,
+                            max_ctx,
+                            resp_id: Some(req_short_id.clone()),
+                            output_tokens: gen_count,
+                            max_output_tokens: max_new,
+                        }],
+                    );
                     if hit_eos || gen_count >= max_new {
                         break 'gen_loop;
                     }
@@ -411,13 +490,46 @@ async fn handle_chat(
                     ).is_err() {
                         break;
                     }
+                    st_bg.telemetry.record_decode_tokens(1);
                     match inner.model.argmax_last(&inner.ws) {
                         Ok(t) => next_tok = t,
                         Err(_) => break,
                     }
                 }
             }
+            let dec_s = dec_t0.elapsed().as_secs_f64();
+            let tok_s = if dec_s > 0.0 { gen_count as f64 / dec_s } else { 0.0 };
             let finish_reason = if gen_count >= max_new { "length" } else { "stop" };
+            st_bg.telemetry.record_completed_request(
+                "chat",
+                "ok",
+                prompt_ids.len(),
+                0,
+                gen_count,
+                tok_s,
+                ttft_ms,
+            );
+            let rem_q = st_bg.in_flight.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
+            st_bg.telemetry.update_scheduler_state(
+                0,
+                rem_q,
+                ActiveBanner {
+                    state: "idle".to_string(),
+                    output_tokens: 0,
+                    max_output_tokens: 0,
+                    active_sessions: 0,
+                    elapsed_s: 0.0,
+                },
+                vec![SlotSnapshot {
+                    id: 0,
+                    busy: false,
+                    seq_len: 0,
+                    max_ctx,
+                    resp_id: None,
+                    output_tokens: 0,
+                    max_output_tokens: 0,
+                }],
+            );
             let final_chunk = serde_json::json!({
                 "id": cmpl_id,
                 "object": "chat.completion.chunk",
@@ -530,6 +642,7 @@ async fn handle_completions(
 pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
     Router::new()
         .route("/v1/models", get(handle_models))
+        .route("/v1/telemetry", get(handle_telemetry))
         .route("/v1/chat/completions", post(handle_chat))
         .route("/v1/completions", post(handle_completions))
         .with_state(state)

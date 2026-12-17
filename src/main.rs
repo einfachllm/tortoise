@@ -225,22 +225,28 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         if args.selftest_prefill {
             return crate::nemochonk_api::run_nemo_selftest(&mut inner, &tokenizer);
         }
-        let model_name = args
-            .model_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| "nemochonk-nano-95b-a7b-preview".to_string());
+        let model_name = "nemochonk-nano-95b-a7b-preview".to_string();
+        let telemetry = Telemetry::new(
+            model_name.clone(),
+            "MTP-3".to_string(),
+            3,
+            args.host.clone(),
+            args.port,
+            1,
+            inner.cache.max_ctx,
+        );
         let state = Arc::new(crate::nemochonk_api::NemoAppState {
             inner: tokio::sync::Mutex::new(inner),
             tokenizer,
             model_name: model_name.clone(),
+            telemetry,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
         });
         let app = crate::nemochonk_api::build_nemo_router(state);
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(
-            "NemoChonk-Nano-95B listening on http://{} (POST /v1/chat/completions, POST /v1/completions, GET /v1/models)",
+            "NemoChonk-Nano-95B listening on http://{} (POST /v1/chat/completions, POST /v1/completions, GET /v1/models, GET /v1/telemetry)",
             addr
         );
         if show_ready_card {
