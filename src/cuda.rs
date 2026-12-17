@@ -339,10 +339,12 @@ extern "C" {
     );
     pub fn launch_decision_rope_llama4_bf16(
         q: *mut c_void, k: *mut c_void, cos_table: *const f32, sin_table: *const f32,
+        pos_ids: *const i32,
         t: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, llama4_beta: f32, orig_max_pos: f32,
     );
     pub fn launch_decision_bidir_attn_d128_bf16(
-        q: *const c_void, k: *const c_void, v: *const c_void, block_ids: *const i32,
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        block_ids: *const i32, seq_starts: *const i32, seq_ends: *const i32,
         out: *mut c_void, t: i32, n_q_heads: i32, n_kv_heads: i32,
     );
     pub fn launch_decision_gather_rows_bf16(

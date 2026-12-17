@@ -19,21 +19,123 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::{mpsc, Arc};
+use tokio::sync::oneshot;
 
 use crate::arch::decision::{
     build_question_body, format_shared_question_block, format_shared_state_prefix,
-    format_single_read_prompt, format_state_value, DecisionModel, DecisionTokenizer,
+    format_single_read_prompt, format_state_value, score_candidates_logits, DecisionModel,
+    DecisionReadItem, DecisionSpec, DecisionTokenizer,
 };
 
+const MAX_BATCH_TOKENS: usize = 8192;
+const MAX_BATCH_SEQS: usize = 64;
+
+struct BatchJob {
+    items: Vec<DecisionReadItem>,
+    reply: oneshot::Sender<Result<Vec<Vec<Vec<f32>>>>>,
+}
+
 pub struct DecisionAppState {
-    pub model: Mutex<DecisionModel>,
+    batch_tx: mpsc::Sender<BatchJob>,
+    pub spec: DecisionSpec,
+    pub choice_label_ids: Vec<i32>,
+    pub noul_label_ids: Vec<i32>,
     pub tokenizer: DecisionTokenizer,
     pub model_name: String,
     pub default_layout: String,
     pub max_input_tokens: usize,
     pub max_questions: usize,
+}
+
+impl DecisionAppState {
+    pub fn new(model: DecisionModel, tokenizer: DecisionTokenizer, model_name: String) -> Self {
+        let spec = model.config.spec.clone();
+        let choice_label_ids = model.choice_label_ids.clone();
+        let noul_label_ids = model.noul_label_ids.clone();
+        let default_layout = spec.decision_attention_layout.clone();
+        let max_input_tokens = model.max_seq_len;
+        let max_questions = spec.max_questions;
+
+        let (tx, rx) = mpsc::channel::<BatchJob>();
+        std::thread::Builder::new()
+            .name("decision-batch-worker".to_string())
+            .spawn(move || run_batch_worker(model, rx))
+            .expect("Failed to spawn decision-batch-worker thread");
+
+        Self {
+            batch_tx: tx,
+            spec,
+            choice_label_ids,
+            noul_label_ids,
+            tokenizer,
+            model_name,
+            default_layout,
+            max_input_tokens,
+            max_questions,
+        }
+    }
+}
+
+fn run_batch_worker(model: DecisionModel, rx: mpsc::Receiver<BatchJob>) {
+    let mut pending: Option<BatchJob> = None;
+    loop {
+        let first = match pending.take() {
+            Some(j) => j,
+            None => match rx.recv() {
+                Ok(j) => j,
+                Err(_) => break,
+            },
+        };
+
+        let mut batch_jobs = vec![first];
+        let mut batch_tokens: usize = batch_jobs[0].items.iter().map(|i| i.token_ids.len()).sum();
+        let mut batch_seqs: usize = batch_jobs[0].items.len();
+
+        while batch_seqs < MAX_BATCH_SEQS && batch_tokens < MAX_BATCH_TOKENS {
+            match rx.try_recv() {
+                Ok(job) => {
+                    let j_toks: usize = job.items.iter().map(|i| i.token_ids.len()).sum();
+                    let j_seqs = job.items.len();
+                    if batch_seqs + j_seqs > MAX_BATCH_SEQS
+                        || batch_tokens + j_toks > MAX_BATCH_TOKENS
+                    {
+                        pending = Some(job);
+                        break;
+                    }
+                    batch_tokens += j_toks;
+                    batch_seqs += j_seqs;
+                    batch_jobs.push(job);
+                }
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let mut flat_items = Vec::with_capacity(batch_seqs);
+        let mut job_counts = Vec::with_capacity(batch_jobs.len());
+        let mut replies = Vec::with_capacity(batch_jobs.len());
+        for job in batch_jobs {
+            job_counts.push(job.items.len());
+            flat_items.extend(job.items);
+            replies.push(job.reply);
+        }
+
+        match model.forward_read_batch(&flat_items) {
+            Ok(mut all_logits) => {
+                let mut it = all_logits.drain(..);
+                for (count, reply) in job_counts.into_iter().zip(replies.into_iter()) {
+                    let job_logits: Vec<Vec<Vec<f32>>> = it.by_ref().take(count).collect();
+                    let _ = reply.send(Ok(job_logits));
+                }
+            }
+            Err(e) => {
+                let msg = format!("{:#}", e);
+                for reply in replies {
+                    let _ = reply.send(Err(anyhow::anyhow!("{}", msg)));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,9 +399,7 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
         .unwrap_or_else(|| state.default_layout.clone());
 
     let state_text = format_state_value(state_val);
-
-    let model = state.model.lock().await;
-    let spec = &model.config.spec;
+    let spec = &state.spec;
 
     let mut parsed_questions = Vec::with_capacity(raw_entries.len());
     for (q_name, q_req) in raw_entries {
@@ -393,10 +493,11 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
         });
     }
 
-    let mut raw_logits: Vec<Vec<f32>> = Vec::with_capacity(parsed_questions.len());
+    let mut read_items: Vec<DecisionReadItem> = Vec::new();
     let mut total_prompt_tokens = 0usize;
+    let shared_mode = layout == "state_sees_no_questions" && parsed_questions.len() > 1;
 
-    if layout == "state_sees_no_questions" && parsed_questions.len() > 1 {
+    if shared_mode {
         // Throughput mode: encode shared state once (block 0, ends with <SPECIAL_101>), then each question as block 1..=Q
         let state_prefix = format_shared_state_prefix(&state_text);
         let mut token_ids = state.tokenizer.encode(&state_prefix);
@@ -421,7 +522,11 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
             );
         }
 
-        raw_logits = model.forward_read(&token_ids, Some(&block_ids), &readout_positions).map_err(internal)?;
+        read_items.push(DecisionReadItem {
+            token_ids,
+            block_ids: Some(block_ids),
+            readout_positions,
+        });
     } else {
         // Accuracy mode (default: `state_sees_own_question`): independent bidirectional read per question
         for pq in &parsed_questions {
@@ -437,10 +542,37 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
             }
             total_prompt_tokens += token_ids.len();
             let readout_pos = token_ids.len() - 1;
-            let mut logits_list = model.forward_read(&token_ids, None, &[readout_pos]).map_err(internal)?;
-            raw_logits.push(logits_list.remove(0));
+            read_items.push(DecisionReadItem {
+                token_ids,
+                block_ids: None,
+                readout_positions: vec![readout_pos],
+            });
         }
     }
+
+    // Submit tokenized read(s) to the dynamic micro-batching GPU worker.
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .batch_tx
+        .send(BatchJob {
+            items: read_items,
+            reply: reply_tx,
+        })
+        .map_err(|_| internal(anyhow::anyhow!("Decision batch worker stopped")))?;
+
+    let mut item_logits = reply_rx
+        .await
+        .map_err(|_| internal(anyhow::anyhow!("Decision batch worker dropped reply")))?
+        .map_err(internal)?;
+
+    let raw_logits: Vec<Vec<f32>> = if shared_mode {
+        item_logits.remove(0)
+    } else {
+        item_logits
+            .into_iter()
+            .map(|mut v| v.remove(0))
+            .collect()
+    };
 
     let model_id = req.model.unwrap_or_else(|| state.model_name.clone());
 
@@ -448,7 +580,7 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
         ApiFormat::SystemOne => {
             let mut answers = Map::new();
             for (pq, logits) in parsed_questions.iter().zip(raw_logits.iter()) {
-                let ans = format_systemone_answer(&model, pq, logits);
+                let ans = format_systemone_answer(state, pq, logits);
                 answers.insert(pq.name.clone(), ans);
             }
             Ok(json!({
@@ -463,7 +595,7 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
         ApiFormat::OpenAiDecisions => {
             let mut answers = Vec::with_capacity(parsed_questions.len());
             for (pq, logits) in parsed_questions.iter().zip(raw_logits.iter()) {
-                answers.push(format_openai_answer(&model, pq, logits));
+                answers.push(format_openai_answer(state, pq, logits));
             }
             Ok(json!({
                 "object": "decisions.response",
@@ -480,10 +612,10 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
     }
 }
 
-fn format_systemone_answer(model: &DecisionModel, pq: &ParsedQuestion, logits: &[f32]) -> Value {
+fn format_systemone_answer(state: &DecisionAppState, pq: &ParsedQuestion, logits: &[f32]) -> Value {
     match pq.q_type.as_str() {
         "noul" => {
-            let probs = model.score_candidates(logits, &model.noul_label_ids, pq.temperature);
+            let probs = score_candidates_logits(logits, &state.noul_label_ids, pq.temperature);
             let p_false = probs.first().copied().unwrap_or(0.5);
             let p_true = probs.get(1).copied().unwrap_or(0.5);
             let conf = p_false.max(p_true);
@@ -495,7 +627,7 @@ fn format_systemone_answer(model: &DecisionModel, pq: &ParsedQuestion, logits: &
         }
         "score" => {
             let n = pq.option_keys.len();
-            let probs = model.score_candidates(logits, &model.choice_label_ids[..n], pq.temperature);
+            let probs = score_candidates_logits(logits, &state.choice_label_ids[..n], pq.temperature);
             let mut prob_map = Map::new();
             let mut expected_idx = 0.0f64;
             let mut expected_val = 0.0f64;
@@ -526,7 +658,7 @@ fn format_systemone_answer(model: &DecisionModel, pq: &ParsedQuestion, logits: &
         _ => {
             // "choice"
             let n = pq.option_keys.len();
-            let probs = model.score_candidates(logits, &model.choice_label_ids[..n], pq.temperature);
+            let probs = score_candidates_logits(logits, &state.choice_label_ids[..n], pq.temperature);
             let mut prob_map = Map::new();
             let mut best_p = -1.0f64;
             let mut best_idx = 0usize;
@@ -546,10 +678,10 @@ fn format_systemone_answer(model: &DecisionModel, pq: &ParsedQuestion, logits: &
     }
 }
 
-fn format_openai_answer(model: &DecisionModel, pq: &ParsedQuestion, logits: &[f32]) -> Value {
+fn format_openai_answer(state: &DecisionAppState, pq: &ParsedQuestion, logits: &[f32]) -> Value {
     match pq.q_type.as_str() {
         "noul" => {
-            let probs = model.score_candidates(logits, &model.noul_label_ids, pq.temperature);
+            let probs = score_candidates_logits(logits, &state.noul_label_ids, pq.temperature);
             let p_false = probs.first().copied().unwrap_or(0.5);
             let p_true = probs.get(1).copied().unwrap_or(0.5);
             let conf = p_false.max(p_true);
@@ -565,7 +697,7 @@ fn format_openai_answer(model: &DecisionModel, pq: &ParsedQuestion, logits: &[f3
         }
         "score" => {
             let n = pq.option_keys.len();
-            let probs = model.score_candidates(logits, &model.choice_label_ids[..n], pq.temperature);
+            let probs = score_candidates_logits(logits, &state.choice_label_ids[..n], pq.temperature);
             let mut prob_map = Map::new();
             let mut expected_idx = 0.0f64;
             let mut expected_val = 0.0f64;
@@ -599,7 +731,7 @@ fn format_openai_answer(model: &DecisionModel, pq: &ParsedQuestion, logits: &[f3
         _ => {
             // "choice"
             let n = pq.option_keys.len();
-            let probs = model.score_candidates(logits, &model.choice_label_ids[..n], pq.temperature);
+            let probs = score_candidates_logits(logits, &state.choice_label_ids[..n], pq.temperature);
             let mut prob_map = Map::new();
             let mut best_p = -1.0f64;
             let mut best_idx = 0usize;
