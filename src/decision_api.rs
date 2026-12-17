@@ -179,10 +179,9 @@ async fn execute_decision(state: &Arc<DecisionAppState>, req: DecisionRequest) -
     let mut total_prompt_tokens = 0usize;
 
     if layout == "state_sees_no_questions" && parsed_questions.len() > 1 {
-        // Throughput mode: encode shared state once (block 0), then each question as block 1..=Q
+        // Throughput mode: encode shared state once (block 0, ends with <SPECIAL_101>), then each question as block 1..=Q
         let state_prefix = format_shared_state_prefix(&state_text);
         let mut token_ids = state.tokenizer.encode(&state_prefix);
-        token_ids.push(model.config.state_end_token_id);
         let mut block_ids = vec![0i32; token_ids.len()];
         let mut readout_positions = Vec::with_capacity(parsed_questions.len());
 
