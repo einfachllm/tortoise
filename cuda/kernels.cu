@@ -10261,25 +10261,27 @@ __global__ void decision_rope_llama4_bf16_kernel(
     __nv_bfloat16* __restrict__ k,
     const float* __restrict__ cos_table, // [max_pos, head_dim / 2]
     const float* __restrict__ sin_table, // [max_pos, head_dim / 2]
+    const int32_t* __restrict__ pos_ids, // nullptr => pos = tok_idx; else per-token RoPE position
     int T, int n_q_heads, int n_kv_heads, int head_dim,
     float llama4_beta, float orig_max_pos
 ) {
-    int pos = blockIdx.x;
+    int tok = blockIdx.x;
     int head = blockIdx.y;
     int half_d = head_dim >> 1;
     int i = threadIdx.x;
-    if (pos >= T || i >= half_d) return;
+    if (tok >= T || i >= half_d) return;
 
-    float c = cos_table[(size_t)pos * half_d + i];
-    float s = sin_table[(size_t)pos * half_d + i];
+    int rope_pos = pos_ids ? pos_ids[tok] : tok;
+    float c = cos_table[(size_t)rope_pos * half_d + i];
+    float s = sin_table[(size_t)rope_pos * half_d + i];
 
     if (head < n_q_heads) {
         float q_scale = 1.0f;
         if (llama4_beta != 0.0f && orig_max_pos > 0.0f) {
-            float floor_ratio = floorf((float)pos / orig_max_pos);
+            float floor_ratio = floorf((float)rope_pos / orig_max_pos);
             q_scale = 1.0f + llama4_beta * logf(1.0f + floor_ratio);
         }
-        __nv_bfloat16* qh = q + ((size_t)pos * n_q_heads + head) * head_dim;
+        __nv_bfloat16* qh = q + ((size_t)tok * n_q_heads + head) * head_dim;
         float x0 = __bfloat162float(qh[i]);
         float x1 = __bfloat162float(qh[i + half_d]);
         qh[i]          = __float2bfloat16((x0 * c - x1 * s) * q_scale);
@@ -10287,7 +10289,7 @@ __global__ void decision_rope_llama4_bf16_kernel(
     } else {
         int hkv = head - n_q_heads;
         if (hkv < n_kv_heads) {
-            __nv_bfloat16* kh = k + ((size_t)pos * n_kv_heads + hkv) * head_dim;
+            __nv_bfloat16* kh = k + ((size_t)tok * n_kv_heads + hkv) * head_dim;
             float x0 = __bfloat162float(kh[i]);
             float x1 = __bfloat162float(kh[i + half_d]);
             kh[i]          = __float2bfloat16(x0 * c - x1 * s);
@@ -10297,13 +10299,20 @@ __global__ void decision_rope_llama4_bf16_kernel(
 }
 
 // Tiled bidirectional / block-masked GQA BF16 attention for head_dim=128.
+// Supports packed micro-batches:
+// - block_ids encodes `(seq_id << 16) | sub_block` (seq_id=0 for single sequence).
+//   Token q attends to token k iff `(kb >> 16) == (qb >> 16)` AND (`(kb & 0xFFFF) == 0 || (kb & 0xFFFF) == (qb & 0xFFFF)`).
+// - seq_starts / seq_ends (optional): per-token [start, end) range of its sequence in the packed batch,
+//   allowing each CTA to skip all K/V tiles belonging to other sequences (O(sum L_i^2) instead of O((sum L_i)^2)).
 // Grid: (ceil(T / 4), n_q_heads), Block: 128 threads (4 warps = 4 query tokens, 32 lanes x 4 dims = 128).
 // SMEM: 2 * 32 * 128 * 2B = 16,384 B (<= 20.8 KiB Blackwell 3-CTA/SM sweet spot).
 __global__ void decision_bidir_attn_d128_bf16_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v,
-    const int32_t* __restrict__ block_ids, // nullptr => full bidirectional; else attend iff kb==0 || kb==qb
+    const int32_t* __restrict__ block_ids,
+    const int32_t* __restrict__ seq_starts,
+    const int32_t* __restrict__ seq_ends,
     __nv_bfloat16* __restrict__ out,
     int T, int n_q_heads, int n_kv_heads
 ) {
@@ -10312,6 +10321,27 @@ __global__ void decision_bidir_attn_d128_bf16_kernel(
     __shared__ __nv_bfloat16 sK[BK][D];
     __shared__ __nv_bfloat16 sV[BK][D];
     __shared__ int32_t sBlk[BK];
+    __shared__ int32_t sKStart;
+    __shared__ int32_t sKEnd;
+
+    if (threadIdx.x == 0) {
+        if (seq_starts && seq_ends) {
+            int b0 = blockIdx.x * 4;
+            int b1 = min(b0 + 4, T);
+            int ks = T;
+            int ke = 0;
+            for (int p = b0; p < b1; ++p) {
+                ks = min(ks, seq_starts[p]);
+                ke = max(ke, seq_ends[p]);
+            }
+            sKStart = (ks < ke) ? ks : 0;
+            sKEnd = (ks < ke) ? ke : 0;
+        } else {
+            sKStart = 0;
+            sKEnd = T;
+        }
+    }
+    __syncthreads();
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -10331,12 +10361,15 @@ __global__ void decision_bidir_attn_d128_bf16_kernel(
         if (block_ids) q_blk = block_ids[q_pos];
     }
 
+    int32_t q_seq = q_blk >> 16;
+    int32_t q_sub = q_blk & 0xFFFF;
+
     float m_max = -FLT_MAX;
     float l_sum = 0.0f;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (int k_base = 0; k_base < T; k_base += BK) {
-        int k_count = min(BK, T - k_base);
+    for (int k_base = sKStart; k_base < sKEnd; k_base += BK) {
+        int k_count = min(BK, sKEnd - k_base);
         // Cooperative load of K and V tiles (128 threads, 32*128/8 = 512 uint4 loads -> 4 per thread)
         for (int idx = threadIdx.x; idx < k_count * (D / 8); idx += 128) {
             int r = idx / (D / 8);
@@ -10354,7 +10387,9 @@ __global__ void decision_bidir_attn_d128_bf16_kernel(
             for (int r = 0; r < k_count; ++r) {
                 if (block_ids) {
                     int32_t kb = sBlk[r];
-                    if (kb != 0 && kb != q_blk) continue;
+                    if ((kb >> 16) != q_seq) continue;
+                    int32_t k_sub = kb & 0xFFFF;
+                    if (k_sub != 0 && k_sub != q_sub) continue;
                 }
                 const __nv_bfloat16* kp = &sK[r][lane * 4];
                 float dot = qv[0] * __bfloat162float(kp[0])
@@ -10413,24 +10448,25 @@ void launch_decision_rmsnorm_bf16(const void* x, const void* weight, void* out, 
 }
 
 void launch_decision_rope_llama4_bf16(
-    void* q, void* k, const float* cos_table, const float* sin_table,
+    void* q, void* k, const float* cos_table, const float* sin_table, const int32_t* pos_ids,
     int T, int n_q_heads, int n_kv_heads, int head_dim, float llama4_beta, float orig_max_pos
 ) {
     dim3 grid(T, n_q_heads + n_kv_heads);
     decision_rope_llama4_bf16_kernel<<<grid, head_dim >> 1, 0, g_stream>>>(
-        (__nv_bfloat16*)q, (__nv_bfloat16*)k, cos_table, sin_table,
+        (__nv_bfloat16*)q, (__nv_bfloat16*)k, cos_table, sin_table, pos_ids,
         T, n_q_heads, n_kv_heads, head_dim, llama4_beta, orig_max_pos
     );
 }
 
 void launch_decision_bidir_attn_d128_bf16(
-    const void* q, const void* k, const void* v, const int32_t* block_ids,
+    const void* q, const void* k, const void* v,
+    const int32_t* block_ids, const int32_t* seq_starts, const int32_t* seq_ends,
     void* out, int T, int n_q_heads, int n_kv_heads
 ) {
     dim3 grid((T + 3) / 4, n_q_heads);
     decision_bidir_attn_d128_bf16_kernel<<<grid, 128, 0, g_stream>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v,
-        block_ids, (__nv_bfloat16*)out, T, n_q_heads, n_kv_heads
+        block_ids, seq_starts, seq_ends, (__nv_bfloat16*)out, T, n_q_heads, n_kv_heads
     );
 }
 
