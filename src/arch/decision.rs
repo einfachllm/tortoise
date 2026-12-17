@@ -471,6 +471,38 @@ pub struct DecisionModel {
 unsafe impl Send for DecisionModel {}
 unsafe impl Sync for DecisionModel {}
 
+/// One logical read inside a packed micro-batch.
+pub struct DecisionReadItem {
+    pub token_ids: Vec<i32>,
+    pub block_ids: Option<Vec<i32>>,
+    pub readout_positions: Vec<usize>,
+}
+
+/// Score a candidate set from one readout logits vector, returning softmax probabilities.
+pub fn score_candidates_logits(logits: &[f32], label_ids: &[i32], temperature: f32) -> Vec<f64> {
+    let inv_t = if temperature > 0.0 { 1.0 / (temperature as f64) } else { 1.0 };
+    let mut max_v = f64::NEG_INFINITY;
+    let mut vals = Vec::with_capacity(label_ids.len());
+    for &id in label_ids {
+        let v = logits.get(id as usize).copied().unwrap_or(f32::NEG_INFINITY) as f64 * inv_t;
+        if v > max_v {
+            max_v = v;
+        }
+        vals.push(v);
+    }
+    let mut sum = 0.0f64;
+    for v in &mut vals {
+        *v = (*v - max_v).exp();
+        sum += *v;
+    }
+    if sum > 0.0 {
+        for v in &mut vals {
+            *v /= sum;
+        }
+    }
+    vals
+}
+
 impl DecisionModel {
     pub fn load(model_dir: &Path, tokenizer: &DecisionTokenizer, max_seq_len: usize) -> Result<Self> {
         cuda::init_device(0)?;
@@ -614,6 +646,113 @@ impl DecisionModel {
                 self.max_seq_len
             );
         }
+        self.forward_read_internal(token_ids, None, block_ids, None, None, readout_positions)
+    }
+
+    /// Execute a packed micro-batch of independent reads in a single GPU forward pass.
+    /// Each item gets its own isolated RoPE positions (0..L_i) and block-diagonal attention mask,
+    /// amortizing all 34 layers of NVFP4/FP8 weight reads across the entire batch.
+    pub fn forward_read_batch(&self, items: &[DecisionReadItem]) -> Result<Vec<Vec<Vec<f32>>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let it = &items[0];
+            let res = self.forward_read(&it.token_ids, it.block_ids.as_deref(), &it.readout_positions)?;
+            return Ok(vec![res]);
+        }
+        if items.len() > 32767 {
+            bail!("Micro-batch sequence count {} exceeds 32767 limit", items.len());
+        }
+
+        let total_tokens: usize = items.iter().map(|it| it.token_ids.len()).sum();
+        let total_readouts: usize = items.iter().map(|it| it.readout_positions.len()).sum();
+        if total_tokens == 0 || total_readouts == 0 {
+            return Ok(items.iter().map(|_| Vec::new()).collect());
+        }
+
+        let mut packed_tokens = Vec::with_capacity(total_tokens);
+        let mut packed_pos = Vec::with_capacity(total_tokens);
+        let mut packed_blocks = Vec::with_capacity(total_tokens);
+        let mut seq_starts = Vec::with_capacity(total_tokens);
+        let mut seq_ends = Vec::with_capacity(total_tokens);
+        let mut packed_readouts = Vec::with_capacity(total_readouts);
+
+        for (seq_idx, it) in items.iter().enumerate() {
+            let len = it.token_ids.len();
+            if len == 0 || len > self.max_seq_len {
+                bail!(
+                    "Decision read length {} out of bounds (max {})",
+                    len,
+                    self.max_seq_len
+                );
+            }
+            if let Some(ref bids) = it.block_ids {
+                if bids.len() != len {
+                    bail!("block_ids length {} != token_ids length {}", bids.len(), len);
+                }
+            }
+            let start = packed_tokens.len();
+            let end = start + len;
+            let seq_tag = (seq_idx as i32) << 16;
+
+            packed_tokens.extend_from_slice(&it.token_ids);
+            for p in 0..len {
+                packed_pos.push(p as i32);
+                let sub_blk = it
+                    .block_ids
+                    .as_ref()
+                    .map(|b| b[p] & 0xFFFF)
+                    .unwrap_or(0);
+                packed_blocks.push(seq_tag | sub_blk);
+                seq_starts.push(start as i32);
+                seq_ends.push(end as i32);
+            }
+            for &rp in &it.readout_positions {
+                if rp >= len {
+                    bail!("readout position {} out of bounds for length {}", rp, len);
+                }
+                packed_readouts.push(start + rp);
+            }
+        }
+
+        let flat_logits = self.forward_read_internal(
+            &packed_tokens,
+            Some(&packed_pos),
+            Some(&packed_blocks),
+            Some(&seq_starts),
+            Some(&seq_ends),
+            &packed_readouts,
+        )?;
+
+        let mut out = Vec::with_capacity(items.len());
+        let mut it_logits = flat_logits.into_iter();
+        for it in items {
+            let n = it.readout_positions.len();
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                if let Some(row) = it_logits.next() {
+                    v.push(row);
+                }
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn forward_read_internal(
+        &self,
+        token_ids: &[i32],
+        pos_ids: Option<&[i32]>,
+        block_ids: Option<&[i32]>,
+        seq_starts: Option<&[i32]>,
+        seq_ends: Option<&[i32]>,
+        readout_positions: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        let t = token_ids.len();
+        if t == 0 {
+            return Ok(Vec::new());
+        }
         if readout_positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -632,8 +771,20 @@ impl DecisionModel {
         let kv_dim = n_kv * d;
 
         let d_ids = DeviceBuf::from_slice(token_ids)?;
+        let d_pos = match pos_ids {
+            Some(pids) => Some(DeviceBuf::from_slice(pids)?),
+            None => None,
+        };
         let d_blocks = match block_ids {
             Some(bids) => Some(DeviceBuf::from_slice(bids)?),
+            None => None,
+        };
+        let d_starts = match seq_starts {
+            Some(s) => Some(DeviceBuf::from_slice(s)?),
+            None => None,
+        };
+        let d_ends = match seq_ends {
+            Some(e) => Some(DeviceBuf::from_slice(e)?),
             None => None,
         };
         let d_x = DeviceBuf::alloc(t * h * 2)?;
@@ -656,9 +807,21 @@ impl DecisionModel {
             );
         }
 
+        let pos_ptr = d_pos
+            .as_ref()
+            .map(|p| p.as_i32_ptr())
+            .unwrap_or(std::ptr::null());
         let blk_ptr = d_blocks
             .as_ref()
             .map(|b| b.as_i32_ptr())
+            .unwrap_or(std::ptr::null());
+        let starts_ptr = d_starts
+            .as_ref()
+            .map(|s| s.as_i32_ptr())
+            .unwrap_or(std::ptr::null());
+        let ends_ptr = d_ends
+            .as_ref()
+            .map(|e| e.as_i32_ptr())
             .unwrap_or(std::ptr::null());
 
         for layer in &self.layers {
@@ -685,6 +848,7 @@ impl DecisionModel {
                     d_k.as_mut_ptr(),
                     self.cos_table.as_f32_ptr(),
                     self.sin_table.as_f32_ptr(),
+                    pos_ptr,
                     t as i32,
                     n_q as i32,
                     n_kv as i32,
@@ -701,6 +865,8 @@ impl DecisionModel {
                     d_k.as_ptr(),
                     d_v.as_ptr(),
                     blk_ptr,
+                    starts_ptr,
+                    ends_ptr,
                     d_attn.as_mut_ptr(),
                     t as i32,
                     n_q as i32,

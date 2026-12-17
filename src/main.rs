@@ -182,14 +182,11 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "nvidia-nemotron-3.5-decision-8b-nvfp4".to_string());
-        let state = Arc::new(crate::decision_api::DecisionAppState {
-            default_layout: model.config.spec.decision_attention_layout.clone(),
-            max_input_tokens: model.max_seq_len,
-            max_questions: model.config.spec.max_questions,
-            model: tokio::sync::Mutex::new(model),
+        let state = Arc::new(crate::decision_api::DecisionAppState::new(
+            model,
             tokenizer,
-            model_name: model_name.clone(),
-        });
+            model_name.clone(),
+        ));
         let app = crate::decision_api::build_decision_router(state);
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
