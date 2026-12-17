@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 
-use crate::arch::nemochonk::{NemoChonkModel, NemoSessionCache, NemoWorkspace};
-use crate::cuda::{self, CublasHandle};
+use crate::arch::nemochonk::{NemoCacheSnapshot, NemoChonkModel, NemoSessionCache, NemoWorkspace};
+use crate::cuda::{self, CublasHandle, DeviceBuf};
 use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 use crate::tekken::{TekkenTokenizer, TEKKEN_EOS_ID, TEKKEN_THINK_END_ID, TEKKEN_THINK_START_ID};
 
@@ -31,12 +31,57 @@ pub struct NemoServerInner {
     pub ws: NemoWorkspace,
 }
 
+pub struct NemoGpu {
+    pub model: NemoChonkModel,
+    pub cublas: CublasHandle,
+    pub ws: NemoWorkspace,
+}
+
+pub struct NemoSlot {
+    pub id: usize,
+    pub cache: NemoSessionCache,
+    pub last_hidden: DeviceBuf,
+}
+
+pub struct NemoPrefixEntry {
+    pub tokens: Vec<i32>,
+    pub snap: NemoCacheSnapshot,
+}
+
 pub struct NemoAppState {
-    pub inner: Mutex<NemoServerInner>,
+    pub gpu: Mutex<NemoGpu>,
+    pub free_slots: std::sync::Mutex<Vec<NemoSlot>>,
+    pub slot_sem: tokio::sync::Semaphore,
+    pub slot_snaps: std::sync::Mutex<Vec<SlotSnapshot>>,
+    pub prefix_cache: std::sync::Mutex<Vec<NemoPrefixEntry>>,
     pub tokenizer: TekkenTokenizer,
     pub model_name: String,
     pub telemetry: Arc<Telemetry>,
     pub in_flight: AtomicUsize,
+}
+
+impl NemoAppState {
+    pub fn publish_slots(&self, state_label: &str, elapsed_s: f64) {
+        let snaps = self.slot_snaps.lock().unwrap().clone();
+        let running = snaps.iter().filter(|s| s.busy).count();
+        let in_fl = self.in_flight.load(Ordering::Relaxed);
+        let queued = in_fl.saturating_sub(running);
+        let out_sum: usize = snaps.iter().filter(|s| s.busy).map(|s| s.output_tokens).sum();
+        let max_sum: usize = snaps.iter().filter(|s| s.busy).map(|s| s.max_output_tokens).sum();
+        let banner_state = if running == 0 { "idle" } else { state_label };
+        self.telemetry.update_scheduler_state(
+            running,
+            queued,
+            ActiveBanner {
+                state: banner_state.to_string(),
+                output_tokens: out_sum,
+                max_output_tokens: max_sum,
+                active_sessions: running,
+                elapsed_s,
+            },
+            snaps,
+        );
+    }
 }
 
 #[derive(Deserialize)]
@@ -279,88 +324,158 @@ async fn handle_chat(
         let st_bg = st.clone();
         let req_short_id = cmpl_id.clone();
         tokio::spawn(async move {
-            let queued_now = st_bg.in_flight.fetch_add(1, Ordering::Relaxed);
-            if queued_now > 0 {
-                st_bg.telemetry.update_scheduler_state(
-                    1,
-                    queued_now,
-                    ActiveBanner {
-                        state: "decoding".to_string(),
-                        output_tokens: 0,
-                        max_output_tokens: max_new,
-                        active_sessions: 1,
-                        elapsed_s: 0.0,
-                    },
-                    Vec::new(),
-                );
-            }
-            let mut guard = st_bg.inner.lock().await;
-            let inner: &mut NemoServerInner = &mut *guard;
-            let req_t0 = Instant::now();
-            if inner.cache.reset().is_err() {
+            st_bg.in_flight.fetch_add(1, Ordering::Relaxed);
+            st_bg.publish_slots("decoding", 0.0);
+
+            let Ok(_permit) = st_bg.slot_sem.acquire().await else {
                 st_bg.in_flight.fetch_sub(1, Ordering::Relaxed);
                 return;
+            };
+            let mut slot = st_bg.free_slots.lock().unwrap().pop().expect("slot semaphore matched");
+            let slot_id = slot.id;
+            let max_ctx = slot.cache.max_ctx;
+            let req_t0 = Instant::now();
+
+            {
+                let mut snaps = st_bg.slot_snaps.lock().unwrap();
+                snaps[slot_id] = SlotSnapshot {
+                    id: slot_id,
+                    busy: true,
+                    seq_len: 0,
+                    max_ctx,
+                    resp_id: Some(req_short_id.clone()),
+                    output_tokens: 0,
+                    max_output_tokens: max_new,
+                };
             }
-            let chunk_sz = inner.ws.max_t;
+            st_bg.publish_slots("prefilling", 0.0);
+
+            let mut finish_slot = |slot: NemoSlot| {
+                {
+                    let mut snaps = st_bg.slot_snaps.lock().unwrap();
+                    snaps[slot.id] = SlotSnapshot {
+                        id: slot.id,
+                        busy: false,
+                        seq_len: 0,
+                        max_ctx,
+                        resp_id: None,
+                        output_tokens: 0,
+                        max_output_tokens: 0,
+                    };
+                }
+                st_bg.free_slots.lock().unwrap().push(slot);
+                st_bg.in_flight.fetch_sub(1, Ordering::Relaxed);
+                st_bg.publish_slots("decoding", 0.0);
+            };
+
             let total = prompt_ids.len();
-            let max_ctx = inner.cache.max_ctx;
-            let mut off = 0usize;
+            // Check real prefix cache for longest matching strict prefix
+            let mut cached_tokens = 0usize;
+            {
+                let gpu = st_bg.gpu.lock().await;
+                let pcache = st_bg.prefix_cache.lock().unwrap();
+                let best = pcache
+                    .iter()
+                    .filter(|e| e.tokens.len() < total && prompt_ids.starts_with(&e.tokens))
+                    .max_by_key(|e| e.tokens.len());
+                if let Some(entry) = best {
+                    if slot.cache.restore(&entry.snap).is_ok() {
+                        cached_tokens = entry.tokens.len();
+                    }
+                }
+                if cached_tokens == 0 {
+                    if slot.cache.reset().is_err() {
+                        drop(pcache);
+                        drop(gpu);
+                        finish_slot(slot);
+                        return;
+                    }
+                }
+            }
+
+            // Decide if we should snapshot the system-prompt prefix (up to [/SYSTEM_PROMPT] = token 18, or first 64..256 tokens)
+            let sys_end_pos = prompt_ids
+                .iter()
+                .position(|&id| id == crate::tekken::TEKKEN_SYS_END_ID)
+                .map(|p| p + 1)
+                .filter(|&len| len >= 16 && len < total);
+            let mut need_save_prefix = cached_tokens == 0 && sys_end_pos.is_some();
+
+            let mut off = cached_tokens;
+            let mut next_tok = 0i32;
             while off < total {
-                let end = (off + chunk_sz).min(total);
+                let mut gpu = st_bg.gpu.lock().await;
+                let chunk_sz = gpu.ws.max_t;
+                let mut end = (off + chunk_sz).min(total);
+                if need_save_prefix {
+                    if let Some(sp) = sys_end_pos {
+                        if off < sp && end > sp {
+                            end = sp;
+                        }
+                    }
+                }
                 let is_last = end == total;
                 let ct0 = Instant::now();
-                if inner.model.forward_chunk(
-                    &inner.cublas,
-                    &mut inner.cache,
-                    &inner.ws,
+                if gpu.model.forward_chunk(
+                    &gpu.cublas,
+                    &mut slot.cache,
+                    &gpu.ws,
                     &prompt_ids[off..end],
                     is_last,
                 ).is_err() {
-                    st_bg.in_flight.fetch_sub(1, Ordering::Relaxed);
+                    drop(gpu);
+                    finish_slot(slot);
                     return;
                 }
                 let mtp_end = end.min(total.saturating_sub(1));
                 if mtp_end > off {
-                    let _ = inner.model.prefill_mtp_kv_from_streams(
-                        &inner.cublas,
-                        &mut inner.cache,
-                        &inner.ws,
+                    let _ = gpu.model.prefill_mtp_kv_from_streams(
+                        &gpu.cublas,
+                        &mut slot.cache,
+                        &gpu.ws,
                         &prompt_ids[off + 1..mtp_end + 1],
                     );
                 }
+                if need_save_prefix && Some(end) == sys_end_pos {
+                    if let Ok(snap) = slot.cache.snapshot() {
+                        let mut pcache = st_bg.prefix_cache.lock().unwrap();
+                        if !pcache.iter().any(|e| e.tokens == prompt_ids[..end]) {
+                            if pcache.len() >= 4 {
+                                pcache.remove(0);
+                            }
+                            pcache.push(NemoPrefixEntry {
+                                tokens: prompt_ids[..end].to_vec(),
+                                snap,
+                            });
+                        }
+                    }
+                    need_save_prefix = false;
+                }
+                if is_last {
+                    let d_bytes = gpu.model.config().dim * 2;
+                    let _ = slot.last_hidden.copy_from_raw_device(gpu.ws.last_hidden.as_ptr(), d_bytes);
+                    match gpu.model.argmax_last(&gpu.ws) {
+                        Ok(t) => next_tok = t,
+                        Err(_) => {
+                            drop(gpu);
+                            finish_slot(slot);
+                            return;
+                        }
+                    }
+                }
                 st_bg.telemetry.record_prefill_tokens(end - off, ct0.elapsed().as_secs_f64() * 1000.0);
-                let cur_q = st_bg.in_flight.load(Ordering::Relaxed).saturating_sub(1);
-                st_bg.telemetry.update_scheduler_state(
-                    1,
-                    cur_q,
-                    ActiveBanner {
-                        state: "prefilling".to_string(),
-                        output_tokens: 0,
-                        max_output_tokens: max_new,
-                        active_sessions: 1,
-                        elapsed_s: req_t0.elapsed().as_secs_f64(),
-                    },
-                    vec![SlotSnapshot {
-                        id: 0,
-                        busy: true,
-                        seq_len: inner.cache.seq_len,
-                        max_ctx,
-                        resp_id: Some(req_short_id.clone()),
-                        output_tokens: 0,
-                        max_output_tokens: max_new,
-                    }],
-                );
+                {
+                    let mut snaps = st_bg.slot_snaps.lock().unwrap();
+                    snaps[slot_id].seq_len = slot.cache.seq_len;
+                }
+                st_bg.publish_slots("prefilling", req_t0.elapsed().as_secs_f64());
                 off = end;
+                drop(gpu);
+                tokio::task::yield_now().await;
             }
-            let Ok(mut next_tok) = inner.model.argmax_last(&inner.ws) else {
-                st_bg.in_flight.fetch_sub(1, Ordering::Relaxed);
-                return;
-            };
             let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
             let dec_t0 = Instant::now();
 
-            let use_mtp = inner.model.weights.mtp.is_some()
-                && std::env::var("NEMO_NO_MTP").map(|v| v != "1").unwrap_or(true);
             let mtp_k = std::env::var("NEMO_MTP_K")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -406,96 +521,98 @@ async fn handle_chat(
                         break;
                     }
                 }
-                if gen_count >= max_new || inner.cache.seq_len + 1 >= inner.cache.max_ctx {
+                if gen_count >= max_new || slot.cache.seq_len + 1 >= slot.cache.max_ctx {
                     break;
                 }
 
-                if use_mtp && inner.cache.seq_len + mtp_k + 1 < inner.cache.max_ctx && gen_count + mtp_k <= max_new {
-                    let Ok(drafts) = inner.model.draft_mtp_k(&inner.cublas, &mut inner.cache, &inner.ws, next_tok, mtp_k) else { break };
-                    let saved_seq = inner.cache.seq_len;
-                    let mut verify_in = Vec::with_capacity(1 + drafts.len());
-                    verify_in.push(next_tok);
-                    verify_in.extend_from_slice(&drafts);
-                    let Ok(verified) = inner.model.forward_verify_batch(&inner.cublas, &mut inner.cache, &inner.ws, &verify_in) else { break };
-
-                    let mut accepted = 0usize;
-                    for j in 0..drafts.len() {
-                        if verified[j] == drafts[j] {
-                            accepted += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    st_bg.telemetry.record_decode_tokens(1 + accepted);
-                    st_bg.telemetry.record_spec_round(1 + accepted, drafts.len());
-                    let mut hit_eos = false;
-                    for j in 0..accepted {
-                        let tok = drafts[j];
-                        if tok == TEKKEN_EOS_ID {
-                            hit_eos = true;
-                            break;
-                        }
-                        gen_count += 1;
-                        if let Some(payload) = emit_token(tok, &mut in_think) {
-                            if tx.send(Ok(Event::default().data(payload))).await.is_err() {
-                                break 'gen_loop;
+                // Lock GPU for 1 interleaved MTP-3 (or T=1) step, then yield so sibling sessions progress!
+                let mut accepted_toks: Vec<i32> = Vec::new();
+                let mut step_ok = true;
+                {
+                    let gpu = st_bg.gpu.lock().await;
+                    let use_mtp = gpu.model.weights.mtp.is_some()
+                        && std::env::var("NEMO_NO_MTP").map(|v| v != "1").unwrap_or(true);
+                    if use_mtp && slot.cache.seq_len + mtp_k + 1 < slot.cache.max_ctx && gen_count + mtp_k <= max_new {
+                        let d_bytes = gpu.model.config().dim * 2;
+                        let _ = gpu.ws.last_hidden.copy_from_raw_device(slot.last_hidden.as_ptr(), d_bytes);
+                        if let Ok(drafts) = gpu.model.draft_mtp_k(&gpu.cublas, &mut slot.cache, &gpu.ws, next_tok, mtp_k) {
+                            let saved_seq = slot.cache.seq_len;
+                            let mut verify_in = Vec::with_capacity(1 + drafts.len());
+                            verify_in.push(next_tok);
+                            verify_in.extend_from_slice(&drafts);
+                            if let Ok(verified) = gpu.model.forward_verify_batch(&gpu.cublas, &mut slot.cache, &gpu.ws, &verify_in) {
+                                let mut accepted = 0usize;
+                                for j in 0..drafts.len() {
+                                    if verified[j] == drafts[j] {
+                                        accepted += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                st_bg.telemetry.record_decode_tokens(1 + accepted);
+                                st_bg.telemetry.record_spec_round(1 + accepted, drafts.len());
+                                accepted_toks.extend_from_slice(&drafts[..accepted]);
+                                let bonus_tok = verified[accepted];
+                                if gpu.model.set_last_hidden_from_verify(&gpu.ws, accepted).is_ok() {
+                                    let _ = slot.last_hidden.copy_from_raw_device(gpu.ws.last_hidden.as_ptr(), d_bytes);
+                                    slot.cache.mtp_seq_len += 1 + accepted;
+                                    if accepted < drafts.len() {
+                                        if slot.cache.restore_gdp_from_hist(accepted, saved_seq + 1 + accepted).is_err() {
+                                            step_ok = false;
+                                        }
+                                    }
+                                    next_tok = bonus_tok;
+                                } else {
+                                    step_ok = false;
+                                }
+                            } else {
+                                step_ok = false;
                             }
+                        } else {
+                            step_ok = false;
                         }
-                        if gen_count >= max_new {
-                            break;
+                    } else {
+                        if gpu.model.forward_chunk(&gpu.cublas, &mut slot.cache, &gpu.ws, &[next_tok], true).is_ok() {
+                            st_bg.telemetry.record_decode_tokens(1);
+                            match gpu.model.argmax_last(&gpu.ws) {
+                                Ok(t) => next_tok = t,
+                                Err(_) => step_ok = false,
+                            }
+                        } else {
+                            step_ok = false;
                         }
-                    }
-                    let bonus_tok = verified[accepted];
-                    if inner.model.set_last_hidden_from_verify(&inner.ws, accepted).is_err() {
-                        break;
-                    }
-                    inner.cache.mtp_seq_len += 1 + accepted;
-                    if accepted < drafts.len() {
-                        if inner.cache.restore_gdp_from_hist(accepted, saved_seq + 1 + accepted).is_err() {
-                            break;
-                        }
-                    }
-                    let cur_q = st_bg.in_flight.load(Ordering::Relaxed).saturating_sub(1);
-                    st_bg.telemetry.update_scheduler_state(
-                        1,
-                        cur_q,
-                        ActiveBanner {
-                            state: "decoding".to_string(),
-                            output_tokens: gen_count,
-                            max_output_tokens: max_new,
-                            active_sessions: 1,
-                            elapsed_s: req_t0.elapsed().as_secs_f64(),
-                        },
-                        vec![SlotSnapshot {
-                            id: 0,
-                            busy: true,
-                            seq_len: inner.cache.seq_len,
-                            max_ctx,
-                            resp_id: Some(req_short_id.clone()),
-                            output_tokens: gen_count,
-                            max_output_tokens: max_new,
-                        }],
-                    );
-                    if hit_eos || gen_count >= max_new {
-                        break 'gen_loop;
-                    }
-                    next_tok = bonus_tok;
-                } else {
-                    if inner.model.forward_chunk(
-                        &inner.cublas,
-                        &mut inner.cache,
-                        &inner.ws,
-                        &[next_tok],
-                        true,
-                    ).is_err() {
-                        break;
-                    }
-                    st_bg.telemetry.record_decode_tokens(1);
-                    match inner.model.argmax_last(&inner.ws) {
-                        Ok(t) => next_tok = t,
-                        Err(_) => break,
                     }
                 }
+                if !step_ok {
+                    break;
+                }
+
+                let mut hit_eos = false;
+                for tok in accepted_toks {
+                    if tok == TEKKEN_EOS_ID {
+                        hit_eos = true;
+                        break;
+                    }
+                    gen_count += 1;
+                    if let Some(payload) = emit_token(tok, &mut in_think) {
+                        if tx.send(Ok(Event::default().data(payload))).await.is_err() {
+                            break 'gen_loop;
+                        }
+                    }
+                    if gen_count >= max_new {
+                        break;
+                    }
+                }
+                {
+                    let mut snaps = st_bg.slot_snaps.lock().unwrap();
+                    snaps[slot_id].seq_len = slot.cache.seq_len;
+                    snaps[slot_id].output_tokens = gen_count;
+                }
+                st_bg.publish_slots("decoding", req_t0.elapsed().as_secs_f64());
+                if hit_eos || gen_count >= max_new {
+                    break 'gen_loop;
+                }
+                tokio::task::yield_now().await;
             }
             let dec_s = dec_t0.elapsed().as_secs_f64();
             let tok_s = if dec_s > 0.0 { gen_count as f64 / dec_s } else { 0.0 };
@@ -504,32 +621,12 @@ async fn handle_chat(
                 "chat",
                 "ok",
                 prompt_ids.len(),
-                0,
+                cached_tokens,
                 gen_count,
                 tok_s,
                 ttft_ms,
             );
-            let rem_q = st_bg.in_flight.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
-            st_bg.telemetry.update_scheduler_state(
-                0,
-                rem_q,
-                ActiveBanner {
-                    state: "idle".to_string(),
-                    output_tokens: 0,
-                    max_output_tokens: 0,
-                    active_sessions: 0,
-                    elapsed_s: 0.0,
-                },
-                vec![SlotSnapshot {
-                    id: 0,
-                    busy: false,
-                    seq_len: 0,
-                    max_ctx,
-                    resp_id: None,
-                    output_tokens: 0,
-                    max_output_tokens: 0,
-                }],
-            );
+            finish_slot(slot);
             let final_chunk = serde_json::json!({
                 "id": cmpl_id,
                 "object": "chat.completion.chunk",
@@ -547,12 +644,28 @@ async fn handle_chat(
         return Sse::new(ReceiverStream::new(rx)).into_response();
     }
 
-    let mut inner = st.inner.lock().await;
-    let (gen_ids, prefill_s, decode_s, _) = match generate_greedy(&mut inner, &prompt_ids, max_new) {
+    let Ok(_permit) = st.slot_sem.acquire().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
+    };
+    let mut slot = st.free_slots.lock().unwrap().pop().expect("slot semaphore matched");
+    let gpu = st.gpu.lock().await;
+    let mut tmp_inner = NemoServerInner {
+        model: unsafe { std::ptr::read(&gpu.model) },
+        cublas: unsafe { std::ptr::read(&gpu.cublas) },
+        cache: slot.cache,
+        ws: unsafe { std::ptr::read(&gpu.ws) },
+    };
+    let res = generate_greedy(&mut tmp_inner, &prompt_ids, max_new);
+    slot.cache = tmp_inner.cache;
+    std::mem::forget(tmp_inner.model);
+    std::mem::forget(tmp_inner.cublas);
+    std::mem::forget(tmp_inner.ws);
+    drop(gpu);
+    st.free_slots.lock().unwrap().push(slot);
+    let (gen_ids, prefill_s, decode_s, _) = match res {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    drop(inner);
 
     // Split [THINK] ... [/THINK] into reasoning_content vs content
     let (reasoning, content) = if let Some(pos) = gen_ids.iter().position(|&id| id == TEKKEN_THINK_END_ID) {
@@ -613,12 +726,28 @@ async fn handle_completions(
     let mut prompt_ids = vec![crate::tekken::TEKKEN_BOS_ID];
     prompt_ids.extend(st.tokenizer.encode_ordinary(&req.prompt));
     let max_new = req.max_tokens.clamp(1, 8192);
-    let mut inner = st.inner.lock().await;
-    let (gen_ids, _, _, _) = match generate_greedy(&mut inner, &prompt_ids, max_new) {
+    let Ok(_permit) = st.slot_sem.acquire().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "server shutting down").into_response();
+    };
+    let mut slot = st.free_slots.lock().unwrap().pop().expect("slot semaphore matched");
+    let gpu = st.gpu.lock().await;
+    let mut tmp_inner = NemoServerInner {
+        model: unsafe { std::ptr::read(&gpu.model) },
+        cublas: unsafe { std::ptr::read(&gpu.cublas) },
+        cache: slot.cache,
+        ws: unsafe { std::ptr::read(&gpu.ws) },
+    };
+    let res = generate_greedy(&mut tmp_inner, &prompt_ids, max_new);
+    slot.cache = tmp_inner.cache;
+    std::mem::forget(tmp_inner.model);
+    std::mem::forget(tmp_inner.cublas);
+    std::mem::forget(tmp_inner.ws);
+    drop(gpu);
+    st.free_slots.lock().unwrap().push(slot);
+    let (gen_ids, _, _, _) = match res {
         Ok(v) => v,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    drop(inner);
 
     let text = st.tokenizer.decode(&gen_ids, true);
     let body = serde_json::json!({
