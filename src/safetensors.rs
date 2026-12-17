@@ -136,9 +136,17 @@ pub fn swizzled_scale_bytes(rows: usize, k_blks: usize) -> usize {
 
 impl ShardedSafeTensors {
     pub fn open(model_dir: &Path) -> Result<Self> {
-        let index_path = model_dir.join("model.safetensors.index.json");
+        let model_idx = model_dir.join("model.safetensors.index.json");
+        let consolidated_idx = model_dir.join("consolidated.safetensors.index.json");
+        let index_path = if model_idx.is_file() {
+            Some(model_idx)
+        } else if consolidated_idx.is_file() {
+            Some(consolidated_idx)
+        } else {
+            None
+        };
         let (shard_names, index_weight_map): (Vec<String>, Option<FxHashMap<String, String>>) =
-            if index_path.is_file() {
+            if let Some(index_path) = index_path {
                 let idx_str = std::fs::read_to_string(&index_path)
                     .with_context(|| format!("Failed to read {:?}", index_path))?;
                 let index: SafetensorsIndex = serde_json::from_str(&idx_str)?;
@@ -549,4 +557,131 @@ impl ShardedSafeTensors {
         }
         Ok(out)
     }
+
+    /// Load a native Blackwell MXFP8 linear weight (`prefix.weight` F8_E4M3 `[N, K]`
+    /// + `prefix.qscale_weight` U8 UE8M0 `[N, K/32]`).
+    pub fn upload_device_mxfp8(&self, prefix: &str) -> Result<Mxfp8Weight> {
+        let w_name = format!("{}.weight", prefix);
+        let s_name = format!("{}.qscale_weight", prefix);
+        let (w_bytes, w_meta) = self.get_bytes(&w_name)?;
+        if w_meta.shape.len() != 2 || w_meta.dtype != "F8_E4M3" {
+            bail!(
+                "Expected 2D F8_E4M3 for {}, got {} {:?}",
+                w_name,
+                w_meta.dtype,
+                w_meta.shape
+            );
+        }
+        let (s_bytes, s_meta) = self.get_bytes(&s_name)?;
+        if s_meta.shape.len() != 2 || s_meta.dtype != "U8" {
+            bail!(
+                "Expected 2D U8 UE8M0 scale for {}, got {} {:?}",
+                s_name,
+                s_meta.dtype,
+                s_meta.shape
+            );
+        }
+        let n = w_meta.shape[0] as i32;
+        let k = w_meta.shape[1] as i32;
+        Ok(Mxfp8Weight {
+            data: DeviceBuf::from_bytes(w_bytes)?,
+            scale_ue8m0: DeviceBuf::from_bytes(s_bytes)?,
+            n,
+            k,
+        })
+    }
+
+    /// Load a single native Blackwell MXFP4 linear weight (`prefix.weight` U8 `[N, K/2]`
+    /// + `prefix.weight_scale` U8 UE8M0 `[N, K/32]`).
+    pub fn upload_device_mxfp4(&self, prefix: &str) -> Result<Mxfp4Weight> {
+        let w_name = format!("{}.weight", prefix);
+        let s_name = format!("{}.weight_scale", prefix);
+        let (w_bytes, w_meta) = self.get_bytes(&w_name)?;
+        if w_meta.shape.len() != 2 || w_meta.dtype != "U8" {
+            bail!(
+                "Expected 2D U8 packed FP4 for {}, got {} {:?}",
+                w_name,
+                w_meta.dtype,
+                w_meta.shape
+            );
+        }
+        let (s_bytes, s_meta) = self.get_bytes(&s_name)?;
+        if s_meta.shape.len() != 2 || s_meta.dtype != "U8" {
+            bail!(
+                "Expected 2D U8 UE8M0 scale for {}, got {} {:?}",
+                s_name,
+                s_meta.dtype,
+                s_meta.shape
+            );
+        }
+        let n = w_meta.shape[0] as i32;
+        let k = (w_meta.shape[1] * 2) as i32;
+        Ok(Mxfp4Weight {
+            data: DeviceBuf::from_bytes(w_bytes)?,
+            scale_ue8m0: DeviceBuf::from_bytes(s_bytes)?,
+            n,
+            k,
+        })
+    }
+
+    /// Pack `num_experts` MXFP4 expert weights (`{layer_prefix}.experts.{e}.{proj}.{weight,weight_scale}`)
+    /// into two contiguous GPU buffers: `[E, N, K/2]` U8 data + `[E, N, K/32]` U8 UE8M0 scales.
+    pub fn upload_device_mxfp4_experts_stacked(
+        &self,
+        layer_prefix: &str,
+        proj: &str,
+        num_experts: usize,
+    ) -> Result<Mxfp4Weight> {
+        let first_w = format!("{}.experts.0.{}.weight", layer_prefix, proj);
+        let first_s = format!("{}.experts.0.{}.weight_scale", layer_prefix, proj);
+        let (w0, wm0) = self.get_bytes(&first_w)?;
+        let (s0, sm0) = self.get_bytes(&first_s)?;
+        if wm0.shape.len() != 2 || wm0.dtype != "U8" {
+            bail!("Expected 2D U8 MXFP4 for {}, got {} {:?}", first_w, wm0.dtype, wm0.shape);
+        }
+        if sm0.shape.len() != 2 || sm0.dtype != "U8" {
+            bail!("Expected 2D U8 UE8M0 scale for {}, got {} {:?}", first_s, sm0.dtype, sm0.shape);
+        }
+        let n = wm0.shape[0] as i32;
+        let k = (wm0.shape[1] * 2) as i32;
+        let w_stride = w0.len();
+        let s_stride = s0.len();
+
+        let data_buf = DeviceBuf::alloc(num_experts * w_stride)?;
+        let scale_buf = DeviceBuf::alloc(num_experts * s_stride)?;
+        data_buf.copy_from_host_offset(0, w0)?;
+        scale_buf.copy_from_host_offset(0, s0)?;
+
+        for e in 1..num_experts {
+            let wn = format!("{}.experts.{}.{}.weight", layer_prefix, e, proj);
+            let sn = format!("{}.experts.{}.{}.weight_scale", layer_prefix, e, proj);
+            let (wb, _) = self.get_bytes(&wn)?;
+            let (sb, _) = self.get_bytes(&sn)?;
+            data_buf.copy_from_host_offset(e * w_stride, wb)?;
+            scale_buf.copy_from_host_offset(e * s_stride, sb)?;
+        }
+        Ok(Mxfp4Weight {
+            data: data_buf,
+            scale_ue8m0: scale_buf,
+            n,
+            k,
+        })
+    }
+}
+
+/// Native Blackwell MXFP8 linear weight (F8_E4M3 `[N, K]` + UE8M0 block-32 scale `[N, K/32]`).
+pub struct Mxfp8Weight {
+    pub data: DeviceBuf,
+    pub scale_ue8m0: DeviceBuf,
+    pub n: i32,
+    pub k: i32,
+}
+
+/// Native Blackwell MXFP4 linear weight (packed E2M1 U8 `[N, K/2]` + UE8M0 block-32 scale `[N, K/32]`).
+/// When stacked across experts, `data` holds `[E, N, K/2]` and `scale_ue8m0` holds `[E, N, K/32]`.
+pub struct Mxfp4Weight {
+    pub data: DeviceBuf,
+    pub scale_ue8m0: DeviceBuf,
+    pub n: i32,
+    pub k: i32,
 }

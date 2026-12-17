@@ -61,6 +61,10 @@ extern "C" {
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
     );
+    pub fn launch_q2_bf16_lmhead_rescore_k3072(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
+    );
     pub fn launch_quantize_bf16_to_nvfp4_group16(
         src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_fp8: *mut u8, dst_row_scale: *mut f32, n: i32, k: i32,
     );
@@ -596,6 +600,72 @@ extern "C" {
         a_log: *const c_void, dt_bias: *const c_void, ssm_state_fp16: *mut c_void, out: *mut c_void,
         scratch: *mut c_void, t: i32,
     );
+    // Mistral 5 / NemoChonk kernels (cuda/nemochonk.cu)
+    pub fn launch_nemo_wide_init_from_emb(emb: *const c_void, streams: *mut c_void, t: i32, s: i32, d: i32);
+    pub fn launch_nemo_wide_read_rmsnorm(
+        streams: *const c_void, read_logit: *const c_void, norm_w: *const c_void, out: *mut c_void,
+        t: i32, s: i32, d: i32, eps: f32,
+    );
+    pub fn launch_nemo_wide_write(
+        streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
+        write_logit: *const c_void, retention_logit: *const c_void,
+        t: i32, s: i32, d: i32, max_forget: f32,
+    );
+    pub fn launch_nemo_clamped_relu2(x: *const c_void, out: *mut c_void, n: i64, scale: f32);
+    pub fn launch_nemo_mxfp8_linear(
+        x: *const c_void, w_fp8: *const u8, w_scale: *const u8, y: *mut c_void,
+        t: i32, n: i32, k: i32,
+    );
+    pub fn launch_nemo_mxfp4_moe_w1_relu2(
+        x_latent: *const c_void, topk_ids: *const i32,
+        w1_fp4: *const u8, w1_scale: *const u8, h_mid: *mut c_void,
+        t: i32, topk: i32, n: i32, k: i32, clamp_scale: f32,
+    );
+    pub fn launch_nemo_mxfp4_moe_w2_accum(
+        h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        w2_fp4: *const u8, w2_scale: *const u8, out_latent: *mut c_void,
+        accum_f32_scratch: *mut f32,
+        t: i32, topk: i32, n: i32, k: i32,
+    );
+    pub fn launch_nemo_sigmoid_bias_topk(
+        logits: *const f32, bias: *const f32, topk_ids: *mut i32, topk_weights: *mut f32,
+        t: i32, e: i32, topk: i32, routed_scale: f32,
+    );
+    pub fn launch_nemo_gdp_recurrent(
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        g: *const f32, beta: *const f32, state: *mut f32, state_hist: *mut f32, out: *mut c_void,
+        t: i32, h: i32, nh: i32, dk: i32, dv: i32,
+    );
+    pub fn launch_nemo_dsa_mqa_attn_bf16(
+        q: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
+        topk_indices: *const i32, out: *mut c_void,
+        t: i32, hq: i32, d: i32, seq_start: i32, topk: i32, scale: f32,
+    );
+    pub fn launch_nemo_causal_conv1d_silu(x: *mut c_void, conv_state: *mut c_void, conv_hist: *mut c_void, w: *const c_void, t: i32, c: i32);
+    pub fn launch_nemo_gdp_decay_beta(
+        decay_logits: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
+        beta_logits: *const c_void, g_out: *mut f32, beta_out: *mut f32,
+        t: i32, h: i32, nh: i32,
+    );
+    pub fn launch_nemo_rmsnorm_gated(
+        o: *const c_void, z: *const c_void, w: *const c_void, out: *mut c_void,
+        t: i32, h: i32, dv: i32, per_head_w: i32, eps: f32,
+    );
+    pub fn launch_nemo_add_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, n: i64);
+    pub fn launch_nemo_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64);
+    pub fn launch_nemo_kv_write_bf16(src: *const c_void, cache: *mut c_void, t: i32, d: i32, seq_start: i32);
+    pub fn launch_nemo_layernorm_affine(
+        x: *const c_void, w: *const c_void, b: *const c_void, out: *mut c_void,
+        t: i32, d: i32, eps: f32,
+    );
+    pub fn launch_nemo_dsa_indexer_scores(
+        q: *const c_void, w: *const c_void, k_cache: *const c_void, scores: *mut f32,
+        t: i32, h: i32, d: i32, seq_start: i32, seq_len_stride: i32, w_scale: f32,
+    );
+    pub fn launch_nemo_dsa_topk_select(
+        scores: *const f32, topk_out: *mut i32, t: i32, seq_start: i32, seq_len_stride: i32, k: i32,
+    );
+    pub fn launch_nemo_concat_2x_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, t: i32, d: i32);
 }
 
 pub fn init_device(device_id: i32) -> Result<()> {
@@ -825,10 +895,11 @@ impl CublasHandle {
                 // Q2 screen + BF16 rescore is optimal for M=1..16 (single pass over 127 MB Q2 weights).
                 // For M>16 (batched DFlash2 verify at T=24..48), a single cuBLAS BF16 Tensor-Core GEMM
                 // beats chunked Q2 and FP8 (which needs a separate scale_outer_f32 pass on 248K vocab).
-                if out_f32 && (*k == 2048 || *k == 2560) && (1..=16).contains(&m) {
+                if out_f32 && (*k == 2048 || *k == 2560 || *k == 3072) && (1..=16).contains(&m) {
+                    let max_chunk = if *k == 3072 { 4 } else { 8 };
                     let mut off = 0i32;
                     while off < m {
-                        let chunk = (m - off).min(8);
+                        let chunk = (m - off).min(max_chunk);
                         let a_ptr = unsafe { (a as *const u8).add((off as usize) * (*k as usize) * 2) as *const c_void };
                         let c_ptr = unsafe { (c as *mut f32).add((off as usize) * (*n as usize)) };
                         unsafe {
@@ -843,8 +914,19 @@ impl CublasHandle {
                                     chunk,
                                     *n,
                                 );
-                            } else {
+                            } else if *k == 2560 {
                                 launch_q2_bf16_lmhead_rescore_k2560(
+                                    a_ptr,
+                                    q2_data.as_u8_ptr(),
+                                    q2_scale.as_ptr(),
+                                    bf16_data.as_ptr(),
+                                    scratch_bf16.as_mut_i32_ptr(),
+                                    c_ptr,
+                                    chunk,
+                                    *n,
+                                );
+                            } else {
+                                launch_q2_bf16_lmhead_rescore_k3072(
                                     a_ptr,
                                     q2_data.as_u8_ptr(),
                                     q2_scale.as_ptr(),

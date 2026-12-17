@@ -7,11 +7,13 @@ mod dflash2;
 mod expert_cache;
 mod arch;
 mod mtp;
+mod nemochonk_api;
 mod responses_api;
 mod safetensors;
 mod scheduler;
 mod selftest;
 mod suffix;
+mod tekken;
 mod telemetry;
 mod tokenizer;
 mod tui;
@@ -192,6 +194,53 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(
             "NemotronForDecision listening on http://{} (POST /v1/systemone, POST /v1/decisions, GET /v1/models)",
+            addr
+        );
+        if show_ready_card {
+            cli::print_ready_card(&args.host, args.port, &model_name);
+        }
+        axum::serve(listener, app).await?;
+        return Ok(());
+    }
+
+    if crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&args.model_dir) {
+        let cfg = crate::arch::nemochonk::NemoChonkConfig::from_model_dir(&args.model_dir)?;
+        if args.print_config {
+            println!("{:#?}", cfg);
+            return Ok(());
+        }
+        cuda::init_device(0)?;
+        let tokenizer = crate::tekken::TekkenTokenizer::load(&args.model_dir)?;
+        let model = crate::arch::nemochonk::NemoChonkModel::load(&args.model_dir)?;
+        let cublas = cuda::CublasHandle::new()?;
+        let max_ctx = args.max_context.min(cfg.max_position_embeddings);
+        let cache = crate::arch::nemochonk::NemoSessionCache::alloc(&cfg, max_ctx)?;
+        let ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, 256)?;
+        let mut inner = crate::nemochonk_api::NemoServerInner {
+            model,
+            cublas,
+            cache,
+            ws,
+        };
+        if args.selftest_prefill {
+            return crate::nemochonk_api::run_nemo_selftest(&mut inner, &tokenizer);
+        }
+        let model_name = args
+            .model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "nemochonk-nano-95b-a7b-preview".to_string());
+        let state = Arc::new(crate::nemochonk_api::NemoAppState {
+            inner: tokio::sync::Mutex::new(inner),
+            tokenizer,
+            model_name: model_name.clone(),
+        });
+        let app = crate::nemochonk_api::build_nemo_router(state);
+        let addr = format!("{}:{}", args.host, args.port);
+        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        info!(
+            "NemoChonk-Nano-95B listening on http://{} (POST /v1/chat/completions, POST /v1/completions, GET /v1/models)",
             addr
         );
         if show_ready_card {
