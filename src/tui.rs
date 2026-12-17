@@ -580,76 +580,146 @@ fn render_tortoise_track(
 
     let badge_plain = format!(" {} · {} ", pace_label, pace_val);
     let badge_w = badge_plain.chars().count();
-    let track_w = total_w.saturating_sub(badge_w + 3).max(16);
-    let sprite_w = 7usize; // "╭─◈─╮o>"
-    let span = track_w.saturating_sub(sprite_w).max(1);
-    let x = (anim.pos as usize) % span;
+    let track_w = total_w.saturating_sub(badge_w + 3).max(28);
 
-    // Speed trail behind tortoise (up to 4 chars)
-    let (trail_str, trail_len) = if speed >= 160.0 {
-        (format!("{}···{}»{}", AMBER_FG, ROSE_CORAL, RST), 4usize)
-    } else if speed >= 90.0 {
-        (format!("{}··{}»{}", ROSE_CORAL, ROSE_BRIGHT, RST), 3usize)
-    } else if speed >= 20.0 {
-        (format!("{}·{}", DIM_FG, RST), 1usize)
-    } else {
-        (String::new(), 0usize)
-    };
+    // Cell buffers for exact-width rendering of 4 tortoises (2 regular + 2 small)
+    let mut top: Vec<(char, &'static str)> = vec![(' ', ""); track_w];
+    let mut bot: Vec<(char, &'static str)> = vec![('─', DIM_FG); track_w];
 
-    let use_trail = trail_len > 0 && x >= trail_len;
-    let lead_spaces = if use_trail { x - trail_len } else { x };
-    let after_spaces = track_w.saturating_sub(x + sprite_w);
-
-    let (shell_mid_color, head_str) = if speed <= 0.5 {
-        let z = if (anim.idle_ticks / 8) % 2 == 0 { "z" } else { "Z" };
-        (MUTED_FG, format!("{}_{}{}{}", MINT_FG, DIM_FG, z, RST))
-    } else if speed >= 160.0 {
-        (AMBER_FG, format!("{}{}o>{}", BOLD, MINT_FG, RST))
-    } else if speed >= 90.0 {
-        (ROSE_BLUSH, format!("{}o>{}", MINT_FG, RST))
-    } else {
-        (ROSE_BLUSH, format!("{}o {}", MINT_FG, RST))
-    };
-
-    let top_line = format!(
-        " {}{}{}{}╭─{}◈{}─╮{}{}{}{}{}{}{}{} · {}{}{}\n",
-        " ".repeat(lead_spaces),
-        if use_trail { trail_str.as_str() } else { "" },
-        ROSE_BRIGHT, BOLD,
-        shell_mid_color, ROSE_BRIGHT,
-        RST,
-        head_str,
-        " ".repeat(after_spaces),
-        " ",
-        BOLD, pace_color, pace_label, RST,
-        TEXT_FG, pace_val, RST,
-    );
-
-    let step = (anim.phase as usize) % 4;
-    let legs = if speed <= 0.5 {
-        format!("{}┴{}───{}┴{}", MINT_FG, DIM_FG, MINT_FG, RST)
-    } else {
-        match step {
-            0 => format!("{}/{}───{}\\{}", MINT_FG, DIM_FG, MINT_FG, RST),
-            1 => format!("{}│{}───{}│{}", MINT_FG, DIM_FG, MINT_FG, RST),
-            2 => format!("{}\\{}───{}/{}", MINT_FG, DIM_FG, MINT_FG, RST),
-            _ => format!("{}│{}───{}│{}", MINT_FG, DIM_FG, MINT_FG, RST),
+    let put = |buf: &mut Vec<(char, &'static str)>, idx: isize, ch: char, col: &'static str| {
+        if idx >= 0 && (idx as usize) < buf.len() {
+            buf[idx as usize] = (ch, col);
         }
     };
 
-    let bot_after = track_w.saturating_sub(x + 5);
-    let bot_line = format!(
-        " {}{}{}{}{}{}\n",
-        DIM_FG,
-        "─".repeat(x),
-        legs,
-        DIM_FG,
-        "─".repeat(bot_after),
-        RST,
-    );
+    // 4 tortoises: (is_small, offset_from_pos, shell_color, phase_offset)
+    // Parade order from left to right: baby2 -> parent2 -> baby1 -> parent1
+    let family: [(bool, usize, &'static str, usize); 4] = [
+        (true,  0,  ROSE_BLUSH,  3), // small #2 (trailing baby)
+        (false, 12, ROSE_CORAL,  2), // regular #2
+        (true,  26, ROSE_BLUSH,  1), // small #1
+        (false, 38, ROSE_BRIGHT, 0), // regular #1 (lead)
+    ];
 
-    out.push_str(&top_line);
-    out.push_str(&bot_line);
+    let base_x = anim.pos as usize;
+    let idle = speed <= 0.5;
+    let fast = speed >= 90.0;
+    let turbo = speed >= 160.0;
+    let mid_col = if idle { MUTED_FG } else if turbo { AMBER_FG } else { ROSE_BLUSH };
+    let z_ch = if (anim.idle_ticks / 8) % 2 == 0 { 'z' } else { 'Z' };
+
+    for &(is_small, offset, shell_col, phase_off) in &family {
+        let x = ((base_x + offset) % track_w) as isize;
+        let step = ((anim.phase as usize) + phase_off) % 4;
+
+        if !is_small {
+            // Speed trail behind regular tortoise
+            if turbo {
+                put(&mut top, x - 4, '·', AMBER_FG);
+                put(&mut top, x - 3, '·', AMBER_FG);
+                put(&mut top, x - 2, '·', ROSE_CORAL);
+                put(&mut top, x - 1, '»', ROSE_CORAL);
+            } else if fast {
+                put(&mut top, x - 3, '·', ROSE_CORAL);
+                put(&mut top, x - 2, '·', ROSE_CORAL);
+                put(&mut top, x - 1, '»', ROSE_BRIGHT);
+            } else if speed >= 20.0 {
+                put(&mut top, x - 1, '·', DIM_FG);
+            }
+
+            // Regular tortoise top: ╭─◈─╮o> (width 7)
+            put(&mut top, x,     '╭', shell_col);
+            put(&mut top, x + 1, '─', shell_col);
+            put(&mut top, x + 2, '◈', mid_col);
+            put(&mut top, x + 3, '─', shell_col);
+            put(&mut top, x + 4, '╮', shell_col);
+            if idle {
+                put(&mut top, x + 5, '_', MINT_FG);
+                put(&mut top, x + 6, z_ch, DIM_FG);
+            } else {
+                put(&mut top, x + 5, 'o', MINT_FG);
+                if fast {
+                    put(&mut top, x + 6, '>', MINT_FG);
+                }
+            }
+
+            // Regular tortoise legs on ground (under x..x+5)
+            let (l_leg, r_leg) = if idle {
+                ('┴', '┴')
+            } else {
+                match step {
+                    0 => ('/', '\\'),
+                    1 => ('│', '│'),
+                    2 => ('\\', '/'),
+                    _ => ('│', '│'),
+                }
+            };
+            put(&mut bot, x,     l_leg, MINT_FG);
+            put(&mut bot, x + 4, r_leg, MINT_FG);
+        } else {
+            // Speed trail behind small baby tortoise
+            if turbo {
+                put(&mut top, x - 2, '·', AMBER_FG);
+                put(&mut top, x - 1, '»', ROSE_CORAL);
+            } else if fast {
+                put(&mut top, x - 2, '·', ROSE_CORAL);
+                put(&mut top, x - 1, '·', ROSE_BRIGHT);
+            }
+
+            // Small baby tortoise top: ╭◈╮o (width 4)
+            put(&mut top, x,     '╭', shell_col);
+            put(&mut top, x + 1, '◈', mid_col);
+            put(&mut top, x + 2, '╮', shell_col);
+            if idle {
+                put(&mut top, x + 3, '_', MINT_FG);
+            } else {
+                put(&mut top, x + 3, 'o', MINT_FG);
+            }
+
+            // Small baby tortoise legs (under x..x+3)
+            let (l_leg, r_leg) = if idle {
+                ('┴', '┴')
+            } else {
+                match step {
+                    0 => ('/', '\\'),
+                    1 => ('│', '│'),
+                    2 => ('\\', '/'),
+                    _ => ('│', '│'),
+                }
+            };
+            put(&mut bot, x,     l_leg, MINT_FG);
+            put(&mut bot, x + 2, r_leg, MINT_FG);
+        }
+    }
+
+    let render_cells = |cells: &[(char, &'static str)]| -> String {
+        let mut s = String::with_capacity(cells.len() * 4);
+        let mut cur: &'static str = "";
+        for &(ch, col) in cells {
+            if col != cur {
+                if !cur.is_empty() {
+                    s.push_str(RST);
+                }
+                if !col.is_empty() {
+                    s.push_str(col);
+                }
+                cur = col;
+            }
+            s.push(ch);
+        }
+        if !cur.is_empty() {
+            s.push_str(RST);
+        }
+        s
+    };
+
+    out.push_str(&format!(
+        " {}  {}{}{}{} · {}{}{}\n",
+        render_cells(&top),
+        BOLD, pace_color, pace_label, RST,
+        TEXT_FG, pace_val, RST,
+    ));
+    out.push_str(&format!(" {}\n", render_cells(&bot)));
 }
 
 fn render_waiting(url: &str, err: &str, total_w: usize) -> String {
