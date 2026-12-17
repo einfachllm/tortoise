@@ -26,10 +26,11 @@ DRAFT_NAME="Qwen4-35B-A3B-Dflash2";      DRAFT_REPO="RadixArk/Qwen4-35B-A3B-Dfla
 FLASH_NAME="Qwen3.8-Flash-Next-NVFP4";   FLASH_REPO="nvidia/Qwen3.8-Flash-Next-NVFP4"
 FLASH_DRAFT_NAME="Qwen3.8-Flash-Next-DFlash2"; FLASH_DRAFT_REPO="incoai/Qwen3.8-Flash-Next-DFlash2"
 DECISION_NAME="NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"; DECISION_REPO="nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+NEMOCHONK_NAME="NemoChonk-Nano-95B-A7B-Preview"; NEMOCHONK_REPO="mistralai/NemoChonk-Nano-95B-A7B-Preview"
 model_dir_for() { pick_dir "./$1" "$MODELS_DIR/$1"; }
-have_model() { # complete = config.json present and no unfinished download marker
+have_model() { # complete = config.json or params.json present and no unfinished download marker
   local d; d="$(model_dir_for "$1")"
-  [[ -f "$d/config.json" && ! -e "$d/.tortoise-downloading" ]]
+  [[ ( -f "$d/config.json" || -f "$d/params.json" ) && ! -e "$d/.tortoise-downloading" ]]
 }
 
 # --- Interactive helpers (read from the terminal, also works under `curl | bash`) ---
@@ -124,11 +125,12 @@ if [[ -z "${MODEL_DIR:-}" ]]; then
   case "${MODEL,,}" in
     flash-next|flashnext|qwen3.8|qwen3.8-flash-next*) MODEL_DIR="$(model_dir_for "$FLASH_NAME")" ;;
     decision|nemotron-decision|nemotron-3.5-decision*) MODEL_DIR="$(model_dir_for "$DECISION_NAME")" ;;
+    nemochonk|nemochonk-nano-95b*|mistral5|mistral-5) MODEL_DIR="$(model_dir_for "$NEMOCHONK_NAME")" ;;
     *) MODEL_DIR="$(model_dir_for "$QWEN4_NAME")" ;;
   esac
 fi
 
-if [[ ! -f "$MODEL_DIR/config.json" || -e "$MODEL_DIR/.tortoise-downloading" ]]; then
+if [[ ( ! -f "$MODEL_DIR/config.json" && ! -f "$MODEL_DIR/params.json" ) || -e "$MODEL_DIR/.tortoise-downloading" ]]; then
   cat >&2 <<EOF
 Model not found (or download unfinished) in: $MODEL_DIR
 
@@ -154,7 +156,7 @@ PORT="${PORT:-8089}"
 
 # Auto-detect Qwen3.8-Flash-Next (model_type: qwen4_exp) vs Qwen4-35B-A3B
 IS_FLASH_NEXT=0
-if grep -q '"qwen4_exp"' "$MODEL_DIR/config.json"; then
+if [[ -f "$MODEL_DIR/config.json" ]] && grep -q '"qwen4_exp"' "$MODEL_DIR/config.json"; then
   IS_FLASH_NEXT=1
 fi
 

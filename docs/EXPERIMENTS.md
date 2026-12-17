@@ -185,6 +185,48 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
   - **Full 7-lane SparkModelBench (`PLE NF4 + KV Q4`, `8×270K`):** **`24 / 24` Needles** (`302.4 s`), **`5,926 tok/s`** 262K cold / **`5.58M tok/s`** 262K warm replay, **`29.78 s`** staggered C4, **`227.9 tok/s`** C8, `47 GiB` used (`73 GiB` free), **but** RigMark Quality dropped `10/12 → 8/12` (`node-idempotency`, `security-boundary`) and `decode/code` dropped `125.3 → 104.7 tok/s` (`C2/C4` `-8%` to `-11%`) due to slight Q4 attention noise reducing DFlash2 acceptance.
   - **Decision:** Keep **`--ple-dtype nf4` as default** (lossless NLL, `-9.24 GiB` RAM, no speed/quality cost) and keep **`--kv-dtype fp8` as default** (preserving `10/12` Quality and peak decode speed), with **`--kv-dtype q4`** available as an opt-in flag for `1M` context (`~5.5 GiB`/slot) or full `8×270K` slots on `Flash-Next`.
 
+### P. Mistral 5 / NemoChonk-Nano-95B-A7B-Preview Bring-Up & Optimization Log
+- **Architecture (`src/arch/nemochonk.rs`, `src/tekken.rs`, `cuda/nemochonk.cu`, `src/nemochonk_api.rs`):** 95.2B total / 6.7B active hybrid (`72` sublayers: `32` Rank-3 Householder GDP + `8` NoPE Sparse MQA DSA `16Q/1KV` + `4` Dense Clamped Squared-ReLU FFN + `28` Shortcut Latent MXFP4 MoE `512E/top-10/latent-768` + 3-stream Wide Residual + native MTP-3 + Tekken v15 `262,144` vocab).
+- **Step 0 — First Live Bring-Up Baseline (`BF16` dense/GDP/DSA/shared/LM-head + scalar `MXFP4` MoE, no CUDA graph, no MTP-3):**
+  - Load time: `~30–46 s` (`63.4 GB` weights + MTP-3).
+  - Correctness: `--selftest-prefill` PASSED with exact coherent greedy output (`"The capital of France is"` → `" Paris. It is the largest city in France and one of the most visited cities in the world..."`).
+  - Speed (GB10 `sm_121`, `B=1`): **`17.4 tok/s`** (`57.5 ms/tok`, `32` tokens in `1.84 s`).
+  - Active DRAM traffic budget (`B=1`, `273 GB/s` GB10): `~9.29 GB/tok` (`3.95 GB` BF16 GDP + `1.61 GB` BF16 LM-head + `1.41 GB` BF16 shared experts + `0.94 GB` MXFP4 routed experts + `0.60 GB` BF16 dense FFN + `0.43 GB` BF16 DSA + `0.35 GB` BF16 routed projections).
+- **Step 1 — Vectorized `uint4` (128-bit) + Hardware `__nv_cvt_fp4x2_to_halfraw2` MXFP4 MoE (`cuda/nemochonk.cu`):**
+  - Replaced scalar byte loads in `nemo_mxfp4_moe_w1_relu2_kernel` and `nemo_mxfp4_moe_w2_accum_kernel` with 1-lane-per-32-element-block `uint4` loads + hardware FP4x2 unpack (`0` spills).
+  - Result: **`17.4 → 20.1 tok/s` (`+15.5%`, `57.5 → 49.7 ms/tok`)**, prefill `0.34 s → 0.29 s`, bit-identical 32-token greedy output.
+- **Steps 2 & 3 — Lossless `Q2/BF16` Rescore LM-Head + `FP8` Dense/GDP/DSA/Shared/Routed Projections (`src/arch/nemochonk.rs`):**
+  - Switched `output.weight` (`[262144, 3072]`) to `LinearDtype::Q2Bf16` (`1.61 GB` → `~0.1 GB` active) and all large BF16 linear projections (GDP `wq/wk/wv/wo/wo_gate`, DSA `wq/wk/wv/wo/idx_wq_b`, Dense FFN `w1/w2`, Shared `w1/w2`, Routed `down/up`) to `LinearDtype::Fp8` (keeping `w_decay`, `w_beta`, `gate`, `idx_wk`, `idx_weights_proj` in BF16).
+  - Result: **`20.1 → 27.6 tok/s` (`+37.3%` step, `+58.6%` cumulative vs baseline; `49.7 → 36.2 ms/tok`)**, prefill `0.29 s → 0.07 s` (**`4.9×`** vs baseline), **100% bit-identical** 32-token greedy output.
+- **Step 4 (Pruned) — Dual `NVFP4/FP8` on GDP/DSA/Dense/Shared (`src/arch/nemochonk.rs`):**
+  - Speed rose **`27.6 → 31.9 tok/s` (`+15.6%`)**, **but** 4-bit NVFP4 on the 32 BF16-trained GDP linear-attention layers degraded greedy output into repetition (`"Paris. The capital of France is Paris. Paris is..."`). **Reverted** to `LinearDtype::Fp8` (100% bit-identical to BF16).
+- **Step 5 (Kept) — Zero-Barrier 1-Warp-Per-Head `uint4` DSA MQA Attention (`cuda/nemochonk.cu`):**
+  - Rewrote `nemo_dsa_mqa_attn_bf16_kernel` so 1 warp (`32` lanes × `8` elements = `256` head_dim) holds `Q`/`O` in registers with 128-bit `uint4` KV loads and **zero `__syncthreads()`** in the 2048-key loop (`0` spills).
+- **Step 6 — Native Zero-Rollback MTP-3 Speculative Decoding (`src/arch/nemochonk.rs`, `src/nemochonk_api.rs`, `cuda/nemochonk.cu`):**
+  - Added native `mtp_layers.0` drafting (`draft_mtp_k`) + `forward_verify_batch` + per-step GDP SSM & Conv1D state history snapshots (`gdp_ssm_hist`, `gdp_conv_*_hist`) so rejected draft tokens restore in `~0.6 ms` with **zero replay** (100% bit-identical greedy output).
+  - Initial `MTP-3` (`T=4`) with naive rollback was `17.4 tok/s`; zero-rollback jumped to `23.1 tok/s` (`mtp_avg = 2.13`), still bottlenecked by `47.5 ms/step` spent in the LM-head (discovered via `NEMO_PROFILE=1`!).
+- **Step 7 (Kept — Huge Win) — Native `K=3072` Q2/BF16 Rescore LM-Head + Batched `M=4` Verify (`cuda/kernels.cu`, `src/cuda.rs`, `src/arch/nemochonk.rs`):**
+  - `NEMO_PROFILE=1` revealed `LinearWeight::Q2Bf16` only dispatched `K=2048` and `K=2560`, silently falling back to full BF16 cuBLAS (`6.75 ms`/call) on NemoChonk's `K=3072`!
+  - Added `q2_lmhead_screen_k3072_kernel<1..4>` (6 coalesced 128B warp loads/row, zero idle lanes) + `bf16_lmhead_rescore_k2048_kernel<M, 3072, 0>` (always rescoring Tekken v15 control tokens `0..40` in exact BF16) + batched `forward_verify_batch` into a single `M=4` LM-head + `launch_argmax_batched_f32` call.
+  - Result (`lm`: `6.75 → 1.16 ms`, `draft`: `22.7 → 5.77 ms`, 100% bit-identical):
+    - **`T=1` (`NEMO_NO_MTP=1`):** **`27.6 → 34.1 tok/s`** (`+23.6%`, `29.3 ms/tok`).
+    - **`MTP-3` (`T=4`):** **`23.1 → 40.7 tok/s`** (`+76.2%`, `2.34×` vs Step 0 baseline).
+- **Step 8 (Mixed — Kept SMEM GDP, Pruned Grouped MXFP4 MoE) (`cuda/nemochonk.cu`):**
+  - **Kept — 48-CTA SMEM-Resident Rank-3 Householder GDP (`nemo_gdp_recurrent_smem_d128v64_kernel`):** `Grid=(H=24, 2)` (48 CTAs = 100% GB10 SMs), 1 warp/CTA, `s_S[128][32]` (`16.9 KB` SMEM, `28` regs, `0` spills, `0` `__syncthreads()`), loading/storing SSM state **once** per chunk instead of 15×. Cut `gdp_rec` nearly in half (**`5.55 → 2.96 ms`** at `T=4`).
+  - **Pruned — On-the-Fly Grouped MXFP4 MoE (`w1/w2_grouped_t4`):** With `512` experts and `top_k=10`, 4 tokens share too few experts to offset `atomicAdd` + register pressure (`24.6 ms` vs `21.2 ms` lean non-grouped). Reverted MoE dispatch to lean non-grouped `w1_relu2`/`w2_accum`.
+- **Step 9 (Kept) — MTP KV Prompt Prefill + SSE Streaming MTP (`src/arch/nemochonk.rs`, `src/nemochonk_api.rs`):**
+  - Added `prefill_mtp_kv_from_streams` (populates `cache.mtp_k`/`mtp_v` during prompt prefill using only 3 tiny projections — zero attention/MoE, `<0.2 ms`/chunk — so `mtp_layers.0` attends to the full prompt history instead of starting blind) and wired zero-rollback MTP directly into the SSE streaming endpoint (`/v1/chat/completions` `stream: true`).
+  - Result (GB10 `sm_121`, 32-token selftest, **100% bit-identical**):
+    - **`NEMO_MTP_K=3`:** **`45.9 tok/s`** (`mtp_avg = 2.29 tok/step`, `0.70 s` — **`2.64×`** vs Step 0 baseline).
+    - **`NEMO_MTP_K=2`:** **`49.4 tok/s`** (`mtp_avg = 2.13 tok/step`, `0.65 s` — **`2.84×`** vs Step 0 baseline).
+  - **Private RigMark `decode` Lane (`B=1`, `NEMO_MTP_K=3`, BF16 KV cache, `reasoning_effort=low`, 5 runs each, up to 6,785 tokens/run):**
+    - **`15 / 15` basic output gates PASSED**
+    - **Prose:** **`37.6 tok/s`** (`34.4–38.7 tok/s`)
+    - **Code:** **`41.4 tok/s`** (`40.7–46.1 tok/s`, across 4,522–6,785 tokens — **`>2.0×`** faster than pre-optimization `20.4 tok/s`)
+    - **Structured JSON:** **`68.7 tok/s`** (`66.4–69.6 tok/s`)
+- **Next planned steps:**
+  10. Fused GDP `w_qkvz` (`[wq; wk; wv; wo_gate]` single FP8 projection × 32 layers) & CUDA Graph capture for `T=1`/`T=3`/`T=4`.
+
 ---
 
 ## 4. Benchmarking & Process Lessons

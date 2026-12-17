@@ -4,11 +4,13 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/nemochonk.cu");
     println!("cargo:rerun-if-changed=cuda/kernels.h");
     println!("cargo:rerun-if-env-changed=TORTOISE_CUDA_ARCH");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let obj_path = out_dir.join("kernels.o");
+    let nemo_obj_path = out_dir.join("nemochonk.o");
     let lib_path = out_dir.join("libqwen4_kernels.a");
 
     let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
@@ -37,10 +39,27 @@ fn main() {
         .expect("failed to invoke nvcc");
     assert!(status.success(), "nvcc compilation of cuda/kernels.cu failed");
 
+    let status = Command::new(&nvcc)
+        .args([
+            "-O3",
+            &arch_flag,
+            "--use_fast_math",
+            "-Xcompiler",
+            "-fPIC,-O3",
+            "-c",
+            "cuda/nemochonk.cu",
+            "-o",
+        ])
+        .arg(&nemo_obj_path)
+        .status()
+        .expect("failed to invoke nvcc for cuda/nemochonk.cu");
+    assert!(status.success(), "nvcc compilation of cuda/nemochonk.cu failed");
+
     let status = Command::new("ar")
         .args(["rcs"])
         .arg(&lib_path)
         .arg(&obj_path)
+        .arg(&nemo_obj_path)
         .status()
         .expect("failed to invoke ar");
     assert!(status.success(), "ar failed to create libqwen4_kernels.a");

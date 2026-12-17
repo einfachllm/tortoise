@@ -173,6 +173,18 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         draft_size_label: "none",
         ram_gib: 8,
     },
+    ModelSpec {
+        id: "nemochonk",
+        display_name: "NemoChonk-Nano-95B",
+        tagline: "Mistral 5 95B-A7B MXFP4 hybrid + native MTP-3",
+        folder_name: "NemoChonk-Nano-95B-A7B-Preview",
+        hf_repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        draft_folder_name: "",
+        draft_hf_repo: "",
+        disk_gb: 64,
+        draft_size_label: "built-in MTP-3",
+        ram_gib: 68,
+    },
 ];
 
 // --- Minimal ANSI styling (auto-disabled when stdout is not a TTY or NO_COLOR is set) ---
@@ -222,6 +234,9 @@ pub fn lookup_model(name: &str) -> Option<&'static ModelSpec> {
         }
         "decision" | "nemotron-decision" | "nemotron-3.5-decision-8b" | "nvidia-nemotron-3.5-decision-8b-nvfp4" => {
             Some(&MODEL_CATALOG[2])
+        }
+        "nemochonk" | "nemochonk-nano-95b" | "nemochonk-nano-95b-a7b-preview" | "mistral5" | "mistral-5" => {
+            Some(&MODEL_CATALOG[3])
         }
         _ => None,
     }
@@ -329,8 +344,12 @@ pub enum DownloadStatus {
     NotDownloaded,
 }
 
+fn has_model_manifest(dir: &Path) -> bool {
+    dir.join("config.json").is_file() || dir.join("params.json").is_file()
+}
+
 fn is_ready_model_dir(dir: &Path) -> bool {
-    dir.is_dir() && dir.join("config.json").is_file() && !dir.join(".tortoise-downloading").exists()
+    dir.is_dir() && has_model_manifest(dir) && !dir.join(".tortoise-downloading").exists()
 }
 
 fn resolve_hf_cache_snapshot(hf_repo: &str) -> Option<PathBuf> {
@@ -425,7 +444,7 @@ pub fn resolve_model_folder(
 pub fn model_status(dir: &Path) -> DownloadStatus {
     if dir.join(".tortoise-downloading").exists() {
         DownloadStatus::Incomplete
-    } else if dir.join("config.json").is_file() {
+    } else if has_model_manifest(dir) {
         DownloadStatus::Ready
     } else {
         DownloadStatus::NotDownloaded
@@ -703,7 +722,7 @@ pub fn build_serve_args_for_dir(
     no_suffix: bool,
 ) -> Result<ServeArgs> {
     let cfg_path = model_dir.join("config.json");
-    if !cfg_path.is_file() || model_dir.join(".tortoise-downloading").exists() {
+    if !has_model_manifest(&model_dir) || model_dir.join(".tortoise-downloading").exists() {
         bail!(
             "Model not found (or download unfinished) in: {}\nRun `tortoise` to download and start a model.",
             model_dir.display()
