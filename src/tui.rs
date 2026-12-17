@@ -82,21 +82,66 @@ fn terminal_width() -> usize {
     108
 }
 
+/// Animation state for the live speed-reactive tortoise at the bottom of the TUI.
+#[derive(Clone, Debug)]
+pub struct TortoiseAnim {
+    pub pos: f64,
+    pub phase: f64,
+    pub idle_ticks: u64,
+}
+
+impl Default for TortoiseAnim {
+    fn default() -> Self {
+        Self {
+            pos: 36.0,
+            phase: 0.0,
+            idle_ticks: 0,
+        }
+    }
+}
+
+impl TortoiseAnim {
+    pub fn effective_speed(snap: &TelemetrySnapshot) -> f64 {
+        if snap.banner.state == "decoding" || snap.decode_tok_s_now > 0.5 {
+            snap.decode_tok_s_now.max(0.0)
+        } else if snap.banner.state == "prefilling" && snap.prefill_tok_s_now > 1.0 {
+            (snap.prefill_tok_s_now / 25.0).clamp(40.0, 260.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn advance(&mut self, speed_tok_s: f64, dt_s: f64) {
+        if speed_tok_s <= 0.5 {
+            self.idle_ticks = self.idle_ticks.wrapping_add(1);
+            return;
+        }
+        // Columns per second scales smoothly with tok/s:
+        // 30 tok/s -> 5 cols/s, 80 tok/s -> 10 cols/s, 140 tok/s -> 16 cols/s, 250+ -> 27+ cols/s
+        let cols_per_sec = 2.0 + (speed_tok_s / 10.0).min(30.0);
+        let delta = cols_per_sec * dt_s;
+        self.pos += delta;
+        self.phase = (self.phase + delta * 1.6) % 4.0;
+    }
+}
+
 /// Run the live Rosa TUI attached directly to the in-process `Telemetry` store.
 /// Runs until `shutdown` is set to true (e.g. on Ctrl-C).
 pub async fn run_live_tui(telemetry: Arc<Telemetry>, shutdown: Arc<AtomicBool>) {
     let _guard = TermGuard::enter();
+    let mut anim = TortoiseAnim { pos: 0.0, phase: 0.0, idle_ticks: 0 };
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
         let snap = telemetry.snapshot();
+        anim.advance(TortoiseAnim::effective_speed(&snap), 0.10);
         let w = terminal_width();
-        let frame = render_dashboard(&snap, w, "Ctrl+C to stop server · live /v1/telemetry");
+        let frame = render_dashboard_with_anim(&snap, w, "Ctrl+C to stop server · live /v1/telemetry", &anim);
         let mut out = io::stdout();
         let _ = write!(out, "\x1b[H{}\x1b[J", frame);
         let _ = out.flush();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -106,12 +151,26 @@ pub async fn run_remote_monitor(url: String, demo: bool) -> Result<()> {
         let snap = build_demo_snapshot();
         let w = terminal_width();
         if is_tty_stdout() {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let sh_c = shutdown.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                sh_c.store(true, Ordering::Relaxed);
+            });
             let _guard = TermGuard::enter();
-            let frame = render_dashboard(&snap, w, "Demo preview · Ctrl+C to exit");
-            let mut out = io::stdout();
-            let _ = write!(out, "\x1b[H{}\x1b[J", frame);
-            let _ = out.flush();
-            let _ = tokio::signal::ctrl_c().await;
+            let mut anim = TortoiseAnim::default();
+            loop {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let cur_w = terminal_width();
+                let frame = render_dashboard_with_anim(&snap, cur_w, "Demo preview · Ctrl+C to exit", &anim);
+                let mut out = io::stdout();
+                let _ = write!(out, "\x1b[H{}\x1b[J", frame);
+                let _ = out.flush();
+                anim.advance(TortoiseAnim::effective_speed(&snap), 0.10);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             return Ok(());
         } else {
             // Non-TTY print once (great for scripting/verification)
@@ -130,25 +189,52 @@ pub async fn run_remote_monitor(url: String, demo: bool) -> Result<()> {
 
     let _guard = TermGuard::enter();
     let footer = format!("Connected to {} · Ctrl+C to exit", url);
+    let mut anim = TortoiseAnim { pos: 0.0, phase: 0.0, idle_ticks: 0 };
+    let mut last_snap: Option<TelemetrySnapshot> = None;
+    let mut last_err: String = "connecting...".to_string();
+    let mut tick: u64 = 0;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        if tick % 5 == 0 {
+            match fetch_telemetry_json(&host, port, &path).await {
+                Ok(snap) => last_snap = Some(snap),
+                Err(e) => {
+                    last_snap = None;
+                    last_err = e.to_string();
+                }
+            }
+        }
         let w = terminal_width();
-        let frame = match fetch_telemetry_json(&host, port, &path).await {
-            Ok(snap) => render_dashboard(&snap, w, &footer),
-            Err(e) => render_waiting(&url, &e.to_string(), w),
+        let frame = match &last_snap {
+            Some(snap) => {
+                anim.advance(TortoiseAnim::effective_speed(snap), 0.10);
+                render_dashboard_with_anim(snap, w, &footer, &anim)
+            }
+            None => render_waiting(&url, &last_err, w),
         };
         let mut out = io::stdout();
         let _ = write!(out, "\x1b[H{}\x1b[J", frame);
         let _ = out.flush();
-        tokio::time::sleep(Duration::from_millis(750)).await;
+        tick = tick.wrapping_add(1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Ok(())
 }
 
 /// Render one complete frame of the Rosa Terminal Dashboard.
 pub fn render_dashboard(snap: &TelemetrySnapshot, total_w: usize, footer_hint: &str) -> String {
+    render_dashboard_with_anim(snap, total_w, footer_hint, &TortoiseAnim::default())
+}
+
+/// Render one complete frame of the Rosa Terminal Dashboard with animated tortoise state.
+pub fn render_dashboard_with_anim(
+    snap: &TelemetrySnapshot,
+    total_w: usize,
+    footer_hint: &str,
+    anim: &TortoiseAnim,
+) -> String {
     let w = total_w.clamp(80, 136);
     let inner = w - 2;
     let mut out = String::with_capacity(8192);
@@ -463,9 +549,107 @@ pub fn render_dashboard(snap: &TelemetrySnapshot, total_w: usize, footer_hint: &
     }
     out.push_str(&format!("{}╰{}╯{}\n", ROSE_BORDER, "─".repeat(inner), RST));
 
+    // Animated speed-reactive Tortoise Track
+    render_tortoise_track(&mut out, w, snap, anim);
+
     // Footer
     out.push_str(&format!(" {}◆{} {}{}{}\n", ROSE_BRIGHT, RST, MUTED_FG, footer_hint, RST));
     out
+}
+
+fn render_tortoise_track(
+    out: &mut String,
+    total_w: usize,
+    snap: &TelemetrySnapshot,
+    anim: &TortoiseAnim,
+) {
+    let speed = TortoiseAnim::effective_speed(snap);
+    let is_prefill = snap.banner.state == "prefilling" && snap.decode_tok_s_now <= 0.5;
+
+    let (pace_label, pace_color, pace_val) = if speed <= 0.5 {
+        ("IDLE", MUTED_FG, "0.0 tok/s".to_string())
+    } else if is_prefill {
+        ("PREFILL", AMBER_FG, format!("{:.0} tok/s", snap.prefill_tok_s_now))
+    } else if speed >= 160.0 {
+        ("TURBO", AMBER_FG, format!("{:.1} tok/s", speed))
+    } else if speed >= 90.0 {
+        ("SPRINT", ROSE_BRIGHT, format!("{:.1} tok/s", speed))
+    } else {
+        ("CRUISE", ROSE_CORAL, format!("{:.1} tok/s", speed))
+    };
+
+    let badge_plain = format!(" {} · {} ", pace_label, pace_val);
+    let badge_w = badge_plain.chars().count();
+    let track_w = total_w.saturating_sub(badge_w + 3).max(16);
+    let sprite_w = 7usize; // "╭─◈─╮o>"
+    let span = track_w.saturating_sub(sprite_w).max(1);
+    let x = (anim.pos as usize) % span;
+
+    // Speed trail behind tortoise (up to 4 chars)
+    let (trail_str, trail_len) = if speed >= 160.0 {
+        (format!("{}···{}»{}", AMBER_FG, ROSE_CORAL, RST), 4usize)
+    } else if speed >= 90.0 {
+        (format!("{}··{}»{}", ROSE_CORAL, ROSE_BRIGHT, RST), 3usize)
+    } else if speed >= 20.0 {
+        (format!("{}·{}", DIM_FG, RST), 1usize)
+    } else {
+        (String::new(), 0usize)
+    };
+
+    let use_trail = trail_len > 0 && x >= trail_len;
+    let lead_spaces = if use_trail { x - trail_len } else { x };
+    let after_spaces = track_w.saturating_sub(x + sprite_w);
+
+    let (shell_mid_color, head_str) = if speed <= 0.5 {
+        let z = if (anim.idle_ticks / 8) % 2 == 0 { "z" } else { "Z" };
+        (MUTED_FG, format!("{}_{}{}{}", MINT_FG, DIM_FG, z, RST))
+    } else if speed >= 160.0 {
+        (AMBER_FG, format!("{}{}o>{}", BOLD, MINT_FG, RST))
+    } else if speed >= 90.0 {
+        (ROSE_BLUSH, format!("{}o>{}", MINT_FG, RST))
+    } else {
+        (ROSE_BLUSH, format!("{}o {}", MINT_FG, RST))
+    };
+
+    let top_line = format!(
+        " {}{}{}{}╭─{}◈{}─╮{}{}{}{}{}{}{}{} · {}{}{}\n",
+        " ".repeat(lead_spaces),
+        if use_trail { trail_str.as_str() } else { "" },
+        ROSE_BRIGHT, BOLD,
+        shell_mid_color, ROSE_BRIGHT,
+        RST,
+        head_str,
+        " ".repeat(after_spaces),
+        " ",
+        BOLD, pace_color, pace_label, RST,
+        TEXT_FG, pace_val, RST,
+    );
+
+    let step = (anim.phase as usize) % 4;
+    let legs = if speed <= 0.5 {
+        format!("{}┴{}───{}┴{}", MINT_FG, DIM_FG, MINT_FG, RST)
+    } else {
+        match step {
+            0 => format!("{}/{}───{}\\{}", MINT_FG, DIM_FG, MINT_FG, RST),
+            1 => format!("{}│{}───{}│{}", MINT_FG, DIM_FG, MINT_FG, RST),
+            2 => format!("{}\\{}───{}/{}", MINT_FG, DIM_FG, MINT_FG, RST),
+            _ => format!("{}│{}───{}│{}", MINT_FG, DIM_FG, MINT_FG, RST),
+        }
+    };
+
+    let bot_after = track_w.saturating_sub(x + 5);
+    let bot_line = format!(
+        " {}{}{}{}{}{}\n",
+        DIM_FG,
+        "─".repeat(x),
+        legs,
+        DIM_FG,
+        "─".repeat(bot_after),
+        RST,
+    );
+
+    out.push_str(&top_line);
+    out.push_str(&bot_line);
 }
 
 fn render_waiting(url: &str, err: &str, total_w: usize) -> String {
