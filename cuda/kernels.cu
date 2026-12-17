@@ -11,6 +11,7 @@
 #include <float.h>
 
 static cudaStream_t g_stream = nullptr;
+extern "C" cudaStream_t tortoise_get_stream() { return g_stream; }
 
 __device__ __forceinline__ float2 fp4x2_to_float2(uint8_t packed) {
     __half2_raw h2 = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)packed, __NV_E2M1);
@@ -2091,8 +2092,119 @@ __global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k2560_kernel(
     }
 }
 
-// Pass 2: Rescore 1024 screened candidates + 40 control tokens (248040..248080) in exact BF16!
-template<int M_VAL, int K_DIM = 2048>
+// Q2 LM-head screening for K=3072 (NemoChonk-Nano-95B / Mistral 5): 768 bytes/row = 192 uint32 = 6 coalesced 128B warp loads
+template<int M_VAL>
+__global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M_VAL, 3072]
+    const uint8_t* __restrict__ W_q2,         // [N, 768]
+    const __nv_bfloat16* __restrict__ W_sc,   // [N, 48]
+    float* __restrict__ y,                    // [M_VAL, N]
+    int32_t* __restrict__ cand_ids,           // [M_VAL, 1024]
+    int N
+) {
+    constexpr int NUM_BLOCKS = 512;
+    constexpr int WARPS = 8;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    // Transposed s_x[M_VAL][32][48]: j in 0..31, g in 0..47 (M=4 -> 24,576 B <= 48 KB SMEM)
+    __shared__ __nv_bfloat162 s_x[M_VAL][32][48];
+    __shared__ float s_bv0[WARPS][M_VAL];
+    __shared__ float s_bv1[WARPS][M_VAL];
+    __shared__ int32_t s_bi0[WARPS][M_VAL];
+    __shared__ int32_t s_bi1[WARPS][M_VAL];
+    {
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x);
+        constexpr int TOTAL_PAIRS = M_VAL * 1536;
+        for (int idx = threadIdx.x; idx < TOTAL_PAIRS; idx += blockDim.x) {
+            int m = idx / 1536;
+            int rem = idx - m * 1536;
+            int g = rem >> 5;  // 0..47
+            int j = rem & 31;  // 0..31
+            s_x[m][j][g] = x2[idx];
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int m = 0; m < M_VAL; ++m) {
+                s_bv0[wid][m] = -1e30f; s_bv1[wid][m] = -1e30f;
+                s_bi0[wid][m] = 0;      s_bi1[wid][m] = 0;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int row = blockIdx.x * WARPS + wid; row < N; row += NUM_BLOCKS * WARPS) {
+        // 768 bytes/row = 192 uint32_t = 6 coalesced 128B warp loads (32 lanes x 6 iters, ZERO idle lanes!)
+        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(W_q2 + (size_t)row * 768);
+        const __nv_bfloat16* sc_row = W_sc + (size_t)row * 48;
+
+        float acc[M_VAL];
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
+
+        #pragma unroll 1
+        for (int w = 0; w < 6; ++w) {
+            int u_idx = w * 32 + lane; // 0..191
+            int g = u_idx >> 2;        // 0..47 (group of 64)
+            int jj_base = (u_idx & 3) << 3; // 0, 8, 16, 24
+            uint32_t bits = w_u32[u_idx];
+            float sc = __bfloat162float(sc_row[g]);
+
+            float dot[M_VAL];
+            #pragma unroll
+            for (int m = 0; m < M_VAL; ++m) dot[m] = 0.0f;
+
+            #pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                float2 wf = unpack_q2_pair_f32(bits);
+                bits >>= 4;
+                int jj = jj_base + j;
+                #pragma unroll
+                for (int m = 0; m < M_VAL; ++m) {
+                    float2 xf = __bfloat1622float2(s_x[m][jj][g]);
+                    dot[m] = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot[m]));
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < M_VAL; ++m) acc[m] = fmaf(dot[m], sc, acc[m]);
+        }
+
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) {
+            float val = warp_reduce_sum(acc[m]);
+            if (lane == 0) {
+                y[(size_t)m * N + row] = val - 1000.0f;
+                float bv0 = s_bv0[wid][m];
+                if (val > bv0) {
+                    s_bv1[wid][m] = bv0; s_bi1[wid][m] = s_bi0[wid][m];
+                    s_bv0[wid][m] = val; s_bi0[wid][m] = row;
+                } else if (val > s_bv1[wid][m]) {
+                    s_bv1[wid][m] = val; s_bi1[wid][m] = row;
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x < M_VAL) {
+        int m = threadIdx.x;
+        float bv0 = -1e30f, bv1 = -1e30f;
+        int32_t bi0 = 0, bi1 = 0;
+        for (int w = 0; w < WARPS; ++w) {
+            float v0 = s_bv0[w][m]; int32_t i0 = s_bi0[w][m];
+            if (v0 > bv0) { bv1 = bv0; bi1 = bi0; bv0 = v0; bi0 = i0; }
+            else if (v0 > bv1) { bv1 = v0; bi1 = i0; }
+            float v1 = s_bv1[w][m]; int32_t i1 = s_bi1[w][m];
+            if (v1 > bv0) { bv1 = bv0; bi1 = bi0; bv0 = v1; bi0 = i1; }
+            else if (v1 > bv1) { bv1 = v1; bi1 = i1; }
+        }
+        cand_ids[(size_t)m * 1024 + blockIdx.x * 2 + 0] = bi0;
+        cand_ids[(size_t)m * 1024 + blockIdx.x * 2 + 1] = bi1;
+    }
+}
+
+// Pass 2: Rescore 1024 screened candidates + 40 control tokens in exact BF16!
+template<int M_VAL, int K_DIM = 2048, int CTRL_START = 248040>
 __global__ void bf16_lmhead_rescore_k2048_kernel(
     const __nv_bfloat16* __restrict__ x,      // [M_VAL, K_DIM]
     const __nv_bfloat16* __restrict__ W_bf16, // [N, K_DIM]
@@ -2101,10 +2213,9 @@ __global__ void bf16_lmhead_rescore_k2048_kernel(
     int N
 ) {
     constexpr int NUM_CANDS = 1024;
-    constexpr int CTRL_START = 248040;
     constexpr int NUM_CTRL = 40;
     constexpr int TOTAL = NUM_CANDS + NUM_CTRL; // 1064
-    constexpr int K_VEC = K_DIM >> 3;           // 256 for K=2048, 320 for K=2560
+    constexpr int K_VEC = K_DIM >> 3;           // 256 for K=2048, 320 for K=2560, 384 for K=3072
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -6846,6 +6957,27 @@ void launch_q2_bf16_lmhead_rescore_k2560(
         default: break;
     }
 #undef DISPATCH_Q2_LM2560
+}
+
+void launch_q2_bf16_lmhead_rescore_k3072(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, float* y_f32, int M, int N
+) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
+    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
+#define DISPATCH_Q2_LM3072(M_VAL) do { \
+    q2_lmhead_screen_k3072_kernel<M_VAL><<<512, 256, 0, g_stream>>>(x, W_q2, sc, y_f32, cand_ids_scratch, N); \
+    bf16_lmhead_rescore_k2048_kernel<M_VAL, 3072, 0><<<(1064 + 7) / 8, 256, 0, g_stream>>>(x, wb, cand_ids_scratch, y_f32, N); \
+} while (0)
+    switch (M) {
+        case 1: DISPATCH_Q2_LM3072(1); break;
+        case 2: DISPATCH_Q2_LM3072(2); break;
+        case 3: DISPATCH_Q2_LM3072(3); break;
+        case 4: DISPATCH_Q2_LM3072(4); break;
+        default: break;
+    }
+#undef DISPATCH_Q2_LM3072
 }
 
 void launch_quantize_bf16_to_nvfp4_group16(const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_fp8, float* dst_row_scale, int N, int K) {
