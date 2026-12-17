@@ -226,28 +226,65 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             return crate::nemochonk_api::run_nemo_selftest(&mut inner, &tokenizer);
         }
         let model_name = "nemochonk-nano-95b-a7b-preview".to_string();
+        let num_slots = args.max_slots.clamp(1, 4);
+        let max_ctx = inner.cache.max_ctx;
+        let dim_bytes = inner.model.config().dim * 2;
+        let mut free_slots = Vec::with_capacity(num_slots);
+        let mut slot_snaps = Vec::with_capacity(num_slots);
+        // Reuse inner.cache as slot 0, allocate additional slots 1..num_slots
+        let crate::nemochonk_api::NemoServerInner { model, cublas, cache: slot0_cache, ws } = inner;
+        free_slots.push(crate::nemochonk_api::NemoSlot {
+            id: 0,
+            cache: slot0_cache,
+            last_hidden: cuda::DeviceBuf::alloc(dim_bytes)?,
+        });
+        for id in 1..num_slots {
+            free_slots.push(crate::nemochonk_api::NemoSlot {
+                id,
+                cache: arch::nemochonk::NemoSessionCache::alloc(model.config(), max_ctx)?,
+                last_hidden: cuda::DeviceBuf::alloc(dim_bytes)?,
+            });
+        }
+        // Pop order: reverse so slot 0 is acquired first
+        free_slots.reverse();
+        for id in 0..num_slots {
+            slot_snaps.push(crate::telemetry::SlotSnapshot {
+                id,
+                busy: false,
+                seq_len: 0,
+                max_ctx,
+                resp_id: None,
+                output_tokens: 0,
+                max_output_tokens: 0,
+            });
+        }
         let telemetry = Telemetry::new(
             model_name.clone(),
             "MTP-3".to_string(),
             3,
             args.host.clone(),
             args.port,
-            1,
-            inner.cache.max_ctx,
+            num_slots,
+            max_ctx,
         );
         let state = Arc::new(crate::nemochonk_api::NemoAppState {
-            inner: tokio::sync::Mutex::new(inner),
+            gpu: tokio::sync::Mutex::new(crate::nemochonk_api::NemoGpu { model, cublas, ws }),
+            free_slots: std::sync::Mutex::new(free_slots),
+            slot_sem: tokio::sync::Semaphore::new(num_slots),
+            slot_snaps: std::sync::Mutex::new(slot_snaps),
+            prefix_cache: std::sync::Mutex::new(Vec::new()),
             tokenizer,
             model_name: model_name.clone(),
             telemetry,
             in_flight: std::sync::atomic::AtomicUsize::new(0),
         });
+        state.publish_slots("idle", 0.0);
         let app = crate::nemochonk_api::build_nemo_router(state);
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(
-            "NemoChonk-Nano-95B listening on http://{} (POST /v1/chat/completions, POST /v1/completions, GET /v1/models, GET /v1/telemetry)",
-            addr
+            "NemoChonk-Nano-95B listening on http://{} ({} slots, prefix cache ON; /v1/chat/completions, /v1/completions, /v1/models, /v1/telemetry)",
+            addr, num_slots
         );
         if show_ready_card {
             cli::print_ready_card(&args.host, args.port, &model_name);

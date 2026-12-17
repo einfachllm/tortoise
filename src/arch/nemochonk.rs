@@ -476,6 +476,7 @@ pub struct NemoSessionCache {
 
 pub struct NemoCacheSnapshot {
     pub seq_len: usize,
+    pub mtp_seq_len: usize,
     pub data: DeviceBuf,
 }
 
@@ -584,12 +585,16 @@ impl NemoSessionCache {
 
     pub fn snapshot(&self) -> Result<NemoCacheSnapshot> {
         let kv_used = self.seq_len * self.dsa_head_dim * 2;
+        let idx_used = self.seq_len * self.dsa_idx_dim * 2;
+        let mtp_used = self.mtp_seq_len * self.dsa_head_dim * 2;
         let mut total = 0usize;
         for b in &self.gdp_ssm { total += b.len_bytes(); }
         for b in &self.gdp_conv_q { total += b.len_bytes(); }
         for b in &self.gdp_conv_k { total += b.len_bytes(); }
         for b in &self.gdp_conv_v { total += b.len_bytes(); }
         total += self.dsa_k.len() * kv_used * 2;
+        total += self.dsa_idx_k.len() * idx_used;
+        total += mtp_used * 2;
 
         let buf = DeviceBuf::alloc(total.max(16))?;
         let mut off = 0usize;
@@ -610,12 +615,25 @@ impl NemoSessionCache {
                     off += kv_used;
                 }
             }
+            if idx_used > 0 {
+                for b in &self.dsa_idx_k {
+                    b.copy_to_raw_device(base.add(off) as *mut std::ffi::c_void, idx_used)?;
+                    off += idx_used;
+                }
+            }
+            if mtp_used > 0 {
+                self.mtp_k.copy_to_raw_device(base.add(off) as *mut std::ffi::c_void, mtp_used)?;
+                off += mtp_used;
+                self.mtp_v.copy_to_raw_device(base.add(off) as *mut std::ffi::c_void, mtp_used)?;
+            }
         }
-        Ok(NemoCacheSnapshot { seq_len: self.seq_len, data: buf })
+        Ok(NemoCacheSnapshot { seq_len: self.seq_len, mtp_seq_len: self.mtp_seq_len, data: buf })
     }
 
     pub fn restore(&mut self, snap: &NemoCacheSnapshot) -> Result<()> {
         let kv_used = snap.seq_len * self.dsa_head_dim * 2;
+        let idx_used = snap.seq_len * self.dsa_idx_dim * 2;
+        let mtp_used = snap.mtp_seq_len * self.dsa_head_dim * 2;
         let mut off = 0usize;
         let base = snap.data.as_u8_ptr();
         unsafe {
@@ -634,8 +652,20 @@ impl NemoSessionCache {
                     off += kv_used;
                 }
             }
+            if idx_used > 0 {
+                for b in &self.dsa_idx_k {
+                    b.copy_from_raw_device(base.add(off) as *const std::ffi::c_void, idx_used)?;
+                    off += idx_used;
+                }
+            }
+            if mtp_used > 0 {
+                self.mtp_k.copy_from_raw_device(base.add(off) as *const std::ffi::c_void, mtp_used)?;
+                off += mtp_used;
+                self.mtp_v.copy_from_raw_device(base.add(off) as *const std::ffi::c_void, mtp_used)?;
+            }
         }
         self.seq_len = snap.seq_len;
+        self.mtp_seq_len = snap.mtp_seq_len;
         Ok(())
     }
 }
