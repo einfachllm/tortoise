@@ -3,8 +3,9 @@ use half::bf16;
 use rand::Rng;
 use rustc_hash::FxHashMap;
 use std::ffi::c_void;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use tracing::info;
 
@@ -105,6 +106,245 @@ fn build_fp8_e4m3_bf16_lut(scale: f32) -> [u16; 256] {
     out
 }
 
+const PLE_NF4_MAGIC: &[u8; 8] = b"TORTPLE4";
+const PLE_NF4_HEADER_BYTES: usize = 64;
+const PLE_NF4_LEVELS: [f32; 16] = [
+    -1.0,
+    -0.6961928,
+    -0.52507305,
+    -0.39491749,
+    -0.28444138,
+    -0.18477343,
+    -0.09105004,
+    0.0,
+    0.0795803,
+    0.1609302,
+    0.2461123,
+    0.33791524,
+    0.44070983,
+    0.562617,
+    0.72295684,
+    1.0,
+];
+
+#[inline(always)]
+fn quantize_nf4_unit(v: f32) -> u8 {
+    if v < 0.03979015 {
+        if v < -0.33967944 {
+            if v < -0.61063293 {
+                if v < -0.8480964 { 0 } else { 1 }
+            } else if v < -0.45999527 {
+                2
+            } else {
+                3
+            }
+        } else if v < -0.13791174 {
+            if v < -0.2346074 { 4 } else { 5 }
+        } else if v < -0.04552502 {
+            6
+        } else {
+            7
+        }
+    } else if v < 0.38931254 {
+        if v < 0.20352125 {
+            if v < 0.12025525 { 8 } else { 9 }
+        } else if v < 0.29201377 {
+            10
+        } else {
+            11
+        }
+    } else if v < 0.64278692 {
+        if v < 0.50166342 { 12 } else { 13 }
+    } else if v < 0.86147842 {
+        14
+    } else {
+        15
+    }
+}
+
+// 0 = unset (default true), 1 = force false (FP8), 2 = force true (Q4/NF4)
+static PLE_Q4_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static KV_Q4_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_ple_q4_enabled(enabled: bool) {
+    PLE_Q4_OVERRIDE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+pub fn set_kv_q4_enabled(enabled: bool) {
+    KV_Q4_OVERRIDE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+pub fn ple_q4_enabled() -> bool {
+    if let Ok(v) = std::env::var("TORTOISE_PLE_Q4") {
+        return !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "fp8" | "off" | "no"
+        );
+    }
+    match PLE_Q4_OVERRIDE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => true, // Default: 4-bit NF4 PLE Engram (lossless NLL, -9.24 GiB RAM)
+    }
+}
+
+pub fn kv_q4_enabled() -> bool {
+    if let Ok(v) = std::env::var("TORTOISE_KV_Q4") {
+        return !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "fp8" | "off" | "no"
+        );
+    }
+    match KV_Q4_OVERRIDE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => false, // Default: FP8 QSA KV (preserves 10/12 Quality & full DFlash2 speed); opt-in --kv-dtype q4 for -50% KV VRAM
+    }
+}
+
+fn validate_ple_nf4_header(
+    mmap: &memmap2::Mmap,
+    shard_rows: usize,
+    head_dim: usize,
+    ngram_scale: f32,
+) -> bool {
+    let row_stride = 2 + head_dim / 2;
+    let expected_len = PLE_NF4_HEADER_BYTES + PLE_NGRAM_SHARDS * shard_rows * row_stride;
+    if mmap.len() != expected_len || mmap.len() < PLE_NF4_HEADER_BYTES {
+        return false;
+    }
+    if &mmap[0..8] != PLE_NF4_MAGIC {
+        return false;
+    }
+    let version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
+    let num_shards = u32::from_le_bytes(mmap[12..16].try_into().unwrap());
+    let f_shard_rows = u64::from_le_bytes(mmap[16..24].try_into().unwrap()) as usize;
+    let f_head_dim = u64::from_le_bytes(mmap[24..32].try_into().unwrap()) as usize;
+    let f_scale_bits = u32::from_le_bytes(mmap[32..36].try_into().unwrap());
+    version == 1
+        && num_shards as usize == PLE_NGRAM_SHARDS
+        && f_shard_rows == shard_rows
+        && f_head_dim == head_dim
+        && f_scale_bits == ngram_scale.to_bits()
+}
+
+fn load_or_build_ple_nf4(
+    model_dir: &Path,
+    st: &ShardedSafeTensors,
+    shard_locs: &[(usize, usize, usize); PLE_NGRAM_SHARDS],
+    shard_rows: usize,
+    head_dim: usize,
+    ngram_scale: f32,
+) -> Result<(memmap2::Mmap, usize, PathBuf)> {
+    anyhow::ensure!(head_dim % 2 == 0, "PLE NF4 requires even head_dim, got {}", head_dim);
+    let row_stride = 2 + head_dim / 2;
+    let cache_path = model_dir.join("ple_ngram_nf4.bin");
+
+    if let Ok(file) = File::open(&cache_path) {
+        if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+            if validate_ple_nf4_header(&mmap, shard_rows, head_dim, ngram_scale) {
+                info!(
+                    "Loaded cached 4-bit NF4 PLE Engram table from {} ({:.2} GiB)",
+                    cache_path.display(),
+                    mmap.len() as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+                return Ok((mmap, row_stride, cache_path));
+            }
+        }
+    }
+
+    let total_rows = PLE_NGRAM_SHARDS * shard_rows;
+    let total_bytes = PLE_NF4_HEADER_BYTES + total_rows * row_stride;
+    let tmp_path = model_dir.join("ple_ngram_nf4.bin.tmp");
+    let t0 = std::time::Instant::now();
+    info!(
+        "Building 4-bit NF4 PLE Engram cache at {} ({:.2} GiB from 128 FP8 shards, one-time)...",
+        cache_path.display(),
+        total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    file.set_len(total_bytes as u64)?;
+    let mut mmap_mut = unsafe { memmap2::MmapMut::map_mut(&file)? };
+
+    // Write 64-byte header
+    mmap_mut[0..PLE_NF4_HEADER_BYTES].fill(0);
+    mmap_mut[0..8].copy_from_slice(PLE_NF4_MAGIC);
+    mmap_mut[8..12].copy_from_slice(&1u32.to_le_bytes());
+    mmap_mut[12..16].copy_from_slice(&(PLE_NGRAM_SHARDS as u32).to_le_bytes());
+    mmap_mut[16..24].copy_from_slice(&(shard_rows as u64).to_le_bytes());
+    mmap_mut[24..32].copy_from_slice(&(head_dim as u64).to_le_bytes());
+    mmap_mut[32..36].copy_from_slice(&ngram_scale.to_bits().to_le_bytes());
+
+    let fp8_f32_lut = build_fp8_e4m3_lut();
+    let body_ptr = unsafe { mmap_mut.as_mut_ptr().add(PLE_NF4_HEADER_BYTES) } as usize;
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(20))
+        .unwrap_or(8);
+
+    std::thread::scope(|scope| {
+        for tid in 0..n_threads {
+            scope.spawn(move || {
+                let mut row_vals = vec![0.0f32; head_dim];
+                let mut s = tid;
+                while s < PLE_NGRAM_SHARDS {
+                    let src = st.get_slice_by_loc(shard_locs[s]);
+                    let shard_dst_base =
+                        (body_ptr as *mut u8).wrapping_add(s * shard_rows * row_stride);
+                    for r in 0..shard_rows {
+                        let s_row = &src[r * head_dim..(r + 1) * head_dim];
+                        let mut amax = 0.0f32;
+                        for d in 0..head_dim {
+                            let v = fp8_f32_lut[s_row[d] as usize];
+                            row_vals[d] = v;
+                            let av = v.abs();
+                            if av > amax {
+                                amax = av;
+                            }
+                        }
+                        let inv_amax = if amax > 1e-12 { 1.0f32 / amax } else { 0.0f32 };
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                shard_dst_base.add(r * row_stride),
+                                row_stride,
+                            )
+                        };
+                        let scale_bits = bf16::from_f32(amax * ngram_scale).to_bits();
+                        dst[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+                        for j in 0..(head_dim / 2) {
+                            let q0 = quantize_nf4_unit(row_vals[j * 2] * inv_amax);
+                            let q1 = quantize_nf4_unit(row_vals[j * 2 + 1] * inv_amax);
+                            dst[2 + j] = q0 | (q1 << 4);
+                        }
+                    }
+                    s += n_threads;
+                }
+            });
+        }
+    });
+
+    mmap_mut.flush()?;
+    drop(mmap_mut);
+    drop(file);
+    std::fs::rename(&tmp_path, &cache_path)?;
+    let dt = t0.elapsed().as_secs_f64();
+    info!(
+        "Built 4-bit NF4 PLE Engram cache in {:.2} s ({:.2} GiB, saved {:.2} GiB vs FP8)",
+        dt,
+        total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        (PLE_NGRAM_SHARDS * shard_rows * head_dim - total_bytes) as f64
+            / (1024.0 * 1024.0 * 1024.0),
+    );
+    let ro_file = File::open(&cache_path)?;
+    let mmap = unsafe { memmap2::Mmap::map(&ro_file)? };
+    Ok((mmap, row_stride, cache_path))
+}
+
 #[derive(Clone, Copy)]
 struct PleGatherJob {
     st: usize,       // *const ShardedSafeTensors
@@ -186,6 +426,37 @@ impl PleWorkerPool {
         let total_tasks = job.t_len * 16;
 
         let mut task = tid;
+        if let Some(ref nf4_mmap) = ple.nf4_mmap {
+            let row_stride = ple.nf4_row_stride;
+            let base = nf4_mmap.as_ptr().add(PLE_NF4_HEADER_BYTES);
+            let half_dim = head_dim >> 1;
+            while task < total_tasks {
+                let ti = task >> 4;
+                let h = task & 15;
+                let (mix2, mix3) = mixes[ti];
+                let mixed = if h < 8 { mix2 } else { mix3 };
+                let rem = mixed.rem_euclid(sizes[h]);
+                let global_row = (rem + offs[h]) as usize;
+                let row = std::slice::from_raw_parts(base.add(global_row * row_stride), row_stride);
+                let scale = bf16::from_bits(u16::from_le_bytes([row[0], row[1]])).to_f32();
+                let mut rlut = [0u16; 16];
+                for k in 0..16 {
+                    rlut[k] = bf16::from_f32(PLE_NF4_LEVELS[k] * scale).to_bits();
+                }
+                let dst_h = std::slice::from_raw_parts_mut(
+                    out_ptr.add(ti * job.h_dim + h * head_dim),
+                    head_dim,
+                );
+                let packed = &row[2..];
+                for j in 0..half_dim {
+                    let b = packed[j];
+                    dst_h[j * 2] = rlut[(b & 0x0F) as usize];
+                    dst_h[j * 2 + 1] = rlut[(b >> 4) as usize];
+                }
+                task += num_threads;
+            }
+            return;
+        }
         while task < total_tasks {
             let ti = task >> 4;
             let h = task & 15;
@@ -289,6 +560,8 @@ pub struct PleWeights {
     pub ngram_scale: f32,
     pub fp8_bf16_lut: [u16; 256],
     pub shard_locs: [(usize, usize, usize); PLE_NGRAM_SHARDS],
+    pub nf4_mmap: Option<memmap2::Mmap>,
+    pub nf4_row_stride: usize,
     pub pool: PleWorkerPool,
     pub key_proj: LinearWeight,     // [hc_dim, h]
     pub value_proj: LinearWeight,   // [h, h]
@@ -443,6 +716,19 @@ impl Qwen4Model {
             let name = format!("{}.ple_embedding.ngram_embedding.shard_{}.weight", ple_p, s);
             shard_locs[s] = st.get_tensor_loc(&name)?;
         }
+        let (nf4_mmap, nf4_row_stride) = if ple_q4_enabled() {
+            let (mmap, stride, _) = load_or_build_ple_nf4(
+                model_dir,
+                &st,
+                &shard_locs,
+                ple_shard_rows,
+                ple_head_dim,
+                ngram_scale,
+            )?;
+            (Some(mmap), stride)
+        } else {
+            (None, 0)
+        };
         let ple_threads = std::thread::available_parallelism()
             .map(|n| n.get().min(16))
             .unwrap_or(8);
@@ -456,6 +742,8 @@ impl Qwen4Model {
             ngram_scale,
             fp8_bf16_lut: build_fp8_e4m3_bf16_lut(ngram_scale),
             shard_locs,
+            nf4_mmap,
+            nf4_row_stride,
             pool: PleWorkerPool::new(ple_threads),
             key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_sched.for_ple())?,
             value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_sched.for_ple())?,
@@ -684,9 +972,13 @@ impl Qwen4Model {
             }
         }
         sync()?;
-        // Auto-prewarm PLE FP8 n-gram shards into Linux page cache when plenty of RAM is free
+        // Auto-prewarm PLE n-gram table into Linux page cache when plenty of RAM is free
         // (eliminates 3-19 ms/step random 4 KiB NVMe page faults during speculative decode!).
-        let ple_total_bytes: usize = ple.shard_locs.iter().map(|loc| loc.2 - loc.1).sum();
+        let ple_total_bytes: usize = if let Some(ref mmap) = ple.nf4_mmap {
+            mmap.len()
+        } else {
+            ple.shard_locs.iter().map(|loc| loc.2 - loc.1).sum()
+        };
         let mem_avail_bytes: usize = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| {
@@ -707,42 +999,76 @@ impl Qwen4Model {
         if should_warm && ple_total_bytes > 0 {
             let t_warm = std::time::Instant::now();
             let n_threads = 8usize;
-            let st_ref = &st;
-            let locs = &ple.shard_locs;
-            std::thread::scope(|scope| {
-                for tid in 0..n_threads {
-                    scope.spawn(move || {
-                        let mut acc = 0u8;
-                        let mut s = tid;
-                        while s < PLE_NGRAM_SHARDS {
-                            let loc = locs[s];
-                            let _ = st_ref.advise_willneed(loc);
-                            let slice = st_ref.get_slice_by_loc(loc);
-                            let mut off = 0usize;
-                            while off < slice.len() {
-                                acc ^= slice[off];
+            if let Some(ref nf4_mmap) = ple.nf4_mmap {
+                let _ = nf4_mmap.advise(memmap2::Advice::Sequential);
+                let _ = nf4_mmap.advise(memmap2::Advice::WillNeed);
+                let data: &[u8] = &nf4_mmap[..];
+                let chunk = (data.len() + n_threads - 1) / n_threads;
+                std::thread::scope(|scope| {
+                    for tid in 0..n_threads {
+                        scope.spawn(move || {
+                            let start = tid * chunk;
+                            let end = (start + chunk).min(data.len());
+                            let mut acc = 0u8;
+                            let mut off = start;
+                            while off < end {
+                                acc ^= data[off];
                                 off += 4096;
                             }
-                            s += n_threads;
-                        }
-                        std::hint::black_box(acc);
-                    });
-                }
-            });
+                            std::hint::black_box(acc);
+                        });
+                    }
+                });
+            } else {
+                let st_ref = &st;
+                let locs = &ple.shard_locs;
+                std::thread::scope(|scope| {
+                    for tid in 0..n_threads {
+                        scope.spawn(move || {
+                            let mut acc = 0u8;
+                            let mut s = tid;
+                            while s < PLE_NGRAM_SHARDS {
+                                let loc = locs[s];
+                                let _ = st_ref.advise_willneed(loc);
+                                let slice = st_ref.get_slice_by_loc(loc);
+                                let mut off = 0usize;
+                                while off < slice.len() {
+                                    acc ^= slice[off];
+                                    off += 4096;
+                                }
+                                s += n_threads;
+                            }
+                            std::hint::black_box(acc);
+                        });
+                    }
+                });
+            }
             let dt = t_warm.elapsed().as_secs_f64();
             info!(
-                "Pre-warmed {:.2} GiB PLE n-gram shards into RAM page cache in {:.2} s ({:.2} GB/s, MemAvailable was {:.1} GiB)",
+                "Pre-warmed {:.2} GiB PLE {} n-gram table into RAM page cache in {:.2} s ({:.2} GB/s, MemAvailable was {:.1} GiB)",
                 ple_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                if ple.nf4_mmap.is_some() { "NF4" } else { "FP8" },
                 dt,
                 if dt > 0.0 { (ple_total_bytes as f64 / 1e9) / dt } else { 0.0 },
                 mem_avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
+        } else if let Some(ref nf4_mmap) = ple.nf4_mmap {
+            let _ = nf4_mmap.advise(memmap2::Advice::Random);
         } else {
             for &loc in &ple.shard_locs {
                 let _ = st.advise_random(loc);
             }
         }
-        info!("{} loaded successfully (storage={:?}, dense={:?}, lm_head={:?}, hc={:?})", config.model_type, expert_storage, dense_sched, lm_head_dtype, hc_dtype);
+        info!(
+            "{} loaded successfully (storage={:?}, dense={:?}, lm_head={:?}, hc={:?}, ple={}, kv={})",
+            config.model_type,
+            expert_storage,
+            dense_sched,
+            lm_head_dtype,
+            hc_dtype,
+            if ple.nf4_mmap.is_some() { "NF4" } else { "FP8" },
+            if kv_q4_enabled() { "Q4" } else { "FP8" },
+        );
         Ok(Self {
             config,
             cublas,
@@ -831,13 +1157,22 @@ impl Qwen4Model {
                 let mixed = if h < 8 { mix2 } else { mix3 };
                 let rem = mixed.rem_euclid(sizes[h]);
                 let global_row = (rem + offs[h]) as usize;
-                let shard_id = global_row / shard_rows;
-                let local_row = global_row % shard_rows;
-                let _ = self.safetensors.advise_willneed_slice(
-                    self.ple.shard_locs[shard_id],
-                    local_row * head_dim,
-                    head_dim,
-                );
+                if let Some(ref nf4_mmap) = self.ple.nf4_mmap {
+                    let off = PLE_NF4_HEADER_BYTES + global_row * self.ple.nf4_row_stride;
+                    let _ = nf4_mmap.advise_range(
+                        memmap2::Advice::WillNeed,
+                        off,
+                        self.ple.nf4_row_stride,
+                    );
+                } else {
+                    let shard_id = global_row / shard_rows;
+                    let local_row = global_row % shard_rows;
+                    let _ = self.safetensors.advise_willneed_slice(
+                        self.ple.shard_locs[shard_id],
+                        local_row * head_dim,
+                        head_dim,
+                    );
+                }
             }
         }
     }
@@ -889,6 +1224,8 @@ pub struct SessionCache {
     pub max_ctx: usize,
     pub seq_len: usize,
     pub qsa_kv_dim: usize,
+    pub qsa_kv_stride: usize, // bytes per token per QSA layer (qsa_kv_dim for FP8, qsa_kv_dim/2 for Q4)
+    pub kv_q4: bool,
     pub qsa_kv_heads: usize,
     pub qsa_idx_head_dim: usize,
     pub ple_prev_tokens: [i32; 2],
@@ -905,6 +1242,8 @@ pub struct CacheSnapshot {
 impl SessionCache {
     pub fn new(cfg: &ModelConfig, max_ctx: usize) -> Result<Self> {
         let qsa_kv_dim = cfg.qsa_kv_dim();
+        let kv_q4 = kv_q4_enabled();
+        let qsa_kv_stride = if kv_q4 { qsa_kv_dim / 2 } else { qsa_kv_dim };
         let qsa_kv_heads = cfg.qsa_kv_heads;
         let qsa_idx_head_dim = cfg.qsa_idx_head_dim;
         let gdn_qkv_dim = cfg.gdn_qkv_dim();
@@ -917,8 +1256,8 @@ impl SessionCache {
             if cfg.is_full_attn_layer(l) {
                 let max_blks = (max_ctx + cfg.qsa_idx_compress_ratio - 1) / cfg.qsa_idx_compress_ratio;
                 layers.push(LayerState::Qsa {
-                    k_cache: DeviceBuf::alloc_zeroed(max_ctx * qsa_kv_dim)?,
-                    v_cache: DeviceBuf::alloc_zeroed(max_ctx * qsa_kv_dim)?,
+                    k_cache: DeviceBuf::alloc_zeroed(max_ctx * qsa_kv_stride)?,
+                    v_cache: DeviceBuf::alloc_zeroed(max_ctx * qsa_kv_stride)?,
                     k_scale: DeviceBuf::alloc_zeroed(max_ctx * qsa_kv_heads * 4)?,
                     v_scale: DeviceBuf::alloc_zeroed(max_ctx * qsa_kv_heads * 4)?,
                     idx_k_cache: DeviceBuf::alloc_zeroed(max_blks * qsa_idx_head_dim)?,
@@ -936,6 +1275,8 @@ impl SessionCache {
             max_ctx,
             seq_len: 0,
             qsa_kv_dim,
+            qsa_kv_stride,
+            kv_q4,
             qsa_kv_heads,
             qsa_idx_head_dim,
             ple_prev_tokens: [ENDOFTEXT_ID, ENDOFTEXT_ID],
@@ -966,7 +1307,7 @@ impl SessionCache {
                 }
                 LayerState::Qsa { .. } => {
                     let n_blks = self.seq_len >> 2;
-                    total += self.seq_len * self.qsa_kv_dim * 2
+                    total += self.seq_len * self.qsa_kv_stride * 2
                         + self.seq_len * self.qsa_kv_heads * 4 * 2
                         + n_blks * self.qsa_idx_head_dim
                         + n_blks * 4
@@ -991,7 +1332,7 @@ impl SessionCache {
                     off += sb;
                 }
                 LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } => {
-                    let kv_b = self.seq_len * self.qsa_kv_dim;
+                    let kv_b = self.seq_len * self.qsa_kv_stride;
                     let sc_b = self.seq_len * self.qsa_kv_heads * 4;
                     if kv_b > 0 {
                         k_cache.copy_to_raw_device(unsafe { base.add(off) as *mut c_void }, kv_b)?;
@@ -1047,7 +1388,7 @@ impl SessionCache {
                     off += sb;
                 }
                 LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } => {
-                    let kv_b = snap.seq_len * self.qsa_kv_dim;
+                    let kv_b = snap.seq_len * self.qsa_kv_stride;
                     let sc_b = snap.seq_len * self.qsa_kv_heads * 4;
                     if kv_b > 0 {
                         k_cache.copy_from_raw_device(unsafe { base.add(off) as *const c_void }, kv_b)?;
@@ -2517,42 +2858,77 @@ impl Qwen4Model {
                     if let Some(s0) = tq0 { sync()?; ms_qsa_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                     let ta0 = if prof { Some(std::time::Instant::now()) } else { None };
                     let dense_qsa = std::env::var_os("TORTOISE_DENSE_QSA").is_some();
+                    let kv_q4 = kv_q4_enabled();
                     for s in segs {
                         let LayerState::Qsa { k_cache, v_cache, k_scale, v_scale, idx_k_cache, idx_k_scale, idx_pending_k } = &s.cache.layers[l] else { unreachable!() };
                         unsafe {
                             if !s.d_len.is_null() {
-                                launch_qsa_qk_norm_rope_cache_fp8_varlen(
-                                    ws.z_buf.as_mut_ptr(), ws.k_buf.as_ptr(), ws.v_buf.as_ptr(),
-                                    qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
-                                    k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
-                                    k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
-                                    s.len as i32, qsa_q_heads as i32, s.d_pos, s.d_row, s.d_len, RMS_EPS, ROPE_THETA,
-                                );
+                                if kv_q4 {
+                                    launch_qsa_qk_norm_rope_cache_q4_varlen(
+                                        ws.z_buf.as_mut_ptr(), ws.k_buf.as_ptr(), ws.v_buf.as_ptr(),
+                                        qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                        k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
+                                        k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
+                                        s.len as i32, qsa_q_heads as i32, s.d_pos, s.d_row, s.d_len, RMS_EPS, ROPE_THETA,
+                                    );
+                                } else {
+                                    launch_qsa_qk_norm_rope_cache_fp8_varlen(
+                                        ws.z_buf.as_mut_ptr(), ws.k_buf.as_ptr(), ws.v_buf.as_ptr(),
+                                        qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                        k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
+                                        k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
+                                        s.len as i32, qsa_q_heads as i32, s.d_pos, s.d_row, s.d_len, RMS_EPS, ROPE_THETA,
+                                    );
+                                }
                                 launch_qsa_idx_q_norm_rope_and_k_compress_fp8_varlen(
                                     ws.idx_qk_buf.as_ptr(), qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
                                     ws.idx_q_buf.as_mut_ptr(), idx_pending_k.as_mut_ptr(),
                                     idx_k_cache.as_mut_u8_ptr(), idx_k_scale.as_mut_f32_ptr(),
                                     s.len as i32, s.d_pos, s.d_row, s.d_len, RMS_EPS, ROPE_THETA,
                                 );
-                                launch_qsa_attention_sparse_fp8_varlen(
-                                    ws.z_buf.as_ptr(), ws.idx_q_buf.as_ptr(),
-                                    k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
-                                    k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
-                                    idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
-                                    ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(),
-                                    ws.gdn_normed.as_mut_ptr(), s.len as i32, qsa_q_heads as i32,
-                                    s.d_pos, s.d_row, s.d_len,
-                                );
+                                if kv_q4 {
+                                    launch_qsa_attention_sparse_q4_varlen(
+                                        ws.z_buf.as_ptr(), ws.idx_q_buf.as_ptr(),
+                                        k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                        k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                        idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
+                                        ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(),
+                                        ws.gdn_normed.as_mut_ptr(), s.len as i32, qsa_q_heads as i32,
+                                        s.d_pos, s.d_row, s.d_len,
+                                    );
+                                } else {
+                                    launch_qsa_attention_sparse_fp8_varlen(
+                                        ws.z_buf.as_ptr(), ws.idx_q_buf.as_ptr(),
+                                        k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                        k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                        idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
+                                        ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(),
+                                        ws.gdn_normed.as_mut_ptr(), s.len as i32, qsa_q_heads as i32,
+                                        s.d_pos, s.d_row, s.d_len,
+                                    );
+                                }
                             } else {
-                                launch_qsa_qk_norm_rope_cache_fp8(
-                                    bf16_row(&ws.z_buf, s.row, qsa_q_dim),
-                                    bf16_row(&ws.k_buf, s.row, qsa_kv_dim),
-                                    bf16_row(&ws.v_buf, s.row, qsa_kv_dim),
-                                    qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
-                                    k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
-                                    k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
-                                    s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
-                                );
+                                if kv_q4 {
+                                    launch_qsa_qk_norm_rope_cache_q4(
+                                        bf16_row(&ws.z_buf, s.row, qsa_q_dim),
+                                        bf16_row(&ws.k_buf, s.row, qsa_kv_dim),
+                                        bf16_row(&ws.v_buf, s.row, qsa_kv_dim),
+                                        qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                        k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
+                                        k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
+                                        s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
+                                    );
+                                } else {
+                                    launch_qsa_qk_norm_rope_cache_fp8(
+                                        bf16_row(&ws.z_buf, s.row, qsa_q_dim),
+                                        bf16_row(&ws.k_buf, s.row, qsa_kv_dim),
+                                        bf16_row(&ws.v_buf, s.row, qsa_kv_dim),
+                                        qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                        k_cache.as_mut_u8_ptr(), v_cache.as_mut_u8_ptr(),
+                                        k_scale.as_mut_f32_ptr(), v_scale.as_mut_f32_ptr(),
+                                        s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
+                                    );
+                                }
                                 let need_idx_q = !dense_qsa && (s.len <= MAX_VERIFY_K || !s.d_pos.is_null() || (s.start_pos + s.len > 2048));
                                 launch_qsa_idx_q_norm_rope_and_k_compress_fp8(
                                     bf16_row(&ws.idx_qk_buf, s.row, qsa_idx_qk_dim),
@@ -2563,13 +2939,32 @@ impl Qwen4Model {
                                     s.len as i32, s.start_pos as i32, s.d_pos, RMS_EPS, ROPE_THETA,
                                 );
                                 if need_idx_q {
-                                    launch_qsa_attention_sparse_fp8(
+                                    if kv_q4 {
+                                        launch_qsa_attention_sparse_q4(
+                                            bf16_row(&ws.z_buf, s.row, qsa_q_dim),
+                                            bf16_row(&ws.idx_q_buf, s.row, qsa_idx_q_dim),
+                                            k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                            k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                            idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
+                                            ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
+                                            bf16_row(&ws.gdn_normed, s.row, qsa_q_dim), s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos,
+                                        );
+                                    } else {
+                                        launch_qsa_attention_sparse_fp8(
+                                            bf16_row(&ws.z_buf, s.row, qsa_q_dim),
+                                            bf16_row(&ws.idx_q_buf, s.row, qsa_idx_q_dim),
+                                            k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
+                                            k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
+                                            idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
+                                            ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
+                                            bf16_row(&ws.gdn_normed, s.row, qsa_q_dim), s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos,
+                                        );
+                                    }
+                                } else if kv_q4 {
+                                    launch_qsa_attention_q4(
                                         bf16_row(&ws.z_buf, s.row, qsa_q_dim),
-                                        bf16_row(&ws.idx_q_buf, s.row, qsa_idx_q_dim),
                                         k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
                                         k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
-                                        idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
-                                        ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
                                         bf16_row(&ws.gdn_normed, s.row, qsa_q_dim), s.len as i32, qsa_q_heads as i32, s.start_pos as i32, s.d_pos,
                                     );
                                 } else {
@@ -2711,12 +3106,89 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Build a normalized top-p probability distribution over a top-20 `(ids, vals)` slice,
+    /// optionally applying OpenAI-style `presence_penalty` to tokens present in `seen` / `extra_seen`.
+    fn build_topk20_dist(
+        raw_ids: &[i32],
+        raw_vals: &[f32],
+        temperature: f32,
+        top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
+        extra_seen: &[i32],
+    ) -> ([i32; 20], [f32; 20], usize) {
+        let mut r_ids = [0i32; 20];
+        let mut r_vals = [0.0f32; 20];
+        r_ids.copy_from_slice(&raw_ids[..20]);
+        r_vals.copy_from_slice(&raw_vals[..20]);
+        let apply_pen = presence_penalty.abs() > 1e-6
+            && (seen.map_or(false, |s| !s.is_empty()) || !extra_seen.is_empty());
+        if apply_pen {
+            for a in 0..20 {
+                let id = r_ids[a];
+                if seen.map_or(false, |s| s.contains(&id)) || extra_seen.contains(&id) {
+                    r_vals[a] -= presence_penalty;
+                }
+            }
+        }
+        for a in 0..20 {
+            for c in (a + 1)..20 {
+                if r_vals[c] > r_vals[a] {
+                    r_vals.swap(a, c);
+                    r_ids.swap(a, c);
+                }
+            }
+        }
+        if temperature <= 1e-5 {
+            let mut probs = [0.0f32; 20];
+            probs[0] = 1.0;
+            return (r_ids, probs, 1);
+        }
+        let inv_t = 1.0 / temperature;
+        let max_v = r_vals[0];
+        let mut probs = [0.0f32; 20];
+        let mut sum = 0.0f32;
+        for a in 0..20 {
+            let p = ((r_vals[a] - max_v) * inv_t).exp();
+            probs[a] = p;
+            sum += p;
+        }
+        for a in 0..20 {
+            probs[a] /= sum;
+        }
+        let mut cum = 0.0f32;
+        let mut cut = 20usize;
+        for a in 0..20 {
+            cum += probs[a];
+            if cum >= top_p {
+                cut = a + 1;
+                break;
+            }
+        }
+        let cut_sum: f32 = probs[..cut].iter().sum();
+        for a in 0..cut {
+            probs[a] /= cut_sum;
+        }
+        for a in cut..20 {
+            probs[a] = 0.0;
+        }
+        (r_ids, probs, cut)
+    }
+
     /// Sample from row `row` of `ws.verify_logits` with the same sampler as single-sequence prefill.
-    pub fn sample_logits_row(&self, ws: &mut Workspace, row: usize, temperature: f32, top_p: f32) -> Result<i32> {
+    pub fn sample_logits_row(
+        &self,
+        ws: &mut Workspace,
+        row: usize,
+        temperature: f32,
+        top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
+    ) -> Result<i32> {
         if row >= DFLASH_BLOCK_SIZE { bail!("sample_logits_row: row {} out of range", row); }
         let src = unsafe { (ws.verify_logits.as_u8_ptr()).add(row * VOCAB_SIZE * 4) as *const c_void };
         ws.logits.copy_from_raw_device(src, VOCAB_SIZE * 4)?;
-        self.sample_next_token(ws, temperature, top_p)
+        self.sample_next_token(ws, temperature, top_p, presence_penalty, seen)
     }
 
     pub fn forward_chunk(
@@ -3031,6 +3503,7 @@ impl Qwen4Model {
     /// Batched DFlash2 speculative verification across `B` concurrent agents (`1 <= B <= 8`, `B * blk_sz <= 32`)!
     /// Records both DFlash2 target taps (`ws.dflash_taps`) and GDN/PLE rollback history.
     /// Returns `(results_per_agent: Vec<(n_accept 1..=blk_sz, bonus_tok)>, old_ple_prevs)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_batch_dflash(
         &self,
         ws: &mut Workspace,
@@ -3039,6 +3512,8 @@ impl Qwen4Model {
         drafts: &[Vec<i32>],
         temps: &[f32],
         top_ps: &[f32],
+        presence_penalties: &[f32],
+        seen_tokens: &[&std::collections::HashSet<i32>],
     ) -> Result<(Vec<(usize, i32)>, Vec<[i32; 2]>)> {
         let b = drafts.len();
         if b == 0 || b > 8 || caches.len() != b || slot_indices.len() != b {
@@ -3234,7 +3709,8 @@ impl Qwen4Model {
             }
         }
 
-        let all_greedy = temps.iter().all(|&temp| temp <= 1e-5);
+        let all_greedy = temps.iter().all(|&temp| temp <= 1e-5)
+            && presence_penalties.iter().all(|&pp| pp.abs() <= 1e-6);
         let mut out = Vec::with_capacity(b);
         if all_greedy {
             unsafe {
@@ -3272,7 +3748,9 @@ impl Qwen4Model {
                 let slen = drafts[i].len();
                 let temp = temps[i];
                 let top_p = top_ps[i];
-                if temp <= 1e-5 {
+                let pp = presence_penalties[i];
+                let seen = seen_tokens[i];
+                if temp <= 1e-5 && pp.abs() <= 1e-6 {
                     let mut k = 0usize;
                     while k < slen - 1 && ids[(base + k) * 20] == drafts[i][k + 1] {
                         k += 1;
@@ -3280,61 +3758,57 @@ impl Qwen4Model {
                     out.push((k + 1, ids[(base + k) * 20]));
                     continue;
                 }
-                let build_dist = |row: usize| -> ([i32; 20], [f32; 20], usize) {
-                    let rbase = row * 20;
-                    let mut r_ids = [0i32; 20];
-                    let mut r_vals = [0.0f32; 20];
-                    r_ids.copy_from_slice(&ids[rbase..rbase + 20]);
-                    r_vals.copy_from_slice(&vals[rbase..rbase + 20]);
-                    for a in 0..20 {
-                        for c in (a + 1)..20 {
-                            if r_vals[c] > r_vals[a] {
-                                r_vals.swap(a, c);
-                                r_ids.swap(a, c);
-                            }
-                        }
-                    }
-                    let max_v = r_vals[0];
-                    let mut probs = [0.0f32; 20];
-                    let mut sum = 0.0f32;
-                    for a in 0..20 {
-                        probs[a] = ((r_vals[a] - max_v) / temp).exp();
-                        sum += probs[a];
-                    }
-                    for a in 0..20 { probs[a] /= sum; }
-                    let mut cum = 0.0f32;
-                    let mut cut = 20usize;
-                    for a in 0..20 {
-                        cum += probs[a];
-                        if cum >= top_p { cut = a + 1; break; }
-                    }
-                    let cut_sum: f32 = probs[..cut].iter().sum();
-                    for a in 0..cut { probs[a] /= cut_sum; }
-                    for a in cut..20 { probs[a] = 0.0; }
-                    (r_ids, probs, cut)
-                };
                 let mut k = 0usize;
                 let mut bonus = 0i32;
                 let mut rejected = false;
                 while k < slen - 1 {
-                    let (r_ids, p, cut) = build_dist(base + k);
+                    let rbase = (base + k) * 20;
+                    let (r_ids, mut p, cut) = Self::build_topk20_dist(
+                        &ids[rbase..rbase + 20],
+                        &vals[rbase..rbase + 20],
+                        temp,
+                        top_p,
+                        pp,
+                        Some(seen),
+                        &drafts[i][..=k],
+                    );
                     let draft_tok = drafts[i][k + 1];
-                    let p_draft = r_ids[..cut].iter().position(|&id| id == draft_tok).map(|idx| p[idx]).unwrap_or(0.0);
-                    if rng.gen::<f32>() < p_draft {
-                        k += 1;
-                    } else {
-                        let mut u = rng.gen::<f32>();
-                        bonus = r_ids[0];
-                        for a in 0..cut {
-                            u -= p[a];
-                            if u <= 0.0 { bonus = r_ids[a]; break; }
+                    if let Some(j) = r_ids[..cut].iter().position(|&id| id == draft_tok) {
+                        let p_draft = p[j];
+                        if rng.gen::<f32>() < p_draft {
+                            k += 1;
+                            continue;
                         }
-                        rejected = true;
-                        break;
+                        // Rejected: zero out draft_tok to sample from exact residual distribution.
+                        p[j] = 0.0;
                     }
+                    let rem_sum: f32 = p[..cut].iter().sum();
+                    bonus = if rem_sum > 1e-12 {
+                        let mut u = rng.gen::<f32>() * rem_sum;
+                        let mut picked = r_ids[0];
+                        for a in 0..cut {
+                            if p[a] <= 0.0 { continue; }
+                            u -= p[a];
+                            if u <= 0.0 { picked = r_ids[a]; break; }
+                        }
+                        picked
+                    } else {
+                        r_ids[0]
+                    };
+                    rejected = true;
+                    break;
                 }
                 if !rejected {
-                    let (r_ids, p, cut) = build_dist(base + k);
+                    let rbase = (base + k) * 20;
+                    let (r_ids, p, cut) = Self::build_topk20_dist(
+                        &ids[rbase..rbase + 20],
+                        &vals[rbase..rbase + 20],
+                        temp,
+                        top_p,
+                        pp,
+                        Some(seen),
+                        &drafts[i][..=k],
+                    );
                     let mut u = rng.gen::<f32>();
                     bonus = r_ids[0];
                     for a in 0..cut {
@@ -3797,6 +4271,7 @@ impl Qwen4Model {
 
     /// Lossless stochastic K-token speculative verification (2 <= K <= 8) with exact top-20/top-p rejection sampling!
     /// Returns `(k_accepted_drafts, bonus_tok, old_ple_prev)` where `0 <= k_accepted_drafts <= K - 1`.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_block_k_stochastic(
         &self,
         ws: &mut Workspace,
@@ -3804,6 +4279,8 @@ impl Qwen4Model {
         draft_block: &[i32],
         temperature: f32,
         top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
         record_taps: bool,
     ) -> Result<(usize, i32, [i32; 2])> {
         let k_blk = draft_block.len();
@@ -3848,39 +4325,18 @@ impl Qwen4Model {
         ws.topk20_vals_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) })?;
         cache.seq_len += k_blk;
 
-        let inv_t = 1.0 / temperature;
         let mut rng = rand::thread_rng();
-        let build_dist = |row: usize| -> ([i32; 20], [f32; 20], usize) {
-            let r_ids: [i32; 20] = ids[row * 20..(row + 1) * 20].try_into().unwrap();
-            let r_vals = &vals[row * 20..(row + 1) * 20];
-            let max_l = r_vals[0];
-            let mut probs = [0.0f32; 20];
-            let mut sum = 0.0f32;
-            for i in 0..20 {
-                let p = ((r_vals[i] - max_l) * inv_t).exp();
-                probs[i] = p;
-                sum += p;
-            }
-            let mut cum = 0.0f32;
-            let mut cut = 20usize;
-            for i in 0..20 {
-                probs[i] /= sum;
-                cum += probs[i];
-                if cum >= top_p {
-                    cut = i + 1;
-                    break;
-                }
-            }
-            let top_sum: f32 = probs[..cut].iter().sum();
-            for i in 0..cut {
-                probs[i] /= top_sum;
-            }
-            (r_ids, probs, cut)
-        };
-
         let mut k = 0usize;
         while k < k_blk - 1 {
-            let (r_ids, mut probs, cut) = build_dist(k);
+            let (r_ids, mut probs, cut) = Self::build_topk20_dist(
+                &ids[k * 20..(k + 1) * 20],
+                &vals[k * 20..(k + 1) * 20],
+                temperature,
+                top_p,
+                presence_penalty,
+                seen,
+                &draft_block[..=k],
+            );
             let draft_tok = draft_block[k + 1];
             let mut found_idx = None;
             for i in 0..cut {
@@ -3903,6 +4359,7 @@ impl Qwen4Model {
                 let mut r = rng.gen::<f32>() * rem_sum;
                 let mut picked = r_ids[0];
                 for i in 0..cut {
+                    if probs[i] <= 0.0 { continue; }
                     r -= probs[i];
                     if r <= 0.0 {
                         picked = r_ids[i];
@@ -3917,7 +4374,15 @@ impl Qwen4Model {
         }
 
         // All draft tokens accepted -> sample bonus token from position k_blk - 1
-        let (r_ids, probs, cut) = build_dist(k_blk - 1);
+        let (r_ids, probs, cut) = Self::build_topk20_dist(
+            &ids[(k_blk - 1) * 20..k_blk * 20],
+            &vals[(k_blk - 1) * 20..k_blk * 20],
+            temperature,
+            top_p,
+            presence_penalty,
+            seen,
+            &draft_block[..k_blk],
+        );
         let mut r = rng.gen::<f32>();
         let mut bonus = r_ids[0];
         for i in 0..cut {
@@ -3986,8 +4451,15 @@ impl Qwen4Model {
     }
 
 
-    pub fn sample_next_token(&self, ws: &mut Workspace, temperature: f32, top_p: f32) -> Result<i32> {
-        if temperature <= 1e-5 {
+    pub fn sample_next_token(
+        &self,
+        ws: &mut Workspace,
+        temperature: f32,
+        top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
+    ) -> Result<i32> {
+        if temperature <= 1e-5 && (presence_penalty.abs() <= 1e-6 || seen.map_or(true, |s| s.is_empty())) {
             unsafe {
                 launch_argmax_f32(ws.logits.as_f32_ptr(), ws.argmax_dev.as_mut_i32_ptr(), VOCAB_SIZE as i32);
             }
@@ -4012,34 +4484,19 @@ impl Qwen4Model {
         ws.topk20_ids_dev.copy_to_host(ids_b)?;
         ws.topk20_vals_dev.copy_to_host(vals_b)?;
 
-        let inv_t = 1.0 / temperature;
-        let max_l = vals[0];
-        let mut probs = [0.0f32; 20];
-        let mut sum = 0.0f32;
-        for i in 0..20 {
-            let p = ((vals[i] - max_l) * inv_t).exp();
-            probs[i] = p;
-            sum += p;
+        let (r_ids, probs, cut) = Self::build_topk20_dist(&ids, &vals, temperature, top_p, presence_penalty, seen, &[]);
+        if temperature <= 1e-5 {
+            return Ok(r_ids[0]);
         }
-        let mut cum = 0.0f32;
-        let mut cut = 20usize;
-        for i in 0..20 {
-            cum += probs[i] / sum;
-            if cum >= top_p {
-                cut = i + 1;
-                break;
-            }
-        }
-        let top_sum: f32 = probs[..cut].iter().sum();
         let mut rng = rand::thread_rng();
-        let mut r: f32 = rng.gen::<f32>() * top_sum;
+        let mut r: f32 = rng.gen::<f32>();
         for i in 0..cut {
             r -= probs[i];
             if r <= 0.0 {
-                return Ok(ids[i]);
+                return Ok(r_ids[i]);
             }
         }
-        Ok(ids[0])
+        Ok(r_ids[0])
     }
 
     fn execute_batch_decode_ops(&self, ws: &Workspace, b: usize) -> Result<()> {
@@ -4121,21 +4578,44 @@ impl Qwen4Model {
                     self.cublas.linear_weight_nt(bi, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     self.cublas.linear_bf16_nt(bi, qsa_idx_qk_dim as i32, h as i32, ws.block_in.as_ptr(), qsa.idx_qk_proj.as_ptr(), ws.idx_qk_buf.as_mut_ptr(), false)?;
                     let dense_qsa = std::env::var_os("TORTOISE_DENSE_QSA").is_some();
+                    let kv_q4 = kv_q4_enabled();
                     unsafe {
                         launch_qsa_split_q_gate_bf16(ws.qkv_buf.as_ptr(), ws.z_buf.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), bi, qsa_q_heads as i32, qsa_head_dim as i32);
-                        launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
-                            ws.z_buf.as_mut_ptr(), ws.k_buf.as_ptr(), ws.v_buf.as_ptr(),
-                            qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
-                            kc_p, vc_p, ks_p, vs_p, bi, qsa_q_heads as i32, ws.d_batch_pos.as_i32_ptr(), RMS_EPS, ROPE_THETA,
-                        );
+                        if kv_q4 {
+                            launch_qsa_qk_norm_rope_cache_batched_slots_q4(
+                                ws.z_buf.as_mut_ptr(), ws.k_buf.as_ptr(), ws.v_buf.as_ptr(),
+                                qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                kc_p, vc_p, ks_p, vs_p, bi, qsa_q_heads as i32, ws.d_batch_pos.as_i32_ptr(), RMS_EPS, ROPE_THETA,
+                            );
+                        } else {
+                            launch_qsa_qk_norm_rope_cache_batched_slots_fp8(
+                                ws.z_buf.as_mut_ptr(), ws.k_buf.as_ptr(), ws.v_buf.as_ptr(),
+                                qsa.q_norm.as_ptr(), qsa.k_norm.as_ptr(),
+                                kc_p, vc_p, ks_p, vs_p, bi, qsa_q_heads as i32, ws.d_batch_pos.as_i32_ptr(), RMS_EPS, ROPE_THETA,
+                            );
+                        }
                         launch_qsa_idx_q_norm_rope_and_k_compress_batched_slots_fp8(
                             ws.idx_qk_buf.as_ptr(), qsa.idx_q_norm.as_ptr(), qsa.idx_k_norm.as_ptr(),
                             ws.idx_q_buf.as_mut_ptr(), idx_pk_p, idx_kc_p, idx_ks_p,
                             bi, ws.d_batch_pos.as_i32_ptr(), RMS_EPS, ROPE_THETA,
                         );
                         if dense_qsa {
-                            launch_qsa_attention_batched_slots_fp8(
-                                ws.z_buf.as_ptr(), kc_p, vc_p, ks_p, vs_p,
+                            if kv_q4 {
+                                launch_qsa_attention_batched_slots_q4(
+                                    ws.z_buf.as_ptr(), kc_p, vc_p, ks_p, vs_p,
+                                    ws.gdn_normed.as_mut_ptr(), bi, qsa_q_heads as i32, ws.d_batch_pos.as_i32_ptr(),
+                                );
+                            } else {
+                                launch_qsa_attention_batched_slots_fp8(
+                                    ws.z_buf.as_ptr(), kc_p, vc_p, ks_p, vs_p,
+                                    ws.gdn_normed.as_mut_ptr(), bi, qsa_q_heads as i32, ws.d_batch_pos.as_i32_ptr(),
+                                );
+                            }
+                        } else if kv_q4 {
+                            launch_qsa_attention_sparse_batched_slots_q4(
+                                ws.z_buf.as_ptr(), ws.idx_q_buf.as_ptr(),
+                                kc_p, vc_p, ks_p, vs_p, idx_kc_p, idx_ks_p,
+                                ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
                                 ws.gdn_normed.as_mut_ptr(), bi, qsa_q_heads as i32, ws.d_batch_pos.as_i32_ptr(),
                             );
                         } else {
@@ -4255,7 +4735,14 @@ impl Qwen4Model {
         Ok(out)
     }
 
-    pub fn sample_batch_topk20(&self, ws: &Workspace, temps: &[f32], top_ps: &[f32]) -> Result<Vec<i32>> {
+    pub fn sample_batch_topk20(
+        &self,
+        ws: &Workspace,
+        temps: &[f32],
+        top_ps: &[f32],
+        presence_penalties: &[f32],
+        seen_tokens: &[&std::collections::HashSet<i32>],
+    ) -> Result<Vec<i32>> {
         let b = temps.len();
         unsafe {
             launch_topk20_batched_f32(
@@ -4276,32 +4763,20 @@ impl Qwen4Model {
         let mut rng = rand::thread_rng();
         let mut out = Vec::with_capacity(b);
         for row in 0..b {
-            let r_ids = &ids[row * 20..(row + 1) * 20];
-            let r_vals = &vals[row * 20..(row + 1) * 20];
+            let (r_ids, probs, cut) = Self::build_topk20_dist(
+                &ids[row * 20..(row + 1) * 20],
+                &vals[row * 20..(row + 1) * 20],
+                temps[row],
+                top_ps[row],
+                presence_penalties[row],
+                Some(seen_tokens[row]),
+                &[],
+            );
             if temps[row] <= 1e-5 {
                 out.push(r_ids[0]);
                 continue;
             }
-            let inv_t = 1.0 / temps[row];
-            let max_l = r_vals[0];
-            let mut probs = [0.0f32; 20];
-            let mut sum = 0.0f32;
-            for i in 0..20 {
-                let p = ((r_vals[i] - max_l) * inv_t).exp();
-                probs[i] = p;
-                sum += p;
-            }
-            let mut cum = 0.0f32;
-            let mut cut = 20usize;
-            for i in 0..20 {
-                cum += probs[i] / sum;
-                if cum >= top_ps[row] {
-                    cut = i + 1;
-                    break;
-                }
-            }
-            let top_sum: f32 = probs[..cut].iter().sum();
-            let mut r: f32 = rng.gen::<f32>() * top_sum;
+            let mut r: f32 = rng.gen::<f32>();
             let mut picked = r_ids[0];
             for i in 0..cut {
                 r -= probs[i];

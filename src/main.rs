@@ -101,6 +101,12 @@ pub struct ServeArgs {
     /// Precision for Hyper-Connection projections (mix_down, mix_up): nvfp4, fp8, bf16, or dual (NVFP4 mix_down + FP8 mix_up decode, FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
     pub hc_dtype: String,
+    /// Precision for PLE Engram n-gram table: nf4 (4-bit NF4, default, -48% RAM) or fp8.
+    #[arg(long, default_value = "nf4")]
+    pub ple_dtype: String,
+    /// Precision for QSA full-attention KV cache: fp8 (default, full quality & decode speed) or q4 (Hadamard-rotated 4-bit Lloyd-Max, -50% KV VRAM).
+    #[arg(long, default_value = "fp8")]
+    pub kv_dtype: String,
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
     #[arg(long)]
     pub selftest_prefill: bool,
@@ -238,6 +244,18 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
     let dense_sched = DenseSchedule::parse(&args.dense_dtype)?;
     let lm_head_dtype = LinearDtype::parse(&args.lm_head_dtype)?;
     let hc_dtype = LinearDtype::parse(&args.hc_dtype)?;
+    let ple_q4 = match args.ple_dtype.to_ascii_lowercase().as_str() {
+        "nf4" | "q4" | "4" => true,
+        "fp8" | "8" => false,
+        other => anyhow::bail!("Unknown --ple-dtype '{}' (expected nf4 or fp8)", other),
+    };
+    let kv_q4 = match args.kv_dtype.to_ascii_lowercase().as_str() {
+        "q4" | "turbo" | "int4" | "4" => true,
+        "fp8" | "8" => false,
+        other => anyhow::bail!("Unknown --kv-dtype '{}' (expected q4 or fp8)", other),
+    };
+    crate::arch::qwen4::set_ple_q4_enabled(ple_q4);
+    crate::arch::qwen4::set_kv_q4_enabled(kv_q4);
     let tokenizer = Arc::new(Qwen4Tokenizer::load(&args.model_dir)?);
     let model = EngineModel::load_with_options(&args.model_dir, dense_sched, lm_head_dtype, hc_dtype, expert_mode)?;
     if args.selftest_prefill {
