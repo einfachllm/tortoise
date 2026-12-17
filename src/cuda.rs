@@ -684,6 +684,12 @@ impl DeviceBuf {
         b.copy_from_host(data)?;
         Ok(b)
     }
+    pub fn from_slice<T: Copy>(data: &[T]) -> Result<Self> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+        };
+        Self::from_bytes(bytes)
+    }
     pub fn zero(&self) -> Result<()> {
         let err = unsafe { cuda_memset_zero(self.ptr, self.bytes) };
         if err != 0 { bail!("cudaMemset failed: {}", err); }
@@ -706,6 +712,12 @@ impl DeviceBuf {
         let err = unsafe { cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len()) };
         if err != 0 { bail!("cudaMemcpy D2H failed: {}", err); }
         Ok(())
+    }
+    pub fn copy_to_host_slice<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, std::mem::size_of_val(dst))
+        };
+        self.copy_to_host(bytes)
     }
     pub fn copy_to_raw_device(&self, dst: *mut c_void, bytes: usize) -> Result<()> {
         assert!(bytes <= self.bytes);
