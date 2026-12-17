@@ -7,6 +7,7 @@
 //!   plug in here as additional variants of [`EngineModel`], [`EngineCache`],
 //!   [`EngineWorkspace`], and [`EngineSnapshot`] without touching the scheduler or API layers.
 
+pub mod decision;
 pub mod qwen4;
 
 use anyhow::Result;
