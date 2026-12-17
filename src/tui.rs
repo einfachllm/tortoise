@@ -159,16 +159,19 @@ pub async fn run_remote_monitor(url: String, demo: bool) -> Result<()> {
             });
             let _guard = TermGuard::enter();
             let mut anim = TortoiseAnim::default();
+            let mut tick: u64 = 0;
             loop {
                 if shutdown.load(Ordering::Relaxed) {
                     break;
                 }
+                let live_snap = build_demo_snapshot_at(tick);
                 let cur_w = terminal_width();
-                let frame = render_dashboard_with_anim(&snap, cur_w, "Demo preview · Ctrl+C to exit", &anim);
+                let frame = render_dashboard_with_anim(&live_snap, cur_w, "Demo preview · Ctrl+C to exit", &anim);
                 let mut out = io::stdout();
                 let _ = write!(out, "\x1b[H{}\x1b[J", frame);
                 let _ = out.flush();
-                anim.advance(TortoiseAnim::effective_speed(&snap), 0.10);
+                anim.advance(TortoiseAnim::effective_speed(&live_snap), 0.10);
+                tick = tick.wrapping_add(1);
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             return Ok(());
@@ -1024,15 +1027,28 @@ fn telemetry_from_value(v: &serde_json::Value) -> TelemetrySnapshot {
 }
 
 fn build_demo_snapshot() -> TelemetrySnapshot {
+    build_demo_snapshot_at(0)
+}
+
+fn build_demo_snapshot_at(tick: u64) -> TelemetrySnapshot {
+    let shift = (tick / 2) as usize;
+    let t_sec = tick as f64 * 0.1;
+    let live_wave = (t_sec * 1.4).sin();
+    let dec_now = 136.5 + live_wave * 11.5;
+    let tpr_now = 4.60 + live_wave * 0.48;
+    let acc_now = (82.0 + live_wave * 5.5).clamp(72.0, 91.0);
+    let gen_toks = 342 + (tick as usize * 14) % 1800;
+
     let mut history = Vec::with_capacity(60);
     for i in 0..60 {
-        let wave = ((i as f64) * 0.35).sin().abs();
-        let dec = if i % 15 < 3 { 0.0 } else { 95.0 + wave * 52.0 };
-        let pre = if i % 15 == 2 { 5840.0 } else { 0.0 };
+        let idx = i + shift;
+        let wave = ((idx as f64) * 0.35).sin().abs();
+        let dec = if idx % 15 < 3 { 0.0 } else { 95.0 + wave * 52.0 };
+        let pre = if idx % 15 == 2 { 5840.0 } else { 0.0 };
         let tpr = if dec > 0.0 { 3.1 + wave * 2.1 } else { 0.0 };
         let acc = if dec > 0.0 { 68.0 + wave * 20.0 } else { 0.0 };
         history.push(HistoryPoint {
-            ts_ms: i as u64 * 1000,
+            ts_ms: idx as u64 * 1000,
             decode_tok_s: dec,
             prefill_tok_s: pre,
             spec_tok_per_round: tpr,
@@ -1045,18 +1061,18 @@ fn build_demo_snapshot() -> TelemetrySnapshot {
         drafter_max_k: 4,
         host: "0.0.0.0".to_string(),
         port: 8089,
-        uptime_s: 1425,
+        uptime_s: 1425 + tick / 10,
         banner: ActiveBanner {
             state: "decoding".to_string(),
-            output_tokens: 342,
+            output_tokens: gen_toks,
             max_output_tokens: 4096,
             active_sessions: 2,
-            elapsed_s: 2.7,
+            elapsed_s: 2.7 + t_sec,
         },
-        decode_tok_s_now: 138.4,
-        prefill_tok_s_now: 5840.0,
-        spec_tok_per_round_now: 4.65,
-        spec_accept_pct_now: 82.0,
+        decode_tok_s_now: dec_now,
+        prefill_tok_s_now: 5840.0 + (t_sec * 0.9).cos() * 140.0,
+        spec_tok_per_round_now: tpr_now,
+        spec_accept_pct_now: acc_now,
         last_ttft_ms: 34.0,
         last_new_tokens: 660,
         running: 2,
@@ -1064,8 +1080,8 @@ fn build_demo_snapshot() -> TelemetrySnapshot {
         max_slots: 4,
         max_context: 270336,
         slots: vec![
-            SlotSnapshot { id: 1, busy: true, seq_len: 132_822, max_ctx: 270_336, resp_id: Some("resp_1".into()), output_tokens: 342, max_output_tokens: 4096 },
-            SlotSnapshot { id: 2, busy: true, seq_len: 18_420, max_ctx: 270_336, resp_id: Some("resp_2".into()), output_tokens: 94, max_output_tokens: 4096 },
+            SlotSnapshot { id: 1, busy: true, seq_len: 132_822 + gen_toks, max_ctx: 270_336, resp_id: Some("resp_1".into()), output_tokens: gen_toks, max_output_tokens: 4096 },
+            SlotSnapshot { id: 2, busy: true, seq_len: 18_420 + (tick as usize * 8), max_ctx: 270_336, resp_id: Some("resp_2".into()), output_tokens: 94 + (tick as usize * 8), max_output_tokens: 4096 },
             SlotSnapshot { id: 3, busy: false, seq_len: 0, max_ctx: 270_336, resp_id: None, output_tokens: 0, max_output_tokens: 0 },
             SlotSnapshot { id: 4, busy: false, seq_len: 0, max_ctx: 270_336, resp_id: None, output_tokens: 0, max_output_tokens: 0 },
         ],
@@ -1078,17 +1094,17 @@ fn build_demo_snapshot() -> TelemetrySnapshot {
         total_requests: 48,
         system: SystemStats {
             gpu_name: "NVIDIA GB10".into(),
-            gpu_util_pct: Some(96.0),
-            gpu_temp_c: Some(61.0),
-            gpu_power_w: Some(54.0),
+            gpu_util_pct: Some((96.0 + live_wave * 2.5).clamp(90.0, 99.0)),
+            gpu_temp_c: Some(61.0 + if tick > 25 { 1.0 } else { 0.0 }),
+            gpu_power_w: Some(54.0 + live_wave * 3.5),
             vram_used_gib: Some(47.4),
             vram_total_gib: Some(128.0),
             vram_unified: true,
             ram_used_gib: 47.4,
             ram_total_gib: 128.0,
             proc_rss_gib: 46.8,
-            cpu_pct: 8.2,
-            proc_cpu_pct: 1.4,
+            cpu_pct: 8.2 + (t_sec * 1.7).cos() * 1.1,
+            proc_cpu_pct: 1.4 + (t_sec * 1.3).sin().abs() * 0.4,
         },
     }
 }
