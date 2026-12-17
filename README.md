@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="Tortoise — Rust + Blackwell CUDA Inference Engine" src="assets/tortoise-banner.png" width="100%">
+  <img alt="Tortoise — Rust + Blackwell CUDA Inference Engine" src="assets/tortoise-banner.png" width="68%">
 </p>
 
 <p align="center">
@@ -17,6 +17,10 @@
   <a href="docs/RUNNING.md">CLI &amp; API</a> ·
   <a href="benchmarks/PERFORMANCE_LOG.md">Benchmarks</a> ·
   <a href="#documentation">Documentation</a>
+</p>
+
+<p align="center">
+  <img alt="Tortoise Rosa live terminal dashboard (tortoise monitor)" src="assets/tui-rosa.gif" width="96%">
 </p>
 
 ---
@@ -73,9 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh
 
 ![Tortoise install and guided setup](assets/cli-setup.png)
 
-When loading finishes, Tortoise prints a **Ready** card with your local and LAN URLs, then opens the live **Rosa** terminal dashboard (`tortoise monitor` to attach from another terminal, or `--no-tui` to disable):
-
-![Tortoise Rosa live terminal dashboard](assets/tui-rosa.png)
+When loading finishes, Tortoise prints a **Ready** card with your local and LAN URLs, then opens the live **Rosa** terminal dashboard shown above (`tortoise monitor` to attach from another terminal, or `--no-tui` to disable):
 
 <details>
 <summary><b>Ready card output</b> (<code>--no-tui</code> / headless view)</summary>
