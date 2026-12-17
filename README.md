@@ -70,9 +70,16 @@ curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh
 
 ![Tortoise install and guided setup](assets/cli-setup.png)
 
-When loading finishes, Tortoise prints a **Ready** card with your local and LAN URLs:
+When loading finishes, Tortoise prints a **Ready** card with your local and LAN URLs, then opens the live **Rosa** terminal dashboard (`tortoise monitor` to attach from another terminal, or `--no-tui` to disable):
+
+![Tortoise Rosa live terminal dashboard](assets/tui-rosa.png)
+
+<details>
+<summary><b>Ready card output</b> (<code>--no-tui</code> / headless view)</summary>
 
 ![Tortoise CLI ready screen](assets/cli-ready.png)
+
+</details>
 
 To start Tortoise again anytime later, just run:
 
