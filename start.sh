@@ -162,6 +162,8 @@ if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
   DENSE_DTYPE="${DENSE_DTYPE:-dual}"
   HC_DTYPE="${HC_DTYPE:-dual}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
+  PLE_DTYPE="${PLE_DTYPE:-nf4}"
+  KV_DTYPE="${KV_DTYPE:-fp8}"
   DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$FLASH_DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-3}")
   if [[ -z "${MTP:-}" && -f "$DRAFT_DIR/config.json" ]]; then
@@ -180,6 +182,8 @@ else
   DENSE_DTYPE="${DENSE_DTYPE:-dual}"
   HC_DTYPE="${HC_DTYPE:-dual}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
+  PLE_DTYPE="${PLE_DTYPE:-nf4}"
+  KV_DTYPE="${KV_DTYPE:-fp8}"
   DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-1}")
   if [[ -f "$DRAFT_DIR/config.json" ]]; then
@@ -214,6 +218,8 @@ exec "$BIN" \
   --dense-dtype "$DENSE_DTYPE" \
   --lm-head-dtype "$LM_HEAD_DTYPE" \
   --hc-dtype "$HC_DTYPE" \
+  --ple-dtype "$PLE_DTYPE" \
+  --kv-dtype "$KV_DTYPE" \
   --host "$HOST" \
   --port "$PORT" \
   --max-context "$MAX_CONTEXT" \

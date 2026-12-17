@@ -22,6 +22,7 @@ pub struct InferenceJob {
     pub max_output_tokens: usize,
     pub temperature: f32,
     pub top_p: f32,
+    pub presence_penalty: f32,
     pub store: bool,
     pub ignore_eos: bool,
     pub cache_prompt: bool,
@@ -55,6 +56,8 @@ struct ActiveJob {
     max_output_tokens: usize,
     temperature: f32,
     top_p: f32,
+    presence_penalty: f32,
+    seen_tokens: std::collections::HashSet<i32>,
     store: bool,
     ignore_eos: bool,
     use_dflash: bool,
@@ -290,10 +293,11 @@ pub fn spawn_scheduler(
     let prefill_chunk_busy = config.prefill_chunk_busy.clamp(16, prefill_batch_tokens);
     let prefill_share = config.prefill_share.clamp(0.05, 1.0);
     let use_suffix = config.use_suffix;
+    let df_num_experts = model.config().num_experts;
     let df_trim_thresh: f32 = std::env::var("TORTOISE_DFLASH_TRIM_THRESH")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(0.25);
+        .unwrap_or(if df_num_experts >= 512 { 0.25 } else { 0.50 });
     let df_max_batch: usize = std::env::var("TORTOISE_DFLASH_MAX_BATCH")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -319,7 +323,6 @@ pub fn spawn_scheduler(
             6
         }
     };
-    let df_num_experts = model.config().num_experts;
     // Decode time earns prefill credit at this rate (share 0.5 -> 1 ms decode buys 1 ms prefill).
     let credit_rate = if prefill_share >= 1.0 { f64::INFINITY } else { prefill_share / (1.0 - prefill_share) };
     let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses)));
@@ -341,7 +344,7 @@ pub fn spawn_scheduler(
     };
     let is_flash_next = model.config().num_experts >= 512;
     let short_slot_ctx = 32768usize.min(max_context);
-    let full_slots = if is_flash_next && max_context > short_slot_ctx && max_slots > 4 {
+    let full_slots = if is_flash_next && !crate::arch::qwen4::kv_q4_enabled() && max_context > short_slot_ctx && max_slots > 4 {
         4
     } else {
         max_slots
@@ -954,8 +957,8 @@ pub fn spawn_scheduler(
 
                             // Logits are still in the workspace: no other forward ran since this step.
                             let sampled = match row {
-                                None => model.sample_next_token(&mut workspace, job.temperature, job.top_p),
-                                Some(r) => model.sample_logits_row(&mut workspace, r, job.temperature, job.top_p),
+                                None => model.sample_next_token(&mut workspace, job.temperature, job.top_p, job.presence_penalty, None),
+                                Some(r) => model.sample_logits_row(&mut workspace, r, job.temperature, job.top_p, job.presence_penalty, None),
                             };
                             match sampled {
                                 Err(e) => {
@@ -1000,6 +1003,10 @@ pub fn spawn_scheduler(
                                                 }
                                             }
                                         }
+                                        let mut seen_tokens = std::collections::HashSet::new();
+                                        if job.presence_penalty.abs() > 1e-6 {
+                                            seen_tokens.insert(first_tok);
+                                        }
                                         active.push(ActiveJob {
                                             slot_idx,
                                             resp_id: job.resp_id,
@@ -1008,6 +1015,8 @@ pub fn spawn_scheduler(
                                             max_output_tokens: job.max_output_tokens,
                                             temperature: job.temperature,
                                             top_p: job.top_p,
+                                            presence_penalty: job.presence_penalty,
+                                            seen_tokens,
                                             store: job.store,
                                             ignore_eos: job.ignore_eos,
                                             use_dflash,
@@ -1056,7 +1065,7 @@ pub fn spawn_scheduler(
                     let a = &mut active[0];
                     let slot = &mut slots[a.slot_idx];
                     let sam_min_match = if a.use_dflash { 6 } else if a.use_mtp { 5 } else { 3 };
-                    let sam_proposal = if use_suffix && a.temperature <= 1e-5 {
+                    let sam_proposal = if use_suffix && a.temperature <= 1e-5 && a.presence_penalty.abs() <= 1e-6 {
                         slot.sam.draft(sam_min_match, 15).map(|(mlen, mut toks)| {
                             // Stay on fast Q2 LM-head (T<=8) for medium matches (6..7); unlock T=16 for long copy/edit spans (mlen>=8)!
                             if a.use_dflash && mlen < 8 && toks.len() > 7 {
@@ -1195,7 +1204,7 @@ pub fn spawn_scheduler(
                             }
                         };
                         let actual_blk = draft_blk.len();
-                        let (k, bonus, old_ple_prev) = if a.temperature <= 1e-5 {
+                        let (k, bonus, old_ple_prev) = if a.temperature <= 1e-5 && a.presence_penalty.abs() <= 1e-6 {
                             let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), true) {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -1212,7 +1221,16 @@ pub fn spawn_scheduler(
                             }
                             (k, verified[k], old_ple_prev)
                         } else {
-                            match model.verify_block_k_stochastic(&mut workspace, &mut slot.cache, &draft_blk, a.temperature, a.top_p, true) {
+                            match model.verify_block_k_stochastic(
+                                &mut workspace,
+                                &mut slot.cache,
+                                &draft_blk,
+                                a.temperature,
+                                a.top_p,
+                                a.presence_penalty,
+                                Some(&a.seen_tokens),
+                                true,
+                            ) {
                                 Ok(v) => v,
                                 Err(e) => {
                                     error!("DFlash2 stochastic verify error: {:?}", e);
@@ -1237,6 +1255,7 @@ pub fn spawn_scheduler(
                         for idx in 0..k {
                             let tok = draft_blk[idx + 1];
                             if use_suffix { slot.sam.push(tok); }
+                            if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(tok); }
                             a.output_tokens += 1;
                             let _ = a.token_tx.send(JobEvent::Token(tok));
                             let is_eos = !a.ignore_eos && (tok == IM_END_ID || tok == ENDOFTEXT_ID);
@@ -1248,6 +1267,7 @@ pub fn spawn_scheduler(
                         }
                         if !done {
                             if use_suffix { slot.sam.push(bonus); }
+                            if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(bonus); }
                             a.output_tokens += 1;
                             a.next_tok = bonus;
                             let _ = a.token_tx.send(JobEvent::Token(bonus));
@@ -1273,7 +1293,7 @@ pub fn spawn_scheduler(
                             let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
                             finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
                         }
-                    } else if a.use_mtp && a.mtp_drafts.len() >= 2 && a.temperature <= 1e-5 && slot.cache.seq_len() + a.mtp_drafts.len() <= slot.cache.max_ctx() {
+                    } else if a.use_mtp && a.mtp_drafts.len() >= 2 && a.temperature <= 1e-5 && a.presence_penalty.abs() <= 1e-6 && slot.cache.seq_len() + a.mtp_drafts.len() <= slot.cache.max_ctx() {
                         let (ref m, mtp_k) = mtp.as_ref().unwrap();
                         let mws = mtp_ws.as_ref().unwrap();
                         let mc = slot.mtp_cache.as_mut().unwrap();
@@ -1371,7 +1391,7 @@ pub fn spawn_scheduler(
                             active.clear();
                             continue;
                         }
-                        let next_tok = match model.sample_next_token(&mut workspace, a.temperature, a.top_p) {
+                        let next_tok = match model.sample_next_token(&mut workspace, a.temperature, a.top_p, a.presence_penalty, Some(&a.seen_tokens)) {
                             Ok(t) => t,
                             Err(e) => {
                                 slot.busy = false;
@@ -1381,6 +1401,7 @@ pub fn spawn_scheduler(
                             }
                         };
                         if use_suffix { slot.sam.push(next_tok); }
+                        if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(next_tok); }
                         a.output_tokens += 1;
                         a.next_tok = next_tok;
                         telemetry.record_decode_tokens(1);
@@ -1413,6 +1434,7 @@ pub fn spawn_scheduler(
                     let anchor_toks: Vec<i32> = active.iter().map(|a| a.next_tok).collect();
                     let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
                     let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
+                    let presence_penalties: Vec<f32> = active.iter().map(|a| a.presence_penalty).collect();
                     let dws = df_ws.as_mut().unwrap();
                     let adapt_mode: usize = std::env::var("TORTOISE_DFLASH_BATCH_ADAPT")
                         .ok()
@@ -1513,7 +1535,8 @@ pub fn spawn_scheduler(
                         .map(|p| unsafe { &mut **p })
                         .collect();
 
-                    let verified = match model.verify_batch_dflash(&mut workspace, &mut cache_refs, &slot_indices, &drafts, &temps, &top_ps) {
+                    let seen_refs: Vec<&std::collections::HashSet<i32>> = active.iter().map(|a| &a.seen_tokens).collect();
+                    let verified = match model.verify_batch_dflash(&mut workspace, &mut cache_refs, &slot_indices, &drafts, &temps, &top_ps, &presence_penalties, &seen_refs) {
                         Ok(v) => v,
                         Err(e) => {
                             error!("Batched DFlash2 verify error (B={}): {:?}", b, e);
@@ -1585,6 +1608,7 @@ pub fn spawn_scheduler(
                         for idx in 0..k {
                             let tok = drafts[i][idx + 1];
                             if use_suffix { slot.sam.push(tok); }
+                            if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(tok); }
                             a.output_tokens += 1;
                             let _ = a.token_tx.send(JobEvent::Token(tok));
                             let is_eos = !a.ignore_eos && (tok == IM_END_ID || tok == ENDOFTEXT_ID);
@@ -1596,6 +1620,7 @@ pub fn spawn_scheduler(
                         }
                         if !done {
                             if use_suffix { slot.sam.push(bonus); }
+                            if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(bonus); }
                             a.output_tokens += 1;
                             a.next_tok = bonus;
                             let _ = a.token_tx.send(JobEvent::Token(bonus));
@@ -1744,13 +1769,15 @@ pub fn spawn_scheduler(
                         continue;
                     }
 
-                    let all_greedy = active.iter().all(|a| a.temperature <= 1e-5);
+                    let all_greedy = active.iter().all(|a| a.temperature <= 1e-5 && a.presence_penalty.abs() <= 1e-6);
                     let sampled = if all_greedy {
                         model.sample_batch_greedy(&workspace, b)
                     } else {
                         let temps: Vec<f32> = active.iter().map(|a| a.temperature).collect();
                         let top_ps: Vec<f32> = active.iter().map(|a| a.top_p).collect();
-                        model.sample_batch_topk20(&workspace, &temps, &top_ps)
+                        let presence_penalties: Vec<f32> = active.iter().map(|a| a.presence_penalty).collect();
+                        let seen_refs: Vec<&std::collections::HashSet<i32>> = active.iter().map(|a| &a.seen_tokens).collect();
+                        model.sample_batch_topk20(&workspace, &temps, &top_ps, &presence_penalties, &seen_refs)
                     };
 
                     let sampled = match sampled {
@@ -1768,6 +1795,7 @@ pub fn spawn_scheduler(
                     telemetry.record_decode_tokens(b);
                     for (mut a, next_tok) in active.into_iter().zip(sampled.into_iter()) {
                         if use_suffix { slots[a.slot_idx].sam.push(next_tok); }
+                        if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(next_tok); }
                         a.output_tokens += 1;
                         a.next_tok = next_tok;
                         a.use_dflash = false; // df_cache not updated during batched steps

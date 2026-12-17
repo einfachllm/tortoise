@@ -17,9 +17,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
 
 use crate::responses_api::{
-    default_model, extract_text_content, format_json_python_style, format_reasoning_instruction,
-    gen_id, map_effort, render_tools_block, render_tools_block_flash_next, unix_now,
-    AppState, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    default_model, default_presence_penalty, extract_text_content, format_json_python_style,
+    format_reasoning_instruction, gen_id, map_effort, render_tools_block,
+    render_tools_block_flash_next, unix_now, AppState, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
 };
 use crate::scheduler::{InferenceJob, JobEvent};
 use crate::tokenizer::{ParseEvent, Qwen4OutputParser, ENDOFTEXT_ID, IM_END_ID};
@@ -39,6 +39,8 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
     #[serde(default)]
     pub stream: bool,
     #[serde(default)]
@@ -377,6 +379,11 @@ async fn run_chat_non_streaming(
     let created = unix_now();
     let ignore_eos = req.ignore_eos.unwrap_or(false);
 
+    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let presence_penalty = req
+        .presence_penalty
+        .unwrap_or_else(|| default_presence_penalty(temperature))
+        .clamp(-2.0, 2.0);
     let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
     state
         .scheduler
@@ -387,8 +394,9 @@ async fn run_chat_non_streaming(
             delta_tokens,
             system_prefix_len,
             max_output_tokens: max_new,
-            temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
+            temperature,
             top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+            presence_penalty,
             store: false,
             ignore_eos,
             cache_prompt,
@@ -538,6 +546,11 @@ async fn run_chat_streaming(
         .unwrap_or(false);
     let ignore_eos = req.ignore_eos.unwrap_or(false);
 
+    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let presence_penalty = req
+        .presence_penalty
+        .unwrap_or_else(|| default_presence_penalty(temperature))
+        .clamp(-2.0, 2.0);
     let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
     state
         .scheduler
@@ -548,8 +561,9 @@ async fn run_chat_streaming(
             delta_tokens,
             system_prefix_len,
             max_output_tokens: max_new,
-            temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
+            temperature,
             top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+            presence_penalty,
             store: false,
             ignore_eos,
             cache_prompt,
@@ -805,6 +819,8 @@ pub struct CompletionRequest {
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
@@ -857,6 +873,7 @@ pub async fn create_completion(
                 max_output_tokens: 1,
                 temperature: 0.0,
                 top_p: 1.0,
+                presence_penalty: 0.0,
                 store: false,
                 ignore_eos: true,
                 cache_prompt: false,
@@ -922,6 +939,10 @@ pub async fn create_completion(
     };
     let temperature = req.temperature.unwrap_or(0.0);
     let top_p = req.top_p.unwrap_or(DEFAULT_TOP_P);
+    let presence_penalty = req
+        .presence_penalty
+        .unwrap_or_else(|| default_presence_penalty(temperature))
+        .clamp(-2.0, 2.0);
     let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
 
     if req.stream {
@@ -940,6 +961,7 @@ pub async fn create_completion(
                     max_output_tokens: max_new,
                     temperature,
                     top_p,
+                    presence_penalty,
                     store: false,
                     ignore_eos,
                     cache_prompt,
@@ -1055,6 +1077,7 @@ pub async fn create_completion(
             max_output_tokens: max_new,
             temperature,
             top_p,
+            presence_penalty,
             store: false,
             ignore_eos,
             cache_prompt,

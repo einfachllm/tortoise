@@ -224,9 +224,18 @@ impl EngineModel {
         }
     }
 
-    pub fn sample_next_token(&self, ws: &mut EngineWorkspace, temp: f32, top_p: f32) -> Result<i32> {
+    pub fn sample_next_token(
+        &self,
+        ws: &mut EngineWorkspace,
+        temp: f32,
+        top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
+    ) -> Result<i32> {
         match (self, ws) {
-            (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => m.sample_next_token(w, temp, top_p),
+            (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => {
+                m.sample_next_token(w, temp, top_p, presence_penalty, seen)
+            }
         }
     }
 
@@ -236,9 +245,13 @@ impl EngineModel {
         row: usize,
         temp: f32,
         top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
     ) -> Result<i32> {
         match (self, ws) {
-            (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => m.sample_logits_row(w, row, temp, top_p),
+            (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => {
+                m.sample_logits_row(w, row, temp, top_p, presence_penalty, seen)
+            }
         }
     }
 
@@ -272,9 +285,13 @@ impl EngineModel {
         ws: &EngineWorkspace,
         temps: &[f32],
         top_ps: &[f32],
+        presence_penalties: &[f32],
+        seen_tokens: &[&std::collections::HashSet<i32>],
     ) -> Result<Vec<i32>> {
         match (self, ws) {
-            (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => m.sample_batch_topk20(w, temps, top_ps),
+            (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => {
+                m.sample_batch_topk20(w, temps, top_ps, presence_penalties, seen_tokens)
+            }
         }
     }
 
@@ -299,6 +316,7 @@ impl EngineModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_block_k_stochastic(
         &self,
         ws: &mut EngineWorkspace,
@@ -306,11 +324,13 @@ impl EngineModel {
         draft_block: &[i32],
         temp: f32,
         top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
         record_taps: bool,
     ) -> Result<(usize, i32, [i32; 2])> {
         match (self, ws, cache) {
             (Self::Qwen4(m), EngineWorkspace::Qwen4(w), EngineCache::Qwen4(c)) => {
-                m.verify_block_k_stochastic(w, c, draft_block, temp, top_p, record_taps)
+                m.verify_block_k_stochastic(w, c, draft_block, temp, top_p, presence_penalty, seen, record_taps)
             }
         }
     }
@@ -331,6 +351,7 @@ impl EngineModel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_batch_dflash(
         &self,
         ws: &mut EngineWorkspace,
@@ -339,6 +360,8 @@ impl EngineModel {
         drafts: &[Vec<i32>],
         temps: &[f32],
         top_ps: &[f32],
+        presence_penalties: &[f32],
+        seen_tokens: &[&std::collections::HashSet<i32>],
     ) -> Result<(Vec<(usize, i32)>, Vec<[i32; 2]>)> {
         match (self, ws) {
             (Self::Qwen4(m), EngineWorkspace::Qwen4(w)) => {
@@ -348,7 +371,7 @@ impl EngineModel {
                         EngineCache::Qwen4(sc) => sc,
                     })
                     .collect();
-                m.verify_batch_dflash(w, &mut inner, slot_indices, drafts, temps, top_ps)
+                m.verify_batch_dflash(w, &mut inner, slot_indices, drafts, temps, top_ps, presence_penalties, seen_tokens)
             }
         }
     }

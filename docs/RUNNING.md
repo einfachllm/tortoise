@@ -43,8 +43,8 @@ tortoise
 
 | Model | Default `MAX_CONTEXT` | Model native max | Notes |
 | :--- | ---: | ---: | :--- |
-| `Qwen4-35B-A3B-NVFP4` | **270,336** (~264K) | 1,048,576 (1M) | Default caps at ~264K for memory/speed |
-| `Qwen3.8-Flash-Next-NVFP4` | **262,144** (256K) | 262,144 (256K) | Full native max by default (`4` slots); lower `--max-slots` or `--max-context` if you want extra RAM headroom |
+| `Qwen4-35B-A3B-NVFP4` | **270,336** (~264K) | 1,048,576 (1M) | Default caps at ~264K; pass `--kv-dtype q4` for `~5.5 GiB`/slot at 1M context |
+| `Qwen3.8-Flash-Next-NVFP4` | **270,336** (264K) | 262,144 (256K) | Tiered `4×270K + 4×32K` by default (`--kv-dtype fp8`), or full `8×270K` with `--kv-dtype q4` |
 
 Override with `MAX_CONTEXT`:
 
@@ -59,10 +59,10 @@ Larger context = larger KV cache = more memory. On Flash-Next, raising context m
 
 | Model | Disk | GPU/unified RAM at load | Headroom on 128 GB Spark |
 | :--- | ---: | ---: | ---: |
-| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~47 GiB** | ~79 GiB free |
-| `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~108 GiB** (full resident + DFlash2 + dual dense/HC + Q2 LM-head, 4 slots @ 256K) | ~13 GiB free |
+| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB (+9.8 GB NF4 PLE cache) | **~38–42 GiB** *(default NF4 PLE + FP8 KV)* | ~79+ GiB free |
+| `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~108–110 GiB** *(tiered `4×270K + 4×32K` FP8 KV)* | ~11–13 GiB free *(or ~18–23 GiB with `--kv-dtype q4`)* |
 
-Why the 136 GB model fits in ~86 GiB: the 51 GB n-gram PLE table stays zero-copy `MADV_RANDOM` `mmap`'d on NVMe (with 16-thread parallel gather), so all 24,576 MoE experts fit resident in unified memory. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
+Defaults use `--ple-dtype nf4` (4-bit NF4 PLE Engram cache built once in ~18 s, `-9.24 GiB` on Qwen4, lossless NLL) and `--kv-dtype fp8` (full quality & decode speed). Pass `--kv-dtype q4` (or `KV_DTYPE=q4`) to halve QSA KV VRAM for 1M context or full `8×270K` on Flash-Next, or `--ple-dtype fp8` to revert PLE to FP8. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
 
 ```bash
 EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start
