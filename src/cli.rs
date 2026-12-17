@@ -161,6 +161,18 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         draft_size_label: "~1.2 GB",
         ram_gib: 97,
     },
+    ModelSpec {
+        id: "decision",
+        display_name: "Nemotron-3.5-Decision-8B",
+        tagline: "Fast 8B classifier & router (/v1/systemone)",
+        folder_name: "NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+        hf_repo: "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+        draft_folder_name: "",
+        draft_hf_repo: "",
+        disk_gb: 7,
+        draft_size_label: "none",
+        ram_gib: 8,
+    },
 ];
 
 // --- Minimal ANSI styling (auto-disabled when stdout is not a TTY or NO_COLOR is set) ---
@@ -207,6 +219,9 @@ pub fn lookup_model(name: &str) -> Option<&'static ModelSpec> {
         "qwen4" | "qwen4-35b" | "qwen4-35b-a3b" | "qwen4-35b-a3b-nvfp4" => Some(&MODEL_CATALOG[0]),
         "flash-next" | "flashnext" | "qwen3.8" | "qwen3.8-flash-next" | "qwen3.8-flash-next-nvfp4" => {
             Some(&MODEL_CATALOG[1])
+        }
+        "decision" | "nemotron-decision" | "nemotron-3.5-decision-8b" | "nvidia-nemotron-3.5-decision-8b-nvfp4" => {
+            Some(&MODEL_CATALOG[2])
         }
         _ => None,
     }
@@ -750,6 +765,7 @@ pub fn build_serve_args_for_dir(
         });
 
     let use_draft = !no_draft
+        && !default_draft_repo.is_empty()
         && !(is_flash_next && explicit_mtp.is_some())
         && model_status(&draft_dir_candidate) == DownloadStatus::Ready;
 
@@ -788,7 +804,7 @@ pub fn build_serve_args_for_dir(
         dense_dtype,
         lm_head_dtype,
         hc_dtype,
-        ple_dtype: env_opt("PLE_DTYPE").unwrap_or_else(|| "nf4".to_string()),
+        ple_dtype: env_opt("PLE_DTYPE").unwrap_or_else(|| "auto".to_string()),
         kv_dtype: env_opt("KV_DTYPE").unwrap_or_else(|| "fp8".to_string()),
         selftest_prefill: false,
         expert_cache_gb,

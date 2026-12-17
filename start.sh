@@ -162,7 +162,7 @@ if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
   DENSE_DTYPE="${DENSE_DTYPE:-dual}"
   HC_DTYPE="${HC_DTYPE:-dual}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
-  PLE_DTYPE="${PLE_DTYPE:-nf4}"
+  PLE_DTYPE="${PLE_DTYPE:-fp8}"
   KV_DTYPE="${KV_DTYPE:-fp8}"
   DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$FLASH_DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-3}")
