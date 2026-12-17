@@ -21,10 +21,11 @@
 
 ---
 
-**Tortoise** is a fast, private Rust + Blackwell CUDA inference engine for local AI coding assistants and multi-agent workflows. Built for **NVIDIA Blackwell GPUs** (tested on **DGX Spark / GB10 `sm_121`**, with prebuilt **Linux `x86_64` `sm_120`** binaries; **Linux & WSL2 only**, no native Windows binary), it serves NVFP4 models with built-in speculative decoding over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`).
+**Tortoise** is a fast, private Rust + Blackwell CUDA inference engine for local AI coding assistants and multi-agent workflows. Built for **NVIDIA Blackwell GPUs** (tested on **DGX Spark / GB10 `sm_121`**, with prebuilt **Linux `x86_64` `sm_120`** binaries; **Linux & WSL2 only**, no native Windows binary), it serves NVFP4 chat/coding models with built-in speculative decoding over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), as well as **NVIDIA Nemotron 3.5 Decision 8B** over `/v1/systemone` and `/v1/decisions`.
 
 ## News
 
+- **`Unreleased` (`NemotronForDecision`)** — Native support for **[`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** (`tortoise run decision`, ~7.1 GB mixed `139 NVFP4 + 99 FP8`, bidirectional Ministral-3 attention + YaRN RoPE + Llama-4 scaling) serving `/v1/systemone` and `/v1/decisions` (`choice`, `noul`, `score`; both `state_sees_own_question` accuracy and `state_sees_no_questions` throughput layouts) at **~49–62 ms** (**12.9 req/s**) on 1× DGX Spark — small enough to run right alongside `Qwen4-35B-A3B` on a single 128 GB Spark.
 - **`v0.1.19`** — `Qwen4-35B-A3B` reaches **71.4** on SparkModelBench (`10/12` Quality, **20.0/20** Fidelity, **133.9 tok/s** code / **198.3** structured): **4-bit NF4 PLE Engram** (`--ple-dtype auto`: default `nf4` on `Qwen4-35B-A3B` for `-9.24 GiB` RAM, default `fp8` on `Flash-Next` for peak quality & speed with opt-in `--ple-dtype nf4` for `-23.25 GiB`), tuned DFlash2 `trim_thresh=0.50` across both models (`+14.6%` Qwen4 code, `+3.0%` Flash-Next code / `+2.7%` C4), and opt-in **TurboQuant-style Hadamard-rotated 4-bit Lloyd-Max QSA KV cache** (`--kv-dtype q4`, `-50%` KV VRAM, `24/24` Needles up to `128K`, enabling `~5.5 GiB`/slot `1M` context on `Qwen4-35B-A3B` and full `8×270K` slots on `Flash-Next`; default remains `--kv-dtype fp8` for peak Quality & decode speed).
 - **`v0.1.18`** — `Qwen3.8-Flash-Next` reaches **71.3** on SparkModelBench (**#3/10** in `tp1-128gb`), adding `M<=32` Dual NVFP4 decode, chunked fused HC (+10% C4, +8% C8), and fused BF16 TC HC prefill (`3,299–3,365 tok/s`).
 - **`v0.1.17`** — Exact `chat_template.jinja` parity for `Flash-Next`, tiered 8-slot KV cache (`4×270K + 4×32K`), dynamic prefix cache cap, and universal local model path discovery.
@@ -40,7 +41,7 @@
 - **Built-in speculative decoding** — Auto-installed **DFlash2** drafters + CPU **Suffix Automaton** (and native MTP), CUDA-graphed for both single-stream (`B=1`) and multi-agent (`B=2..8`) serving.
 - **Long context & instant prefix replay** — **270K** default context (up to **1M** on `Qwen4-35B-A3B`), **~6,000 tok/s** cold prefill, and **0.03–0.08 s** cached replay (**3.15M–4.95M tok/s** @ 262K).
 - **Zero-config guided CLI & Rosa terminal dashboard** — One `tortoise` binary handles model selection, Hugging Face downloads, hardware diagnostics (`tortoise doctor`), and launches a live **Rosa** terminal dashboard (throughput & speculative sparklines, GPU/RAM/CPU, KV sessions, recent requests; attach from another terminal via `tortoise monitor`, or disable with `--no-tui`).
-- **Drop-in OpenAI-compatible API** — Works out of the box with coding tools and chat apps (Claude Code, Kilo Code, OpenAI SDK, etc.) via `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/models`.
+- **Drop-in OpenAI-compatible & Decision APIs** — Works out of the box with coding tools and chat apps (Claude Code, Kilo Code, OpenAI SDK, etc.) via `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/models`, plus native **Decision Model** classification/routing/guardrails via `/v1/systemone` and `/v1/decisions`.
 
 ## Performance
 
@@ -55,6 +56,8 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **Loading time** | **~7–20 s** *(~7 s with cached NF4 PLE)* | **~62–84 s** |
 | **GPU RAM at load** | **~38 GiB** *(~88 GiB free on 128 GB Spark, with default NF4 PLE)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, default FP8 PLE; ~87 GiB with `--ple-dtype nf4`)* |
 | **SparkModelBench** | **71.4** (`10/12` Quality, **20.0/20** Fidelity, `24/24` Needles, `0.9270` NLL) | **71.3** (**#3/10** in `tp1-128gb`, `10/12` Quality, `18.9/20` Fidelity, `0.6161` 32K NLL) |
+
+> **Decision Model (`tortoise run decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM (~14 s cold load), **49–62 ms** median latency (**12.9 req/s** on 200-row prompt-injection eval), supports up to **128K** input tokens and runs comfortably side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
 <sub>Full versioned history, progression charts, and throughput-interactivity curves: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md).</sub>
 
@@ -104,6 +107,29 @@ Quick check in another terminal:
 ```bash
 curl http://localhost:8089/v1/models
 ```
+
+<details>
+<summary><b>Decision Model quick check</b> (<code>tortoise run decision</code> → <code>/v1/systemone</code>)</summary>
+
+```bash
+curl http://localhost:8089/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "state": {"ticket": "A customer requests a copy of their invoice."},
+    "questions": {
+      "team": {
+        "type": "choice",
+        "instructions": "Which team should handle this request?",
+        "criteria": {
+          "billing": "Invoice and payment requests",
+          "operations": "Service availability issues"
+        }
+      }
+    }
+  }'
+```
+
+</details>
 
 ### Everyday CLI Commands
 

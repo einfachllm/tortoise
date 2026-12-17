@@ -25,6 +25,7 @@ QWEN4_NAME="Qwen4-35B-A3B-NVFP4";        QWEN4_REPO="nvidia/Qwen4-35B-A3B-NVFP4"
 DRAFT_NAME="Qwen4-35B-A3B-Dflash2";      DRAFT_REPO="RadixArk/Qwen4-35B-A3B-Dflash2"
 FLASH_NAME="Qwen3.8-Flash-Next-NVFP4";   FLASH_REPO="nvidia/Qwen3.8-Flash-Next-NVFP4"
 FLASH_DRAFT_NAME="Qwen3.8-Flash-Next-DFlash2"; FLASH_DRAFT_REPO="incoai/Qwen3.8-Flash-Next-DFlash2"
+DECISION_NAME="NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"; DECISION_REPO="nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 model_dir_for() { pick_dir "./$1" "$MODELS_DIR/$1"; }
 have_model() { # complete = config.json present and no unfinished download marker
   local d; d="$(model_dir_for "$1")"
@@ -122,6 +123,7 @@ MODEL="${MODEL:-qwen4}"
 if [[ -z "${MODEL_DIR:-}" ]]; then
   case "${MODEL,,}" in
     flash-next|flashnext|qwen3.8|qwen3.8-flash-next*) MODEL_DIR="$(model_dir_for "$FLASH_NAME")" ;;
+    decision|nemotron-decision|nemotron-3.5-decision*) MODEL_DIR="$(model_dir_for "$DECISION_NAME")" ;;
     *) MODEL_DIR="$(model_dir_for "$QWEN4_NAME")" ;;
   esac
 fi
