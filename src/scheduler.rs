@@ -297,7 +297,7 @@ pub fn spawn_scheduler(
     let df_trim_thresh: f32 = std::env::var("TORTOISE_DFLASH_TRIM_THRESH")
         .ok()
         .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(if df_num_experts >= 512 { 0.25 } else { 0.50 });
+        .unwrap_or(0.50);
     let df_max_batch: usize = std::env::var("TORTOISE_DFLASH_MAX_BATCH")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())

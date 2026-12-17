@@ -2,6 +2,7 @@ mod chat_completions;
 mod cli;
 mod config;
 mod cuda;
+mod decision_api;
 mod dflash2;
 mod expert_cache;
 mod arch;
@@ -101,8 +102,8 @@ pub struct ServeArgs {
     /// Precision for Hyper-Connection projections (mix_down, mix_up): nvfp4, fp8, bf16, or dual (NVFP4 mix_down + FP8 mix_up decode, FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
     pub hc_dtype: String,
-    /// Precision for PLE Engram n-gram table: nf4 (4-bit NF4, default, -48% RAM) or fp8.
-    #[arg(long, default_value = "nf4")]
+    /// Precision for PLE Engram n-gram table: auto (default: nf4 on Qwen4-35B-A3B, fp8 on Qwen3.8-Flash-Next), nf4 (-48% PLE RAM), or fp8.
+    #[arg(long, default_value = "auto")]
     pub ple_dtype: String,
     /// Precision for QSA full-attention KV cache: fp8 (default, full quality & decode speed) or q4 (Hadamard-rotated 4-bit Lloyd-Max, -50% KV VRAM).
     #[arg(long, default_value = "fp8")]
@@ -170,6 +171,38 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
 
     info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
     info!("Model directory: {:?}", args.model_dir);
+
+    if crate::arch::decision::is_decision_model(&args.model_dir) {
+        let max_seq = args.max_context.min(131072);
+        let tokenizer = crate::arch::decision::DecisionTokenizer::load(&args.model_dir)?;
+        let model = crate::arch::decision::DecisionModel::load(&args.model_dir, &tokenizer, max_seq)?;
+        let model_name = args
+            .model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "nvidia-nemotron-3.5-decision-8b-nvfp4".to_string());
+        let state = Arc::new(crate::decision_api::DecisionAppState {
+            default_layout: model.config.spec.decision_attention_layout.clone(),
+            max_input_tokens: model.max_seq_len,
+            max_questions: model.config.spec.max_questions,
+            model: tokio::sync::Mutex::new(model),
+            tokenizer,
+            model_name: model_name.clone(),
+        });
+        let app = crate::decision_api::build_decision_router(state);
+        let addr = format!("{}:{}", args.host, args.port);
+        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        info!(
+            "NemotronForDecision listening on http://{} (POST /v1/systemone, POST /v1/decisions, GET /v1/models)",
+            addr
+        );
+        if show_ready_card {
+            cli::print_ready_card(&args.host, args.port, &model_name);
+        }
+        axum::serve(listener, app).await?;
+        return Ok(());
+    }
 
     let cfg = ModelConfig::from_model_dir(&args.model_dir).unwrap_or_else(|_| ModelConfig::qwen4_35b_a3b());
     let expert_mode = match args.expert_cache_gb {
@@ -245,9 +278,13 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
     let lm_head_dtype = LinearDtype::parse(&args.lm_head_dtype)?;
     let hc_dtype = LinearDtype::parse(&args.hc_dtype)?;
     let ple_q4 = match args.ple_dtype.to_ascii_lowercase().as_str() {
+        "auto" => {
+            let cfg = config::ModelConfig::from_model_dir(&args.model_dir)?;
+            cfg.model_type != "qwen4_exp"
+        }
         "nf4" | "q4" | "4" => true,
         "fp8" | "8" => false,
-        other => anyhow::bail!("Unknown --ple-dtype '{}' (expected nf4 or fp8)", other),
+        other => anyhow::bail!("Unknown --ple-dtype '{}' (expected auto, nf4, or fp8)", other),
     };
     let kv_q4 = match args.kv_dtype.to_ascii_lowercase().as_str() {
         "q4" | "turbo" | "int4" | "4" => true,
