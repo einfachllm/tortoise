@@ -1,79 +1,96 @@
-# Tortoise Optimization Playbook (Blackwell `sm_121` / `sm_120`)
+# Blackwell LLM Inference Optimization Guide (`sm_121` / `sm_120`)
 
-A reference catalog of the **weight quantization, CUDA kernel, KV cache, speculative decoding, and scheduling techniques** tested and applied in Tortoise across `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, and `NemoChonk-Nano-95B` on NVIDIA Blackwell (DGX Spark GB10 `sm_121`, `273 GB/s` LPDDR5X, `24 MiB` L2, `48` SMs).
-
-For chronological benchmark runs and raw numbers, see [`docs/EXPERIMENTS.md`](EXPERIMENTS.md) and [`benchmarks/PERFORMANCE_LOG.md`](../benchmarks/PERFORMANCE_LOG.md).
+An educational guide to the optimization techniques you can apply to **weights, CUDA kernels, KV caches, speculative decoding, and batching** when building or tuning a native LLM inference engine on NVIDIA Blackwell GPUs (such as DGX Spark GB10 `sm_121` and Blackwell `sm_120`).
 
 ---
 
-## 1. Weight Representation & Quantization
+## 1. Start with the Roofline: Bandwidth vs. Compute
 
-| Technique | Where Applied | Result | Notes & Guardrails |
-| :--- | :--- | :--- | :--- |
-| **Native NVFP4 (`E2M1` + FP8 block-16)** | `Qwen4`, `Flash-Next` MoE & Dense (`M <= 32`) | **2–3×** faster decode vs FP8/BF16 | Use native Blackwell Tensor Cores (`cublaslt_gemm_nvfp4_nt`) and dual-resident `NVFP4/FP8` weights. |
-| **Native MXFP4 (`E2M1` + `UE8M0` block-32)** | `NemoChonk` 512-expert Latent MoE | `uint4` 128-bit loads + hardware `__nv_cvt_fp4x2_to_halfraw2` | Zero spills; decode hits ~`188 GB/s` sustained LPDDR5X. |
-| **Exact MXFP4 → MXFP8 (`E2M1 → E4M3` LUT + `128×4` swizzle)** | `NemoChonk` prefill MoE (`cnt >= 32`) | **`172+ TFLOPS`** Blackwell MXFP8 TC, **`3.0 MiB`** L2-resident (½ of BF16), **zero quantization loss** | Every `E2M1` value `{0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}` is **exact** in `E4M3` (`0x00, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c`). Zero FP math in conversion! |
-| **Lossless `Q2/BF16` Rescore LM-Head** | `K=2048` (`Qwen4`), `K=2560` (`Flash-Next`), `K=3072` (`NemoChonk`) | LM-head **`6.75 → 1.16 ms`** (`5.8×` faster), **bit-exact argmax** | Screen 248K–262K vocab in 2-bit (`~0.1 GB`), rescore top-1024 + special/control tokens (`0..40`) in exact BF16. For `M > 16`, switch to cuBLAS BF16 GEMM. |
-| **4-bit NF4 PLE Engram Table (`--ple-dtype nf4`)** | `Qwen4` (default), `Flash-Next` (opt-in) | **`-9.24 GiB`** RAM on Qwen4 (`-23.25 GiB` on Flash-Next), **lossless NLL** (`Δ -0.00019`) | Quantize once to `<model_dir>/ple_ngram_nf4.bin` (`66 B/row` = BF16 scale + 64B NF4) and zero-copy `mmap`. Keep `fp8` default on Flash-Next for peak quality. |
-| **FP8 for BF16-Trained Weights** | `NemoChonk` GDP, DSA, Dense FFN, Shared Experts | **`+37.3%`** decode & **`4.9×`** prefill vs BF16, **100% bit-exact** | **PRUNED:** Dual 4-bit NVFP4 on BF16-trained GDP/Dense/Shared caused greedy repetition loops — keep BF16-trained linear layers in `FP8`. |
+Every LLM inference workload falls into one of two regimes:
 
----
-
-## 2. MoE Kernel Optimizations (Decode & Prefill)
-
-### Kept
-1. **Zero-Idle-Lane Sub-Warp SMEM-X `w1` (`cuda/nemochonk.cu`):**
-   - For `K = 768` (`24` MXFP4 blocks of 32), a 32-lane warp leaves 8 lanes (25%) idle.
-   - Using **8-lane sub-warps** (`4` rows/warp, `16` rows/CTA, `3` blocks/lane) + loading `x_row` (`1.5 KB`) into SMEM once per CTA gives **100% lane utilization**, `4×` fewer CTAs, and 3-step shuffle reductions.
-2. **Slot-Parallel SMEM-H `w2` (`cuda/nemochonk.cu`):**
-   - Instead of looping sequentially over `slot = 0..9` per warp (`576` CTAs), launch `Grid = (N/8, T*TOPK)` (`2,880` CTAs), load each expert's `h_row` (`8 KB`) into SMEM once per CTA, and `atomicAdd` into FP32 scratch (`10` atomics/elem = zero contention) → **`-1.0 ms/step`** on `T=3`.
-3. **L2-Resident Expert-Bucketed Tensor Core Prefill MoE (`max_t = 4096`):**
-   - Single-block 512-thread GPU expert bucketing (`nemo_moe_bucket_experts_kernel`, `18` regs) + per-expert gather → exact MXFP4→MXFP8 (`3.0 MiB` L2-resident) → `cublaslt_gemm_mxfp8_nt` (`172+ TFLOPS`) → scatter-add.
-   - Increasing chunk size `2048 → 4096` doubles tokens/expert (`~40 → ~80`), halving per-token weight-load & dequant overhead (`210.8 → 1,973.4 tok/s` 32K cold prefill = **`9.36×`**).
-4. **L2-Resident MoE Prefill Expert-Batching (`TORTOISE_MOE_L2_ROWS=6144`, `Qwen4`/`Flash-Next`):**
-   - Processes `gather → GateUp → SiLU+Quant → Down` in ~15 MB L2-resident groups instead of spilling `419 MB` intermediate buffers to DRAM (`+3.5%` wall prefill).
-
-### Pruned (and Why)
-- **On-the-fly grouped MXFP4 decode (`E=512, top_k=10, T=4`):** 4 tokens share too few experts out of 512 to amortize `atomicAdd` + register pressure (`21.2 → 24.6 ms` regression).
-- **Scalar `M_tile=8` batched MXFP4 prefill MoE:** Hit a `4,994 ms` scalar FMA compute wall at `T=1024`; replaced with Tensor Core cuBLAS/MXFP8 (`~580 ms` at `T=4096`).
-- **8-warp SMEM `w1`/`w2` decode:** Halved `w2` grid blocks and slightly regressed `MTP-3` (`45.9 → 44.0 tok/s`).
-- **`ldcs_u4` (L2-bypass) on MoE decode:** Hurt L2 reuse on shared activations; standard cached loads won.
+- **Decode (memory-bandwidth bound):** Generating 1–8 tokens reads gigabytes of model weights per step while doing very few FLOPs per byte. Your ceiling is:
+  $$\text{Max tok/s} \approx \frac{\text{DRAM Bandwidth (GB/s)}}{\text{Active Weight Bytes per Token (GB)}}$$
+  *How to speed up decode:* shrink active weight bytes (quantization), eliminate wasted warp lanes & kernel launches, keep states in registers/SMEM, and amortize weight reads across multiple tokens (speculative decoding & continuous batching).
+- **Prefill (compute & L2-cache bound):** Processing 2K–4K+ tokens at once reuses every weight matrix across thousands of tokens, shifting the bottleneck to **Tensor Core TFLOPS**, **L2 cache reuse**, and **attention / recurrence parallelism**.
+  *How to speed up prefill:* use native FP8/MXFP8/NVFP4 Tensor Cores, increase chunk size so experts get enough tokens per GEMM, share KV loads across query heads, and keep intermediate buffers inside L2 cache.
 
 ---
 
-## 3. Recurrent / Linear Attention (GDN & Rank-3 Householder GDP)
+## 2. Weight & Quantization Techniques
 
-1. **Register-Resident State (`rS[64]` → 4-Warp `rS[32]`):**
-   - Holding SSM state in registers instead of SMEM/GMEM eliminated SMEM traffic (`3.0×` faster prefill `458 → 152.5 ms`, `2.1×` faster decode `2.97 → 1.38 ms`).
-   - Splitting `d = 0..127` across **4 warps (`rS[32]`/thread, `Block=128`)** halved register pressure (`95 → ~50` regs, `0` spills) and cut 4K prefill `gdp_rec` another `-54 ms` (`646 → 592 ms`).
-   - **Pitfall:** Always place `__syncthreads()` at the end of every Householder loop and after `if (wid == 0)` writes so warps don't race on `s_vec`/`s_red`.
-2. **Fused `w_qkvz` Projection (`[wq; wk; wv; wo_gate]`):**
-   - Concatenating 4 FP8 projections at load time into `[18432, 3072]` saved `96` launches/step and boosted DRAM coalescing (`11.2 → 10.47 ms`).
-3. **Zero-Rollback History Snapshots + 1-Launch GPU Restore:**
-   - Saving per-step SSM/Conv snapshots during MTP verify eliminates replay on rejection.
-   - Replacing `128` `cudaMemcpyAsync` calls (`32` layers × `4` buffers = `0.68 ms`) with **1 GPU kernel** reading a persistent `2 KB` pointer table cut restore `3.0×` (`0.68 → 0.23 ms`).
+### A. Native 4-Bit Formats (`NVFP4` & `MXFP4`)
+- **`NVFP4` (`E2M1` + FP8 block-16 scales):** Cuts weight size ~4× vs BF16 with hardware Tensor Core support (`cublaslt_gemm_nvfp4_nt`) and 128-bit (`uint4`) coalesced decode loads.
+- **`MXFP4` (`E2M1` + `UE8M0` block-32 scales):** Standard 4-bit microscaling format for large MoE models. Decode with 128-bit `uint4` loads + hardware `__nv_cvt_fp4x2_to_halfraw2` unpacks directly in registers with zero spills.
 
----
+### B. Exact `MXFP4 → MXFP8` Conversion for Tensor-Core Prefill
+- Every 4-bit `E2M1` value (`0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6`) is **100% exactly representable** in 8-bit `E4M3` FP8, and both formats share the exact same `UE8M0` block-32 scales.
+- During prefill, you can widen MXFP4 weights into MXFP8 via a **16-entry byte LUT** (zero floating-point math, zero quantization loss) and swizzle scales into Blackwell's `128×4` layout, unlocking **`172+ TFLOPS`** native MXFP8 Tensor Cores (`cublaslt_gemm_mxfp8_nt`) at **half the L2 footprint** of BF16 (`3.0 MiB` vs `6.0 MiB` per expert).
 
-## 4. Sparse Attention, Indexers & KV Cache
+### C. Hybrid Precision (`FP8` for Sensitive Layers, `4-Bit` for Bulk Experts)
+- Keep **BF16-trained linear attention, dense FFNs, and shared experts** in **`FP8`** (2× smaller than BF16, lossless output quality) while serving **natively 4-bit routed MoE experts** in `NVFP4`/`MXFP4`.
+- Keep tiny sensitivity-critical tensors (norms, MoE router gates, decay/beta projections) in **BF16/FP32** — they cost almost zero bytes but protect numerical stability.
 
-1. **Tensor-Core DSA Lightning Indexer (`launch_nemo_dsa_indexer_reduce_f32`):**
-   - Replacing scalar `Q·K` indexer loops with cuBLAS BF16 Tensor Core GEMM (`[sub_t*4, 128] × [seq_end, 128]^T`) + fused ReLU-weighted head reduction sped up the indexer **`15–50×`** at `4K–64K` with exact FP32 parity.
-2. **16-Warp Shared-KV MQA Attention (`nemo_dsa_mqa_attn_bf16_shared_kernel`):**
-   - For MQA (`16` Q heads / `1` KV head), putting all 16 Q heads in one `512`-thread CTA and cooperatively staging 16 KV pairs in `16 KiB` SMEM (`<= 20.8 KiB` Blackwell cliff) cuts KV DRAM/L2 traffic **`16×`** (`dsa` `475 → 317 ms` at 4K, `684 → 511 ms` at 32K).
-3. **Dynamic-Chunk 1M Sparse Indexer (`idx_scores_elems`):**
-   - Keeping a fixed `1.11 GB` score buffer (`2048 * 135168` floats) and dynamically shrinking prefill chunk size past ~135K keeps sparse top-2048 indexing active all the way to **`1,048,576` (1M) tokens** with zero extra VRAM.
-4. **Hadamard-Rotated 4-bit Lloyd-Max QSA KV (`--kv-dtype q4`, opt-in on Qwen4/Flash-Next):**
-   - 256-point warp-register FWHT + 16-level Lloyd-Max codebook cuts KV VRAM **`-50%`** (`~5.5 GiB`/slot at 1M context, `24/24` Needles), with one inverse FWHT at merge. Keep `--kv-dtype fp8` default for peak DFlash2 acceptance and RigMark quality.
+### D. Two-Stage `Q2 / BF16` Rescore LM-Head
+- A `248K–262K` vocabulary LM-head in BF16 is `1.0–1.6 GB` — reading it every token wastes a huge slice of decode bandwidth.
+- **Solution:** Screen the full vocab with a compact **2-bit (`Q2`)** weight pass (`~0.1 GB`) to select the top-1024 candidates per token, then rescore those candidates (plus all special/control tokens) with exact **BF16** weights. This cuts LM-head latency ~**5–6×** while keeping **exact greedy argmax**.
+
+### E. 4-Bit `NF4` Embedding / N-Gram Tables (`PLE Engram`)
+- Large CPU/RAM-resident lookup tables (like 20–40 GB PLE n-gram embeddings) can be quantized once offline to **4-bit NormalFloat (`NF4`)** with a per-row BF16 scale (`66 B/row`) and zero-copy `mmap`'d — saving **~50% system/unified RAM** with virtually lossless perplexity and faster cold loads.
 
 ---
 
-## 5. Speculative Decoding & Continuous Batching Scaling Laws
+## 3. MoE (Mixture-of-Experts) Kernel Techniques
 
-1. **512-Expert MoE Bandwidth Law on GB10 (`273 GB/s`):**
-   - At `B=1`, dense/GDP weights (`~3.7 GB`) dominate over 10 experts (`~0.94 GB`), so **MTP-2 (`T=3`)** is the sweet spot (`+3.4%` to `+13.1%` faster than `MTP-3` on prose/code/JSON because each extra draft token streams `+0.94 GB` of 10 fresh experts; `MTP-4` regresses).
-   - At `B >= 3`, `10 × B` experts saturate DRAM — verifying rejected drafts wastes huge bandwidth. **MoE-aware dynamic MTP** (`B=1 → MTP-2`, `B=2 → MTP-1`, `B>=3 → MTP-0`) boosted `C4` from `68.5 → 76–80 tok/s` and `C8` to `96–102 tok/s`.
-2. **MTP Prompt KV Prefill (`prefill_mtp_kv_from_streams`):**
-   - Populating the MTP layer's KV cache during prompt prefill (only 3 tiny projections, `<0.2 ms`/chunk) lets the drafter attend to the full prompt instead of starting blind — lifting `B=1` decode from `40.7 → 45.9–56.6 tok/s`.
-3. **CUDA-Graphed Batched Speculation & Rollback (`Qwen4`/`Flash-Next`):**
-   - Moving batched DFlash2 verify + rollback into persistent CUDA Graphs with GPU-side `d_n_accept` early-exit and per-slot variable-length adaptive trimming (`d_row`/`d_len`/`d_active_t`) lifted `Flash-Next` `C8` by **`+15.5%`** (`128.3 → 148.2 tok/s`).
+### Decode (`T = 1..8`)
+- **Zero-idle-lane sub-warps:** Match your warp/sub-warp width to the number of K-blocks so no threads sit idle. For example, when `K = 768` (`24` blocks of 32), use **8-lane sub-warps** (`3` blocks/lane = 100% lane utilization, 4 rows/warp, and 3-step shuffle reductions).
+- **SMEM activation caching:** Load the input token vector (`x_row` for `w1`, `h_row` for `w2`) into shared memory **once per CTA** so all rows in the block reuse it without hitting global memory.
+- **Slot-parallel `w2` reduction:** Instead of looping sequentially over all `top_k` experts inside one warp, launch a 2D grid across `(output_tiles, T * top_k)` so every active expert runs in parallel across SMs, accumulating weighted outputs into FP32 scratch via low-contention `atomicAdd`.
+
+### Prefill (`T = 1024..4096+`)
+- **GPU Expert Bucketing:** Count tokens per expert, compute exclusive prefix sums, and scatter `(token, slot)` indices in a single GPU block so every active expert runs as one dense GEMM.
+- **L2-Resident Weight Streaming:** Keep each expert's dequantized/widened weight tile (`3–6 MiB`) well inside Blackwell's `24 MiB` L2 cache so the GEMM reads weights from L2 instead of DRAM.
+- **Larger Prefill Chunks (`max_t = 4096`):** Doubling chunk size doubles the average tokens per expert (e.g., `~40 → ~80` on 512-expert MoE), cutting per-token weight-load and kernel-launch overhead in half.
+
+---
+
+## 4. Recurrent / Linear Attention Kernels (GDN & Householder GDP)
+
+- **Register-Resident SSM State:** Keep each head's recurrent state matrix directly in thread registers instead of reloading it from SMEM/GMEM on every token step.
+- **Tune Warp Split for Occupancy & Zero Spills:** Split the `d` dimension across warps (e.g., 4 warps × `rS[32]` instead of 2 warps × `rS[64]`) to halve register pressure (~95 → ~50 regs/thread), guarantee **0 stack spills**, and double active warps per SM.
+- **Fuse Projections at Load Time:** Concatenate parallel projections that share the same normalized input (e.g., `[wq; wk; wv; wo_gate]` → `w_qkvz`) at load time to cut kernel launches and improve DRAM coalescing.
+- **Single-Launch GPU State Rollback:** When using speculative decoding with recurrent layers, snapshot per-step SSM/conv states during verify and restore them on rejection with **one GPU kernel** reading a persistent device pointer table (replacing dozens of per-layer `cudaMemcpyAsync` calls).
+
+---
+
+## 5. Sparse Attention, Indexers & Long-Context KV Cache
+
+- **Tensor-Core Sparse Indexers:** Computing lightning-indexer scores `sum_h w[t, h] * relu(q[t, h] · k[j])` with a BF16 Tensor Core GEMM (`[T*H, D] × [S, D]^T`) followed by a coalesced ReLU-weighted reduction is **15–50× faster** than scalar dot-product loops at 4K–64K+ context.
+- **Shared-KV MQA / GQA Attention:** When multiple query heads share one KV head (e.g., 16 Q heads : 1 KV head), put all Q heads of a token in **one CTA** and cooperatively stage KV tiles into `<= 16 KiB` of shared memory — cutting KV DRAM/L2 reads by up to **`16×`**.
+- **Dynamic-Chunk 1M Sparse Indexing:** Keep a fixed-size indexer score scratchpad and automatically shrink the prefill chunk size at very long contexts (>135K) so sparse top-K attention stays active all the way to **1M tokens** with zero extra VRAM.
+- **Compressed KV Caches (`FP8` & Hadamard 4-Bit Lloyd-Max):**
+  - **`FP8` KV cache:** Cuts KV memory in half vs BF16 with minimal accuracy impact.
+  - **Hadamard-rotated 4-bit Lloyd-Max KV (`--kv-dtype q4`):** Apply a fast warp-register Walsh-Hadamard transform (FWHT) to spread outliers uniformly before 4-bit Lloyd-Max quantization, cutting KV VRAM another **50%** (`~5.5 GiB`/slot at 1M context) with only a single inverse FWHT at the attention output.
+
+---
+
+## 6. Speculative Decoding & Continuous Batching
+
+### Speculative Decoding
+- **Native MTP (Multi-Token Prediction) + Prompt KV Prefill:** Populate the MTP drafter's KV cache during prompt prefill (cheap projection-only pass) so the drafter attends to the full prompt context from token 1.
+- **External Drafters (`DFlash2`) + CPU Suffix Automaton:** Pair a lightweight neural drafter with a zero-cost CPU suffix automaton (great for code edits, JSON, and repeated identifiers) for **2–3×** single-stream speedups.
+- **CUDA-Graphed Batched Verify & Rollback:** Capture the decode + verify + rollback path into persistent CUDA Graphs with GPU-side `d_n_accept` early-exit to eliminate host launch overhead.
+
+### Concurrency-Aware Speculation (The MoE Scaling Law)
+- On bandwidth-bound GPUs with many routed experts (e.g., 512 experts, top-10):
+  - At **`B = 1`**, dense/linear-attention weights dominate, so verifying `2–3` tokens at once (`MTP-2` or `DFlash2`) gives a large net speedup.
+  - As **`B` grows (`B = 4..8`)**, `B × top_k` experts saturate DRAM bandwidth on their own; verifying speculative tokens that get rejected wastes bandwidth.
+- **Solution:** Use **dynamic concurrency-aware speculation** — scale draft length down as active batch size increases (e.g., `B = 1 → MTP-2`, `B = 2 → MTP-1`, `B >= 3 → MTP-0` or adaptive per-slot variable-length trimming) to maximize both single-user latency and multi-agent aggregate throughput.
+
+---
+
+## 7. Key Blackwell (`sm_121` / `sm_120`) Hardware Guardrails
+
+1. **Respect the 64 KiB SMEM/L1 Carveout Cliff:** Keep static + dynamic SMEM per CTA `<= 20.8 KiB` (for 3 CTAs/SM) or `<= 31.7 KiB` (for 2 CTAs/SM) so L1 cache stays at 64 KiB instead of dropping to 28 KiB.
+2. **Avoid `L2::cache_hint` on `cp.async.cg` under CUDA 13:** Use plain `cp.async.cg.shared.global` to avoid `ptxas` 13.x odd uniform register issues on `sm_90+`.
+3. **Keep Stack Spills at Zero:** Audit every hot kernel with `ptxas -v` — local-memory spills immediately bottleneck unified LPDDR5X bandwidth.
+4. **Always Gate on Speed + Quality Together:** Verify both uninstrumented wall-clock throughput and exact fidelity (NLL, `0` non-finite, needles, and tool-calling/code quality) after every major change.
