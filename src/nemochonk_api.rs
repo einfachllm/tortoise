@@ -93,8 +93,11 @@ struct PrefixEntry {
 
 const MAX_SYSTEM_PREFIXES: usize = 8;
 const MAX_TURN_PREFIXES: usize = 16;
-const MAX_TURN_PREFIX_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB cap (auto-scaled down when RAM is tight)
+const MAX_TURN_PREFIX_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB cap (auto-scaled to free GPU VRAM & RAM)
+const MIN_VRAM_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024; // always preserve >= 2 GiB free VRAM
 const MIN_TURN_PREFIX_TOKENS: usize = 64;
+const MIN_TURN_DELTA_TOKENS: usize = 128; // skip redundant turn-end snapshot if prompt-end already covers within 128 tok
+const MAX_CONTENDED_TURN_SNAP_TOKENS: usize = 65_536; // avoid multi-GB stall on other actively decoding slots
 
 fn read_mem_available_bytes() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -107,22 +110,36 @@ fn read_mem_available_bytes() -> Option<usize> {
     None
 }
 
-fn evict_turn_prefix_before_snapshot(
+fn estimate_snapshot_bytes(seq_len: usize) -> usize {
+    // NemoChonk snapshot: ~28 MiB GDP states + ~11.2 KiB/tok BF16 DSA+MTP KV
+    seq_len.saturating_mul(12 * 1024).saturating_add(32 * 1024 * 1024)
+}
+
+/// Evict LRU turn-prefix entries and verify live GPU VRAM headroom before allocating a snapshot.
+/// Returns `true` iff it is safe to allocate a snapshot of `seq_len` tokens without exceeding
+/// `max_bytes` or risking a GPU OOM.
+fn prepare_turn_prefix_budget(
     turn_cache: &mut Vec<PrefixEntry>,
     seq_len: usize,
     max_bytes: usize,
-) {
-    // NemoChonk snapshot: ~28 MiB GDP states + ~11.2 KiB/tok BF16 DSA+MTP KV
-    let est_new_bytes = seq_len.saturating_mul(12 * 1024).saturating_add(32 * 1024 * 1024);
+) -> bool {
+    let est_new_bytes = estimate_snapshot_bytes(seq_len);
+    if max_bytes == 0 || est_new_bytes > max_bytes {
+        return false;
+    }
+    let need_vram = est_new_bytes.saturating_add(MIN_VRAM_HEADROOM_BYTES);
     loop {
         let total_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
-        if turn_cache.is_empty() || total_bytes.saturating_add(est_new_bytes) <= max_bytes {
-            break;
+        let vram_ok = crate::cuda::mem_get_info()
+            .map(|(free, _)| free >= need_vram)
+            .unwrap_or(true);
+        if total_bytes.saturating_add(est_new_bytes) <= max_bytes && vram_ok {
+            return true;
         }
         if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
             turn_cache.remove(lru);
         } else {
-            break;
+            return vram_ok && est_new_bytes <= max_bytes;
         }
     }
 }
@@ -199,7 +216,7 @@ fn insert_turn_prefix(
     }
     loop {
         let total_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
-        if turn_cache.len() <= MAX_TURN_PREFIXES && (total_bytes <= max_bytes || turn_cache.len() <= 1) {
+        if turn_cache.len() <= MAX_TURN_PREFIXES && total_bytes <= max_bytes {
             break;
         }
         if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
@@ -404,18 +421,24 @@ fn finish_slot_req(
     turn_prefix_cache: &mut Vec<PrefixEntry>,
     tick: &mut u64,
     max_turn_prefix_bytes: usize,
+    other_decoding: bool,
 ) {
     if let Some(r) = slot.req.take() {
         let pc_on = std::env::var("TORTOISE_PREFIX_CACHE")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let gen_delta = r.fed_tokens.len().saturating_sub(r.prompt_ids.len());
+        let worth_turn_snap = gen_delta >= MIN_TURN_DELTA_TOKENS
+            || (gen_delta > 0 && r.prompt_ids.len() < MIN_TURN_PREFIX_TOKENS);
+        let contended_huge = other_decoding && slot.cache.seq_len > MAX_CONTENDED_TURN_SNAP_TOKENS;
         // Save full conversation prefix (prompt + committed assistant tokens) for multi-turn reuse
         if pc_on
+            && worth_turn_snap
+            && !contended_huge
             && r.fed_tokens.len() == slot.cache.seq_len
-            && r.fed_tokens.len() > r.prompt_ids.len()
             && r.fed_tokens.len() >= MIN_TURN_PREFIX_TOKENS
+            && prepare_turn_prefix_budget(turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes)
         {
-            evict_turn_prefix_before_snapshot(turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes);
             if let Ok(snap) = slot.cache.snapshot() {
                 let mut lh_host = vec![0u8; slot.last_hidden.len_bytes()];
                 let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
@@ -489,9 +512,15 @@ fn run_scheduler_loop(
     let prefix_cache_enabled = std::env::var("TORTOISE_PREFIX_CACHE")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
-    let max_turn_prefix_bytes = match read_mem_available_bytes() {
-        Some(avail) => (avail / 3).clamp(2 * 1024 * 1024 * 1024, MAX_TURN_PREFIX_BYTES),
-        None => MAX_TURN_PREFIX_BYTES,
+    let vram_budget = crate::cuda::mem_get_info()
+        .ok()
+        .map(|(free, _)| free.saturating_sub(MIN_VRAM_HEADROOM_BYTES) / 2);
+    let ram_budget = read_mem_available_bytes().map(|avail| avail / 3);
+    let max_turn_prefix_bytes = match (vram_budget, ram_budget) {
+        (Some(v), Some(r)) => v.min(r).min(MAX_TURN_PREFIX_BYTES),
+        (Some(v), None) => v.min(MAX_TURN_PREFIX_BYTES),
+        (None, Some(r)) => r.min(MAX_TURN_PREFIX_BYTES),
+        (None, None) => MAX_TURN_PREFIX_BYTES,
     };
     if prefix_cache_enabled {
         tracing::info!(
@@ -705,7 +734,7 @@ fn run_scheduler_loop(
                     ttft_ms,
                 });
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
+                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, false);
                 }
                 continue;
             }
@@ -832,8 +861,12 @@ fn run_scheduler_loop(
                         Ok(tok) => {
                             r.fed_tokens = r.prompt_ids.clone();
                             // Cache full prompt prefix (with last_hidden + first_tok for instant exact replay)
-                            if prefix_cache_enabled && total >= MIN_TURN_PREFIX_TOKENS && cached < total && slot.cache.seq_len == total {
-                                evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, total, max_turn_prefix_bytes);
+                            if prefix_cache_enabled
+                                && total >= MIN_TURN_PREFIX_TOKENS
+                                && total.saturating_sub(cached) >= MIN_TURN_PREFIX_TOKENS
+                                && slot.cache.seq_len == total
+                                && prepare_turn_prefix_budget(&mut turn_prefix_cache, total, max_turn_prefix_bytes)
+                            {
                                 if let Ok(snap) = slot.cache.snapshot() {
                                     let mut lh_host = vec![0u8; d_bytes];
                                     let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
@@ -881,7 +914,7 @@ fn run_scheduler_loop(
                 }
             }
             if let Some(fr) = finish_reason {
-                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
+                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, false);
             }
         }
         if did_prefill {
@@ -894,9 +927,10 @@ fn run_scheduler_loop(
 
         // 4. True Continuous-Batched Decode across ALL active decoding slots!
         // First drop any slot whose HTTP client disconnected
+        let n_active_dec = slots.iter().filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false)).count();
         for slot in slots.iter_mut() {
             if slot.req.as_ref().map(|r| r.tx.is_closed()).unwrap_or(false) {
-                finish_slot_req(slot, &telemetry, "stop", &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
+                finish_slot_req(slot, &telemetry, "stop", &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_active_dec > 1);
             }
         }
 
@@ -1071,7 +1105,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1);
                 }
             }
 
@@ -1139,7 +1173,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1);
                 }
             }
             telemetry.record_decode_tokens(b_cnt);

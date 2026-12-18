@@ -739,6 +739,21 @@ pub fn sync() -> Result<()> {
     Ok(())
 }
 
+extern "C" {
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+}
+
+/// Returns `(free_bytes, total_bytes)` of GPU VRAM on the active CUDA device.
+pub fn mem_get_info() -> Result<(usize, usize)> {
+    let mut free: usize = 0;
+    let mut total: usize = 0;
+    let err = unsafe { cudaMemGetInfo(&mut free, &mut total) };
+    if err != 0 {
+        bail!("cudaMemGetInfo failed: {}", err);
+    }
+    Ok((free, total))
+}
+
 pub fn memset_zero(dst: *mut c_void, bytes: usize) -> Result<()> {
     let err = unsafe { cuda_memset_zero(dst, bytes) };
     if err != 0 {
