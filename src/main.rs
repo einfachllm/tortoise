@@ -275,10 +275,11 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             prefix_cache: std::sync::Mutex::new(Vec::new()),
             tokenizer,
             model_name: model_name.clone(),
-            telemetry,
+            telemetry: telemetry.clone(),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
         });
         state.publish_slots("idle", 0.0);
+        telemetry::spawn_headless_stats_logger(telemetry);
         let app = crate::nemochonk_api::build_nemo_router(state);
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -477,6 +478,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         LOG_MUTED.store(false, Ordering::Relaxed);
         server_res?;
     } else {
+        telemetry::spawn_headless_stats_logger(telemetry);
         if show_ready_card {
             cli::print_ready_card(&args.host, args.port, &model_name);
         }

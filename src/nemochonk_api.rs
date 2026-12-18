@@ -474,6 +474,14 @@ async fn handle_chat(
                 tokio::task::yield_now().await;
             }
             let ttft_ms = req_t0.elapsed().as_secs_f64() * 1000.0;
+            tracing::info!(
+                "NemoChonk stream [slot {}]: prompt={} (cached={}), ttft={:.0}ms, generating up to {} tok",
+                slot_id,
+                prompt_ids.len(),
+                cached_tokens,
+                ttft_ms,
+                max_new
+            );
             let dec_t0 = Instant::now();
 
             let mtp_k = std::env::var("NEMO_MTP_K")
@@ -617,6 +625,16 @@ async fn handle_chat(
             let dec_s = dec_t0.elapsed().as_secs_f64();
             let tok_s = if dec_s > 0.0 { gen_count as f64 / dec_s } else { 0.0 };
             let finish_reason = if gen_count >= max_new { "length" } else { "stop" };
+            tracing::info!(
+                "NemoChonk stream [slot {}] done: prompt={} (cached={}), out={} tok in {:.2}s ({:.1} tok/s, ttft={:.0}ms)",
+                slot_id,
+                prompt_ids.len(),
+                cached_tokens,
+                gen_count,
+                dec_s,
+                tok_s,
+                ttft_ms
+            );
             st_bg.telemetry.record_completed_request(
                 "chat",
                 "ok",

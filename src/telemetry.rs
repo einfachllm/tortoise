@@ -321,6 +321,46 @@ impl Telemetry {
     }
 }
 
+/// Emit vLLM-compatible live engine stats lines every 2s while active (plus one idle line on cooldown)
+/// so headless consoles and orchestrators (e.g. LLMDeck's logstats parser) show live throughput & KV usage.
+pub fn spawn_headless_stats_logger(t: Arc<Telemetry>) {
+    tokio::spawn(async move {
+        let mut was_active = false;
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let snap = t.snapshot();
+            let active = snap.running > 0 || snap.queued > 0;
+            if !active && !was_active {
+                continue;
+            }
+            let total_cap: usize = snap.slots.iter().map(|s| s.max_ctx).sum();
+            let total_used: usize = snap.slots.iter().filter(|s| s.busy).map(|s| s.seq_len).sum();
+            let kv_pct = if total_cap > 0 {
+                (total_used as f64 / total_cap as f64) * 100.0
+            } else {
+                0.0
+            };
+            let prefix_hit = snap
+                .recent_requests
+                .front()
+                .map(|r| r.cache_hit_pct)
+                .unwrap_or(0.0);
+            tracing::info!(
+                "Engine 000: Avg prompt throughput: {:.1} tokens/s, Avg generation throughput: {:.1} tokens/s, Running: {} reqs, Waiting: {} reqs, GPU KV cache usage: {:.1}%, Prefix cache hit rate: {:.1}%",
+                snap.prefill_tok_s_now,
+                snap.decode_tok_s_now,
+                snap.running,
+                snap.queued,
+                kv_pct,
+                prefix_hit,
+            );
+            was_active = active;
+        }
+    });
+}
+
 fn spawn_sampler(t: Arc<Telemetry>) {
     tokio::spawn(async move {
         let mut prev_cpu = read_cpu_ticks();
