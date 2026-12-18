@@ -54,6 +54,8 @@ pub struct NemoJob {
     api: &'static str,
     prompt_ids: Vec<i32>,
     max_new: usize,
+    temperature: f32,
+    top_p: f32,
     eval_prompt_logprobs: bool,
     tx: tokio::sync::mpsc::UnboundedSender<NemoEvent>,
 }
@@ -70,6 +72,8 @@ struct RunningReq {
     prefill_done: bool,
     logprobs_out: Option<Vec<Option<f32>>>,
     max_new: usize,
+    temperature: f32,
+    top_p: f32,
     gen_count: usize,
     next_tok: i32,
     tx: tokio::sync::mpsc::UnboundedSender<NemoEvent>,
@@ -100,6 +104,47 @@ const MIN_VRAM_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024; // always preserv
 const MIN_TURN_PREFIX_TOKENS: usize = 64;
 const MIN_TURN_DELTA_TOKENS: usize = 128; // skip redundant turn-end snapshot if prompt-end already covers within 128 tok
 const MAX_CONTENDED_TURN_SNAP_TOKENS: usize = 65_536; // avoid multi-GB stall on other actively decoding slots
+/// Below this temperature a request decodes greedily (argmax), enabling exact-hit prefix replay.
+const GREEDY_TEMP: f32 = 1e-5;
+/// Above this temperature MTP draft acceptance collapses, so the batch decodes without MTP.
+const MTP_MAX_TEMP: f32 = 0.8;
+
+/// Replace greedy tokens with sampled ones for slots whose request uses `temperature > 0`.
+/// `toks` holds `active_idxs.len() * step_t` rows laid out slot-major, matching `ws.logits`.
+fn apply_sampling(
+    model: &NemoChonkModel,
+    ws: &NemoWorkspace,
+    slots: &[BatchSlot],
+    active_idxs: &[usize],
+    step_t: usize,
+    toks: &mut [i32],
+) -> Result<()> {
+    let mut temps = Vec::with_capacity(toks.len());
+    let mut top_ps = Vec::with_capacity(toks.len());
+    let mut any = false;
+    for &si in active_idxs {
+        let (t, p) = slots[si]
+            .req
+            .as_ref()
+            .map(|r| (r.temperature, r.top_p))
+            .unwrap_or((0.0, 1.0));
+        any |= t > GREEDY_TEMP;
+        for _ in 0..step_t {
+            temps.push(t);
+            top_ps.push(p);
+        }
+    }
+    if !any {
+        return Ok(());
+    }
+    let sampled = model.sample_logits_rows(ws, toks.len(), &temps, &top_ps)?;
+    for (i, tok) in toks.iter_mut().enumerate() {
+        if temps[i] > GREEDY_TEMP {
+            *tok = sampled[i];
+        }
+    }
+    Ok(())
+}
 
 fn read_mem_available_bytes() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -293,10 +338,14 @@ struct ChatReq {
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
 }
 
 fn default_max_tokens() -> usize {
-    4096
+    crate::gen_defaults::max_tokens()
 }
 
 fn clamp_max_tokens(requested: usize) -> usize {
@@ -346,6 +395,10 @@ struct CompReq {
     echo: bool,
     #[serde(default)]
     logprobs: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -373,6 +426,30 @@ fn msg_text(v: &serde_json::Value) -> String {
     }
 }
 
+/// Resolve the NemoChonk MTP speculative depth (0 = off, 1..=3).
+/// Precedence: no MTP head in checkpoint -> 0; `NEMO_NO_MTP=1` -> 0; `NEMO_MTP_K` (legacy override);
+/// then `--mtp` / `MTP`; default 2.
+pub fn resolve_nemo_mtp_k(cli_mtp: Option<usize>, has_mtp_weights: bool) -> usize {
+    if !has_mtp_weights {
+        return 0;
+    }
+    if std::env::var("NEMO_NO_MTP").map(|v| v == "1").unwrap_or(false) {
+        return 0;
+    }
+    if let Some(k) = std::env::var("NEMO_MTP_K").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return k.min(3);
+    }
+    cli_mtp.unwrap_or(2).min(3)
+}
+
+pub fn nemo_mtp_label(mtp_k: usize) -> String {
+    if mtp_k == 0 {
+        "Standard".to_string()
+    } else {
+        format!("MTP-{}", mtp_k)
+    }
+}
+
 /// Spawn the dedicated GPU continuous-batching scheduler for NemoChonk-Nano-95B.
 /// Runs up to `num_slots` (1..=8) concurrent sessions in true batched forward passes + batched MTP-3!
 pub fn spawn_nemo_scheduler(
@@ -381,6 +458,7 @@ pub fn spawn_nemo_scheduler(
     slot0_cache: NemoSessionCache,
     ws: NemoWorkspace,
     num_slots: usize,
+    mtp_k: usize,
     telemetry: Arc<Telemetry>,
 ) -> Result<std::sync::mpsc::Sender<NemoJob>> {
     let num_slots = num_slots.clamp(1, 8);
@@ -411,7 +489,7 @@ pub fn spawn_nemo_scheduler(
                 tracing::error!("nemo-scheduler cuda::init_device failed: {}", e);
                 return;
             }
-            run_scheduler_loop(model, cublas, ws, slots, rx, telemetry);
+            run_scheduler_loop(model, cublas, ws, slots, rx, mtp_k, telemetry);
         })?;
 
     Ok(tx)
@@ -556,6 +634,7 @@ fn run_scheduler_loop(
     ws: NemoWorkspace,
     mut slots: Vec<BatchSlot>,
     rx: std::sync::mpsc::Receiver<NemoJob>,
+    mtp_k: usize,
     telemetry: Arc<Telemetry>,
 ) {
     let mut queue: VecDeque<NemoJob> = VecDeque::new();
@@ -586,13 +665,9 @@ fn run_scheduler_loop(
         tracing::info!("NemoChonk prefix caching disabled via TORTOISE_PREFIX_CACHE");
     }
     let d_bytes = model.config().dim * 2;
-    let use_mtp_cfg = model.weights.mtp.is_some()
-        && std::env::var("NEMO_NO_MTP").map(|v| v != "1").unwrap_or(true);
-    let env_mtp_k = std::env::var("NEMO_MTP_K")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 3);
+    let use_mtp_cfg = model.weights.mtp.is_some() && mtp_k > 0;
+    let env_mtp_k = mtp_k.clamp(1, 3);
+    tracing::info!("NemoChonk speculative decoding: {}", nemo_mtp_label(if use_mtp_cfg { mtp_k } else { 0 }));
 
     publish_scheduler_telemetry(&telemetry, &slots, 0, "idle");
 
@@ -651,6 +726,8 @@ fn run_scheduler_loop(
                     prefill_done: false,
                     logprobs_out: Some(vec![None; total]),
                     max_new: 0,
+                    temperature: 0.0,
+                    top_p: 1.0,
                     gen_count: 0,
                     next_tok: 0,
                     tx: job.tx,
@@ -681,7 +758,10 @@ fn run_scheduler_loop(
                     .enumerate()
                     .filter(|(_, e)| {
                         (e.tokens.len() < total
-                            || (e.tokens.len() == total && e.last_hidden.is_some() && e.first_tok.is_some()))
+                            || (e.tokens.len() == total
+                                && job.temperature <= GREEDY_TEMP
+                                && e.last_hidden.is_some()
+                                && e.first_tok.is_some()))
                             && job.prompt_ids.starts_with(&e.tokens)
                     })
                     .max_by_key(|(_, e)| e.tokens.len())
@@ -801,6 +881,8 @@ fn run_scheduler_loop(
                     prefill_done: true,
                     logprobs_out: None,
                     max_new,
+                    temperature: job.temperature,
+                    top_p: job.top_p,
                     gen_count,
                     next_tok,
                     tx: job.tx,
@@ -826,6 +908,8 @@ fn run_scheduler_loop(
                 prefill_done: false,
                 logprobs_out: None,
                 max_new,
+                temperature: job.temperature,
+                top_p: job.top_p,
                 gen_count: 0,
                 next_tok: 0,
                 tx: job.tx,
@@ -989,8 +1073,16 @@ fn run_scheduler_loop(
                 }
                 if is_last {
                     let _ = slot.last_hidden.copy_from_raw_device(ws.last_hidden.as_ptr(), d_bytes);
-                    match model.argmax_last(&ws) {
-                        Ok(tok) => {
+                    let first_res = model.argmax_last(&ws).and_then(|greedy| {
+                        if r.temperature > GREEDY_TEMP {
+                            let s = model.sample_logits_rows(&ws, 1, &[r.temperature], &[r.top_p])?;
+                            Ok((greedy, s[0]))
+                        } else {
+                            Ok((greedy, greedy))
+                        }
+                    });
+                    match first_res {
+                        Ok((greedy_tok, tok)) => {
                             r.fed_tokens = r.prompt_ids.clone();
                             // Cache full prompt prefix (with last_hidden + first_tok for instant exact replay)
                             let other_decoding = n_decoding_during_prefill > 0;
@@ -1012,7 +1104,8 @@ fn run_scheduler_loop(
                                             r.prompt_ids.clone(),
                                             snap,
                                             Some(lh_host),
-                                            Some(tok),
+                                            // Exact-hit replay is greedy-only, so cache the argmax token.
+                                            Some(greedy_tok),
                                             tick,
                                             max_turn_prefix_bytes,
                                         );
@@ -1108,6 +1201,7 @@ fn run_scheduler_loop(
                 s.cache.mtp_seq_len + 1 == s.cache.seq_len
                     && s.cache.seq_len + max_k_for_b + 1 < s.cache.max_ctx
                     && r.gen_count + max_k_for_b <= r.max_new
+                    && r.temperature <= MTP_MAX_TEMP
             });
 
         let start_toks: Vec<i32> = active_idxs
@@ -1165,7 +1259,12 @@ fn run_scheduler_loop(
                 model.forward_batched_slots(&cublas, &mut cache_refs, &ws, step_t, &flat_tokens, true)
             };
 
-            let verified = match verify_res {
+            let verified = match verify_res.and_then(|mut v| {
+                // Sampled verification: accept draft j iff the token sampled from the target at
+                // position j equals it, so output follows the target distribution exactly.
+                apply_sampling(&model, &ws, &slots, &active_idxs, step_t, &mut v)?;
+                Ok(v)
+            }) {
                 Ok(v) => v,
                 Err(e) => {
                     for &si in &active_idxs {
@@ -1287,7 +1386,10 @@ fn run_scheduler_loop(
                 }
                 model.forward_batched_slots(&cublas, &mut cache_refs, &ws, 1, &start_toks, false)
             };
-            let next_toks = match step_res {
+            let next_toks = match step_res.and_then(|mut v| {
+                apply_sampling(&model, &ws, &slots, &active_idxs, 1, &mut v)?;
+                Ok(v)
+            }) {
                 Ok(v) => v,
                 Err(e) => {
                     for &si in &active_idxs {
@@ -1337,6 +1439,7 @@ fn generate_greedy(
     inner: &mut NemoServerInner,
     prompt_ids: &[i32],
     max_new_tokens: usize,
+    mtp_k: usize,
 ) -> Result<(Vec<i32>, f64, f64, f64)> {
     inner.cache.reset()?;
     let t0 = Instant::now();
@@ -1369,14 +1472,9 @@ fn generate_greedy(
 
     let t1 = Instant::now();
     let mut generated = Vec::with_capacity(max_new_tokens.min(4096));
-    let use_mtp = inner.model.weights.mtp.is_some()
-        && std::env::var("NEMO_NO_MTP").map(|v| v != "1").unwrap_or(true);
+    let use_mtp = inner.model.weights.mtp.is_some() && mtp_k > 0;
     let profile = std::env::var("NEMO_PROFILE").map(|v| v == "1").unwrap_or(false);
-    let mtp_k = std::env::var("NEMO_MTP_K")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 3);
+    let mtp_k = mtp_k.clamp(1, 3);
     let mut steps = 0usize;
 
     while generated.len() < max_new_tokens {
@@ -1635,6 +1733,7 @@ async fn handle_chat(
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
     let max_new = clamp_max_tokens(req.max_completion_tokens.unwrap_or(req.max_tokens));
+    let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
     let cmpl_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
 
@@ -1644,6 +1743,8 @@ async fn handle_chat(
         api: "chat",
         prompt_ids: prompt_ids.clone(),
         max_new,
+        temperature,
+        top_p,
         eval_prompt_logprobs: false,
         tx: ev_tx,
     };
@@ -1939,6 +2040,8 @@ async fn handle_completions(
             api: "completions",
             prompt_ids: prompt_ids.clone(),
             max_new: 0,
+            temperature: 0.0,
+            top_p: 1.0,
             eval_prompt_logprobs: true,
             tx: ev_tx,
         };
@@ -1977,12 +2080,15 @@ async fn handle_completions(
     }
 
     let max_new = clamp_max_tokens(req.max_tokens);
+    let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<NemoEvent>();
     let job = NemoJob {
         id: cmpl_id.clone(),
         api: "completions",
         prompt_ids: prompt_ids.clone(),
         max_new,
+        temperature,
+        top_p,
         eval_prompt_logprobs: false,
         tx: ev_tx,
     };
@@ -2034,7 +2140,7 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
 }
 
 /// Quick smoke-test: loads NemoChonk, runs greedy 32-token generation, checks finite logits.
-pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer) -> Result<()> {
+pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp_k: usize) -> Result<()> {
     if let Ok(n_str) = std::env::var("NEMO_BENCH_PREFILL") {
         if let Ok(n_tok) = n_str.parse::<usize>() {
             if n_tok > 0 {
@@ -2067,7 +2173,7 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer) -> 
     let prompt = "The capital of France is";
     let mut ids = vec![TEKKEN_BOS_ID];
     ids.extend(tok.encode_ordinary(prompt));
-    let (gen_ids, prefill_s, decode_s, avg_accept) = generate_greedy(inner, &ids, 32)?;
+    let (gen_ids, prefill_s, decode_s, avg_accept) = generate_greedy(inner, &ids, 32, mtp_k)?;
     cuda::sync()?;
     let out_text = tok.decode(&gen_ids, false);
     let tps = if decode_s > 0.0 {
@@ -2087,4 +2193,144 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer) -> 
     println!("Prompt: {}", prompt);
     println!("Output: {}", out_text);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen_defaults::test_support::lock_global_state;
+
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                prev.push((k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_nemo_mtp_k_precedence_and_clamping() {
+        let _lock = lock_global_state();
+        let _env = EnvGuard::set(&[("NEMO_NO_MTP", None), ("NEMO_MTP_K", None)]);
+
+        // No MTP weights in checkpoint always returns 0
+        assert_eq!(resolve_nemo_mtp_k(Some(3), false), 0);
+        assert_eq!(resolve_nemo_mtp_k(None, false), 0);
+
+        // Default when omitted is 2
+        assert_eq!(resolve_nemo_mtp_k(None, true), 2);
+        // CLI override and clamping to <= 3
+        assert_eq!(resolve_nemo_mtp_k(Some(0), true), 0);
+        assert_eq!(resolve_nemo_mtp_k(Some(1), true), 1);
+        assert_eq!(resolve_nemo_mtp_k(Some(3), true), 3);
+        assert_eq!(resolve_nemo_mtp_k(Some(9), true), 3);
+
+        // Legacy NEMO_MTP_K overrides CLI
+        {
+            let _e = EnvGuard::set(&[("NEMO_MTP_K", Some("1"))]);
+            assert_eq!(resolve_nemo_mtp_k(Some(3), true), 1);
+        }
+        {
+            let _e = EnvGuard::set(&[("NEMO_MTP_K", Some("99"))]);
+            assert_eq!(resolve_nemo_mtp_k(Some(0), true), 3);
+        }
+        // NEMO_NO_MTP=1 overrides everything
+        {
+            let _e = EnvGuard::set(&[("NEMO_NO_MTP", Some("1")), ("NEMO_MTP_K", Some("3"))]);
+            assert_eq!(resolve_nemo_mtp_k(Some(3), true), 0);
+        }
+    }
+
+    #[test]
+    fn nemo_mtp_label_formats_standard_and_depths() {
+        assert_eq!(nemo_mtp_label(0), "Standard");
+        assert_eq!(nemo_mtp_label(1), "MTP-1");
+        assert_eq!(nemo_mtp_label(2), "MTP-2");
+        assert_eq!(nemo_mtp_label(3), "MTP-3");
+    }
+
+    #[test]
+    fn clamp_max_tokens_enforces_min_and_env_cap() {
+        let _lock = lock_global_state();
+        let _env = EnvGuard::set(&[("NEMO_MAX_TOKENS_CAP", None)]);
+        assert_eq!(clamp_max_tokens(0), 1);
+        assert_eq!(clamp_max_tokens(4096), 4096);
+
+        {
+            let _e = EnvGuard::set(&[("NEMO_MAX_TOKENS_CAP", Some("1024"))]);
+            assert_eq!(clamp_max_tokens(4096), 1024);
+            assert_eq!(clamp_max_tokens(512), 512);
+            assert_eq!(clamp_max_tokens(0), 1);
+        }
+        // Zero cap is ignored
+        {
+            let _e = EnvGuard::set(&[("NEMO_MAX_TOKENS_CAP", Some("0"))]);
+            assert_eq!(clamp_max_tokens(4096), 4096);
+        }
+    }
+
+    #[test]
+    fn chat_and_comp_req_deserialize_with_gen_defaults() {
+        let _lock = lock_global_state();
+        crate::gen_defaults::init(0.3, 0.85, 2048);
+
+        let chat: ChatReq = serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!(chat.max_tokens, 2048);
+        assert_eq!(chat.max_completion_tokens, None);
+        assert_eq!(chat.temperature, None);
+        assert_eq!(chat.top_p, None);
+        assert_eq!(crate::gen_defaults::sanitize_sampling(chat.temperature, chat.top_p), (0.3, 0.85));
+
+        let chat_override: ChatReq = serde_json::from_str(
+            r#"{"messages":[],"temperature":0.0,"top_p":0.5,"max_completion_tokens":128}"#,
+        )
+        .unwrap();
+        assert_eq!(chat_override.max_completion_tokens, Some(128));
+        assert_eq!(
+            crate::gen_defaults::sanitize_sampling(chat_override.temperature, chat_override.top_p),
+            (0.0, 0.5)
+        );
+
+        let comp: CompReq = serde_json::from_str(r#"{"prompt":"hello"}"#).unwrap();
+        assert_eq!(comp.max_tokens, 2048);
+        assert_eq!(comp.temperature, None);
+        assert_eq!(comp.top_p, None);
+
+        crate::gen_defaults::init(
+            crate::gen_defaults::DEFAULT_TEMPERATURE,
+            crate::gen_defaults::DEFAULT_TOP_P,
+            crate::gen_defaults::DEFAULT_MAX_TOKENS,
+        );
+    }
+
+    #[test]
+    fn msg_text_extracts_string_and_array_parts() {
+        assert_eq!(msg_text(&serde_json::json!("hello")), "hello");
+        assert_eq!(
+            msg_text(&serde_json::json!([
+                {"type": "text", "text": "part1 "},
+                {"type": "image_url", "url": "x"},
+                {"type": "text", "text": "part2"}
+            ])),
+            "part1 part2"
+        );
+        assert_eq!(msg_text(&serde_json::json!(null)), "");
+    }
 }

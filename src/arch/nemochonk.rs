@@ -764,6 +764,8 @@ pub struct NemoWorkspace {
     pub mtp_h_post: DeviceBuf,       // [32, dim] BF16
     pub logits: DeviceBuf,           // [32, vocab_size] F32
     pub argmax_out: DeviceBuf,       // [32] i32
+    pub sample_ids: DeviceBuf,       // [32, 20] i32 (sampling)
+    pub sample_vals: DeviceBuf,      // [32, 20] f32 (sampling)
     // Continuous-batching pointer tables (non-overlapping per-layer slices for up to 8 slots)
     pub batch_ptrs: DeviceBuf,       // 32KB device pointer table
     pub batch_seq_starts: DeviceBuf, // [8] i32
@@ -840,6 +842,8 @@ impl NemoWorkspace {
             mtp_h_post: DeviceBuf::alloc(32 * d * 2)?,
             logits: DeviceBuf::alloc(32 * cfg.vocab_size * 4)?,
             argmax_out: DeviceBuf::alloc(32 * 4)?,
+            sample_ids: DeviceBuf::alloc(32 * 20 * 4)?,
+            sample_vals: DeviceBuf::alloc(32 * 20 * 4)?,
             batch_ptrs: DeviceBuf::alloc(64 * 1024)?,
             batch_seq_starts: DeviceBuf::alloc(16 * 4)?,
             batch_use_topk: DeviceBuf::alloc(16 * 4)?,
@@ -2480,6 +2484,47 @@ impl NemoChonkModel {
         Ok(out)
     }
 
+    /// Sample one token per logits row `0..n_rows` of `ws.logits` with per-row temperature / top-p
+    /// (GPU top-20 + CPU nucleus sampling, same scheme as the Qwen path).
+    /// Rows with `temperature <= 1e-5` return the top-1 token (greedy).
+    pub fn sample_logits_rows(
+        &self,
+        ws: &NemoWorkspace,
+        n_rows: usize,
+        temps: &[f32],
+        top_ps: &[f32],
+    ) -> Result<Vec<i32>> {
+        if n_rows == 0 || n_rows > 32 || temps.len() != n_rows || top_ps.len() != n_rows {
+            bail!("sample_logits_rows: invalid n_rows={} temps={} top_ps={}", n_rows, temps.len(), top_ps.len());
+        }
+        unsafe {
+            crate::cuda::launch_topk20_batched_f32(
+                ws.logits.as_f32_ptr(),
+                ws.sample_ids.as_mut_i32_ptr(),
+                ws.sample_vals.as_mut_f32_ptr(),
+                n_rows as i32,
+                self.weights.config.vocab_size as i32,
+            );
+        }
+        let mut ids = vec![0i32; n_rows * 20];
+        let mut vals = vec![0.0f32; n_rows * 20];
+        ws.sample_ids.copy_to_host_slice(&mut ids)?;
+        ws.sample_vals.copy_to_host_slice(&mut vals)?;
+        let mut rng = rand::thread_rng();
+        let mut out = Vec::with_capacity(n_rows);
+        for row in 0..n_rows {
+            let u: f32 = rand::Rng::gen::<f32>(&mut rng);
+            out.push(sample_from_topk20_with_u(
+                &ids[row * 20..(row + 1) * 20],
+                &vals[row * 20..(row + 1) * 20],
+                temps[row],
+                top_ps[row],
+                u,
+            ));
+        }
+        Ok(out)
+    }
+
     /// Greedy decode helper: returns argmax token ID from `ws.logits`.
     pub fn argmax_last(&self, ws: &NemoWorkspace) -> Result<i32> {
         unsafe {
@@ -2493,6 +2538,37 @@ impl NemoChonkModel {
         ws.argmax_out.copy_to_host_slice(&mut out)?;
         Ok(out[0])
     }
+}
+
+/// Pure CPU nucleus sampling over a top-20 `(ids, vals)` slice given a uniform `u` in `[0, 1)`.
+/// Returns the greedy top-1 token when `temperature <= 1e-5`.
+pub(crate) fn sample_from_topk20_with_u(
+    raw_ids: &[i32],
+    raw_vals: &[f32],
+    temperature: f32,
+    top_p: f32,
+    u: f32,
+) -> i32 {
+    let (r_ids, probs, cut) = crate::arch::qwen4::Qwen4Model::build_topk20_dist(
+        raw_ids,
+        raw_vals,
+        temperature,
+        top_p,
+        0.0,
+        None,
+        &[],
+    );
+    if temperature <= 1e-5 || cut <= 1 {
+        return r_ids[0];
+    }
+    let mut r = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+    for i in 0..cut {
+        r -= probs[i];
+        if r <= 0.0 {
+            return r_ids[i];
+        }
+    }
+    r_ids[cut - 1]
 }
 
 #[cfg(test)]
@@ -2523,5 +2599,67 @@ mod tests {
         assert_eq!(kinds.iter().filter(|&&k| k == NemoLayerKind::Dsa).count(), 8);
         assert_eq!(kinds.iter().filter(|&&k| k == NemoLayerKind::DenseFfn).count(), 4);
         assert_eq!(kinds.iter().filter(|&&k| k == NemoLayerKind::Moe).count(), 28);
+    }
+
+    #[test]
+    fn test_sample_from_topk20_greedy_ignores_u() {
+        let mut ids = [0i32; 20];
+        let mut vals = [-10.0f32; 20];
+        for i in 0..20 {
+            ids[i] = i as i32;
+        }
+        vals[5] = 4.0;
+        vals[6] = 3.9;
+        for &u in &[0.0f32, 0.25, 0.5, 0.9999, 1.0, f32::NAN] {
+            assert_eq!(sample_from_topk20_with_u(&ids, &vals, 0.0, 0.95, u), 5);
+            assert_eq!(sample_from_topk20_with_u(&ids, &vals, 1e-6, 0.95, u), 5);
+        }
+    }
+
+    #[test]
+    fn test_sample_from_topk20_cdf_buckets_and_top_p() {
+        let mut ids = [0i32; 20];
+        let mut vals = [-100.0f32; 20];
+        for i in 0..20 {
+            ids[i] = 10 + i as i32;
+        }
+        // Two equal top logits + one smaller -> with top_p = 0.6 only top 2 survive (0.5 / 0.5)
+        vals[0] = 3.0; // id 10
+        vals[1] = 3.0; // id 11
+        vals[2] = 2.5; // id 12 (excluded by top_p=0.6)
+
+        assert_eq!(sample_from_topk20_with_u(&ids, &vals, 1.0, 0.6, 0.0), 10);
+        assert_eq!(sample_from_topk20_with_u(&ids, &vals, 1.0, 0.6, 0.49), 10);
+        assert_eq!(sample_from_topk20_with_u(&ids, &vals, 1.0, 0.6, 0.51), 11);
+        // Boundary u=1.0 hits rounding fallback and returns cut-1 (id 11), never an excluded token
+        assert_eq!(sample_from_topk20_with_u(&ids, &vals, 1.0, 0.6, 1.0), 11);
+        assert_eq!(sample_from_topk20_with_u(&ids, &vals, 1.0, 0.6, f32::NAN), 10);
+    }
+
+    #[test]
+    fn test_sample_from_topk20_empirical_distribution() {
+        let mut ids = [0i32; 20];
+        let mut vals = [-100.0f32; 20];
+        for i in 0..20 {
+            ids[i] = i as i32;
+        }
+        vals[0] = 1.0;
+        vals[1] = 0.0; // exp(1) / (exp(1) + 1) ~= 0.73106 at T=1.0
+
+        let n = 1000;
+        let mut count0 = 0usize;
+        let mut count1 = 0usize;
+        for i in 0..n {
+            let u = (i as f32 + 0.5) / (n as f32);
+            match sample_from_topk20_with_u(&ids, &vals, 1.0, 1.0, u) {
+                0 => count0 += 1,
+                1 => count1 += 1,
+                other => panic!("unexpected token {other}"),
+            }
+        }
+        let expected_p0 = 1.0f32.exp() / (1.0f32.exp() + 1.0);
+        let emp_p0 = count0 as f32 / n as f32;
+        assert_eq!(count0 + count1, n);
+        assert!((emp_p0 - expected_p0).abs() < 0.01, "emp={emp_p0} expected={expected_p0}");
     }
 }

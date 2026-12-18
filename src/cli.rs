@@ -78,6 +78,18 @@ pub struct RunArgs {
     /// Disable the live Rosa terminal dashboard (print standard logs instead)
     #[arg(long)]
     pub no_tui: bool,
+    /// Use built-in MTP speculative decoding with this depth (0 = off, 1..=3) instead of DFlash2
+    #[arg(long)]
+    pub mtp: Option<usize>,
+    /// Default output token limit when a request doesn't set max_tokens (default 4096)
+    #[arg(long)]
+    pub max_tokens: Option<usize>,
+    /// Default sampling temperature when a request doesn't set one (0 = deterministic; default 0.7)
+    #[arg(long)]
+    pub temperature: Option<f32>,
+    /// Default nucleus top-p when a request doesn't set one (default 0.95)
+    #[arg(long)]
+    pub top_p: Option<f32>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -261,8 +273,162 @@ pub struct UserConfig {
     pub max_slots: Option<usize>,
     #[serde(default = "default_prefix_cache")]
     pub prefix_cache: bool,
+    /// Speculative decoding: None = recommended per model, "mtp" = built-in MTP, "off" = none.
+    #[serde(default)]
+    pub spec_mode: Option<String>,
+    /// MTP depth (1..=3) when `spec_mode == "mtp"`; None = model default.
+    #[serde(default)]
+    pub mtp_depth: Option<usize>,
+    /// Default output token limit; None = 4096.
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    /// Default sampling temperature; None = 0.7.
+    #[serde(default)]
+    pub temperature: Option<f32>,
     #[serde(default)]
     pub setup_completed: bool,
+}
+
+/// Generation preferences that shape `ServeArgs` (speculative decoding, output limit, temperature).
+#[derive(Debug, Clone, Default)]
+pub struct GenPrefs {
+    pub spec_mode: Option<String>,
+    pub mtp_depth: Option<usize>,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub no_draft: bool,
+    pub no_suffix: bool,
+    /// When true (explicit CLI flags via `tortoise run`), fields take precedence over env vars.
+    /// When false (saved `UserConfig` in guided mode), env vars take precedence over saved prefs.
+    pub from_cli: bool,
+}
+
+impl GenPrefs {
+    pub fn from_config(cfg: &UserConfig) -> Self {
+        Self {
+            spec_mode: cfg.spec_mode.clone(),
+            mtp_depth: cfg.mtp_depth,
+            max_tokens: cfg.max_tokens,
+            temperature: cfg.temperature,
+            top_p: None,
+            no_draft: false,
+            no_suffix: false,
+            from_cli: false,
+        }
+    }
+
+    pub fn from_run_args(ra: &RunArgs) -> Self {
+        Self {
+            spec_mode: ra.mtp.map(|k| if k == 0 { "off".to_string() } else { "mtp".to_string() }),
+            mtp_depth: ra.mtp.filter(|&k| k > 0),
+            max_tokens: ra.max_tokens,
+            temperature: ra.temperature,
+            top_p: ra.top_p,
+            no_draft: ra.no_draft,
+            no_suffix: ra.no_suffix,
+            from_cli: true,
+        }
+    }
+}
+
+/// Setup step: show recommended generation settings, let the user keep or change them.
+fn ask_generation_settings(
+    prompter: &mut Prompter,
+    st: &Style,
+    cfg: &mut UserConfig,
+    model_id: &str,
+    total_steps: usize,
+) -> Result<()> {
+    let cur_max = cfg.max_tokens.unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS);
+    let cur_temp = cfg.temperature.unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE);
+    println!();
+    println!("  {}  {}", st.bold("Generation"), st.dim(&format!("(5/{total_steps})")));
+    println!(
+        "    {:<22} {}",
+        "Speculative decoding",
+        spec_label_for(model_id, cfg.spec_mode.as_deref(), cfg.mtp_depth)
+    );
+    println!(
+        "    {:<22} {} {}",
+        "Output limit",
+        format!("{cur_max} tokens"),
+        st.dim("(when a request doesn't set max_tokens)")
+    );
+    println!(
+        "    {:<22} {} {}",
+        "Temperature",
+        cur_temp,
+        st.dim("(0 = deterministic; requests can override)")
+    );
+    if prompter.yes_no("  Keep these?", true)? {
+        return Ok(());
+    }
+
+    // Speculative decoding
+    println!();
+    println!("  {}", st.bold("Speculative decoding"));
+    let options: Vec<(&str, &str, Option<&str>, Option<usize>)> = if model_id == "nemochonk" {
+        vec![
+            ("MTP-2 (default)", "balanced speed for 1–2 users", None, None),
+            ("MTP-3", "fastest for a single user", Some("mtp"), Some(3)),
+            ("MTP-1", "lighter drafting", Some("mtp"), Some(1)),
+            ("Off", "plain decoding", Some("off"), None),
+        ]
+    } else {
+        vec![
+            ("DFlash2 + Suffix (default)", "fastest; uses the small drafter model", None, None),
+            ("MTP + Suffix", "built-in, no drafter download", Some("mtp"), None),
+            ("Off", "plain decoding", Some("off"), None),
+        ]
+    };
+    for (i, (label, detail, _, _)) in options.iter().enumerate() {
+        println!("    {}) {:<28} {}", i + 1, label, st.dim(detail));
+    }
+    let spec_choice = prompter.ask("  Choice [1]:", "1")?;
+    let idx = spec_choice
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&i| i >= 1 && i <= options.len())
+        .unwrap_or(1);
+    cfg.spec_mode = options[idx - 1].2.map(str::to_string);
+    cfg.mtp_depth = options[idx - 1].3;
+
+    // Output limit
+    let def_max = cur_max.to_string();
+    let max_raw = prompter.ask(&format!("  Output limit in tokens [{def_max}]:"), &def_max)?;
+    cfg.max_tokens = match max_raw.trim().replace(['_', ','], "").parse::<usize>() {
+        Ok(n) if n >= 1 && n != crate::gen_defaults::DEFAULT_MAX_TOKENS => Some(n),
+        Ok(n) if n == crate::gen_defaults::DEFAULT_MAX_TOKENS => None,
+        _ => cfg.max_tokens,
+    };
+
+    // Temperature
+    let def_temp = cur_temp.to_string();
+    let temp_raw = prompter.ask(&format!("  Temperature 0–2 [{def_temp}]:"), &def_temp)?;
+    cfg.temperature = match temp_raw.trim().replace(',', ".").parse::<f32>() {
+        Ok(t) if t.is_finite() && (0.0..=2.0).contains(&t) => {
+            if (t - crate::gen_defaults::DEFAULT_TEMPERATURE).abs() < 1e-6 { None } else { Some(t) }
+        }
+        _ => cfg.temperature,
+    };
+    Ok(())
+}
+
+/// Human-readable speculative decoding label for a model id + saved preferences.
+fn spec_label_for(model_id: &str, spec_mode: Option<&str>, mtp_depth: Option<usize>) -> String {
+    let default_k = match model_id {
+        "nemochonk" => 2,
+        "flash-next" => 3,
+        _ => 1,
+    };
+    match (model_id, spec_mode) {
+        (_, Some("off")) => "Off (plain decoding)".to_string(),
+        ("nemochonk", _) => format!("MTP-{}", mtp_depth.unwrap_or(default_k).clamp(1, 3)),
+        (_, Some("mtp")) => format!("MTP-{} + Suffix", mtp_depth.unwrap_or(default_k).clamp(1, 3)),
+        _ => "DFlash2 + Suffix (fastest)".to_string(),
+    }
 }
 
 impl Default for UserConfig {
@@ -275,6 +441,10 @@ impl Default for UserConfig {
             max_context: None,
             max_slots: None,
             prefix_cache: true,
+            spec_mode: None,
+            mtp_depth: None,
+            max_tokens: None,
+            temperature: None,
             setup_completed: false,
         }
     }
@@ -734,9 +904,12 @@ pub fn build_serve_args_for_dir(
     max_context_override: Option<usize>,
     max_slots_override: Option<usize>,
     expert_cache_gb: Option<f64>,
-    no_draft: bool,
-    no_suffix: bool,
+    gen: &GenPrefs,
 ) -> Result<ServeArgs> {
+    let spec_off = gen.spec_mode.as_deref() == Some("off");
+    let spec_mtp = gen.spec_mode.as_deref() == Some("mtp");
+    let no_draft = gen.no_draft || spec_off || spec_mtp;
+    let no_suffix = gen.no_suffix || spec_off;
     let cfg_path = model_dir.join("config.json");
     if !has_model_manifest(&model_dir) || model_dir.join(".tortoise-downloading").exists() {
         bail!(
@@ -807,7 +980,21 @@ pub fn build_serve_args_for_dir(
             )
         };
 
-    let explicit_mtp = env_opt("MTP").and_then(|v| v.parse::<usize>().ok());
+    // Precedence: explicit CLI flags > env vars > saved config > model defaults.
+    let gen_mtp = if spec_off {
+        Some(0)
+    } else if spec_mtp {
+        Some(gen.mtp_depth.unwrap_or(default_mtp))
+    } else {
+        None
+    };
+    let env_mtp = env_opt("MTP").and_then(|v| v.parse::<usize>().ok());
+    let explicit_mtp = if gen.from_cli {
+        gen_mtp.or(env_mtp)
+    } else {
+        env_mtp.or(gen_mtp)
+    }
+    .map(|k| k.min(3));
     let draft_dir_candidate = env_opt("DRAFT_DIR")
         .map(|s| expand_tilde(&s))
         .unwrap_or_else(|| {
@@ -816,7 +1003,7 @@ pub fn build_serve_args_for_dir(
 
     let use_draft = !no_draft
         && !default_draft_repo.is_empty()
-        && !(is_flash_next && explicit_mtp.is_some())
+        && explicit_mtp.is_none()
         && model_status(&draft_dir_candidate) == DownloadStatus::Ready;
 
     let draft_dir = if use_draft {
@@ -841,7 +1028,7 @@ pub fn build_serve_args_for_dir(
         model_dir,
         draft_dir,
         draft_k,
-        mtp,
+        mtp: Some(mtp),
         suffix,
         host,
         port,
@@ -860,6 +1047,21 @@ pub fn build_serve_args_for_dir(
         expert_cache_gb,
         print_config: false,
         no_tui: false,
+        temperature: {
+            let env_t = env_opt("TEMPERATURE").and_then(|v| v.parse().ok());
+            if gen.from_cli { gen.temperature.or(env_t) } else { env_t.or(gen.temperature) }
+                .unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE)
+        },
+        top_p: {
+            let env_p = env_opt("TOP_P").and_then(|v| v.parse().ok());
+            if gen.from_cli { gen.top_p.or(env_p) } else { env_p.or(gen.top_p) }
+                .unwrap_or(crate::gen_defaults::DEFAULT_TOP_P)
+        },
+        default_max_tokens: {
+            let env_m = env_opt("MAX_TOKENS").and_then(|v| v.parse().ok());
+            if gen.from_cli { gen.max_tokens.or(env_m) } else { env_m.or(gen.max_tokens) }
+                .unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS)
+        },
     })
 }
 
@@ -883,13 +1085,18 @@ pub fn print_loading_banner(args: &ServeArgs) {
     } else {
         "~20 s"
     };
+    let nemo_label;
     let spec_label = if is_nemochonk {
-        "MTP-2"
+        // Approximate (env overrides + checkpoint MTP head are resolved at load time).
+        nemo_label = crate::nemochonk_api::nemo_mtp_label(
+            crate::nemochonk_api::resolve_nemo_mtp_k(args.mtp, true),
+        );
+        nemo_label.as_str()
     } else if is_decision {
         "Classifier"
     } else if args.draft_dir.is_some() {
         if args.suffix { "DFlash2 + Suffix" } else { "DFlash2" }
-    } else if args.mtp > 0 {
+    } else if args.mtp.unwrap_or(0) > 0 {
         if args.suffix { "MTP + Suffix" } else { "MTP" }
     } else if args.suffix {
         "Suffix"
@@ -903,11 +1110,16 @@ pub fn print_loading_banner(args: &ServeArgs) {
         "  {}",
         st.dim(&format!("Weights: {}", display_path(&args.model_dir)))
     );
+    let gen_summary = if is_decision {
+        String::new()
+    } else {
+        format!(" · temp {} · {} max tokens", args.temperature, args.default_max_tokens)
+    };
     println!(
         "  {}",
         st.dim(&format!(
-            "Context {} · {} slots · {} · loads in {}",
-            args.max_context, args.max_slots, spec_label, eta
+            "Context {} · {} slots · {}{} · loads in {}",
+            args.max_context, args.max_slots, spec_label, gen_summary, eta
         ))
     );
     println!();
@@ -1287,8 +1499,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             ra.max_context,
             ra.max_slots,
             ra.expert_cache_gb,
-            ra.no_draft,
-            ra.no_suffix,
+            &GenPrefs::from_run_args(&ra),
         )?;
         print_loading_banner(&serve);
         return Ok(Some(serve));
@@ -1316,8 +1527,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             None,
             None,
             None,
-            false,
-            false,
+            &GenPrefs::default(),
         )?;
         print_loading_banner(&serve);
         return Ok(Some(serve));
@@ -1365,14 +1575,25 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                         .map(|s| format!("{s} slots"))
                         .unwrap_or_else(|| "default slots".to_string());
                     let pc_note = if cfg.prefix_cache { "prefix cache on" } else { "prefix cache off" };
+                    let gen_note = if spec.id == "decision" {
+                        String::new()
+                    } else {
+                        format!(
+                            " · {} · {} max tok · temp {}",
+                            spec_label_for(spec.id, cfg.spec_mode.as_deref(), cfg.mtp_depth),
+                            cfg.max_tokens.unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS),
+                            cfg.temperature.unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE)
+                        )
+                    };
                     println!(
                         "  {}",
                         st.dim(&format!(
-                            "local: {} · {} · {} · {}",
+                            "local: {} · {} · {} · {}{}",
                             display_path(&dir),
                             ctx_note,
                             slots_note,
-                            pc_note
+                            pc_note,
+                            gen_note
                         ))
                     );
                     println!();
@@ -1404,8 +1625,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                                 ctx_arg,
                                 slots_arg,
                                 None,
-                                false,
-                                false,
+                                &GenPrefs::from_config(&cfg),
                             )?;
                             print_loading_banner(&serve);
                             return Ok(Some(serve));
@@ -1436,7 +1656,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     )) == DownloadStatus::Ready;
     let default_idx = if !qwen4_ready && flash_ready { "2" } else { "1" };
 
-    let total_steps = if run_full_setup { 6 } else { 4 };
+    let total_steps = if run_full_setup { 7 } else { 5 };
     println!();
     println!("  {}  {}", st.bold("Choose a model"), st.dim(&format!("(1/{total_steps})")));
     println!();
@@ -1552,6 +1772,9 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         let def_pc = if cfg.prefix_cache { "1" } else { "2" };
         let pc_choice = prompter.ask(&format!("  Choice [{def_pc}]:"), def_pc)?;
         cfg.prefix_cache = pc_choice.trim() != "2";
+
+        // Step 5: Generation (speculative decoding, output limit, temperature)
+        ask_generation_settings(&mut prompter, &st, &mut cfg, chosen_spec.id, total_steps)?;
     }
 
     // Step 5: Models folder (asked on first run or when reconfiguring)
@@ -1561,7 +1784,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         let free_hint = free_disk_gb(&cfg.models_dir)
             .map(|gb| format!(" ({gb} GB free)"))
             .unwrap_or_default();
-        println!("  {}  {}", st.bold("Models folder"), st.dim(&format!("(5/{total_steps})")));
+        println!("  {}  {}", st.bold("Models folder"), st.dim(&format!("(6/{total_steps})")));
         let raw_dir = prompter.ask(
             &format!("  Folder [{current_disp}]{free_hint}:"),
             &current_disp,
@@ -1590,7 +1813,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         let lan_hint = detect_lan_ip()
             .map(|ip| format!("  (http://{ip}:{}/v1)", cfg.port))
             .unwrap_or_default();
-        println!("  {}  {}", st.bold("Network & port"), st.dim(&format!("(6/{total_steps})")));
+        println!("  {}  {}", st.bold("Network & port"), st.dim(&format!("(7/{total_steps})")));
         println!(
             "    1) {:<22} {}",
             "This computer only",
@@ -1694,9 +1917,279 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         cfg.max_context,
         cfg.max_slots,
         None,
-        false,
-        false,
+        &GenPrefs::from_config(&cfg),
     )?;
     print_loading_banner(&serve);
     Ok(Some(serve))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen_defaults::test_support::lock_global_state;
+
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut prev = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                prev.push((k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.0.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tortoise_cli_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_ready_qwen_dir(dir: &Path, is_flash_next: bool) {
+        fs::create_dir_all(dir).unwrap();
+        let cfg = if is_flash_next {
+            r#"{"model_type":"qwen4_exp"}"#
+        } else {
+            r#"{"model_type":"qwen4"}"#
+        };
+        fs::write(dir.join("config.json"), cfg).unwrap();
+        fs::write(dir.join("model.safetensors"), b"stub").unwrap();
+    }
+
+    fn write_ready_nemochonk_dir(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("params.json"),
+            r#"{"hybrid_layer_pattern":"G","gdp":{"num_householder":3},"wide_residual":{}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("model.safetensors"), b"stub").unwrap();
+    }
+
+    #[test]
+    fn spec_label_for_all_models_and_modes() {
+        assert_eq!(spec_label_for("qwen4", None, None), "DFlash2 + Suffix (fastest)");
+        assert_eq!(spec_label_for("qwen4", Some("mtp"), None), "MTP-1 + Suffix");
+        assert_eq!(spec_label_for("qwen4", Some("mtp"), Some(3)), "MTP-3 + Suffix");
+        assert_eq!(spec_label_for("qwen4", Some("mtp"), Some(9)), "MTP-3 + Suffix");
+        assert_eq!(spec_label_for("qwen4", Some("off"), None), "Off (plain decoding)");
+
+        assert_eq!(spec_label_for("flash-next", Some("mtp"), None), "MTP-3 + Suffix");
+        assert_eq!(spec_label_for("nemochonk", None, None), "MTP-2");
+        assert_eq!(spec_label_for("nemochonk", Some("mtp"), Some(3)), "MTP-3");
+        assert_eq!(spec_label_for("nemochonk", Some("mtp"), Some(0)), "MTP-1");
+        assert_eq!(spec_label_for("nemochonk", Some("off"), None), "Off (plain decoding)");
+    }
+
+    #[test]
+    fn user_config_serde_is_backward_compatible() {
+        let old_json = r#"{
+            "models_dir": "/tmp/models",
+            "last_model": "qwen4",
+            "host": "127.0.0.1",
+            "port": 8089,
+            "setup_completed": true
+        }"#;
+        let cfg: UserConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(cfg.last_model.as_deref(), Some("qwen4"));
+        assert!(cfg.prefix_cache);
+        assert_eq!(cfg.spec_mode, None);
+        assert_eq!(cfg.mtp_depth, None);
+        assert_eq!(cfg.max_tokens, None);
+        assert_eq!(cfg.temperature, None);
+    }
+
+    #[test]
+    fn build_serve_args_qwen4_mtp_env_and_cli_precedence() {
+        let _lock = lock_global_state();
+        let _env = EnvGuard::set(&[
+            ("MTP", None),
+            ("TEMPERATURE", None),
+            ("TOP_P", None),
+            ("MAX_TOKENS", None),
+            ("DRAFT_DIR", None),
+            ("SUFFIX", None),
+        ]);
+
+        let root = make_temp_dir("qwen4_prec");
+        let model_dir = root.join(MODEL_CATALOG[0].folder_name);
+        let draft_dir = root.join(MODEL_CATALOG[0].draft_folder_name);
+        write_ready_qwen_dir(&model_dir, false);
+        write_ready_qwen_dir(&draft_dir, false);
+
+        // Default with ready DFlash2 draft: uses DFlash2 + Suffix, mtp = 0
+        let s_def = build_serve_args_for_dir(
+            model_dir.clone(),
+            &root,
+            "127.0.0.1".into(),
+            8089,
+            None,
+            None,
+            None,
+            &GenPrefs::default(),
+        )
+        .unwrap();
+        assert!(s_def.draft_dir.is_some());
+        assert_eq!(s_def.mtp, Some(0));
+        assert!(s_def.suffix);
+        assert_eq!(s_def.temperature, crate::gen_defaults::DEFAULT_TEMPERATURE);
+        assert_eq!(s_def.top_p, crate::gen_defaults::DEFAULT_TOP_P);
+        assert_eq!(s_def.default_max_tokens, crate::gen_defaults::DEFAULT_MAX_TOKENS);
+
+        // Env MTP=1 disables DFlash2 on Qwen4 too (not just flash-next!)
+        {
+            let _e = EnvGuard::set(&[
+                ("MTP", Some("1")),
+                ("TEMPERATURE", Some("0.2")),
+                ("TOP_P", Some("0.8")),
+                ("MAX_TOKENS", Some("2048")),
+            ]);
+            let s_env = build_serve_args_for_dir(
+                model_dir.clone(),
+                &root,
+                "127.0.0.1".into(),
+                8089,
+                None,
+                None,
+                None,
+                &GenPrefs::default(),
+            )
+            .unwrap();
+            assert!(s_env.draft_dir.is_none());
+            assert_eq!(s_env.mtp, Some(1));
+            assert_eq!(s_env.temperature, 0.2);
+            assert_eq!(s_env.top_p, 0.8);
+            assert_eq!(s_env.default_max_tokens, 2048);
+
+            // Explicit CLI flags (from_cli = true) override env vars!
+            let cli_prefs = GenPrefs {
+                spec_mode: Some("off".into()),
+                mtp_depth: None,
+                max_tokens: Some(8192),
+                temperature: Some(0.0),
+                top_p: Some(0.9),
+                no_draft: false,
+                no_suffix: false,
+                from_cli: true,
+            };
+            let s_cli = build_serve_args_for_dir(
+                model_dir.clone(),
+                &root,
+                "127.0.0.1".into(),
+                8089,
+                None,
+                None,
+                None,
+                &cli_prefs,
+            )
+            .unwrap();
+            assert!(s_cli.draft_dir.is_none());
+            assert_eq!(s_cli.mtp, Some(0));
+            assert!(!s_cli.suffix);
+            assert_eq!(s_cli.temperature, 0.0);
+            assert_eq!(s_cli.top_p, 0.9);
+            assert_eq!(s_cli.default_max_tokens, 8192);
+
+            // Saved UserConfig (from_cli = false) lets env vars override saved config!
+            let cfg_prefs = GenPrefs {
+                spec_mode: Some("off".into()),
+                mtp_depth: None,
+                max_tokens: Some(8192),
+                temperature: Some(0.0),
+                top_p: None,
+                no_draft: false,
+                no_suffix: false,
+                from_cli: false,
+            };
+            let s_cfg = build_serve_args_for_dir(
+                model_dir.clone(),
+                &root,
+                "127.0.0.1".into(),
+                8089,
+                None,
+                None,
+                None,
+                &cfg_prefs,
+            )
+            .unwrap();
+            assert_eq!(s_cfg.mtp, Some(1));
+            assert_eq!(s_cfg.temperature, 0.2);
+            assert_eq!(s_cfg.default_max_tokens, 2048);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_serve_args_nemochonk_defaults_and_mtp_override() {
+        let _lock = lock_global_state();
+        let _env = EnvGuard::set(&[
+            ("MTP", None),
+            ("TEMPERATURE", None),
+            ("TOP_P", None),
+            ("MAX_TOKENS", None),
+        ]);
+
+        let root = make_temp_dir("nemochonk_def");
+        let model_dir = root.join(MODEL_CATALOG[2].folder_name);
+        write_ready_nemochonk_dir(&model_dir);
+
+        let s_def = build_serve_args_for_dir(
+            model_dir.clone(),
+            &root,
+            "127.0.0.1".into(),
+            8089,
+            None,
+            None,
+            None,
+            &GenPrefs::default(),
+        )
+        .unwrap();
+        assert_eq!(s_def.max_context, 1_048_576);
+        assert_eq!(s_def.max_slots, 4);
+        assert_eq!(s_def.mtp, Some(2));
+        assert!(s_def.draft_dir.is_none());
+
+        let s_mtp3 = build_serve_args_for_dir(
+            model_dir.clone(),
+            &root,
+            "127.0.0.1".into(),
+            8089,
+            None,
+            None,
+            None,
+            &GenPrefs {
+                spec_mode: Some("mtp".into()),
+                mtp_depth: Some(3),
+                from_cli: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s_mtp3.mtp, Some(3));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

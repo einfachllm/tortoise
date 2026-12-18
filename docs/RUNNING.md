@@ -34,10 +34,17 @@ tortoise
 | `tortoise run qwen4 --port 9000` | Change port |
 | `tortoise run qwen4 --max-slots 2` | Fewer concurrent slots (less memory) |
 | `tortoise run qwen4 --max-context 524288` | Override context window (see below) |
+| `tortoise run qwen4 --mtp 1` | Use built-in MTP instead of the DFlash2 drafter (`--mtp 0` = no speculative decoding; NemoChonk: depth 1–3, default 2) |
+| `tortoise run qwen4 --max-tokens 8192` | Default output limit when a request doesn't set `max_tokens` (default 4096) |
+| `tortoise run qwen4 --temperature 0` | Default sampling temperature when a request doesn't set one (default 0.7, `0` = deterministic; `--top-p` sets default top-p) |
 | `tortoise run /path/to/model` | Use a model folder elsewhere |
 | `tortoise models` / `tortoise doctor` | Check downloaded models or GPU/memory/disk/port |
 | `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (`--url http://127.0.0.1:8089`, or `--demo` to preview) |
 | `tortoise run qwen4 --no-tui` | Start with standard logs instead of the live terminal dashboard (`TORTOISE_NO_TUI=1` also disables it) |
+
+### Generation settings
+
+The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
 
 ## 3. Context window
 
@@ -103,3 +110,17 @@ curl http://localhost:8089/v1/models
 | "Model not found" | Download not finished, or `MODEL_DIR=/your/folder tortoise-start` |
 | Out of memory | `MAX_SLOTS=2 tortoise-start`; for Flash-Next: `EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start` |
 | Port 8089 in use | `PORT=9000 tortoise-start` |
+
+## 8. Advanced: precision & memory settings
+
+You normally never need these; every model ships with tuned defaults. NemoChonk ignores them (fixed MXFP4 + BF16 DSA KV).
+
+| Env var / flag | Default | Options |
+| :--- | :--- | :--- |
+| `DENSE_DTYPE` / `--dense-dtype` | `dual` | `nvfp4`, `fp8`, `bf16`, `outer12`, `dual` |
+| `HC_DTYPE` / `--hc-dtype` | `dual` | `nvfp4`, `fp8`, `bf16`, `dual` |
+| `LM_HEAD_DTYPE` / `--lm-head-dtype` | `q2bf16` | `nvfp4`, `fp8`, `bf16`, `q2bf16` |
+| `PLE_DTYPE` / `--ple-dtype` | `auto` (`nf4` Qwen4, `fp8` Flash-Next) | `auto`, `nf4`, `fp8` |
+| `KV_DTYPE` / `--kv-dtype` | `fp8` | `fp8`, `q4` (halves KV memory) |
+| `TOP_P` / `--top-p` | `0.95` | `0`–`1`, default nucleus cutoff when a request doesn't set `top_p` |
+| `NEMO_MAX_TOKENS_CAP` | unset | Hard upper cap on NemoChonk output tokens |

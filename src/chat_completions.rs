@@ -19,7 +19,7 @@ use tracing::{error, info, warn};
 use crate::responses_api::{
     default_model, default_presence_penalty, extract_text_content, format_json_python_style,
     format_reasoning_instruction, gen_id, map_effort, render_tools_block,
-    render_tools_block_flash_next, unix_now, AppState, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+    render_tools_block_flash_next, unix_now, AppState,
 };
 use crate::scheduler::{InferenceJob, JobEvent};
 use crate::tokenizer::{ParseEvent, Qwen4OutputParser, Utf8Stream, ENDOFTEXT_ID, IM_END_ID};
@@ -374,12 +374,12 @@ async fn run_chat_non_streaming(
 ) -> Result<Value, (StatusCode, Value)> {
     let (delta_tokens, system_prefix_len, thinking_open) = prepare_chat_tokens(&state, &req);
     let prompt_tokens = delta_tokens.len();
-    let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or(4096);
+    let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or_else(crate::gen_defaults::max_tokens);
     let id = gen_id("chatcmpl");
     let created = unix_now();
     let ignore_eos = req.ignore_eos.unwrap_or(false);
 
-    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let presence_penalty = req
         .presence_penalty
         .unwrap_or_else(|| default_presence_penalty(temperature))
@@ -395,7 +395,7 @@ async fn run_chat_non_streaming(
             system_prefix_len,
             max_output_tokens: max_new,
             temperature,
-            top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+            top_p,
             presence_penalty,
             store: false,
             ignore_eos,
@@ -535,7 +535,7 @@ async fn run_chat_streaming(
 ) -> anyhow::Result<()> {
     let (delta_tokens, system_prefix_len, thinking_open) = prepare_chat_tokens(&state, &req);
     let prompt_tokens = delta_tokens.len();
-    let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or(4096);
+    let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or_else(crate::gen_defaults::max_tokens);
     let id = gen_id("chatcmpl");
     let created = unix_now();
     let model = req.model.clone();
@@ -546,7 +546,7 @@ async fn run_chat_streaming(
         .unwrap_or(false);
     let ignore_eos = req.ignore_eos.unwrap_or(false);
 
-    let temperature = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let presence_penalty = req
         .presence_penalty
         .unwrap_or_else(|| default_presence_penalty(temperature))
@@ -562,7 +562,7 @@ async fn run_chat_streaming(
             system_prefix_len,
             max_output_tokens: max_new,
             temperature,
-            top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+            top_p,
             presence_penalty,
             store: false,
             ignore_eos,
@@ -937,8 +937,8 @@ pub async fn create_completion(
     } else {
         0
     };
-    let temperature = req.temperature.unwrap_or(0.0);
-    let top_p = req.top_p.unwrap_or(DEFAULT_TOP_P);
+    let temperature = crate::gen_defaults::sanitize_temperature(Some(req.temperature.unwrap_or(0.0)));
+    let top_p = crate::gen_defaults::sanitize_top_p(req.top_p);
     let presence_penalty = req
         .presence_penalty
         .unwrap_or_else(|| default_presence_penalty(temperature))
@@ -1198,4 +1198,71 @@ pub async fn tokenize_text(
         "count": count
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen_defaults::test_support::lock_global_state;
+
+    #[test]
+    fn chat_completion_request_serde_and_sanitization() {
+        let _lock = lock_global_state();
+        crate::gen_defaults::init(0.6, 0.9, 1024);
+
+        let req: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(req.temperature, None);
+        assert_eq!(req.top_p, None);
+        assert_eq!(req.max_tokens, None);
+        assert_eq!(req.max_completion_tokens, None);
+        assert_eq!(
+            req.max_completion_tokens
+                .or(req.max_tokens)
+                .unwrap_or_else(crate::gen_defaults::max_tokens),
+            1024
+        );
+        assert_eq!(
+            crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p),
+            (0.6, 0.9)
+        );
+
+        let req2: ChatCompletionRequest = serde_json::from_str(
+            r#"{"messages":[],"temperature":9.0,"top_p":0.0,"max_tokens":500,"max_completion_tokens":250}"#,
+        )
+        .unwrap();
+        // max_completion_tokens takes precedence over max_tokens
+        assert_eq!(req2.max_completion_tokens.or(req2.max_tokens), Some(250));
+        // Out-of-range temperature clamped to 2.0, invalid top_p=0.0 falls back to server default
+        assert_eq!(
+            crate::gen_defaults::sanitize_sampling(req2.temperature, req2.top_p),
+            (2.0, 0.9)
+        );
+
+        crate::gen_defaults::init(
+            crate::gen_defaults::DEFAULT_TEMPERATURE,
+            crate::gen_defaults::DEFAULT_TOP_P,
+            crate::gen_defaults::DEFAULT_MAX_TOKENS,
+        );
+    }
+
+    #[test]
+    fn completion_request_defaults_to_greedy_when_temperature_omitted() {
+        let _lock = lock_global_state();
+        crate::gen_defaults::init(0.8, 0.92, 4096);
+
+        let req: CompletionRequest = serde_json::from_str(r#"{"prompt":"The capital"}"#).unwrap();
+        let temp = crate::gen_defaults::sanitize_temperature(Some(req.temperature.unwrap_or(0.0)));
+        let top_p = crate::gen_defaults::sanitize_top_p(req.top_p);
+        assert_eq!(temp, 0.0);
+        assert_eq!(top_p, 0.92);
+
+        crate::gen_defaults::init(
+            crate::gen_defaults::DEFAULT_TEMPERATURE,
+            crate::gen_defaults::DEFAULT_TOP_P,
+            crate::gen_defaults::DEFAULT_MAX_TOKENS,
+        );
+    }
 }

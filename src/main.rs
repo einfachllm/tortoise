@@ -5,6 +5,7 @@ mod cuda;
 mod decision_api;
 mod dflash2;
 mod expert_cache;
+mod gen_defaults;
 mod arch;
 mod mtp;
 mod nemochonk_api;
@@ -68,9 +69,10 @@ pub struct ServeArgs {
     /// Number of speculative draft tokens for DFlash2 (1..=7; default 3 -> T=4 verify at B=1, T=8 at B=2).
     #[arg(long, default_value_t = 3)]
     pub draft_k: usize,
-    /// Native Qwen4 Multi-Token Prediction speculative depth (0=off, 1=MTP-1, 2=MTP-2, 3=MTP-3).
-    #[arg(long, default_value_t = 0)]
-    pub mtp: usize,
+    /// Native Multi-Token Prediction speculative depth (0=off, 1..=3).
+    /// Default when omitted: off for Qwen models, MTP-2 for NemoChonk.
+    #[arg(long)]
+    pub mtp: Option<usize>,
     /// Enable CPU Suffix Automaton (SAM-Decoding) speculative drafting (works standalone or hybrid with --mtp).
     #[arg(long)]
     pub suffix: bool,
@@ -123,6 +125,15 @@ pub struct ServeArgs {
     /// Disable the live Rosa terminal dashboard (print standard logs instead).
     #[arg(long)]
     pub no_tui: bool,
+    /// Default sampling temperature when a request omits `temperature` (0 = greedy).
+    #[arg(long, default_value_t = crate::gen_defaults::DEFAULT_TEMPERATURE)]
+    pub temperature: f32,
+    /// Default nucleus `top_p` when a request omits it.
+    #[arg(long, default_value_t = crate::gen_defaults::DEFAULT_TOP_P)]
+    pub top_p: f32,
+    /// Default output token limit when a request omits `max_tokens` / `max_output_tokens`.
+    #[arg(long, default_value_t = crate::gen_defaults::DEFAULT_MAX_TOKENS)]
+    pub default_max_tokens: usize,
 }
 
 #[tokio::main]
@@ -172,6 +183,13 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         .try_init();
 
     info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
+    crate::gen_defaults::init(args.temperature, args.top_p, args.default_max_tokens);
+    info!(
+        "Generation defaults: temperature={:.2}, top_p={:.2}, max_tokens={}",
+        crate::gen_defaults::temperature(),
+        crate::gen_defaults::top_p(),
+        crate::gen_defaults::max_tokens()
+    );
     info!("Model directory: {:?}", args.model_dir);
 
     if crate::arch::decision::is_decision_model(&args.model_dir) {
@@ -212,6 +230,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         cuda::init_device(0)?;
         let tokenizer = crate::tekken::TekkenTokenizer::load(&args.model_dir)?;
         let model = crate::arch::nemochonk::NemoChonkModel::load(&args.model_dir)?;
+        let nemo_mtp_k = crate::nemochonk_api::resolve_nemo_mtp_k(args.mtp, model.weights.mtp.is_some());
         let cublas = cuda::CublasHandle::new()?;
         let max_ctx = args.max_context.min(cfg.max_position_embeddings);
         let cache = crate::arch::nemochonk::NemoSessionCache::alloc(&cfg, max_ctx)?;
@@ -223,7 +242,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             ws,
         };
         if args.selftest_prefill {
-            return crate::nemochonk_api::run_nemo_selftest(&mut inner, &tokenizer);
+            return crate::nemochonk_api::run_nemo_selftest(&mut inner, &tokenizer, nemo_mtp_k);
         }
         let model_name = "nemochonk-nano-95b-a7b-preview".to_string();
         let num_slots = args.max_slots.clamp(1, 8);
@@ -231,8 +250,8 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         let crate::nemochonk_api::NemoServerInner { model, cublas, cache: slot0_cache, ws } = inner;
         let telemetry = Telemetry::new(
             model_name.clone(),
-            "MTP-2".to_string(),
-            2,
+            crate::nemochonk_api::nemo_mtp_label(nemo_mtp_k),
+            nemo_mtp_k,
             args.host.clone(),
             args.port,
             num_slots,
@@ -244,6 +263,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             slot0_cache,
             ws,
             num_slots,
+            nemo_mtp_k,
             telemetry.clone(),
         )?;
         let state = Arc::new(crate::nemochonk_api::NemoAppState {
@@ -368,7 +388,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
     } else {
         None
     };
-    let mtp_k = if dflash.is_some() { 0 } else { args.mtp.min(3) };
+    let mtp_k = if dflash.is_some() { 0 } else { args.mtp.unwrap_or(0).min(3) };
     let mtp = if mtp_k > 0 {
         Some((MtpModel::load(&args.model_dir, model.config())?, mtp_k))
     } else {

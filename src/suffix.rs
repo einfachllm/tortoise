@@ -181,3 +181,48 @@ impl SuffixAutomaton {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_automaton_proposes_exact_continuation() {
+        let mut sam = SuffixAutomaton::new(1024);
+        // Feed a sequence with a repeated 5-token phrase followed by [99, 100, 101, 102]
+        sam.extend_slice(&[1, 2, 3, 4, 5, 99, 100, 101, 102, 50, 51, 1, 2, 3, 4, 5]);
+        let (mlen, draft) = sam.draft(3, 4).expect("should find matching suffix");
+        assert_eq!(mlen, 5);
+        assert_eq!(draft, vec![99, 100, 101, 102]);
+    }
+
+    #[test]
+    fn suffix_automaton_returns_none_below_min_match_and_after_reset() {
+        let mut sam = SuffixAutomaton::new(1024);
+        sam.extend_slice(&[1, 2, 3, 4, 5, 6, 7]);
+        assert!(sam.draft(2, 4).is_none());
+
+        sam.extend_slice(&[1, 2, 3]);
+        assert!(sam.draft(4, 4).is_none()); // match len is 3 < 4
+        let (mlen, draft) = sam.draft(3, 6).expect("match len 3 >= 3");
+        assert_eq!(mlen, 3);
+        // For match len < 5, draft length is capped at 3
+        assert_eq!(draft, vec![4, 5, 6]);
+
+        sam.reset();
+        assert!(sam.draft(1, 4).is_none());
+    }
+
+    #[test]
+    fn suffix_automaton_window_truncation_keeps_recent_history() {
+        let mut sam = SuffixAutomaton::new(16);
+        for i in 0..24 {
+            sam.push(i);
+        }
+        // Push a repeated tail from the recent half [18, 19, 20]
+        sam.extend_slice(&[18, 19, 20]);
+        let (mlen, draft) = sam.draft(3, 3).expect("recent suffix should survive window trim");
+        assert_eq!(mlen, 3);
+        assert_eq!(draft, vec![21, 22, 23]);
+    }
+}

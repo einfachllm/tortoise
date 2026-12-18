@@ -101,8 +101,6 @@ pub struct CreateResponseRequest {
 pub(crate) fn default_model() -> String { "qwen4-35b-a3b-nvfp4".to_string() }
 pub(crate) fn default_presence_penalty(_temperature: f32) -> f32 { 0.0 }
 fn default_store() -> bool { true }
-pub(crate) const DEFAULT_TEMPERATURE: f32 = 0.7;
-pub(crate) const DEFAULT_TOP_P: f32 = 0.95;
 
 fn preview_one_line(s: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(max_chars.min(s.len()) + 3);
@@ -609,10 +607,11 @@ async fn create_response(State(state): State<Arc<AppState>>, Json(req): Json<Cre
 async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> Result<ResponseObject, (StatusCode, Value)> {
     let (delta_tokens, cached_tokens, mut call_map, system_prefix_len, thinking_open) = prepare_delta_tokens(&state, &req)?;
     let delta_len = delta_tokens.len();
-    let max_new = req.max_output_tokens.unwrap_or(4096);
+    let max_new = req.max_output_tokens.unwrap_or_else(crate::gen_defaults::max_tokens);
     let resp_id = gen_id("resp");
     let created_at = unix_now();
 
+    let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
     let (fin_tx, fin_rx) = oneshot::channel();
     state.scheduler.job_tx.send(InferenceJob {
@@ -621,8 +620,8 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         delta_tokens,
         system_prefix_len,
         max_output_tokens: max_new,
-        temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
-        top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+        temperature,
+        top_p,
         presence_penalty: 0.0,
         store: req.store,
         ignore_eos: false,
@@ -737,11 +736,11 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         }
     };
     let delta_len = delta_tokens.len();
-    let max_new = req.max_output_tokens.unwrap_or(4096);
+    let max_new = req.max_output_tokens.unwrap_or_else(crate::gen_defaults::max_tokens);
     let resp_id = gen_id("resp");
     let created_at = unix_now();
     let mut seq = 0usize;
-    let temp = req.temperature.unwrap_or(DEFAULT_TEMPERATURE);
+    let (temp, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let last_input_summary = match &req.input {
         ResponseInput::Text(s) => format!("text({})={:?}", s.len(), preview_one_line(s, 180)),
         ResponseInput::Items(items) => {
@@ -783,8 +782,8 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         delta_tokens,
         system_prefix_len,
         max_output_tokens: max_new,
-        temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
-        top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+        temperature: temp,
+        top_p,
         presence_penalty: 0.0,
         store: req.store,
         ignore_eos: false,
@@ -973,4 +972,62 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gen_defaults::test_support::lock_global_state;
+
+    #[test]
+    fn create_response_request_serde_and_defaults() {
+        let _lock = lock_global_state();
+        crate::gen_defaults::init(0.5, 0.88, 3072);
+
+        let req: CreateResponseRequest = serde_json::from_str(r#"{"input":"hello"}"#).unwrap();
+        assert!(req.store);
+        assert!(!req.stream);
+        assert_eq!(req.max_output_tokens.unwrap_or_else(crate::gen_defaults::max_tokens), 3072);
+        assert_eq!(
+            crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p),
+            (0.5, 0.88)
+        );
+
+        let req2: CreateResponseRequest = serde_json::from_str(
+            r#"{"input":"hello","temperature":-2.0,"top_p":1.8,"max_output_tokens":64,"store":false}"#,
+        )
+        .unwrap();
+        assert!(!req2.store);
+        assert_eq!(req2.max_output_tokens, Some(64));
+        assert_eq!(
+            crate::gen_defaults::sanitize_sampling(req2.temperature, req2.top_p),
+            (0.0, 1.0)
+        );
+
+        crate::gen_defaults::init(
+            crate::gen_defaults::DEFAULT_TEMPERATURE,
+            crate::gen_defaults::DEFAULT_TOP_P,
+            crate::gen_defaults::DEFAULT_MAX_TOKENS,
+        );
+    }
+
+    #[test]
+    fn extract_text_content_and_helpers() {
+        assert_eq!(extract_text_content(&json!("plain")), "plain");
+        assert_eq!(
+            extract_text_content(&json!([
+                {"type": "input_text", "text": "a"},
+                {"type": "output_text", "text": "b"}
+            ])),
+            "ab"
+        );
+        assert_eq!(default_presence_penalty(0.0), 0.0);
+        assert_eq!(default_presence_penalty(0.7), 0.0);
+        assert_eq!(map_effort(Some("none")), "off");
+        assert_eq!(map_effort(Some("off")), "off");
+        assert_eq!(map_effort(Some("low")), "low");
+        assert_eq!(map_effort(Some("medium")), "medium");
+        assert_eq!(map_effort(Some("xhigh")), "xhigh");
+        assert_eq!(map_effort(None), "high");
+    }
 }

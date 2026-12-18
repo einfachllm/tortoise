@@ -14,8 +14,8 @@ BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/re
 
 # When called with no extra raw flags, delegate straight to `tortoise` (which handles
 # the interactive walkthrough as well as MODEL, MODEL_DIR, MODELS_DIR, HOST, PORT,
-# MAX_CONTEXT, MAX_SLOTS, EXPERT_CACHE_GB, TORTOISE_PREFIX_CACHE, NEMO_MAX_TOKENS_CAP,
-# TORTOISE_NO_PROMPT, etc.).
+# MAX_CONTEXT, MAX_SLOTS, MTP, MAX_TOKENS, TEMPERATURE, TOP_P, EXPERT_CACHE_GB,
+# TORTOISE_PREFIX_CACHE, NEMO_MAX_TOKENS_CAP, TORTOISE_NO_PROMPT, etc.).
 if [[ $# -eq 0 ]]; then
   exec "$BIN"
 fi
@@ -214,7 +214,7 @@ else
   KV_DTYPE="${KV_DTYPE:-fp8}"
   DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$DRAFT_NAME")}"
   SPEC_ARGS=(--mtp "${MTP:-1}")
-  if [[ -f "$DRAFT_DIR/config.json" ]]; then
+  if [[ -z "${MTP:-}" && -f "$DRAFT_DIR/config.json" ]]; then
     SPEC_ARGS=(--draft-dir "$DRAFT_DIR" --draft-k "${DRAFT_K:-3}")
   fi
   if [[ "${SUFFIX:-1}" != "0" ]]; then
@@ -252,5 +252,8 @@ exec "$BIN" \
   --port "$PORT" \
   --max-context "$MAX_CONTEXT" \
   --max-slots "$MAX_SLOTS" \
+  --temperature "${TEMPERATURE:-0.7}" \
+  --top-p "${TOP_P:-0.95}" \
+  --default-max-tokens "${MAX_TOKENS:-4096}" \
   "${EXTRA_ARGS[@]}" \
   "$@"

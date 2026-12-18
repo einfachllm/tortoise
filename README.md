@@ -29,11 +29,11 @@
 
 ## News
 
+- **`v0.1.23`** — Added `NemoChonk-Nano-95B` temperature/top-p sampling, server-wide generation defaults (`--temperature`, `--top-p`, `--max-tokens`, `--mtp`), and expanded unit test coverage.
 - **`v0.1.22`** — Faster `NemoChonk-Nano-95B` prefill (`+47.5%`) and decode (`+13%` prose) with default MTP-2 and Blackwell MXFP8 prefill kernels.
 - **`v0.1.21`** — `NemoChonk-Nano-95B` 1M × 4 continuous batching and native OpenAI tool-calling.
 - **`v0.1.20`** — Added `NemoChonk-Nano-95B` (Mistral 5 Preview) and `NVIDIA-Nemotron-3.5-Decision-8B` (`/v1/systemone`, `/v1/decisions`).
 - **`v0.1.19`** — Added 4-bit NF4 PLE Engram (lower RAM), opt-in 4-bit KV cache (`--kv-dtype q4`), and faster DFlash2 decoding.
-- **`v0.1.18`** — `Qwen3.8-Flash-Next` speedups and `71.3` SparkModelBench (#3/10 in `tp1-128gb`).
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
@@ -146,7 +146,7 @@ curl http://localhost:8089/v1/decisions \
 | Command | What it does |
 | :--- | :--- |
 | `tortoise` | Guided launcher (press **Enter** on returning runs to start your last model) |
-| `tortoise run qwen4` | Start `Qwen4-35B-A3B` directly (downloads first if missing; `--max-context`, `--max-slots`, `--no-prefix-cache`) |
+| `tortoise run qwen4` | Start `Qwen4-35B-A3B` directly (downloads first if missing; `--max-context`, `--max-slots`, `--mtp`, `--max-tokens`, `--temperature`, `--no-prefix-cache`) |
 | `tortoise run flash-next` | Start `Qwen3.8-Flash-Next` directly |
 | `tortoise run nemochonk` | Start `NemoChonk-Nano-95B` (Mistral 5 Preview, MXFP4 + native MTP-3, **1M × 4 slots** default) |
 | `tortoise run decision` | Start `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`/v1/systemone` & `/v1/decisions`) |
@@ -189,7 +189,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Df
 TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 ```
 
-`tortoise-start` and environment variables (`MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `EXPERT_CACHE_GB`, `TORTOISE_PREFIX_CACHE=0|1`, `NEMO_MAX_TOKENS_CAP`, `TORTOISE_NO_PROMPT=1`) remain fully supported (chat completions default to `4096` output tokens; set `NEMO_MAX_TOKENS_CAP` to impose a hard upper cap on NemoChonk). Full reference: [`docs/RUNNING.md`](docs/RUNNING.md).
+`tortoise-start` and environment variables remain fully supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_NO_PROMPT=1`. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
 
 </details>
 

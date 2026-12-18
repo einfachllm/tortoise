@@ -676,3 +676,69 @@ pub fn parse_qwen4_xml_tool_call(body: &str, tools: &[Value]) -> Option<(String,
     let args_json = serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".to_string());
     Some((name, args_json))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn utf8_stream_reassembles_split_multibyte_sequences() {
+        let mut s = Utf8Stream::default();
+        // '€' is [0xE2, 0x82, 0xAC]; '🚀' is [0xF0, 0x9F, 0x9A, 0x80]
+        assert_eq!(s.push(&[0xE2]), "");
+        assert_eq!(s.push(&[0x82]), "");
+        assert_eq!(s.push(&[0xAC, 0xF0, 0x9F]), "€");
+        assert_eq!(s.push(&[0x9A, 0x80]), "🚀");
+        assert_eq!(s.flush(), "");
+    }
+
+    #[test]
+    fn utf8_stream_replaces_invalid_bytes_and_flushes_incomplete_tail() {
+        let mut s = Utf8Stream::default();
+        assert_eq!(s.push(&[b'A', 0xFF, b'B']), "A\u{FFFD}B");
+        assert_eq!(s.push(&[0xE2, 0x82]), "");
+        assert_eq!(s.flush(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn parse_qwen4_xml_tool_call_respects_json_schema_types() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer" },
+                        "case_sensitive": { "type": "boolean" },
+                        "tags": { "type": "array" }
+                    }
+                }
+            }
+        })];
+
+        let body = "<function=search_files>\n\
+            <parameter=query>\n12345\n</parameter>\n\
+            <parameter=limit>\n10\n</parameter>\n\
+            <parameter=case_sensitive>\ntrue\n</parameter>\n\
+            <parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n\
+            </function>";
+
+        let (name, args_str) = parse_qwen4_xml_tool_call(body, &tools).expect("should parse");
+        assert_eq!(name, "search_files");
+        let args: Value = serde_json::from_str(&args_str).unwrap();
+        // Schema says query is string, so "12345" stays a string instead of integer
+        assert_eq!(args["query"], json!("12345"));
+        assert_eq!(args["limit"], json!(10));
+        assert_eq!(args["case_sensitive"], json!(true));
+        assert_eq!(args["tags"], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn parse_qwen4_xml_tool_call_rejects_empty_or_malformed() {
+        assert!(parse_qwen4_xml_tool_call("no function tag", &[]).is_none());
+        assert!(parse_qwen4_xml_tool_call("<function=></function>", &[]).is_none());
+    }
+}

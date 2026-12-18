@@ -3108,7 +3108,7 @@ impl Qwen4Model {
 
     /// Build a normalized top-p probability distribution over a top-20 `(ids, vals)` slice,
     /// optionally applying OpenAI-style `presence_penalty` to tokens present in `seen` / `extra_seen`.
-    fn build_topk20_dist(
+    pub(crate) fn build_topk20_dist(
         raw_ids: &[i32],
         raw_vals: &[f32],
         temperature: f32,
@@ -3120,7 +3120,15 @@ impl Qwen4Model {
         let mut r_ids = [0i32; 20];
         let mut r_vals = [0.0f32; 20];
         r_ids.copy_from_slice(&raw_ids[..20]);
-        r_vals.copy_from_slice(&raw_vals[..20]);
+        for a in 0..20 {
+            r_vals[a] = if raw_vals[a].is_finite() {
+                raw_vals[a]
+            } else if raw_vals[a].is_sign_positive() && raw_vals[a].is_infinite() {
+                f32::MAX / 4.0
+            } else {
+                f32::NEG_INFINITY
+            };
+        }
         let apply_pen = presence_penalty.abs() > 1e-6
             && (seen.map_or(false, |s| !s.is_empty()) || !extra_seen.is_empty());
         if apply_pen {
@@ -3139,7 +3147,7 @@ impl Qwen4Model {
                 }
             }
         }
-        if temperature <= 1e-5 {
+        if temperature <= 1e-5 || !r_vals[0].is_finite() {
             let mut probs = [0.0f32; 20];
             probs[0] = 1.0;
             return (r_ids, probs, 1);
@@ -3149,9 +3157,18 @@ impl Qwen4Model {
         let mut probs = [0.0f32; 20];
         let mut sum = 0.0f32;
         for a in 0..20 {
-            let p = ((r_vals[a] - max_v) * inv_t).exp();
+            let p = if r_vals[a].is_finite() {
+                ((r_vals[a] - max_v) * inv_t).exp()
+            } else {
+                0.0
+            };
             probs[a] = p;
             sum += p;
+        }
+        if !(sum > 0.0) || !sum.is_finite() {
+            probs = [0.0f32; 20];
+            probs[0] = 1.0;
+            return (r_ids, probs, 1);
         }
         for a in 0..20 {
             probs[a] /= sum;
@@ -4788,5 +4805,130 @@ impl Qwen4Model {
             out.push(picked);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn seq_ids() -> [i32; 20] {
+        let mut ids = [0i32; 20];
+        for i in 0..20 {
+            ids[i] = 100 + i as i32;
+        }
+        ids
+    }
+
+    #[test]
+    fn build_topk20_dist_greedy_picks_argmax_from_unsorted() {
+        let mut ids = seq_ids();
+        let mut vals = [-10.0f32; 20];
+        vals[7] = 5.5;
+        ids[7] = 42;
+        vals[12] = 3.0;
+        ids[12] = 99;
+
+        let (r_ids, probs, cut) = Qwen4Model::build_topk20_dist(&ids, &vals, 0.0, 0.95, 0.0, None, &[]);
+        assert_eq!(cut, 1);
+        assert_eq!(r_ids[0], 42);
+        assert_eq!(r_ids[1], 99);
+        assert_eq!(probs[0], 1.0);
+        assert!(probs[1..].iter().all(|&p| p == 0.0));
+
+        // Near-zero temperature (<= 1e-5) is also greedy
+        let (r_ids2, probs2, cut2) = Qwen4Model::build_topk20_dist(&ids, &vals, 1e-6, 0.5, 0.0, None, &[]);
+        assert_eq!(cut2, 1);
+        assert_eq!(r_ids2[0], 42);
+        assert_eq!(probs2[0], 1.0);
+    }
+
+    #[test]
+    fn build_topk20_dist_softmax_and_top_p_cutoff() {
+        let ids = seq_ids();
+        let mut vals = [-100.0f32; 20];
+        // Three equal top logits -> each has prob 1/3 (~0.3333)
+        vals[0] = 2.0;
+        vals[1] = 2.0;
+        vals[2] = 2.0;
+
+        // top_p = 0.6 -> first two sum to 0.6667 >= 0.6 -> cut = 2, renormalized to 0.5 each
+        let (_, probs, cut) = Qwen4Model::build_topk20_dist(&ids, &vals, 1.0, 0.6, 0.0, None, &[]);
+        assert_eq!(cut, 2);
+        assert!((probs[0] - 0.5).abs() < 1e-5);
+        assert!((probs[1] - 0.5).abs() < 1e-5);
+        assert_eq!(probs[2], 0.0);
+
+        // top_p = 0.95 -> all three needed (sum ~ 1.0) -> cut = 3, each ~ 1/3
+        let (_, probs3, cut3) = Qwen4Model::build_topk20_dist(&ids, &vals, 1.0, 0.95, 0.0, None, &[]);
+        assert_eq!(cut3, 3);
+        let sum: f32 = probs3[..cut3].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        for i in 0..3 {
+            assert!((probs3[i] - 1.0 / 3.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn build_topk20_dist_temperature_controls_sharpness() {
+        let ids = seq_ids();
+        let mut vals = [-50.0f32; 20];
+        vals[0] = 3.0;
+        vals[1] = 2.0;
+
+        let (_, p_low, _) = Qwen4Model::build_topk20_dist(&ids, &vals, 0.25, 1.0, 0.0, None, &[]);
+        let (_, p_mid, _) = Qwen4Model::build_topk20_dist(&ids, &vals, 1.0, 1.0, 0.0, None, &[]);
+        let (_, p_high, _) = Qwen4Model::build_topk20_dist(&ids, &vals, 2.0, 1.0, 0.0, None, &[]);
+
+        assert!(p_low[0] > p_mid[0]);
+        assert!(p_mid[0] > p_high[0]);
+        assert!(p_high[0] > 0.5);
+    }
+
+    #[test]
+    fn build_topk20_dist_presence_penalty_reorders_seen_tokens() {
+        let ids = seq_ids();
+        let mut vals = [-50.0f32; 20];
+        vals[0] = 5.0; // id 100
+        vals[1] = 4.5; // id 101
+        vals[2] = 4.2; // id 102
+
+        let mut seen = HashSet::new();
+        seen.insert(100);
+        let extra = [101];
+
+        // Penalty 1.0 lowers id 100 to 4.0 and id 101 to 3.5 -> id 102 (4.2) becomes top-1
+        let (r_ids, probs, cut) =
+            Qwen4Model::build_topk20_dist(&ids, &vals, 0.0, 0.95, 1.0, Some(&seen), &extra);
+        assert_eq!(cut, 1);
+        assert_eq!(r_ids[0], 102);
+        assert_eq!(r_ids[1], 100);
+        assert_eq!(r_ids[2], 101);
+        assert_eq!(probs[0], 1.0);
+    }
+
+    #[test]
+    fn build_topk20_dist_handles_non_finite_and_extreme_logits() {
+        let ids = seq_ids();
+        let mut vals = [f32::NAN; 20];
+        vals[3] = 1.0;
+        vals[4] = 0.0;
+        vals[5] = f32::NEG_INFINITY;
+
+        let (r_ids, probs, cut) = Qwen4Model::build_topk20_dist(&ids, &vals, 0.7, 1.0, 0.0, None, &[]);
+        assert_eq!(r_ids[0], ids[3]);
+        assert_eq!(r_ids[1], ids[4]);
+        assert!(cut >= 2);
+        assert!(probs.iter().all(|p| p.is_finite() && *p >= 0.0));
+        let sum: f32 = probs[..cut].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+
+        // All NaN -> falls back cleanly to single valid probability 1.0 without NaN
+        let all_nan = [f32::NAN; 20];
+        let (_, probs_nan, cut_nan) = Qwen4Model::build_topk20_dist(&ids, &all_nan, 0.7, 0.95, 0.0, None, &[]);
+        assert_eq!(cut_nan, 1);
+        assert_eq!(probs_nan[0], 1.0);
+        assert!(probs_nan.iter().all(|p| p.is_finite()));
     }
 }
