@@ -9,18 +9,21 @@ use serde::Deserialize;
 use std::path::Path;
 
 use crate::cuda::{
-    launch_argmax_batched_f32, launch_argmax_f32, launch_embed_lookup_bf16, launch_nemo_add_bf16,
-    launch_nemo_bf16_to_f32, launch_nemo_causal_conv1d_silu, launch_nemo_causal_conv1d_silu_batched,
-    launch_nemo_clamped_relu2, launch_nemo_concat_2x_bf16, launch_nemo_dequant_mxfp4_to_bf16,
+    cublaslt_gemm_mxfp8_nt, launch_argmax_batched_f32, launch_argmax_f32, launch_embed_lookup_bf16,
+    launch_nemo_add_bf16, launch_nemo_bf16_to_f32, launch_nemo_causal_conv1d_silu,
+    launch_nemo_causal_conv1d_silu_batched, launch_nemo_clamped_relu2, launch_nemo_concat_2x_bf16,
+    launch_nemo_dequant_mxfp4_to_bf16, launch_nemo_dsa_indexer_reduce_f32,
     launch_nemo_dsa_indexer_scores, launch_nemo_dsa_mqa_attn_batched_bf16,
     launch_nemo_dsa_mqa_attn_bf16, launch_nemo_dsa_topk_select, launch_nemo_f32_to_bf16,
     launch_nemo_gather_rows_bf16, launch_nemo_gdp_decay_beta, launch_nemo_gdp_recurrent,
     launch_nemo_gdp_recurrent_batched, launch_nemo_kv_write_batched_bf16,
     launch_nemo_kv_write_bf16, launch_nemo_layernorm_affine, launch_nemo_moe_bucket_experts,
-    launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w2_accum, launch_nemo_rmsnorm_gated,
+    launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w2_accum,
+    launch_nemo_mxfp4_to_mxfp8_swizzle, launch_nemo_restore_gdp_hist, launch_nemo_rmsnorm_gated,
     launch_nemo_scatter_add_weighted_f32, launch_nemo_sigmoid_bias_topk,
     launch_nemo_split_qkvz_bf16, launch_nemo_wide_init_from_emb, launch_nemo_wide_read_rmsnorm,
-    launch_nemo_wide_write, launch_rmsnorm_plain_bf16, CublasHandle, DeviceBuf,
+    launch_nemo_wide_write, launch_quantize_bf16_to_mxfp8_swizzle, launch_rmsnorm_plain_bf16,
+    CublasHandle, DeviceBuf,
 };
 use crate::safetensors::{Fp8Weight, LinearDtype, LinearWeight, Mxfp4Weight, ShardedSafeTensors};
 
@@ -477,6 +480,8 @@ pub struct NemoSessionCache {
     pub gdp_conv_q_hist: Vec<DeviceBuf>, // 32 x [4, 24*128, 3] BF16
     pub gdp_conv_k_hist: Vec<DeviceBuf>, // 32 x [4, 24*3*128, 3] BF16
     pub gdp_conv_v_hist: Vec<DeviceBuf>, // 32 x [4, 24*3*64, 3] BF16
+    pub restore_entries: DeviceBuf,      // [32*4*3] u64 = (dst, src_base, n_bytes) for 1-launch GPU restore
+    pub num_restore_entries: usize,
     pub seq_len: usize,
     pub mtp_seq_len: usize,
     pub max_ctx: usize,
@@ -538,6 +543,27 @@ impl NemoSessionCache {
             gdp_conv_v_hist.push(DeviceBuf::alloc(4 * conv_v_bytes)?);
         }
 
+        let mut entries: Vec<u64> = Vec::with_capacity(n_gdp * 4 * 3);
+        for i in 0..n_gdp {
+            entries.push(gdp_ssm[i].as_ptr() as u64);
+            entries.push(gdp_ssm_hist[i].as_ptr() as u64);
+            entries.push(gdp_ssm[i].len_bytes() as u64);
+            entries.push(gdp_conv_q[i].as_ptr() as u64);
+            entries.push(gdp_conv_q_hist[i].as_ptr() as u64);
+            entries.push(gdp_conv_q[i].len_bytes() as u64);
+            entries.push(gdp_conv_k[i].as_ptr() as u64);
+            entries.push(gdp_conv_k_hist[i].as_ptr() as u64);
+            entries.push(gdp_conv_k[i].len_bytes() as u64);
+            entries.push(gdp_conv_v[i].as_ptr() as u64);
+            entries.push(gdp_conv_v_hist[i].as_ptr() as u64);
+            entries.push(gdp_conv_v[i].len_bytes() as u64);
+        }
+        let restore_entries = DeviceBuf::alloc((entries.len() * 8).max(16))?;
+        let entry_bytes = unsafe {
+            std::slice::from_raw_parts(entries.as_ptr() as *const u8, entries.len() * 8)
+        };
+        restore_entries.copy_from_host(entry_bytes)?;
+
         Ok(Self {
             gdp_ssm,
             gdp_conv_q,
@@ -552,6 +578,8 @@ impl NemoSessionCache {
             gdp_conv_q_hist,
             gdp_conv_k_hist,
             gdp_conv_v_hist,
+            restore_entries,
+            num_restore_entries: n_gdp * 4,
             seq_len: 0,
             mtp_seq_len: 0,
             max_ctx,
@@ -570,24 +598,14 @@ impl NemoSessionCache {
         Ok(())
     }
 
-    /// Zero-rollback MTP-3 restore: copy per-step snapshot `hist[pos]` directly into GDP+conv state (~0.1 ms).
+    /// Zero-rollback MTP restore: single GPU kernel copies all 32 GDP layers' SSM + conv states (~0.04 ms).
     pub fn restore_gdp_from_hist(&mut self, pos: usize, new_seq_len: usize) -> Result<()> {
-        for i in 0..self.gdp_ssm.len() {
-            let n = self.gdp_ssm[i].len_bytes();
-            let src = unsafe { self.gdp_ssm_hist[i].as_u8_ptr().add(pos * n) as *const std::ffi::c_void };
-            self.gdp_ssm[i].copy_from_raw_device(src, n)?;
-
-            let nq = self.gdp_conv_q[i].len_bytes();
-            let sq = unsafe { self.gdp_conv_q_hist[i].as_u8_ptr().add(pos * nq) as *const std::ffi::c_void };
-            self.gdp_conv_q[i].copy_from_raw_device(sq, nq)?;
-
-            let nk = self.gdp_conv_k[i].len_bytes();
-            let sk = unsafe { self.gdp_conv_k_hist[i].as_u8_ptr().add(pos * nk) as *const std::ffi::c_void };
-            self.gdp_conv_k[i].copy_from_raw_device(sk, nk)?;
-
-            let nv = self.gdp_conv_v[i].len_bytes();
-            let sv = unsafe { self.gdp_conv_v_hist[i].as_u8_ptr().add(pos * nv) as *const std::ffi::c_void };
-            self.gdp_conv_v[i].copy_from_raw_device(sv, nv)?;
+        unsafe {
+            launch_nemo_restore_gdp_hist(
+                self.restore_entries.as_ptr() as *const u64,
+                self.num_restore_entries as i32,
+                pos as i32,
+            );
         }
         self.seq_len = new_seq_len;
         Ok(())
@@ -791,9 +809,9 @@ impl NemoWorkspace {
             dsa_idx_k_raw: DeviceBuf::alloc(max_t * cfg.dsa.head_dim * 2)?,
             dsa_idx_k_norm: DeviceBuf::alloc(max_t * cfg.dsa.head_dim * 2)?,
             dsa_idx_w: DeviceBuf::alloc(max_t * cfg.dsa.n_heads * 2)?,
-            dsa_idx_scores: DeviceBuf::alloc(max_t * 135168 * 4)?,
+            dsa_idx_scores: DeviceBuf::alloc(2048 * 135168 * 4)?,
             dsa_topk_ids: DeviceBuf::alloc(max_t * cfg.dsa.topk * 4)?,
-            idx_scores_elems: max_t * 135168,
+            idx_scores_elems: 2048 * 135168,
             ffn_mid: DeviceBuf::alloc(max_t * cfg.hidden_dim * 2)?,
             router_logits: DeviceBuf::alloc(max_t * e * 4)?,
             router_bias_f32: DeviceBuf::alloc(e * 4)?,
@@ -806,7 +824,7 @@ impl NemoWorkspace {
             moe_expert_counts: DeviceBuf::alloc(e * 4)?,
             moe_expert_offsets: DeviceBuf::alloc((e + 1) * 4)?,
             moe_sorted_ts: DeviceBuf::alloc(max_t * topk * 4)?,
-            dequant_scratch: DeviceBuf::alloc(cfg.hidden_dim * d * 2)?,
+            dequant_scratch: DeviceBuf::alloc((cfg.hidden_dim * d * 2).max(96 * 1024 * 1024))?,
             last_hidden: DeviceBuf::alloc(d * 2)?,
             verify_hidden: DeviceBuf::alloc(32 * d * 2)?,
             mtp_e_norm: DeviceBuf::alloc(max_t * d * 2)?,
@@ -1066,16 +1084,63 @@ impl NemoChonkModel {
                         }
                         cublas.linear_weight_nt(ti, &a.idx_wq_b, ws.dsa_idx_q_in.as_ptr(), ws.dsa_idx_q.as_mut_ptr(), false, &ws.dequant_scratch)?;
                         cublas.linear_bf16_nt(ti, idx_h, d, ws.normed.as_ptr(), a.idx_weights_proj.as_ptr(), ws.dsa_idx_w.as_mut_ptr(), false)?;
-                        unsafe {
-                            launch_nemo_dsa_indexer_scores(
-                                ws.dsa_idx_q.as_ptr(), ws.dsa_idx_w.as_ptr(), cache.dsa_idx_k[dsa_idx].as_ptr(),
-                                ws.dsa_idx_scores.as_mut_f32_ptr(), ti, idx_h, idx_d,
-                                cache.seq_len as i32, seq_end as i32, w_scale,
-                            );
-                            launch_nemo_dsa_topk_select(
-                                ws.dsa_idx_scores.as_f32_ptr(), ws.dsa_topk_ids.as_mut_i32_ptr(),
-                                ti, cache.seq_len as i32, seq_end as i32, cfg.dsa.topk as i32,
-                            );
+                        if t >= 16 && cfg.dsa.n_heads == 4 {
+                            // Tensor-Core cuBLAS BF16 GEMM ([sub_t*4, 128] x [seq_end, 128]^T -> [sub_t*4, seq_end] FP32)
+                            // + coalesced ReLU-weighted head reduction (~15-50x faster than scalar indexer at 4K-64K!)
+                            let scratch_f32_cap = ws.dequant_scratch.len_bytes() / 4;
+                            let max_sub_t = (scratch_f32_cap / (4 * seq_end)).max(1).min(t);
+                            let mut sub_off = 0usize;
+                            while sub_off < t {
+                                let sub_t = (t - sub_off).min(max_sub_t);
+                                let q_sub = unsafe {
+                                    ws.dsa_idx_q.as_u8_ptr().add(sub_off * 4 * (cfg.dsa.head_dim) * 2) as *const std::ffi::c_void
+                                };
+                                let w_sub = unsafe {
+                                    ws.dsa_idx_w.as_u8_ptr().add(sub_off * 4 * 2) as *const std::ffi::c_void
+                                };
+                                let sc_sub = unsafe {
+                                    ws.dsa_idx_scores.as_mut_f32_ptr().add(sub_off * seq_end)
+                                };
+                                cublas.linear_bf16_nt(
+                                    (sub_t * 4) as i32,
+                                    seq_end as i32,
+                                    idx_d,
+                                    q_sub,
+                                    cache.dsa_idx_k[dsa_idx].as_ptr(),
+                                    ws.dequant_scratch.as_mut_ptr(),
+                                    true,
+                                )?;
+                                unsafe {
+                                    launch_nemo_dsa_indexer_reduce_f32(
+                                        ws.dequant_scratch.as_f32_ptr(),
+                                        w_sub,
+                                        sc_sub,
+                                        sub_t as i32,
+                                        seq_end as i32,
+                                        (cache.seq_len + sub_off) as i32,
+                                        w_scale,
+                                    );
+                                }
+                                sub_off += sub_t;
+                            }
+                            unsafe {
+                                launch_nemo_dsa_topk_select(
+                                    ws.dsa_idx_scores.as_f32_ptr(), ws.dsa_topk_ids.as_mut_i32_ptr(),
+                                    ti, cache.seq_len as i32, seq_end as i32, cfg.dsa.topk as i32,
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                launch_nemo_dsa_indexer_scores(
+                                    ws.dsa_idx_q.as_ptr(), ws.dsa_idx_w.as_ptr(), cache.dsa_idx_k[dsa_idx].as_ptr(),
+                                    ws.dsa_idx_scores.as_mut_f32_ptr(), ti, idx_h, idx_d,
+                                    cache.seq_len as i32, seq_end as i32, w_scale,
+                                );
+                                launch_nemo_dsa_topk_select(
+                                    ws.dsa_idx_scores.as_f32_ptr(), ws.dsa_topk_ids.as_mut_i32_ptr(),
+                                    ti, cache.seq_len as i32, seq_end as i32, cfg.dsa.topk as i32,
+                                );
+                            }
                         }
                         ws.dsa_topk_ids.as_i32_ptr()
                     } else {
@@ -1214,23 +1279,30 @@ impl NemoChonkModel {
                         ws.moe_expert_counts.copy_to_host_slice(&mut counts)?;
                         ws.moe_expert_offsets.copy_to_host_slice(&mut offsets)?;
 
-                        // Partition ws.dequant_scratch (96 MB):
-                        // [0..6MB]: w_bf16 (4096*768*2 = 6,291,456 B)
-                        // [8MB..12MB]: accum_f32 (T*768*4 <= 3.1 MB)
-                        // [16MB..18MB]: x_buf (cnt*768*2 <= 1.5 MB)
-                        // [20MB..28MB]: h_buf (cnt*4096*2 <= 8.4 MB)
-                        // [32MB..34MB]: y_buf (cnt*768*2 <= 1.5 MB)
+                        // Partition ws.dequant_scratch (>= 96 MiB, supports up to max_t = 4096 + MXFP8 TC):
+                        // [0..6MB]: w_bf16 (6.0 MiB) OR w_fp8 (3.0 MiB) + w_sc_swz (0.25 MiB)
+                        // [8MB..20MB]: accum_f32 (T*768*4 <= 12.0 MiB)
+                        // [20MB..26MB]: x_buf (cnt*768*2 <= 6.0 MiB)
+                        // [28MB..60MB]: h_buf (cnt*4096*2 <= 32.0 MiB)
+                        // [64MB..70MB]: y_buf (cnt*768*2 <= 6.0 MiB)
+                        // [72MB..88MB]: act_fp8 (cnt*4096 <= 16.0 MiB)
+                        // [88MB..92MB]: act_sc_swz (<= 1.0 MiB)
                         let base = ws.dequant_scratch.as_mut_u8_ptr();
                         let w_bf16 = base as *mut std::ffi::c_void;
+                        let w_fp8 = base;
+                        let w_sc_swz = unsafe { base.add(4 * 1024 * 1024) };
                         let accum_f32 = unsafe { base.add(8 * 1024 * 1024) as *mut f32 };
-                        let x_buf = unsafe { base.add(16 * 1024 * 1024) as *mut std::ffi::c_void };
-                        let h_buf = unsafe { base.add(20 * 1024 * 1024) as *mut std::ffi::c_void };
-                        let y_buf = unsafe { base.add(40 * 1024 * 1024) as *mut std::ffi::c_void };
+                        let x_buf = unsafe { base.add(20 * 1024 * 1024) as *mut std::ffi::c_void };
+                        let h_buf = unsafe { base.add(28 * 1024 * 1024) as *mut std::ffi::c_void };
+                        let y_buf = unsafe { base.add(64 * 1024 * 1024) as *mut std::ffi::c_void };
+                        let act_fp8 = unsafe { base.add(72 * 1024 * 1024) };
+                        let act_sc_swz = unsafe { base.add(88 * 1024 * 1024) };
                         crate::cuda::memset_zero(accum_f32 as *mut std::ffi::c_void, t * (lat as usize) * 4)?;
                         let w1_stride_data = (e_hid as usize) * ((lat as usize) / 2);
                         let w1_stride_sc = (e_hid as usize) * ((lat as usize) / 32);
                         let w2_stride_data = (lat as usize) * ((e_hid as usize) / 2);
                         let w2_stride_sc = (lat as usize) * ((e_hid as usize) / 32);
+                        let use_mxfp8_moe = std::env::var("NEMO_MOE_MXFP8").as_deref() != Ok("0");
 
                         for exp_id in 0..(e as usize) {
                             let cnt = counts[exp_id];
@@ -1241,22 +1313,58 @@ impl NemoChonkModel {
                             let ts_ptr = unsafe { ws.moe_sorted_ts.as_i32_ptr().add(off) };
                             unsafe {
                                 launch_nemo_gather_rows_bf16(ws.moe_latent_in.as_ptr(), ts_ptr, x_buf, cnt, lat, topk);
-                                launch_nemo_dequant_mxfp4_to_bf16(
-                                    m.experts_w1.data.as_u8_ptr().add(exp_id * w1_stride_data),
-                                    m.experts_w1.scale_ue8m0.as_u8_ptr().add(exp_id * w1_stride_sc),
-                                    w_bf16, e_hid, lat,
-                                );
                             }
-                            cublas.linear_bf16_nt(cnt, e_hid, lat, x_buf, w_bf16, h_buf, false)?;
+                            let mut w1_done = false;
+                            if use_mxfp8_moe && cnt >= 32 {
+                                unsafe {
+                                    launch_quantize_bf16_to_mxfp8_swizzle(x_buf, act_fp8, act_sc_swz, cnt, lat);
+                                    launch_nemo_mxfp4_to_mxfp8_swizzle(
+                                        m.experts_w1.data.as_u8_ptr().add(exp_id * w1_stride_data),
+                                        m.experts_w1.scale_ue8m0.as_u8_ptr().add(exp_id * w1_stride_sc),
+                                        w_fp8, w_sc_swz, e_hid, lat,
+                                    );
+                                    if cublaslt_gemm_mxfp8_nt(cnt, e_hid, lat, act_fp8, act_sc_swz, w_fp8, w_sc_swz, h_buf, 0) == 0 {
+                                        w1_done = true;
+                                    }
+                                }
+                            }
+                            if !w1_done {
+                                unsafe {
+                                    launch_nemo_dequant_mxfp4_to_bf16(
+                                        m.experts_w1.data.as_u8_ptr().add(exp_id * w1_stride_data),
+                                        m.experts_w1.scale_ue8m0.as_u8_ptr().add(exp_id * w1_stride_sc),
+                                        w_bf16, e_hid, lat,
+                                    );
+                                }
+                                cublas.linear_bf16_nt(cnt, e_hid, lat, x_buf, w_bf16, h_buf, false)?;
+                            }
                             unsafe {
                                 launch_nemo_clamped_relu2(h_buf, h_buf, (cnt as i64) * (e_hid as i64), clamp_scale);
-                                launch_nemo_dequant_mxfp4_to_bf16(
-                                    m.experts_w2.data.as_u8_ptr().add(exp_id * w2_stride_data),
-                                    m.experts_w2.scale_ue8m0.as_u8_ptr().add(exp_id * w2_stride_sc),
-                                    w_bf16, lat, e_hid,
-                                );
                             }
-                            cublas.linear_bf16_nt(cnt, lat, e_hid, h_buf, w_bf16, y_buf, false)?;
+                            let mut w2_done = false;
+                            if use_mxfp8_moe && cnt >= 32 {
+                                unsafe {
+                                    launch_quantize_bf16_to_mxfp8_swizzle(h_buf, act_fp8, act_sc_swz, cnt, e_hid);
+                                    launch_nemo_mxfp4_to_mxfp8_swizzle(
+                                        m.experts_w2.data.as_u8_ptr().add(exp_id * w2_stride_data),
+                                        m.experts_w2.scale_ue8m0.as_u8_ptr().add(exp_id * w2_stride_sc),
+                                        w_fp8, w_sc_swz, lat, e_hid,
+                                    );
+                                    if cublaslt_gemm_mxfp8_nt(cnt, lat, e_hid, act_fp8, act_sc_swz, w_fp8, w_sc_swz, y_buf, 0) == 0 {
+                                        w2_done = true;
+                                    }
+                                }
+                            }
+                            if !w2_done {
+                                unsafe {
+                                    launch_nemo_dequant_mxfp4_to_bf16(
+                                        m.experts_w2.data.as_u8_ptr().add(exp_id * w2_stride_data),
+                                        m.experts_w2.scale_ue8m0.as_u8_ptr().add(exp_id * w2_stride_sc),
+                                        w_bf16, lat, e_hid,
+                                    );
+                                }
+                                cublas.linear_bf16_nt(cnt, lat, e_hid, h_buf, w_bf16, y_buf, false)?;
+                            }
                             unsafe {
                                 launch_nemo_scatter_add_weighted_f32(
                                     y_buf, ts_ptr, ws.topk_weights.as_f32_ptr(),
