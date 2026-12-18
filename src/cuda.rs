@@ -640,6 +640,9 @@ extern "C" {
         topk_ids: *const i32, expert_counts: *mut i32, expert_offsets: *mut i32, sorted_ts: *mut i32,
         m_tot: i32, e: i32,
     );
+    pub fn launch_nemo_mxfp4_to_mxfp8_swizzle(
+        w_fp4: *const u8, w_scale: *const u8, dst_fp8: *mut u8, dst_sc_swz: *mut u8, n: i32, k: i32,
+    );
     pub fn launch_nemo_dequant_mxfp4_to_bf16(
         w_fp4: *const u8, w_scale: *const u8, dst_bf16: *mut c_void, n: i32, k: i32,
     );
@@ -682,6 +685,10 @@ extern "C" {
         x: *const c_void, w: *const c_void, b: *const c_void, out: *mut c_void,
         t: i32, d: i32, eps: f32,
     );
+    pub fn launch_nemo_dsa_indexer_reduce_f32(
+        raw_dots: *const f32, w: *const c_void, scores: *mut f32,
+        t: i32, s: i32, seq_start: i32, w_scale: f32,
+    );
     pub fn launch_nemo_dsa_indexer_scores(
         q: *const c_void, w: *const c_void, k_cache: *const c_void, scores: *mut f32,
         t: i32, h: i32, d: i32, seq_start: i32, seq_len_stride: i32, w_scale: f32,
@@ -698,6 +705,7 @@ extern "C" {
         x: *mut c_void, state_ptrs: *const *mut c_void, hist_ptrs: *const *mut c_void, w: *const c_void,
         b: i32, step_t: i32, c: i32,
     );
+    pub fn launch_nemo_restore_gdp_hist(entries: *const u64, num_entries: i32, pos: i32);
     pub fn launch_nemo_gdp_recurrent_batched(
         q: *const c_void, k: *const c_void, v: *const c_void,
         g: *const f32, beta: *const f32,
@@ -1059,8 +1067,13 @@ impl CublasHandle {
                 }
             }
         }
-        // Native Blackwell sm_121 cuBLASLt FP8 Tensor Cores when 4*M < 3*K (avoids scale_outer DRAM blowup on wide M=8192!)
-        if m >= 8 && (m as usize) * 4 < (w.k as usize) * 3 && (w.k & 15) == 0 && (w.n & 15) == 0 {
+        // Native Blackwell sm_121 cuBLASLt FP8 Tensor Cores when 4*M < 3*K (or when BF16 dequant won't fit in scratch)
+        if m >= 8
+            && ((m as usize) * 4 < (w.k as usize) * 3
+                || (w.n as usize) * (w.k as usize) * 2 > scratch_bf16.len_bytes())
+            && (w.k & 15) == 0
+            && (w.n & 15) == 0
+        {
             let act_fp8_bytes = ((m as usize) * (w.k as usize) + 255) & !255;
             let act_sc_bytes = ((m as usize) * 4 + 255) & !255;
             if act_fp8_bytes + act_sc_bytes <= scratch_bf16.len_bytes() {

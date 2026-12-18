@@ -179,7 +179,7 @@ if [[ "$IS_NEMOCHONK" -eq 1 ]]; then
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
   PLE_DTYPE="${PLE_DTYPE:-auto}"
   KV_DTYPE="${KV_DTYPE:-bf16}"
-  SPEC_ARGS=(--mtp "${MTP:-3}")
+  SPEC_ARGS=(--mtp "${MTP:-2}")
   EXTRA_ARGS=()
 elif [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
   MAX_CONTEXT="${MAX_CONTEXT:-270336}"
