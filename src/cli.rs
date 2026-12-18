@@ -176,14 +176,14 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
     ModelSpec {
         id: "nemochonk",
         display_name: "NemoChonk-Nano-95B",
-        tagline: "Mistral 5 95B-A7B MXFP4 hybrid + native MTP-3",
+        tagline: "Mistral 5 95B-A7B MXFP4 hybrid (1M × 4 slots, MTP-3)",
         folder_name: "NemoChonk-Nano-95B-A7B-Preview",
         hf_repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         draft_folder_name: "",
         draft_hf_repo: "",
         disk_gb: 64,
         draft_size_label: "built-in MTP-3",
-        ram_gib: 68,
+        ram_gib: 110,
     },
 ];
 
@@ -731,6 +731,7 @@ pub fn build_serve_args_for_dir(
 
     let cfg_text = fs::read_to_string(&cfg_path).unwrap_or_default();
     let is_flash_next = cfg_text.contains("\"qwen4_exp\"");
+    let is_nemochonk = crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&model_dir);
 
     let env_opt = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
 
@@ -743,8 +744,22 @@ pub fn build_serve_args_for_dir(
         default_draft_folder,
         default_draft_repo,
         default_mtp,
-    ) =
-        if is_flash_next {
+    ) = if is_nemochonk {
+        (
+            max_context_override
+                .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
+                .unwrap_or(1_048_576),
+            max_slots_override
+                .or_else(|| env_opt("MAX_SLOTS").and_then(|v| v.parse().ok()))
+                .unwrap_or(4),
+            env_opt("DENSE_DTYPE").unwrap_or_else(|| "fp8".to_string()),
+            env_opt("HC_DTYPE").unwrap_or_else(|| "fp8".to_string()),
+            env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
+            "",
+            "",
+            3usize,
+        )
+    } else if is_flash_next {
             (
                 max_context_override
                     .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
@@ -839,9 +854,24 @@ pub fn print_loading_banner(args: &ServeArgs) {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("model");
-    let is_flash = model_folder.to_ascii_lowercase().contains("flash");
-    let eta = if is_flash { "~75-84 s" } else { "~20 s" };
-    let spec_label = if args.draft_dir.is_some() {
+    let folder_lower = model_folder.to_ascii_lowercase();
+    let is_flash = folder_lower.contains("flash");
+    let is_nemochonk = folder_lower.contains("nemochonk") || crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&args.model_dir);
+    let is_decision = folder_lower.contains("decision");
+    let eta = if is_flash {
+        "~75-84 s"
+    } else if is_nemochonk {
+        "~45-50 s"
+    } else if is_decision {
+        "~14 s"
+    } else {
+        "~20 s"
+    };
+    let spec_label = if is_nemochonk {
+        "MTP-3"
+    } else if is_decision {
+        "Classifier"
+    } else if args.draft_dir.is_some() {
         if args.suffix { "DFlash2 + Suffix" } else { "DFlash2" }
     } else if args.mtp > 0 {
         if args.suffix { "MTP + Suffix" } else { "MTP" }
@@ -916,9 +946,12 @@ pub fn run_models_cmd(args: ModelsArgs) -> Result<()> {
     for (i, spec) in MODEL_CATALOG.iter().enumerate() {
         let dir = resolve_model_folder(&models_dir, spec.folder_name, Some(spec.hf_repo));
         let status = model_status(&dir);
-        let draft_dir =
-            resolve_model_folder(&models_dir, spec.draft_folder_name, Some(spec.draft_hf_repo));
-        let draft_ready = model_status(&draft_dir) == DownloadStatus::Ready;
+        let draft_ready = !spec.draft_folder_name.is_empty()
+            && model_status(&resolve_model_folder(
+                &models_dir,
+                spec.draft_folder_name,
+                Some(spec.draft_hf_repo),
+            )) == DownloadStatus::Ready;
         println!(
             "    {}) {} {}",
             i + 1,
@@ -1385,15 +1418,21 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
 
     let chosen_spec: &'static ModelSpec = loop {
         let choice = prompter.ask(&format!("  Choice [{default_idx}]:"), default_idx)?;
-        match choice.to_ascii_lowercase().as_str() {
-            "1" | "qwen4" => break &MODEL_CATALOG[0],
-            "2" | "flash-next" => break &MODEL_CATALOG[1],
-            "q" | "quit" | "exit" => {
-                println!("  Bye.");
-                return Ok(None);
-            }
-            _ => println!("  Please type 1, 2, or q."),
+        let trimmed = choice.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "q" | "quit" | "exit") {
+            println!("  Bye.");
+            return Ok(None);
         }
+        if let Ok(idx) = trimmed.parse::<usize>() {
+            if idx >= 1 && idx <= MODEL_CATALOG.len() {
+                break &MODEL_CATALOG[idx - 1];
+            }
+        }
+        if let Some(spec) = lookup_model(trimmed) {
+            break spec;
+        }
+        println!("  Please type 1-{}, a model name, or q.", MODEL_CATALOG.len());
     };
 
     // Step 2: Models folder (asked on first run or when reconfiguring)

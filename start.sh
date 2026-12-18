@@ -85,14 +85,16 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
   echo "Which model do you want to start?"
   printf '  1) Qwen4-35B-A3B       fast, recommended  ~47 GB   [%s]\n' "$(status_of "$QWEN4_NAME")"
   printf '  2) Qwen3.8-Flash-Next  larger model       ~136 GB  [%s]\n' "$(status_of "$FLASH_NAME")"
+  printf '  3) NemoChonk-Nano-95B  Mistral 5 1M×4     ~64 GB   [%s]\n' "$(status_of "$NEMOCHONK_NAME")"
   echo "  q) Quit"
   while true; do
     choice="$(ask "Choice [$default]:" "$default")"
     case "${choice,,}" in
-      1) MODEL=qwen4; break ;;
-      2) MODEL=flash-next; break ;;
+      1|qwen4) MODEL=qwen4; break ;;
+      2|flash-next) MODEL=flash-next; break ;;
+      3|nemochonk|mistral5) MODEL=nemochonk; break ;;
       q|quit|exit) echo "Bye. Run tortoise-start again any time."; exit 0 ;;
-      *) echo "Please type 1, 2 or q." ;;
+      *) echo "Please type 1, 2, 3, or q." ;;
     esac
   done
 
@@ -105,6 +107,12 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
     fi
     if [[ -n "${just_downloaded:-}" ]] && ! have_model "$DRAFT_NAME" && yes_no "Also download DFlash2 (recommended — makes answers 2x faster)?" Y; then
       download_model "$DRAFT_REPO" "$DRAFT_NAME" "small"
+    fi
+  elif [[ "$MODEL" == nemochonk ]]; then
+    if ! have_model "$NEMOCHONK_NAME"; then
+      yes_no "NemoChonk-Nano-95B is not downloaded yet. Download the weights now (~64 GB)?" Y \
+        || { echo "Not downloading. Rerun tortoise-start when you're ready."; exit 0; }
+      download_model "$NEMOCHONK_REPO" "$NEMOCHONK_NAME" "~64 GB"
     fi
   else
     if ! have_model "$FLASH_NAME"; then
@@ -154,13 +162,26 @@ fi
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8089}"
 
-# Auto-detect Qwen3.8-Flash-Next (model_type: qwen4_exp) vs Qwen4-35B-A3B
+# Auto-detect Qwen3.8-Flash-Next (model_type: qwen4_exp) or NemoChonk (params.json with gdp)
 IS_FLASH_NEXT=0
-if [[ -f "$MODEL_DIR/config.json" ]] && grep -q '"qwen4_exp"' "$MODEL_DIR/config.json"; then
+IS_NEMOCHONK=0
+if [[ -f "$MODEL_DIR/params.json" ]] && grep -q '"gdp"' "$MODEL_DIR/params.json"; then
+  IS_NEMOCHONK=1
+elif [[ -f "$MODEL_DIR/config.json" ]] && grep -q '"qwen4_exp"' "$MODEL_DIR/config.json"; then
   IS_FLASH_NEXT=1
 fi
 
-if [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
+if [[ "$IS_NEMOCHONK" -eq 1 ]]; then
+  MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
+  MAX_SLOTS="${MAX_SLOTS:-4}"
+  DENSE_DTYPE="${DENSE_DTYPE:-fp8}"
+  HC_DTYPE="${HC_DTYPE:-fp8}"
+  LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
+  PLE_DTYPE="${PLE_DTYPE:-auto}"
+  KV_DTYPE="${KV_DTYPE:-bf16}"
+  SPEC_ARGS=(--mtp "${MTP:-3}")
+  EXTRA_ARGS=()
+elif [[ "$IS_FLASH_NEXT" -eq 1 ]]; then
   MAX_CONTEXT="${MAX_CONTEXT:-270336}"
   MAX_SLOTS="${MAX_SLOTS:-8}"
   DENSE_DTYPE="${DENSE_DTYPE:-dual}"
