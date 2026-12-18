@@ -694,6 +694,25 @@ extern "C" {
         t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
     );
     pub fn launch_nemo_concat_2x_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, t: i32, d: i32);
+    pub fn launch_nemo_causal_conv1d_silu_batched(
+        x: *mut c_void, state_ptrs: *const *mut c_void, hist_ptrs: *const *mut c_void, w: *const c_void,
+        b: i32, step_t: i32, c: i32,
+    );
+    pub fn launch_nemo_gdp_recurrent_batched(
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        g: *const f32, beta: *const f32,
+        state_ptrs: *const *mut f32, hist_ptrs: *const *mut f32, out: *mut c_void,
+        b: i32, step_t: i32, h: i32, nh: i32,
+    );
+    pub fn launch_nemo_kv_write_batched_bf16(
+        src: *const c_void, cache_ptrs: *const *mut c_void, seq_starts: *const i32,
+        b: i32, step_t: i32, d: i32,
+    );
+    pub fn launch_nemo_dsa_mqa_attn_batched_bf16(
+        q: *const c_void, k_ptrs: *const *const c_void, v_ptrs: *const *const c_void,
+        seq_starts: *const i32, topk_indices: *const i32, use_topk_flags: *const i32,
+        out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32,
+    );
 }
 
 pub fn init_device(device_id: i32) -> Result<()> {
