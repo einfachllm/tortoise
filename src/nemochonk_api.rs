@@ -23,8 +23,8 @@ use crate::arch::nemochonk::{NemoCacheSnapshot, NemoChonkModel, NemoSessionCache
 use crate::cuda::{self, CublasHandle, DeviceBuf};
 use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 use crate::tekken::{
-    TekkenTokenizer, TEKKEN_BOS_ID, TEKKEN_EOS_ID, TEKKEN_SYS_END_ID, TEKKEN_THINK_END_ID,
-    TEKKEN_THINK_START_ID,
+    TekkenTokenizer, TekkenTurn, TEKKEN_ARGS_ID, TEKKEN_BOS_ID, TEKKEN_CALL_ID, TEKKEN_EOS_ID,
+    TEKKEN_SYS_END_ID, TEKKEN_THINK_END_ID, TEKKEN_THINK_START_ID, TEKKEN_TOOL_CALLS_ID,
 };
 
 pub struct NemoServerInner {
@@ -106,6 +106,8 @@ struct ChatReq {
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
     stream: bool,
 }
 
@@ -118,6 +120,23 @@ struct ChatMsg {
     role: String,
     #[serde(default)]
     content: serde_json::Value,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ChatToolCallIn>>,
+}
+
+#[derive(Deserialize)]
+struct ChatToolCallIn {
+    #[serde(default)]
+    function: Option<ChatToolFnIn>,
+}
+
+#[derive(Deserialize)]
+struct ChatToolFnIn {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -904,26 +923,146 @@ async fn handle_telemetry(State(st): State<Arc<NemoAppState>>) -> impl IntoRespo
     Json(st.telemetry.snapshot())
 }
 
+/// Parse generated Tekken v15 token IDs into `(reasoning, content, tool_calls)`.
+fn parse_tekken_output(
+    tok: &TekkenTokenizer,
+    gen_ids: &[i32],
+) -> (Option<String>, String, Vec<serde_json::Value>) {
+    let mut reasoning_ids: Vec<i32> = Vec::new();
+    let mut content_ids: Vec<i32> = Vec::new();
+    let mut tool_calls: Vec<serde_json::Value> = Vec::new();
+
+    #[derive(PartialEq, Eq)]
+    enum Mode {
+        Think,
+        Content,
+        ToolName,
+        ToolCallId,
+        ToolArgs,
+    }
+    // Generation prompt starts with [THINK]
+    let mut mode = Mode::Think;
+    let mut cur_name: Vec<i32> = Vec::new();
+    let mut cur_id: Vec<i32> = Vec::new();
+    let mut cur_args: Vec<i32> = Vec::new();
+
+    let flush_call = |calls: &mut Vec<serde_json::Value>,
+                      name_ids: &mut Vec<i32>,
+                      id_ids: &mut Vec<i32>,
+                      args_ids: &mut Vec<i32>| {
+        if name_ids.is_empty() && args_ids.is_empty() {
+            return;
+        }
+        let name = tok.decode(name_ids, true).trim().to_string();
+        let raw_id = tok.decode(id_ids, true).trim().to_string();
+        let call_id = if raw_id.is_empty() {
+            format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..9])
+        } else {
+            raw_id
+        };
+        let args = tok.decode(args_ids, true).trim().to_string();
+        let args = if args.is_empty() { "{}".to_string() } else { args };
+        calls.push(serde_json::json!({
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args,
+            }
+        }));
+        name_ids.clear();
+        id_ids.clear();
+        args_ids.clear();
+    };
+
+    for &id in gen_ids {
+        if id == TEKKEN_THINK_START_ID {
+            mode = Mode::Think;
+        } else if id == TEKKEN_THINK_END_ID {
+            mode = Mode::Content;
+        } else if id == TEKKEN_TOOL_CALLS_ID {
+            flush_call(&mut tool_calls, &mut cur_name, &mut cur_id, &mut cur_args);
+            mode = Mode::ToolName;
+        } else if id == TEKKEN_CALL_ID {
+            mode = Mode::ToolCallId;
+        } else if id == TEKKEN_ARGS_ID {
+            mode = Mode::ToolArgs;
+        } else {
+            match mode {
+                Mode::Think => reasoning_ids.push(id),
+                Mode::Content => content_ids.push(id),
+                Mode::ToolName => cur_name.push(id),
+                Mode::ToolCallId => cur_id.push(id),
+                Mode::ToolArgs => cur_args.push(id),
+            }
+        }
+    }
+    flush_call(&mut tool_calls, &mut cur_name, &mut cur_id, &mut cur_args);
+
+    let reasoning = if reasoning_ids.is_empty() {
+        None
+    } else {
+        Some(tok.decode(&reasoning_ids, true))
+    };
+    let content = tok.decode(&content_ids, true);
+    (reasoning, content, tool_calls)
+}
+
 async fn handle_chat(
     State(st): State<Arc<NemoAppState>>,
     Json(req): Json<ChatReq>,
 ) -> impl IntoResponse {
-    let mut sys: Option<String> = None;
-    let mut turns: Vec<(String, String)> = Vec::new();
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut owned_turns: Vec<(String, String, Option<String>, Vec<(String, String)>)> = Vec::new();
     for m in &req.messages {
         let txt = msg_text(&m.content);
         if m.role == "system" {
-            sys = Some(txt);
+            if !txt.is_empty() {
+                sys_parts.push(txt);
+            }
         } else {
-            turns.push((m.role.clone(), txt));
+            let mut tcs = Vec::new();
+            if let Some(ref calls) = m.tool_calls {
+                for c in calls {
+                    if let Some(ref f) = c.function {
+                        let args_str = match &f.arguments {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+                        };
+                        tcs.push((f.name.clone(), args_str));
+                    }
+                }
+            }
+            owned_turns.push((m.role.clone(), txt, m.reasoning_content.clone(), tcs));
         }
     }
-    let turn_refs: Vec<(&str, &str)> = turns
+    let sys_joined = if sys_parts.is_empty() {
+        None
+    } else {
+        Some(sys_parts.join("\n\n"))
+    };
+    let tools_json = req
+        .tools
+        .as_ref()
+        .filter(|t| !t.is_empty())
+        .and_then(|t| serde_json::to_string(t).ok());
+    let turn_refs: Vec<TekkenTurn<'_>> = owned_turns
         .iter()
-        .map(|(r, c)| (r.as_str(), c.as_str()))
+        .map(|(r, c, reas, tcs)| TekkenTurn {
+            role: r.as_str(),
+            content: c.as_str(),
+            reasoning: reas.as_deref(),
+            tool_calls: tcs.iter().map(|(n, a)| (n.as_str(), a.as_str())).collect(),
+        })
         .collect();
     let effort = req.reasoning_effort.as_deref().or(Some("low"));
-    let prompt_ids = match st.tokenizer.build_chat_tokens(sys.as_deref(), &turn_refs, effort, true) {
+    let prompt_ids = match st.tokenizer.build_chat_tokens_with_tools(
+        sys_joined.as_deref(),
+        tools_json.as_deref(),
+        &turn_refs,
+        effort,
+        true,
+    ) {
         Ok(ids) => ids,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
@@ -948,38 +1087,139 @@ async fn handle_chat(
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
         let st_bg = st.clone();
         tokio::spawn(async move {
-            let mut in_think = true;
+            #[derive(PartialEq, Eq)]
+            enum SMode {
+                Think,
+                Content,
+                ToolName,
+                ToolCallId,
+                ToolArgs,
+            }
+            let mut mode = SMode::Think;
             let mut finish_reason = "stop";
             let mut gen_count = 0usize;
+            let mut tool_idx: isize = -1;
+            let mut cur_name: Vec<i32> = Vec::new();
+            let mut cur_id: Vec<i32> = Vec::new();
+            let mut emitted_header = false;
+
+            let emit_tool_header = |idx: usize, name: &str, raw_id: &str| -> String {
+                let cid = if raw_id.is_empty() {
+                    format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..9])
+                } else {
+                    raw_id.to_string()
+                };
+                serde_json::json!({
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_id,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": idx,
+                                "id": cid,
+                                "type": "function",
+                                "function": { "name": name, "arguments": "" }
+                            }]
+                        },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                })
+                .to_string()
+            };
+
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     NemoEvent::Token(tok) => {
                         gen_count += 1;
-                        if tok == TEKKEN_THINK_END_ID {
-                            in_think = false;
-                        } else if tok != TEKKEN_THINK_START_ID {
-                            let piece = st_bg.tokenizer.decode(&[tok], true);
-                            if !piece.is_empty() {
-                                let delta = if in_think {
-                                    serde_json::json!({ "reasoning_content": piece })
-                                } else {
-                                    serde_json::json!({ "content": piece })
-                                };
-                                let chunk = serde_json::json!({
-                                    "id": cmpl_id,
-                                    "object": "chat.completion.chunk",
-                                    "model": model_id,
-                                    "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }]
-                                });
-                                if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                        if tok == TEKKEN_THINK_START_ID {
+                            mode = SMode::Think;
+                        } else if tok == TEKKEN_THINK_END_ID {
+                            mode = SMode::Content;
+                        } else if tok == TEKKEN_TOOL_CALLS_ID {
+                            if tool_idx >= 0 && !emitted_header {
+                                let name = st_bg.tokenizer.decode(&cur_name, true).trim().to_string();
+                                let rid = st_bg.tokenizer.decode(&cur_id, true).trim().to_string();
+                                let payload = emit_tool_header(tool_idx as usize, &name, &rid);
+                                let _ = tx.send(Ok(Event::default().data(payload))).await;
+                            }
+                            tool_idx += 1;
+                            cur_name.clear();
+                            cur_id.clear();
+                            emitted_header = false;
+                            mode = SMode::ToolName;
+                        } else if tok == TEKKEN_CALL_ID {
+                            mode = SMode::ToolCallId;
+                        } else if tok == TEKKEN_ARGS_ID {
+                            if tool_idx >= 0 && !emitted_header {
+                                let name = st_bg.tokenizer.decode(&cur_name, true).trim().to_string();
+                                let rid = st_bg.tokenizer.decode(&cur_id, true).trim().to_string();
+                                let payload = emit_tool_header(tool_idx as usize, &name, &rid);
+                                if tx.send(Ok(Event::default().data(payload))).await.is_err() {
                                     return;
+                                }
+                                emitted_header = true;
+                            }
+                            mode = SMode::ToolArgs;
+                        } else {
+                            match mode {
+                                SMode::Think | SMode::Content => {
+                                    let piece = st_bg.tokenizer.decode(&[tok], true);
+                                    if !piece.is_empty() {
+                                        let delta = if mode == SMode::Think {
+                                            serde_json::json!({ "reasoning_content": piece })
+                                        } else {
+                                            serde_json::json!({ "content": piece })
+                                        };
+                                        let chunk = serde_json::json!({
+                                            "id": cmpl_id,
+                                            "object": "chat.completion.chunk",
+                                            "model": model_id,
+                                            "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }]
+                                        });
+                                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                SMode::ToolName => cur_name.push(tok),
+                                SMode::ToolCallId => cur_id.push(tok),
+                                SMode::ToolArgs => {
+                                    let piece = st_bg.tokenizer.decode(&[tok], true);
+                                    if !piece.is_empty() && tool_idx >= 0 {
+                                        let chunk = serde_json::json!({
+                                            "id": cmpl_id,
+                                            "object": "chat.completion.chunk",
+                                            "model": model_id,
+                                            "choices": [{
+                                                "index": 0,
+                                                "delta": {
+                                                    "tool_calls": [{
+                                                        "index": tool_idx as usize,
+                                                        "function": { "arguments": piece }
+                                                    }]
+                                                },
+                                                "finish_reason": serde_json::Value::Null
+                                            }]
+                                        });
+                                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     NemoEvent::Done { output_tokens, finish_reason: fr, .. } => {
+                        if tool_idx >= 0 && !emitted_header {
+                            let name = st_bg.tokenizer.decode(&cur_name, true).trim().to_string();
+                            let rid = st_bg.tokenizer.decode(&cur_id, true).trim().to_string();
+                            let payload = emit_tool_header(tool_idx as usize, &name, &rid);
+                            let _ = tx.send(Ok(Event::default().data(payload))).await;
+                        }
                         gen_count = output_tokens;
-                        finish_reason = fr;
+                        finish_reason = if tool_idx >= 0 { "tool_calls" } else { fr };
                         break;
                     }
                     NemoEvent::PromptLogprobs(_) => {}
@@ -1019,20 +1259,16 @@ async fn handle_chat(
         }
     }
 
-    let (reasoning, content) = if let Some(pos) = gen_ids.iter().position(|&id| id == TEKKEN_THINK_END_ID) {
-        let r_ids: Vec<i32> = gen_ids[..pos]
-            .iter()
-            .copied()
-            .filter(|&id| id != TEKKEN_THINK_START_ID)
-            .collect();
-        let c_ids = &gen_ids[pos + 1..];
-        (
-            Some(st.tokenizer.decode(&r_ids, true)),
-            st.tokenizer.decode(c_ids, true),
-        )
-    } else {
-        (None, st.tokenizer.decode(&gen_ids, true))
-    };
+    let (reasoning, content, tool_calls) = parse_tekken_output(&st.tokenizer, &gen_ids);
+    let mut msg_obj = serde_json::json!({
+        "role": "assistant",
+        "content": if content.is_empty() && !tool_calls.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(content) },
+        "reasoning_content": reasoning,
+    });
+    if !tool_calls.is_empty() {
+        msg_obj["tool_calls"] = serde_json::Value::Array(tool_calls);
+        finish_reason = "tool_calls";
+    }
 
     let body = serde_json::json!({
         "id": cmpl_id,
@@ -1040,11 +1276,7 @@ async fn handle_chat(
         "model": model_id,
         "choices": [{
             "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": content,
-                "reasoning_content": reasoning,
-            },
+            "message": msg_obj,
             "finish_reason": finish_reason,
         }],
         "usage": {
