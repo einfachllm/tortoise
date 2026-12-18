@@ -117,6 +117,46 @@ pub struct Fp8Weight {
     pub k: i32,
 }
 
+impl Fp8Weight {
+    /// Concatenate multiple row-major FP8 weights `[N_i, K]` along rows into a single `[sum(N_i), K]` FP8 weight.
+    pub fn concat_rows(parts: &[&Fp8Weight]) -> Result<Self> {
+        if parts.is_empty() {
+            bail!("Fp8Weight::concat_rows: empty slice");
+        }
+        let k = parts[0].k;
+        let mut total_n = 0i32;
+        for p in parts {
+            if p.k != k {
+                bail!("Fp8Weight::concat_rows: K mismatch ({} vs {})", p.k, k);
+            }
+            total_n += p.n;
+        }
+        let data = DeviceBuf::alloc((total_n as usize) * (k as usize))?;
+        let scale = DeviceBuf::alloc((total_n as usize) * 4)?;
+        let mut row_off = 0usize;
+        for p in parts {
+            let n_rows = p.n as usize;
+            let data_bytes = n_rows * (k as usize);
+            let scale_bytes = n_rows * 4;
+            unsafe {
+                let d_dst = data.as_mut_u8_ptr().add(row_off * (k as usize)) as *mut std::ffi::c_void;
+                let s_dst = scale.as_mut_u8_ptr().add(row_off * 4) as *mut std::ffi::c_void;
+                p.data.copy_to_raw_device(d_dst, data_bytes)?;
+                p.scale.copy_to_raw_device(s_dst, scale_bytes)?;
+            }
+            row_off += n_rows;
+        }
+        Ok(Self {
+            data,
+            scale,
+            mx_data: None,
+            mx_scale: None,
+            n: total_n,
+            k,
+        })
+    }
+}
+
 /// Group-16 NVFP4 quantized dense weight on GPU (`[N, K/2]` u8 + `[N, K/16]` fp8 + swizzled UE4M3 + `[N]` f32 row_scale).
 pub struct Nvfp4Weight {
     pub data: DeviceBuf,
