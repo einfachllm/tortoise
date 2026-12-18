@@ -2084,64 +2084,62 @@ async fn handle_chat(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-async fn handle_completions(
-    State(st): State<Arc<NemoAppState>>,
-    Json(req): Json<CompReq>,
-) -> impl IntoResponse {
+fn validate_comp_req(
+    req: &CompReq,
+    vocab_size: usize,
+    encode: impl FnOnce(&str) -> Vec<i32>,
+) -> std::result::Result<Vec<i32>, String> {
     if req.stream && (req.echo || req.logprobs.is_some()) {
-        return (
-            StatusCode::BAD_REQUEST,
-            "stream=true cannot be combined with echo or logprobs",
-        )
-            .into_response();
+        return Err("stream=true cannot be combined with echo or logprobs".to_string());
     }
     if req.logprobs.is_some() && !req.echo {
-        return (
-            StatusCode::BAD_REQUEST,
-            "logprobs is only supported with echo=true",
-        )
-            .into_response();
+        return Err("logprobs is only supported with echo=true".to_string());
     }
 
     let prompt_ids: Vec<i32> = match &req.prompt {
         CompPrompt::Text(s) => {
             let mut ids = vec![TEKKEN_BOS_ID];
-            ids.extend(st.tokenizer.encode_ordinary(s));
+            ids.extend(encode(s));
             ids
         }
         CompPrompt::Tokens(toks) => toks.clone(),
         CompPrompt::TextList(list) => {
             if list.is_empty() {
-                return (StatusCode::BAD_REQUEST, "prompt list must not be empty").into_response();
+                return Err("prompt list must not be empty".to_string());
             }
             if list.len() > 1 {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    "multiple prompts in a single request are not supported",
-                )
-                    .into_response();
+                return Err("multiple prompts in a single request are not supported".to_string());
             }
             let mut ids = vec![TEKKEN_BOS_ID];
-            ids.extend(st.tokenizer.encode_ordinary(&list[0]));
+            ids.extend(encode(&list[0]));
             ids
         }
     };
     if prompt_ids.is_empty() {
-        return (StatusCode::BAD_REQUEST, "prompt must not be empty").into_response();
+        return Err("prompt must not be empty".to_string());
     }
     if let Some(&bad_id) = prompt_ids
         .iter()
-        .find(|&&id| id < 0 || (id as usize) >= st.vocab_size)
+        .find(|&&id| id < 0 || (id as usize) >= vocab_size)
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!(
-                "prompt token ID {} is out of range (valid: 0..{})",
-                bad_id, st.vocab_size
-            ),
-        )
-            .into_response();
+        return Err(format!(
+            "prompt token ID {} is out of range (valid: 0..{})",
+            bad_id, vocab_size
+        ));
     }
+    Ok(prompt_ids)
+}
+
+async fn handle_completions(
+    State(st): State<Arc<NemoAppState>>,
+    Json(req): Json<CompReq>,
+) -> impl IntoResponse {
+    let prompt_ids = match validate_comp_req(&req, st.vocab_size, |s| {
+        st.tokenizer.encode_ordinary(s)
+    }) {
+        Ok(ids) => ids,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
     let cmpl_id = format!("cmpl-{}", uuid::Uuid::new_v4());
 
     if req.echo && req.logprobs.is_some() {
@@ -2560,6 +2558,43 @@ mod tests {
             "part1 part2"
         );
         assert_eq!(msg_text(&serde_json::json!(null)), "");
+    }
+
+    #[test]
+    fn comp_req_validation_rejects_bad_tokens_multi_prompt_and_option_combos() {
+        let dummy_enc = |_s: &str| vec![42];
+
+        // Out-of-range token IDs (negative and >= vocab_size)
+        let neg: CompReq = serde_json::from_str(r#"{"prompt":[-1]}"#).unwrap();
+        assert!(validate_comp_req(&neg, 100, dummy_enc).unwrap_err().contains("out of range"));
+
+        let oob: CompReq = serde_json::from_str(r#"{"prompt":[1,100]}"#).unwrap();
+        assert!(validate_comp_req(&oob, 100, dummy_enc).unwrap_err().contains("out of range"));
+
+        // Empty token list
+        let empty_toks: CompReq = serde_json::from_str(r#"{"prompt":[]}"#).unwrap();
+        assert!(validate_comp_req(&empty_toks, 100, dummy_enc).is_err());
+
+        // Multi-prompt list
+        let multi: CompReq = serde_json::from_str(r#"{"prompt":["a","b"]}"#).unwrap();
+        assert!(validate_comp_req(&multi, 100, dummy_enc).unwrap_err().contains("multiple prompts"));
+
+        // stream + echo / logprobs, and logprobs without echo
+        let stream_echo: CompReq = serde_json::from_str(r#"{"prompt":"hi","stream":true,"echo":true}"#).unwrap();
+        assert!(validate_comp_req(&stream_echo, 100, dummy_enc).unwrap_err().contains("stream=true"));
+
+        let stream_lp: CompReq = serde_json::from_str(r#"{"prompt":"hi","stream":true,"logprobs":1}"#).unwrap();
+        assert!(validate_comp_req(&stream_lp, 100, dummy_enc).unwrap_err().contains("stream=true"));
+
+        let lp_no_echo: CompReq = serde_json::from_str(r#"{"prompt":"hi","logprobs":1}"#).unwrap();
+        assert!(validate_comp_req(&lp_no_echo, 100, dummy_enc).unwrap_err().contains("echo=true"));
+
+        // Valid requests pass
+        let ok_toks: CompReq = serde_json::from_str(r#"{"prompt":[0,99]}"#).unwrap();
+        assert_eq!(validate_comp_req(&ok_toks, 100, dummy_enc).unwrap(), vec![0, 99]);
+
+        let ok_list: CompReq = serde_json::from_str(r#"{"prompt":["hello"]}"#).unwrap();
+        assert_eq!(validate_comp_req(&ok_list, 100, dummy_enc).unwrap(), vec![TEKKEN_BOS_ID, 42]);
     }
 
     #[test]
