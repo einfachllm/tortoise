@@ -250,8 +250,14 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
 - **Step 14 (Kept — Huge Concurrency Win) — True `B=1..8` Continuous Batching + MoE-Aware Dynamic MTP (`cuda/nemochonk.cu`, `src/arch/nemochonk.rs`, `src/nemochonk_api.rs`):**
   - Replaced single-request time-slicing with a dedicated GPU continuous-batching scheduler (`spawn_nemo_scheduler`) + 4 zero-spill batched per-slot state CUDA kernels (`conv1d_silu_batched`, 2-warp register-resident `gdp_recurrent_batched`, `kv_write_batched`, zero-barrier `dsa_mqa_attn_batched`) + `forward_batched_slots` & `draft_mtp_batched`.
   - **Key 512-expert MXFP4 MoE scaling discovery on GB10:** At `B=1`, dense/GDP weights dominate so `MTP-3` wins (`56.4 tok/s`). At `B=4` with `MTP-3`, `T=16` reads `15 GB/step` of MXFP4 experts (`~55%` rejected), capping `C4` at `68.5–71.2 tok/s`. Switching to **MoE-aware dynamic MTP** (`B=1 → MTP-3`, `B=2 → MTP-1`, `B>=3 → MTP-0`) jumped `C4` to **`79.7 tok/s`** wall (`~86 tok/s` pure decode) and `C8` to **`101.9 tok/s`** wall (`~115 tok/s` pure decode), with **100% bit-exact parity** across all 8 concurrent streams!
+- **Step 15 (Kept) — Exact Prompt Logprobs (`/v1/completions` `echo: true` + `logprobs: 1`), Native Tekken v15 OpenAI Tool-Calling, & 128K DSA Indexer (`430a251`, `0238c5e`):**
+  - Added exact BF16 LM-head prompt logprobs (`eval_prompt_logprobs` via `linear_weight_full_nt` + `launch_logprob_targets_f32`), full Tekken v15 tool-calling (`[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[CALL_ID]`, `[ARGS]`, `[TOOL_RESULTS]`) in `src/tekken.rs` + streaming & non-streaming `tool_calls` parsing in `src/nemochonk_api.rs`, and bumped `ws.idx_scores_cap` to `135,168` in `src/arch/nemochonk.rs`.
+  - **Private SparkModelBench `fidelity` + `needles` + `quality` (`1× DGX Spark`, `NEMO_MTP_K=3`, BF16 KV cache, `140K` context, `runs/private-nemochonk-fnq-128k`):**
+    - **Fidelity (NLL, `87.2 s`, `0` non-finite across `52,384` tokens):** Short `mean_nll = 1.4535` (`ppl = 4.28`) · **Long 32K `mean_nll = 0.6476`** (`ppl = 1.91`, `38.2 s`) · **Overall `mean_nll = 0.9970`** (`ppl = 2.71`).
+    - **Needles (`414.1 s`):** **`18 / 18` (`100%`) PASSED** — `16K: 6/6`, `32K: 6/6`, `64K: 6/6` (`128K` skipped only because `context_limit: 131072` didn't leave output reserve).
+    - **Quality (12 agentic tool-calling tasks):** **`10 / 12` PASSED** (`passed: true`, up from `2/12` before Tekken v15 tool-calling): 8 finished cleanly (`python-expiry`, `node-idempotency`, `stock-transfer`, `ticket-routing`, `evidence-revisions`, `multilingual-evidence`, `long-context-retrieval`, `security-boundary`), 2 Go tasks (`go-worker-pool`, `go-transfer-ledger`) passed all 4 code/test/gofmt checks before hitting the 300s wrap-up timeout, and 2 failed (`payment-recovery` passed all 4 ledger checks but emitted no final reply; `statement-redact` failed hidden tests).
 - **Next planned steps:**
-  15. Persistent CUDA Graph capture for `T=1`/`T=3`/`T=4`/`T=8` decode.
+  16. Persistent CUDA Graph capture for `T=1`/`T=3`/`T=4`/`T=8` decode.
 
 ---
 
