@@ -53,19 +53,16 @@
 
 All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** using a single `tortoise` binary (model architecture is auto-detected from `config.json`):
 
-| Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` |
-| :--- | :--- | :--- |
-| **Best for** | Everyday fast coding & multi-agent workflows | Larger, smarter model on 1 Spark |
-| **Decode speed (`B=1`)** | **133.9 tok/s** code *(peak 148.0)* · **84.6** prose · **198.3** structured *(peak 206.0, `15/15` gates)* | **79.0 tok/s** code *(peak 81.7)* · **45.6** prose · **103.7–106.0** structured (`15/15` gates) |
-| **Multi-agent throughput** | **144.6–176.6 C4** *(peak 183.1)* · **225.7 C8 tok/s** *(peak 251.3)* · **28.61 s** staggered C4 | **71.4 C2** *(peak 74.7)* · **109.1 C4** *(peak 109.7)* · **143.2 C8 tok/s** *(peak 148.4, 8 tiered slots)* |
-| **Prefill speed** | **~6,109–6,149 tok/s** cold (32K–262K; 262K in ~42.9 s) · **0.05–0.06 s** cached replay (**4.49M–4.99M tok/s** @ 262K) | **~3,299–3,365 tok/s** cold (32K–262K; 262K in 79.5 s) · **0.08 s** cached replay (**3.15M tok/s** @ 262K) |
-| **Loading time** | **~7–20 s** *(~7 s with cached NF4 PLE)* | **~62–84 s** |
-| **GPU RAM at load** | **~38 GiB** *(~88 GiB free on 128 GB Spark, with default NF4 PLE)* | **~110 GiB** *(~11 GiB free on 128 GB Spark, default FP8 PLE; ~87 GiB with `--ple-dtype nf4`)* |
-| **SparkModelBench** | **71.4** (`10/12` Quality, **20.0/20** Fidelity, `24/24` Needles, `0.9270` NLL) | **71.3** (**#3/10** in `tp1-128gb`, `10/12` Quality, `18.9/20` Fidelity, `0.6161` 32K NLL) |
+| Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` | `Mistral 5 / NemoChonk-Nano-95B` |
+| :--- | :--- | :--- | :--- |
+| **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **43.5** code · **39.8** prose · **68.7** JSON tok/s |
+| **Multi-agent** | **176.6** C4 · **225.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **79.7** C4 · **101.9** C8 tok/s |
+| **Prefill (cold)** | **~6,150 tok/s** *(0.05 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **1,973–2,108 tok/s** *(0.46 s TTFT)* |
+| **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M × 4 slots** *(default)* |
+| **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~110 GiB w/ 4×1M)* |
+| **Quality** | **71.4** SMB · `20/20` Fidelity · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | `10/12` Quality · `18/18` Needles · `0.9972` NLL |
 
-> **Mistral 5 / NemoChonk-Nano-95B (`tortoise run nemochonk` — `mistralai/NemoChonk-Nano-95B-A7B-Preview`):** ~**68 GiB** base (~110 GiB for default **4 × 1M** slots), **43.5 tok/s** code *(peak 56.6)* · **39.8 tok/s** prose *(peak 42.9)* · **63.7–68.7 tok/s** structured JSON (**0.46–0.54 s** TTFT), **76.4–79.7 tok/s C4** · **95.8–101.9 tok/s C8** aggregate via **true `B=1..8` continuous batching + MoE-aware dynamic MTP-2**, **1,973 tok/s** cold 32K prefill (**2,108 tok/s** steady-state via exact MXFP4→MXFP8 Blackwell Tensor-Core MoE + TC DSA indexer + 16-warp shared-KV MQA DSA + 4-warp `rS[32]` GDP), **BF16 KV cache**, **system-prompt prefix caching**, and **native Tekken v15 OpenAI tool-calling** (**`0.9972`** overall NLL / **`0.6480`** 32K NLL with `0` non-finite, **`18/18` Needles** up to 64K, **`10/12` Quality** on private SparkModelBench; tune draft length with `NEMO_MTP_K=2` or `3`, default `2`).
->
-> **Decision Model (`tortoise run decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM (~14 s cold load), **51–79 ms** solo latency, **46.3 req/s** under 100-way parallel bursts via packed dynamic micro-batching (**0.9508 ROC-AUC** / **87.6%** best-F1 accuracy on the full 5,000-row `rogue-security/prompt-injections-benchmark`), supports both **System One** (`/v1/systemone`) and **OpenAI / LiteLLM Decisions API** (`/v1/decisions`) up to **128K** input tokens, and runs comfortably side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
+> **Decision Model (`tortoise run decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
 <sub>Full versioned history, progression charts, and throughput-interactivity curves: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md).</sub>
 
