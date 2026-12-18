@@ -69,6 +69,9 @@ pub struct RunArgs {
     /// Disable CPU Suffix Automaton speculative drafting
     #[arg(long)]
     pub no_suffix: bool,
+    /// Disable system-prompt & multi-turn prefix caching
+    #[arg(long)]
+    pub no_prefix_cache: bool,
     /// Never ask interactive questions (auto-download if missing)
     #[arg(long)]
     pub no_prompt: bool,
@@ -242,12 +245,22 @@ pub fn lookup_model(name: &str) -> Option<&'static ModelSpec> {
     }
 }
 
+fn default_prefix_cache() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
     pub models_dir: PathBuf,
     pub last_model: Option<String>,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub max_context: Option<usize>,
+    #[serde(default)]
+    pub max_slots: Option<usize>,
+    #[serde(default = "default_prefix_cache")]
+    pub prefix_cache: bool,
     #[serde(default)]
     pub setup_completed: bool,
 }
@@ -259,6 +272,9 @@ impl Default for UserConfig {
             last_model: None,
             host: "0.0.0.0".to_string(),
             port: 8089,
+            max_context: None,
+            max_slots: None,
+            prefix_cache: true,
             setup_completed: false,
         }
     }
@@ -1257,6 +1273,10 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             let _ = save_config(&cfg);
         }
 
+        if ra.no_prefix_cache {
+            unsafe { std::env::set_var("TORTOISE_PREFIX_CACHE", "0"); }
+        }
+
         let serve = build_serve_args_for_dir(
             model_dir,
             &models_dir,
@@ -1334,7 +1354,25 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                         st.bold(spec.display_name),
                         st.dim(&format!("http://localhost:{port}/v1"))
                     );
-                    println!("  {}", st.dim(&format!("local: {}", display_path(&dir))));
+                    let ctx_note = cfg
+                        .max_context
+                        .map(|c| format!("{}K ctx", c / 1024))
+                        .unwrap_or_else(|| "default ctx".to_string());
+                    let slots_note = cfg
+                        .max_slots
+                        .map(|s| format!("{s} slots"))
+                        .unwrap_or_else(|| "default slots".to_string());
+                    let pc_note = if cfg.prefix_cache { "prefix cache on" } else { "prefix cache off" };
+                    println!(
+                        "  {}",
+                        st.dim(&format!(
+                            "local: {} · {} · {} · {}",
+                            display_path(&dir),
+                            ctx_note,
+                            slots_note,
+                            pc_note
+                        ))
+                    );
                     println!();
                     println!("    {}  Start {}", st.bold("[Enter]"), spec.display_name);
                     println!("    {}      Change model or settings", st.dim("[c]"));
@@ -1343,13 +1381,19 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                     let ans = prompter.ask("  Action [Enter]:", "")?;
                     match ans.to_ascii_lowercase().as_str() {
                         "" | "y" | "yes" | "s" | "start" => {
+                            unsafe {
+                                std::env::set_var(
+                                    "TORTOISE_PREFIX_CACHE",
+                                    if cfg.prefix_cache { "1" } else { "0" },
+                                );
+                            }
                             let serve = build_serve_args_for_dir(
                                 dir,
                                 &cfg.models_dir,
                                 host,
                                 port,
-                                None,
-                                None,
+                                cfg.max_context,
+                                cfg.max_slots,
                                 None,
                                 false,
                                 false,
@@ -1383,8 +1427,9 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     )) == DownloadStatus::Ready;
     let default_idx = if !qwen4_ready && flash_ready { "2" } else { "1" };
 
+    let total_steps = if run_full_setup { 6 } else { 4 };
     println!();
-    println!("  {}  {}", st.bold("Choose a model"), st.dim("(1/3)"));
+    println!("  {}  {}", st.bold("Choose a model"), st.dim(&format!("(1/{total_steps})")));
     println!();
     for (i, spec) in MODEL_CATALOG.iter().enumerate() {
         let dir = resolve_model_folder(&cfg.models_dir, spec.folder_name, Some(spec.hf_repo));
@@ -1435,14 +1480,90 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         println!("  Please type 1-{}, a model name, or q.", MODEL_CATALOG.len());
     };
 
-    // Step 2: Models folder (asked on first run or when reconfiguring)
+    // Step 2 & 3: Context window & Prefix caching (for chat/coding models)
+    if chosen_spec.id != "decision" {
+        let ctx_presets: &[(&str, &str, Option<usize>)] = match chosen_spec.id {
+            "nemochonk" => &[
+                ("1M (default)", "1,048,576 tokens · 4 slots", None),
+                ("262K (less RAM)", "262,144 tokens", Some(262_144)),
+                ("131K (compact)", "131,072 tokens", Some(131_072)),
+            ],
+            "flash-next" => &[
+                ("270K (default)", "270,336 tokens · 8 tiered slots", None),
+                ("131K (less RAM)", "131,072 tokens", Some(131_072)),
+                ("65K (compact)", "65,536 tokens", Some(65_536)),
+            ],
+            _ => &[
+                ("270K (default)", "270,336 tokens", None),
+                ("131K (less RAM)", "131,072 tokens", Some(131_072)),
+                ("524K (long)", "524,288 tokens", Some(524_288)),
+                ("1M (max)", "1,048,576 tokens", Some(1_048_576)),
+            ],
+        };
+        println!();
+        println!("  {}  {}", st.bold("Context window"), st.dim(&format!("(2/{total_steps})")));
+        for (i, (label, detail, _)) in ctx_presets.iter().enumerate() {
+            println!("    {}) {:<20} {}", i + 1, label, st.dim(detail));
+        }
+        let ctx_choice = prompter.ask("  Choice [1]:", "1")?;
+        cfg.max_context = match ctx_choice.trim().parse::<usize>() {
+            Ok(idx) if idx >= 1 && idx <= ctx_presets.len() => ctx_presets[idx - 1].2,
+            Ok(custom) if custom >= 4096 => Some(custom),
+            _ => None,
+        };
+
+        // Step 3: Concurrent slots
+        let slot_presets: &[(&str, &str, Option<usize>)] = match chosen_spec.id {
+            "nemochonk" => &[
+                ("4 slots (default)", "balanced for 1M context on 128 GB", None),
+                ("1 slot (single user)", "lowest VRAM usage", Some(1)),
+                ("2 slots", "light concurrency", Some(2)),
+                ("8 slots (max)", "multi-agent throughput", Some(8)),
+            ],
+            _ => &[
+                ("8 slots (default)", "multi-agent ready", None),
+                ("1 slot (single user)", "lowest VRAM usage", Some(1)),
+                ("2 slots", "light concurrency", Some(2)),
+                ("4 slots", "balanced concurrency", Some(4)),
+            ],
+        };
+        println!();
+        println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
+        for (i, (label, detail, _)) in slot_presets.iter().enumerate() {
+            println!("    {}) {:<20} {}", i + 1, label, st.dim(detail));
+        }
+        let slot_choice = prompter.ask("  Choice [1]:", "1")?;
+        cfg.max_slots = match slot_choice.trim().parse::<usize>() {
+            Ok(idx) if idx >= 1 && idx <= slot_presets.len() => slot_presets[idx - 1].2,
+            Ok(custom) if (1..=32).contains(&custom) => Some(custom),
+            _ => None,
+        };
+
+        println!();
+        println!("  {}  {}", st.bold("Prefix caching"), st.dim(&format!("(4/{total_steps})")));
+        println!(
+            "    1) {:<20} {}",
+            "Enabled (default)",
+            st.dim("instant multi-turn & system-prompt replay")
+        );
+        println!(
+            "    2) {:<20} {}",
+            "Disabled",
+            st.dim("lower RAM usage, fresh prefill every turn")
+        );
+        let def_pc = if cfg.prefix_cache { "1" } else { "2" };
+        let pc_choice = prompter.ask(&format!("  Choice [{def_pc}]:"), def_pc)?;
+        cfg.prefix_cache = pc_choice.trim() != "2";
+    }
+
+    // Step 5: Models folder (asked on first run or when reconfiguring)
     if run_full_setup {
         println!();
         let current_disp = display_path(&cfg.models_dir);
         let free_hint = free_disk_gb(&cfg.models_dir)
             .map(|gb| format!(" ({gb} GB free)"))
             .unwrap_or_default();
-        println!("  {}  {}", st.bold("Models folder"), st.dim("(2/3)"));
+        println!("  {}  {}", st.bold("Models folder"), st.dim(&format!("(5/{total_steps})")));
         let raw_dir = prompter.ask(
             &format!("  Folder [{current_disp}]{free_hint}:"),
             &current_disp,
@@ -1466,12 +1587,12 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             }
         }
 
-        // Step 3: Network access
+        // Step 6: Network access & Port
         println!();
         let lan_hint = detect_lan_ip()
             .map(|ip| format!("  (http://{ip}:{}/v1)", cfg.port))
             .unwrap_or_default();
-        println!("  {}  {}", st.bold("Network access"), st.dim("(3/3)"));
+        println!("  {}  {}", st.bold("Network & port"), st.dim(&format!("(6/{total_steps})")));
         println!(
             "    1) {:<22} {}",
             "This computer only",
@@ -1483,12 +1604,19 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             st.dim(&format!("0.0.0.0:{}{lan_hint}", cfg.port))
         );
         let def_net = if cfg.host == "127.0.0.1" { "1" } else { "2" };
-        let net_choice = prompter.ask(&format!("  Choice [{def_net}]:"), def_net)?;
+        let net_choice = prompter.ask(&format!("  Access [{def_net}]:"), def_net)?;
         cfg.host = if net_choice.trim() == "1" {
             "127.0.0.1".to_string()
         } else {
             "0.0.0.0".to_string()
         };
+        let def_port = cfg.port.to_string();
+        let port_raw = prompter.ask(&format!("  Port [{def_port}]:"), &def_port)?;
+        if let Ok(p) = port_raw.trim().parse::<u16>() {
+            if p > 0 {
+                cfg.port = p;
+            }
+        }
     }
 
     // Download model (+ DFlash2 drafter) if missing
@@ -1524,24 +1652,33 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             &format!("~{} GB", chosen_spec.disk_gb),
         )?;
 
-        let draft_dir = resolve_model_folder(
-            &cfg.models_dir,
-            chosen_spec.draft_folder_name,
-            Some(chosen_spec.draft_hf_repo),
-        );
-        if model_status(&draft_dir) != DownloadStatus::Ready {
-            download_repo(
-                &hf_bin,
-                chosen_spec.draft_hf_repo,
-                &draft_dir,
-                chosen_spec.draft_size_label,
-            )?;
+        if !chosen_spec.draft_hf_repo.is_empty() && !chosen_spec.draft_folder_name.is_empty() {
+            let draft_dir = resolve_model_folder(
+                &cfg.models_dir,
+                chosen_spec.draft_folder_name,
+                Some(chosen_spec.draft_hf_repo),
+            );
+            if model_status(&draft_dir) != DownloadStatus::Ready {
+                download_repo(
+                    &hf_bin,
+                    chosen_spec.draft_hf_repo,
+                    &draft_dir,
+                    chosen_spec.draft_size_label,
+                )?;
+            }
         }
     }
 
     cfg.last_model = Some(chosen_spec.id.to_string());
     cfg.setup_completed = true;
     let _ = save_config(&cfg);
+
+    unsafe {
+        std::env::set_var(
+            "TORTOISE_PREFIX_CACHE",
+            if cfg.prefix_cache { "1" } else { "0" },
+        );
+    }
 
     let host = env_host.unwrap_or_else(|| cfg.host.clone());
     let port = env_port.unwrap_or(cfg.port);
@@ -1550,8 +1687,8 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         &cfg.models_dir,
         host,
         port,
-        None,
-        None,
+        cfg.max_context,
+        cfg.max_slots,
         None,
         false,
         false,

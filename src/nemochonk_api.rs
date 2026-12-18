@@ -61,6 +61,7 @@ struct RunningReq {
     id: String,
     api: &'static str,
     prompt_ids: Vec<i32>,
+    fed_tokens: Vec<i32>,
     prefill_off: usize,
     cached_tokens: usize,
     sys_end_pos: Option<usize>,
@@ -85,6 +86,124 @@ struct BatchSlot {
 struct PrefixEntry {
     tokens: Vec<i32>,
     snap: NemoCacheSnapshot,
+    last_hidden: Option<Vec<u8>>,
+    first_tok: Option<i32>,
+    last_used: u64,
+}
+
+const MAX_SYSTEM_PREFIXES: usize = 8;
+const MAX_TURN_PREFIXES: usize = 16;
+const MAX_TURN_PREFIX_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB cap (auto-scaled down when RAM is tight)
+const MIN_TURN_PREFIX_TOKENS: usize = 64;
+
+fn read_mem_available_bytes() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn evict_turn_prefix_before_snapshot(
+    turn_cache: &mut Vec<PrefixEntry>,
+    seq_len: usize,
+    max_bytes: usize,
+) {
+    // NemoChonk snapshot: ~28 MiB GDP states + ~11.2 KiB/tok BF16 DSA+MTP KV
+    let est_new_bytes = seq_len.saturating_mul(12 * 1024).saturating_add(32 * 1024 * 1024);
+    loop {
+        let total_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
+        if turn_cache.is_empty() || total_bytes.saturating_add(est_new_bytes) <= max_bytes {
+            break;
+        }
+        if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            turn_cache.remove(lru);
+        } else {
+            break;
+        }
+    }
+}
+
+fn insert_system_prefix(
+    sys_cache: &mut Vec<PrefixEntry>,
+    tokens: Vec<i32>,
+    snap: NemoCacheSnapshot,
+    tick: u64,
+) {
+    if let Some(e) = sys_cache.iter_mut().find(|e| e.tokens == tokens) {
+        e.last_used = tick;
+        return;
+    }
+    if sys_cache.len() >= MAX_SYSTEM_PREFIXES {
+        if let Some((lru, _)) = sys_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            sys_cache.remove(lru);
+        }
+    }
+    sys_cache.push(PrefixEntry {
+        tokens,
+        snap,
+        last_hidden: None,
+        first_tok: None,
+        last_used: tick,
+    });
+}
+
+fn insert_turn_prefix(
+    turn_cache: &mut Vec<PrefixEntry>,
+    tokens: Vec<i32>,
+    snap: NemoCacheSnapshot,
+    last_hidden: Option<Vec<u8>>,
+    first_tok: Option<i32>,
+    tick: u64,
+    max_bytes: usize,
+) {
+    if let Some(e) = turn_cache.iter_mut().find(|e| e.tokens == tokens) {
+        e.last_used = tick;
+        if e.last_hidden.is_none() && last_hidden.is_some() {
+            e.last_hidden = last_hidden;
+            e.first_tok = first_tok;
+        }
+        return;
+    }
+    // Only replace a same-kind ancestor (prompt-end replaces older prompt-end; turn-end replaces older turn-end)
+    // so keeping the post-generation snapshot never evicts the current prompt-end snapshot needed for exact/sibling hits.
+    let is_prompt_snap = first_tok.is_some();
+    let ancestor = turn_cache
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.first_tok.is_some() == is_prompt_snap
+                && e.tokens.len() < tokens.len()
+                && tokens.starts_with(&e.tokens)
+        })
+        .max_by_key(|(_, e)| e.tokens.len())
+        .map(|(i, _)| i);
+    let entry = PrefixEntry {
+        tokens,
+        snap,
+        last_hidden,
+        first_tok,
+        last_used: tick,
+    };
+    if let Some(idx) = ancestor {
+        turn_cache[idx] = entry;
+    } else {
+        turn_cache.push(entry);
+    }
+    loop {
+        let total_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
+        if turn_cache.len() <= MAX_TURN_PREFIXES && (total_bytes <= max_bytes || turn_cache.len() <= 1) {
+            break;
+        }
+        if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            turn_cache.remove(lru);
+        } else {
+            break;
+        }
+    }
 }
 
 pub struct NemoAppState {
@@ -274,8 +393,45 @@ fn publish_scheduler_telemetry(
     );
 }
 
-fn finish_slot_req(slot: &mut BatchSlot, telemetry: &Telemetry, finish_reason: &'static str) {
+fn finish_slot_req(
+    slot: &mut BatchSlot,
+    telemetry: &Telemetry,
+    finish_reason: &'static str,
+    turn_prefix_cache: &mut Vec<PrefixEntry>,
+    tick: &mut u64,
+    max_turn_prefix_bytes: usize,
+) {
     if let Some(r) = slot.req.take() {
+        let pc_on = std::env::var("TORTOISE_PREFIX_CACHE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        // Save full conversation prefix (prompt + committed assistant tokens) for multi-turn reuse
+        if pc_on
+            && r.fed_tokens.len() == slot.cache.seq_len
+            && r.fed_tokens.len() > r.prompt_ids.len()
+            && r.fed_tokens.len() >= MIN_TURN_PREFIX_TOKENS
+        {
+            evict_turn_prefix_before_snapshot(turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes);
+            if let Ok(snap) = slot.cache.snapshot() {
+                *tick += 1;
+                let n_tok = r.fed_tokens.len();
+                insert_turn_prefix(
+                    turn_prefix_cache,
+                    r.fed_tokens,
+                    snap,
+                    None,
+                    None,
+                    *tick,
+                    max_turn_prefix_bytes,
+                );
+                tracing::debug!(
+                    "NemoChonk [slot {}] saved turn prefix ({} tokens, cache entries={})",
+                    slot.id,
+                    n_tok,
+                    turn_prefix_cache.len()
+                );
+            }
+        }
         let dec_s = r.dec_t0.elapsed().as_secs_f64();
         let tok_s = if dec_s > 0.0 { r.gen_count as f64 / dec_s } else { 0.0 };
         tracing::info!(
@@ -317,7 +473,26 @@ fn run_scheduler_loop(
     telemetry: Arc<Telemetry>,
 ) {
     let mut queue: VecDeque<NemoJob> = VecDeque::new();
-    let mut prefix_cache: Vec<PrefixEntry> = Vec::new();
+    let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
+    let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
+    let mut tick: u64 = 0;
+    let prefix_cache_enabled = std::env::var("TORTOISE_PREFIX_CACHE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let max_turn_prefix_bytes = match read_mem_available_bytes() {
+        Some(avail) => (avail / 3).clamp(2 * 1024 * 1024 * 1024, MAX_TURN_PREFIX_BYTES),
+        None => MAX_TURN_PREFIX_BYTES,
+    };
+    if prefix_cache_enabled {
+        tracing::info!(
+            "NemoChonk prefix cache ready: sys_cap={}, turn_cap={} ({:.1} GiB max)",
+            MAX_SYSTEM_PREFIXES,
+            MAX_TURN_PREFIXES,
+            max_turn_prefix_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    } else {
+        tracing::info!("NemoChonk prefix caching disabled via TORTOISE_PREFIX_CACHE");
+    }
     let d_bytes = model.config().dim * 2;
     let use_mtp_cfg = model.weights.mtp.is_some()
         && std::env::var("NEMO_NO_MTP").map(|v| v != "1").unwrap_or(true);
@@ -374,12 +549,64 @@ fn run_scheduler_loop(
                 continue;
             }
 
+            // Lookup longest matching prefix across both system & multi-turn caches
+            // Exact full-prompt match is allowed when `last_hidden` + `first_tok` were cached.
             let mut cached_tokens = 0usize;
-            if let Some(entry) = prefix_cache
-                .iter()
-                .filter(|e| e.tokens.len() < total && job.prompt_ids.starts_with(&e.tokens))
-                .max_by_key(|e| e.tokens.len())
-            {
+            let mut exact_hit_first_tok: Option<i32> = None;
+            let best_sys = if prefix_cache_enabled {
+                sys_prefix_cache
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.tokens.len() < total && job.prompt_ids.starts_with(&e.tokens))
+                    .max_by_key(|(_, e)| e.tokens.len())
+                    .map(|(i, e)| (i, e.tokens.len()))
+            } else {
+                None
+            };
+            let best_turn = if prefix_cache_enabled {
+                turn_prefix_cache
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        (e.tokens.len() < total
+                            || (e.tokens.len() == total && e.last_hidden.is_some() && e.first_tok.is_some()))
+                            && job.prompt_ids.starts_with(&e.tokens)
+                    })
+                    .max_by_key(|(_, e)| e.tokens.len())
+                    .map(|(i, e)| (i, e.tokens.len()))
+            } else {
+                None
+            };
+
+            let use_turn = match (best_turn, best_sys) {
+                (Some((_, tl)), Some((_, sl))) => tl >= sl,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if use_turn {
+                if let Some((idx, _)) = best_turn {
+                    tick += 1;
+                    let entry = &mut turn_prefix_cache[idx];
+                    entry.last_used = tick;
+                    if slot.cache.restore(&entry.snap).is_ok() {
+                        cached_tokens = entry.tokens.len();
+                        if cached_tokens == total {
+                            if let (Some(lh), Some(ft)) = (&entry.last_hidden, entry.first_tok) {
+                                if slot.last_hidden.copy_from_host(lh).is_ok() {
+                                    exact_hit_first_tok = Some(ft);
+                                } else {
+                                    cached_tokens = 0;
+                                }
+                            } else {
+                                cached_tokens = 0;
+                            }
+                        }
+                    }
+                }
+            } else if let Some((idx, _)) = best_sys {
+                tick += 1;
+                let entry = &mut sys_prefix_cache[idx];
+                entry.last_used = tick;
                 if slot.cache.restore(&entry.snap).is_ok() {
                     cached_tokens = entry.tokens.len();
                 }
@@ -397,13 +624,61 @@ fn run_scheduler_loop(
                 .position(|&id| id == TEKKEN_SYS_END_ID)
                 .map(|p| p + 1)
                 .filter(|&len| len >= 16 && len < total);
-            let need_save_prefix = cached_tokens == 0 && sys_end_pos.is_some();
+            let need_save_prefix = prefix_cache_enabled
+                && sys_end_pos.map(|sp| cached_tokens < sp).unwrap_or(false);
 
             let now = Instant::now();
+            if let Some(ft) = exact_hit_first_tok {
+                let ttft_ms = now.elapsed().as_secs_f64() * 1000.0;
+                tracing::info!(
+                    "NemoChonk [slot {}] instant exact prefix hit ({}): prompt={} (cached={}), ttft={:.1}ms",
+                    slot.id, job.id, total, cached_tokens, ttft_ms
+                );
+                let mut finish_reason: Option<&'static str> = None;
+                let mut gen_count = 0usize;
+                let mut next_tok = 0i32;
+                if ft == TEKKEN_EOS_ID {
+                    finish_reason = Some("stop");
+                } else {
+                    gen_count = 1;
+                    if job.tx.send(NemoEvent::Token(ft)).is_err() {
+                        finish_reason = Some("stop");
+                    } else if gen_count >= job.max_new || slot.cache.seq_len + 1 >= slot.cache.max_ctx {
+                        finish_reason = Some("length");
+                    } else {
+                        next_tok = ft;
+                    }
+                }
+                let fed_tokens = job.prompt_ids.clone();
+                slot.req = Some(RunningReq {
+                    id: job.id,
+                    api: job.api,
+                    prompt_ids: job.prompt_ids,
+                    fed_tokens,
+                    prefill_off: total,
+                    cached_tokens,
+                    sys_end_pos,
+                    need_save_prefix: false,
+                    prefill_done: true,
+                    max_new: job.max_new,
+                    gen_count,
+                    next_tok,
+                    tx: job.tx,
+                    req_t0: now,
+                    dec_t0: Instant::now(),
+                    ttft_ms,
+                });
+                if let Some(fr) = finish_reason {
+                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
+                }
+                continue;
+            }
+
             slot.req = Some(RunningReq {
                 id: job.id,
                 api: job.api,
                 prompt_ids: job.prompt_ids,
+                fed_tokens: Vec::new(),
                 prefill_off: cached_tokens,
                 cached_tokens,
                 sys_end_pos,
@@ -473,15 +748,13 @@ fn run_scheduler_loop(
             if save_now {
                 if let Ok(snap) = slot.cache.snapshot() {
                     let r = slot.req.as_ref().unwrap();
-                    if !prefix_cache.iter().any(|e| e.tokens == r.prompt_ids[..end]) {
-                        if prefix_cache.len() >= 4 {
-                            prefix_cache.remove(0);
-                        }
-                        prefix_cache.push(PrefixEntry {
-                            tokens: r.prompt_ids[..end].to_vec(),
-                            snap,
-                        });
-                    }
+                    tick += 1;
+                    insert_system_prefix(
+                        &mut sys_prefix_cache,
+                        r.prompt_ids[..end].to_vec(),
+                        snap,
+                        tick,
+                    );
                 }
             }
             telemetry.record_prefill_tokens(end - off, ct0.elapsed().as_secs_f64() * 1000.0);
@@ -496,6 +769,29 @@ fn run_scheduler_loop(
                     let _ = slot.last_hidden.copy_from_raw_device(ws.last_hidden.as_ptr(), d_bytes);
                     match model.argmax_last(&ws) {
                         Ok(tok) => {
+                            r.fed_tokens = r.prompt_ids.clone();
+                            // Cache full prompt prefix (with last_hidden + first_tok for instant exact replay)
+                            if prefix_cache_enabled && total >= MIN_TURN_PREFIX_TOKENS && cached < total && slot.cache.seq_len == total {
+                                evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, total, max_turn_prefix_bytes);
+                                if let Ok(snap) = slot.cache.snapshot() {
+                                    let mut lh_host = vec![0u8; d_bytes];
+                                    let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                                        Some(lh_host)
+                                    } else {
+                                        None
+                                    };
+                                    tick += 1;
+                                    insert_turn_prefix(
+                                        &mut turn_prefix_cache,
+                                        r.prompt_ids.clone(),
+                                        snap,
+                                        lh_opt,
+                                        Some(tok),
+                                        tick,
+                                        max_turn_prefix_bytes,
+                                    );
+                                }
+                            }
                             r.ttft_ms = r.req_t0.elapsed().as_secs_f64() * 1000.0;
                             r.dec_t0 = Instant::now();
                             r.prefill_done = true;
@@ -524,7 +820,7 @@ fn run_scheduler_loop(
                 }
             }
             if let Some(fr) = finish_reason {
-                finish_slot_req(slot, &telemetry, fr);
+                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
             }
         }
         if did_prefill {
@@ -539,7 +835,7 @@ fn run_scheduler_loop(
         // First drop any slot whose HTTP client disconnected
         for slot in slots.iter_mut() {
             if slot.req.as_ref().map(|r| r.tx.is_closed()).unwrap_or(false) {
-                finish_slot_req(slot, &telemetry, "stop");
+                finish_slot_req(slot, &telemetry, "stop", &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
             }
         }
 
@@ -676,6 +972,9 @@ fn run_scheduler_loop(
                 let seq_full = slots[si].cache.seq_len + 1 >= slots[si].cache.max_ctx;
                 let mut finish_reason: Option<&'static str> = None;
                 if let Some(r) = slots[si].req.as_mut() {
+                    // Track exact tokens committed into slot.cache (start_tok + accepted drafts)
+                    r.fed_tokens.push(start_toks[b]);
+                    r.fed_tokens.extend_from_slice(&d_slice[..accepted]);
                     // Emit accepted draft tokens
                     for j in 0..accepted {
                         let tok = d_slice[j];
@@ -710,7 +1009,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
                 }
             }
 
@@ -747,6 +1046,7 @@ fn run_scheduler_loop(
                 let seq_full = slots[si].cache.seq_len + 1 >= slots[si].cache.max_ctx;
                 let mut finish_reason: Option<&'static str> = None;
                 if let Some(r) = slots[si].req.as_mut() {
+                    r.fed_tokens.push(start_toks[b]);
                     if tok == TEKKEN_EOS_ID {
                         finish_reason = Some("stop");
                     } else {
@@ -761,7 +1061,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes);
                 }
             }
             telemetry.record_decode_tokens(b_cnt);

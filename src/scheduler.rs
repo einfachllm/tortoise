@@ -394,6 +394,12 @@ pub fn spawn_scheduler(
             let mut prefilling: Vec<PrefillJob> = Vec::new();
             let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
             let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
+            let prefix_cache_enabled = std::env::var("TORTOISE_PREFIX_CACHE")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            if !prefix_cache_enabled {
+                info!("Prefix caching disabled via TORTOISE_PREFIX_CACHE");
+            }
             let mut tick: u64 = 0;
             // Prefill credit in ms: decode steps earn it, prefill chunks spend it (only while agents decode).
             let mut prefill_credit_ms: f64 = 0.0;
@@ -535,7 +541,7 @@ pub fn spawn_scheduler(
                                 Err(anyhow::anyhow!("previous_response_not_found: {}", prev_id))
                             }
                         }
-                    } else if !job.cache_prompt {
+                    } else if !prefix_cache_enabled || !job.cache_prompt {
                         if let Some(ref mut dc) = slot.df_cache {
                             dc.reset();
                         }
@@ -879,7 +885,7 @@ pub fn spawn_scheduler(
                             let slot = &mut slots[p.slot_idx];
                             let total = p.job.delta_tokens.len();
                             p.compute_ms += step_ms * (end - off) as f64 / step_tokens.max(1) as f64;
-                            if p.want_sys_snap && end == p.job.system_prefix_len {
+                            if prefix_cache_enabled && p.want_sys_snap && end == p.job.system_prefix_len {
                                 if p.job.cache_salt.is_some() {
                                     evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, slot.cache.seq_len(), max_turn_prefix_bytes);
                                 }
@@ -924,7 +930,8 @@ pub fn spawn_scheduler(
                             let total = job.delta_tokens.len();
                             let tokens_to_prefill = total - prefix_matched;
 
-                            if job.cache_prompt
+                            if prefix_cache_enabled
+                                && job.cache_prompt
                                 && job.previous_response_id.is_none()
                                 && job.delta_tokens.len() >= 1024
                                 && job.delta_tokens.len() > job.system_prefix_len + 128

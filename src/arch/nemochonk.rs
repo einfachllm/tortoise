@@ -495,6 +495,12 @@ pub struct NemoCacheSnapshot {
     pub data: DeviceBuf,
 }
 
+impl NemoCacheSnapshot {
+    pub fn len_bytes(&self) -> usize {
+        self.data.len_bytes()
+    }
+}
+
 impl NemoSessionCache {
     pub fn alloc(cfg: &NemoChonkConfig, max_ctx: usize) -> Result<Self> {
         let kinds = cfg.layer_kinds()?;
