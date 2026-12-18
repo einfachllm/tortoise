@@ -29,25 +29,13 @@
 
 ## News
 
-- **`v0.1.22` (`NemoChonk-Nano-95B` +47.5% Prefill & +13% Prose Decode Release)** — Major Blackwell `sm_121`/`sm_120` kernel upgrade for **[`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**: default **`MTP-2`** (`+3–13%` faster `B=1` prose/code/JSON on GB10), **zero-idle-lane SMEM-X/SMEM-H MXFP4 MoE decode**, **cuBLAS BF16 Tensor-Core DSA lightning indexer**, **16-warp shared-KV MQA DSA** (`16×` less KV traffic), **4-warp `rS[32]` GDP**, **exact MXFP4→MXFP8 (`172+ TFLOPS`) Blackwell Tensor-Core prefill MoE** (`max_t = 4096`), and **1-launch GPU MTP state restore** (`3.0×` faster). Lifts 32K cold prefill from `1,338` → **`1,973 tok/s`** (`16.6 s`, steady-state **`2,108 tok/s`** = **`+47.5%`**), RigMark prose decode `35.2` → **`39.8 tok/s`** (`+13.1%`), code **`43.5 tok/s`** (`42.7–45.6`), structured **`63.7 tok/s`**, TTFT **`0.46–0.54 s`**, with exact Fidelity parity (**`0.9972` overall NLL**, `0` non-finite).
-- **`v0.1.21` (`NemoChonk-Nano-95B` 1M × 4 Continuous Batching & Tool-Calling Release)** — Full CLI support (`tortoise run nemochonk`, defaulting to **1M (`1,048,576`) context × 4 concurrent slots** with dynamic-chunk sparse top-2048 DSA indexer up to 1M), **true `B=1..8` continuous batching**, **native Tekken v15 OpenAI tool-calling** (**`18/18` Needles** up to 64K, **`10/12` Quality**), and exact `/v1/completions` prompt logprobs.
-- **`v0.1.20` (`NemoChonk-Nano-95B` & `NemotronForDecision`)** — Initial bring-up of `NemoChonk-Nano-95B-A7B-Preview` and **[`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4)** (`tortoise run decision`, `/v1/systemone` & `/v1/decisions` with packed dynamic micro-batching up to **46.3 req/s**, **0.9508 ROC-AUC**).
-- **`v0.1.19`** — `Qwen4-35B-A3B` reaches **71.4** on SparkModelBench (`10/12` Quality, **20.0/20** Fidelity, **133.9 tok/s** code / **198.3** structured): **4-bit NF4 PLE Engram** (`--ple-dtype auto`: default `nf4` on `Qwen4-35B-A3B` for `-9.24 GiB` RAM, default `fp8` on `Flash-Next` for peak quality & speed with opt-in `--ple-dtype nf4` for `-23.25 GiB`), tuned DFlash2 `trim_thresh=0.50` across both models (`+14.6%` Qwen4 code, `+3.0%` Flash-Next code / `+2.7%` C4), and opt-in **TurboQuant-style Hadamard-rotated 4-bit Lloyd-Max QSA KV cache** (`--kv-dtype q4`, `-50%` KV VRAM, `24/24` Needles up to `128K`, enabling `~5.5 GiB`/slot `1M` context on `Qwen4-35B-A3B` and full `8×270K` slots on `Flash-Next`; default remains `--kv-dtype fp8` for peak Quality & decode speed).
-- **`v0.1.18`** — `Qwen3.8-Flash-Next` reaches **71.3** on SparkModelBench (**#3/10** in `tp1-128gb`), adding `M<=32` Dual NVFP4 decode, chunked fused HC (+10% C4, +8% C8), and fused BF16 TC HC prefill (`3,299–3,365 tok/s`).
-- **`v0.1.17`** — Exact `chat_template.jinja` parity for `Flash-Next`, tiered 8-slot KV cache (`4×270K + 4×32K`), dynamic prefix cache cap, and universal local model path discovery.
-- **`v0.1.16`** — Full `Flash-Next` kernel parity (`H=2560` fused HC, `K=2560` Q2 LM-head, GQA-12 TC sparse QSA, V48 Chunk-64 WY GDN) + unified guided `tortoise` CLI (`run`, `models`, `pull`, `doctor`, `config`).
-- **`v0.1.15`** — Dual-resident NVFP4/FP8 Dense & HC, fused HC-inject+RMSNorm, 16K prefill chunks, and CUDA-graphed batched DFlash2 (**69.4** SparkModelBench on `Qwen4-35B-A3B`, **222.9 tok/s** C8).
-- **`v0.1.14`** — `encoding_qwen4.py` tool-JSON parity (`20/20` Fidelity) + zero-atomic grouped MoE down & fused GDN SSM rollback.
-- **`v0.1.9`–`v0.1.10`** — Unified `Qwen4-35B-A3B` + `Qwen3.8-Flash-Next` binary, 3× faster load, 16-thread `MADV_RANDOM` PLE gather, native MTP-3, and Suffix Automaton speculative decoding.
-- **`v0.1.2`** — QSA sparse attention, up to 1M native context, native MTP, fused HC, and grouped MoE kernels.
+- **`v0.1.22`** — Faster `NemoChonk-Nano-95B` prefill (`+47.5%`) and decode (`+13%` prose) with default MTP-2 and Blackwell MXFP8 prefill kernels.
+- **`v0.1.21`** — `NemoChonk-Nano-95B` 1M × 4 continuous batching and native OpenAI tool-calling.
+- **`v0.1.20`** — Added `NemoChonk-Nano-95B` (Mistral 5 Preview) and `NVIDIA-Nemotron-3.5-Decision-8B` (`/v1/systemone`, `/v1/decisions`).
+- **`v0.1.19`** — Added 4-bit NF4 PLE Engram (lower RAM), opt-in 4-bit KV cache (`--kv-dtype q4`), and faster DFlash2 decoding.
+- **`v0.1.18`** — `Qwen3.8-Flash-Next` speedups and `71.3` SparkModelBench (#3/10 in `tp1-128gb`).
 
-## Key Features
-
-- **Blackwell-native NVFP4, MXFP8 & 4-bit PLE/KV** — Custom `sm_121` / `sm_120` CUDA kernels with dual-resident NVFP4/FP8 weights, default 4-bit NF4 PLE Engram table (`-48%` PLE RAM, lossless NLL), and opt-in Hadamard-rotated 4-bit Lloyd-Max QSA KV cache (`--kv-dtype q4`, `-50%` KV VRAM, `24/24` Needles).
-- **Built-in speculative decoding** — Auto-installed **DFlash2** drafters + CPU **Suffix Automaton** (and native MTP), CUDA-graphed for both single-stream (`B=1`) and multi-agent (`B=2..8`) serving.
-- **Long context & instant prefix replay** — **270K** default context (up to **1M** on `Qwen4-35B-A3B`), **~6,000 tok/s** cold prefill, and **0.03–0.08 s** cached replay (**3.15M–4.95M tok/s** @ 262K).
-- **Zero-config guided CLI & Rosa terminal dashboard** — One `tortoise` binary handles model selection, Hugging Face downloads, hardware diagnostics (`tortoise doctor`), and launches a live **Rosa** terminal dashboard (throughput & speculative sparklines, GPU/RAM/CPU, KV sessions, recent requests; attach from another terminal via `tortoise monitor`, or disable with `--no-tui`).
-- **Drop-in OpenAI-compatible & Decision APIs** — Works out of the box with coding tools and chat apps (Claude Code, Kilo Code, OpenAI SDK, etc.) via `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and `/v1/models`, plus native **Decision Model** classification/routing/guardrails via `/v1/systemone` and `/v1/decisions`.
+<sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
 ## Performance
 
