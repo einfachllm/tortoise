@@ -100,6 +100,37 @@ Every LLM inference workload falls into one of two regimes:
 - **CUDA-Graphed Batched Verify & Rollback:** Capture the decode + verify + rollback path into persistent CUDA Graphs with GPU-side `d_n_accept` early-exit to eliminate host launch overhead.
 - **Sampling correctness:** Greedy verify is trivially exact. With temperature sampling, use proper speculative *rejection sampling* (accept with `min(1, p_target / p_draft)`, resample from the normalized residual on rejection) — otherwise the output distribution silently changes.
 
+#### How Native MTP Works (Sequential Draft Rollout + Zero-Rollback Verify)
+
+Built into the target checkpoint (e.g., `NemoChonk-Nano-95B`): a single lightweight MTP layer rolls out `K` draft tokens sequentially (`K = 2` default on GB10), then the full target model verifies all `K + 1` tokens in **one parallel pass**.
+
+```mermaid
+flowchart LR
+    T0["Target Output: token t0 + hidden h0"] --> M1["MTP Head Step 1 (uses prompt-prefilled KV)"]
+    M1 -->|"draft d1, h1"| M2["MTP Head Step 2 (autoregressive)"]
+    M2 -->|"draft d2"| V["Target Parallel Verify: [t0, d1, d2] (T = 3, snapshots SSM/conv per pos)"]
+    V --> C{"Match vs target logits?"}
+    C -->|"All match"| A1["Accept 3 tokens (t0, d1, d2 + bonus t3)"]
+    C -->|"Mismatch at pos p"| A2["Accept p+1 tokens + 1-launch GPU restore of SSM/conv[p]"]
+    A1 --> T0
+    A2 --> T0
+```
+
+#### How DFlash2 Works (Single-Pass Parallel Block-Diffusion Draft + Target Verify)
+
+An external lightweight block-diffusion drafter (used on `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`): instead of drafting one token at a time, DFlash2 ingests multi-layer hidden context from the target model and predicts the **entire block of `K` draft tokens in one parallel forward pass**.
+
+```mermaid
+flowchart LR
+    H["Target Multi-Layer Hidden Features (h_ctx)"] --> ING["DFlash2 Context Ingest (updates drafter KV)"]
+    ING --> DIF["DFlash2 Parallel Block Draft: [t0, MASK..MASK] -> [d1..dK] in 1 pass"]
+    SUF["CPU Suffix Automaton (optional zero-cost match)"] -.->|"longer prefix match"| VER
+    DIF -->|"K draft tokens"| VER["Target Parallel Verify: [t0, d1..dK] (CUDA-graphed)"]
+    VER --> CHK{"Accept prefix (GPU d_n_accept)"}
+    CHK -->|"Accepted 1..K+1 tokens"| RB["CUDA-Graphed Rollback (early-exit if all accepted)"]
+    RB --> H
+```
+
 ### Concurrency-Aware Speculation (The MoE Scaling Law)
 - On bandwidth-bound GPUs with many routed experts (e.g., 512 experts, top-10), verifying `N` tokens touches up to `N × top_k` **distinct** experts. Only the dense/shared/attention weights are amortized across the verified tokens; expert bytes grow almost linearly with `N`.
   - At **`B = 1`**, dense/linear-attention weights are a large share of the bytes, so verifying `2–3` tokens at once (`MTP-2` or `DFlash2`) gives a large net speedup.
