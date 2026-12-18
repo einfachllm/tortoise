@@ -1678,6 +1678,279 @@ __global__ void nemo_dsa_mqa_attn_bf16_kernel(
 }
 
 // ============================================================================
+// 9. Continuous-Batching Per-Slot State Kernels (B concurrent sessions x step_t)
+// ============================================================================
+
+__global__ void nemo_causal_conv1d_silu_batched_kernel(
+    __nv_bfloat16* __restrict__ x,                 // [B, step_t, C] in-place
+    __nv_bfloat16* const* __restrict__ state_ptrs, // [B] -> [3, C]
+    __nv_bfloat16* const* __restrict__ hist_ptrs,  // optional [B] -> [step_t, 3, C]
+    const __nv_bfloat16* __restrict__ w,           // [C, 4]
+    int B, int step_t, int C
+) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+
+    __nv_bfloat16* xb = x + (int64_t)b * step_t * C;
+    __nv_bfloat16* st = state_ptrs[b];
+    __nv_bfloat16* hb = hist_ptrs ? hist_ptrs[b] : nullptr;
+
+    float w0 = __bfloat162float(w[(int64_t)c * 4 + 0]);
+    float w1 = __bfloat162float(w[(int64_t)c * 4 + 1]);
+    float w2 = __bfloat162float(w[(int64_t)c * 4 + 2]);
+    float w3 = __bfloat162float(w[(int64_t)c * 4 + 3]);
+
+    float s0 = __bfloat162float(st[0 * C + c]);
+    float s1 = __bfloat162float(st[1 * C + c]);
+    float s2 = __bfloat162float(st[2 * C + c]);
+
+    for (int t = 0; t < step_t; ++t) {
+        float cur = __bfloat162float(xb[(int64_t)t * C + c]);
+        float y = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, cur * w3)));
+        float sig = 1.0f / (1.0f + __expf(-y));
+        xb[(int64_t)t * C + c] = __float2bfloat16(y * sig);
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+        if (hb) {
+            __nv_bfloat16* dst = hb + (int64_t)t * 3 * C;
+            dst[0 * C + c] = __float2bfloat16(s0);
+            dst[1 * C + c] = __float2bfloat16(s1);
+            dst[2 * C + c] = __float2bfloat16(s2);
+        }
+    }
+    st[0 * C + c] = __float2bfloat16(s0);
+    st[1 * C + c] = __float2bfloat16(s1);
+    st[2 * C + c] = __float2bfloat16(s2);
+}
+
+// 2-warp register-resident rS[64] GDP kernel for B concurrent slots x step_t tokens:
+// Grid = (H=24, 2, B), Block = 64. Zero spills, exact parity with single-slot kernel!
+__global__ void nemo_gdp_recurrent_batched_d128v64_kernel(
+    const __nv_bfloat16* __restrict__ q,       // [B, step_t, H, 128]
+    const __nv_bfloat16* __restrict__ k,       // [B, step_t, H, NH, 128]
+    const __nv_bfloat16* __restrict__ v,       // [B, step_t, H, NH, 64]
+    const float* __restrict__ g,               // [B, step_t, H]
+    const float* __restrict__ beta,            // [B, step_t, H, NH]
+    float* const* __restrict__ state_ptrs,     // [B] -> [H, 128, 64]
+    float* const* __restrict__ hist_ptrs,      // optional [B] -> [step_t, H, 128, 64]
+    __nv_bfloat16* __restrict__ out,           // [B, step_t, H, 64]
+    int B, int step_t, int H, int NH
+) {
+    int h = blockIdx.x;
+    int dv_half = blockIdx.y;
+    int b = blockIdx.z;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int dv = dv_half * 32 + lane;
+    int d_base = wid * 64;
+    if (h >= H || b >= B) return;
+
+    const __nv_bfloat16* qb = q + (int64_t)b * step_t * H * 128;
+    const __nv_bfloat16* kb = k + (int64_t)b * step_t * H * NH * 128;
+    const __nv_bfloat16* vb = v + (int64_t)b * step_t * H * NH * 64;
+    const float* gb = g + (int64_t)b * step_t * H;
+    const float* betab = beta + (int64_t)b * step_t * H * NH;
+    __nv_bfloat16* outb = out + (int64_t)b * step_t * H * 64;
+    float* state = state_ptrs[b];
+    float* state_hist = hist_ptrs ? hist_ptrs[b] : nullptr;
+
+    __shared__ float s_vec[128];
+    __shared__ float s_norm[2];
+    __shared__ float s_red[2][32];
+    float rS[64];
+
+    float* S_col = state + (int64_t)h * (128 * 64) + d_base * 64 + dv;
+    #pragma unroll
+    for (int d = 0; d < 64; ++d) {
+        rS[d] = S_col[d * 64];
+    }
+
+    for (int t = 0; t < step_t; ++t) {
+        float decay0 = __expf(gb[(int64_t)t * H + h]);
+        for (int hh = 0; hh < NH; ++hh) {
+            const __nv_bfloat16* k_vec = kb + (((int64_t)t * H + h) * NH + hh) * 128;
+            int i0 = threadIdx.x;
+            int i1 = threadIdx.x + 64;
+            float k0 = __bfloat162float(k_vec[i0]);
+            float k1 = __bfloat162float(k_vec[i1]);
+            s_vec[i0] = k0;
+            s_vec[i1] = k1;
+            float sq = warp_reduce_sum(fmaf(k0, k0, k1 * k1));
+            if (lane == 0) s_norm[wid] = sq;
+            __syncthreads();
+            float inv_k = rsqrtf(s_norm[0] + s_norm[1] + 1e-6f);
+            s_vec[i0] = k0 * inv_k;
+            s_vec[i1] = k1 * inv_k;
+            __syncthreads();
+
+            float b_val = betab[((int64_t)t * H + h) * NH + hh];
+            float v_val = __bfloat162float(vb[(((int64_t)t * H + h) * NH + hh) * 64 + dv]);
+
+            float sk = 0.0f;
+            if (hh == 0) {
+                #pragma unroll
+                for (int d = 0; d < 64; ++d) {
+                    rS[d] *= decay0;
+                    sk = fmaf(rS[d], s_vec[d_base + d], sk);
+                }
+            } else {
+                #pragma unroll
+                for (int d = 0; d < 64; ++d) {
+                    sk = fmaf(rS[d], s_vec[d_base + d], sk);
+                }
+            }
+            s_red[wid][lane] = sk;
+            __syncthreads();
+            float sk_tot = s_red[0][lane] + s_red[1][lane];
+            float delta = b_val * (v_val - sk_tot);
+            #pragma unroll
+            for (int d = 0; d < 64; ++d) {
+                rS[d] = fmaf(s_vec[d_base + d], delta, rS[d]);
+            }
+            __syncthreads();
+        }
+
+        const __nv_bfloat16* q_vec = qb + ((int64_t)t * H + h) * 128;
+        int i0 = threadIdx.x;
+        int i1 = threadIdx.x + 64;
+        float q0 = __bfloat162float(q_vec[i0]);
+        float q1 = __bfloat162float(q_vec[i1]);
+        float qsq = warp_reduce_sum(fmaf(q0, q0, q1 * q1));
+        if (lane == 0) s_norm[wid] = qsq;
+        __syncthreads();
+        float inv_q = rsqrtf(s_norm[0] + s_norm[1] + 1e-6f) * 0.08838834764831845f;
+        s_vec[i0] = q0 * inv_q;
+        s_vec[i1] = q1 * inv_q;
+        __syncthreads();
+
+        float o_val = 0.0f;
+        #pragma unroll
+        for (int d = 0; d < 64; ++d) {
+            o_val = fmaf(rS[d], s_vec[d_base + d], o_val);
+        }
+        s_red[wid][lane] = o_val;
+        __syncthreads();
+        if (wid == 0) {
+            outb[((int64_t)t * H + h) * 64 + dv] = __float2bfloat16(s_red[0][lane] + s_red[1][lane]);
+        }
+        __syncthreads();
+
+        if (state_hist) {
+            float* H_col = state_hist + (((int64_t)t * H + h) * (128 * 64)) + d_base * 64 + dv;
+            #pragma unroll
+            for (int d = 0; d < 64; ++d) {
+                H_col[d * 64] = rS[d];
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int d = 0; d < 64; ++d) {
+        S_col[d * 64] = rS[d];
+    }
+}
+
+__global__ void nemo_kv_write_batched_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,         // [B, step_t, D]
+    __nv_bfloat16* const* __restrict__ cache_ptrs, // [B] -> [max_ctx, D]
+    const int32_t* __restrict__ seq_starts,        // [B]
+    int B, int step_t, int D
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    int64_t total = (int64_t)step_t * D;
+    if (idx >= total || b >= B) return;
+    int t = (int)(idx / D);
+    int d = (int)(idx - (int64_t)t * D);
+    int pos = seq_starts[b] + t;
+    cache_ptrs[b][(int64_t)pos * D + d] = src[((int64_t)b * step_t + t) * D + d];
+}
+
+// Zero-barrier 1-warp-per-head uint4 NoPE Sparse MQA for B concurrent slots x step_t tokens:
+// Grid = (HQ=16, step_t, B), Block = 32.
+__global__ void nemo_dsa_mqa_attn_batched_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q,                 // [B, step_t, HQ, 256]
+    const __nv_bfloat16* const* __restrict__ k_ptrs,     // [B] -> [max_ctx, 256]
+    const __nv_bfloat16* const* __restrict__ v_ptrs,     // [B] -> [max_ctx, 256]
+    const int32_t* __restrict__ seq_starts,              // [B]
+    const int32_t* __restrict__ topk_indices,            // optional [B * step_t, topk]
+    const int32_t* __restrict__ use_topk_flags,          // [B] (1 if slot b uses topk_indices)
+    __nv_bfloat16* __restrict__ out,                     // [B, step_t, HQ, 256]
+    int B, int step_t, int HQ, int D, int topk, float scale
+) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int b = blockIdx.z;
+    int lane = threadIdx.x;
+    if (h >= HQ || t >= step_t || b >= B) return;
+
+    int q_pos = seq_starts[b] + t;
+    int kv_len = q_pos + 1;
+    int use_topk = (topk_indices != nullptr && use_topk_flags != nullptr && use_topk_flags[b] != 0 && kv_len > topk);
+    int num_keys = use_topk ? topk : kv_len;
+
+    const __nv_bfloat16* k_cache = k_ptrs[b];
+    const __nv_bfloat16* v_cache = v_ptrs[b];
+    int flat_t = b * step_t + t;
+    const __nv_bfloat16* q_row = q + ((int64_t)flat_t * HQ + h) * D;
+    const int32_t* tk_row = use_topk ? (topk_indices + (int64_t)flat_t * topk) : nullptr;
+
+    uint4 qv = reinterpret_cast<const uint4*>(q_row)[lane];
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float rq[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(q2[i]);
+        rq[2 * i + 0] = f.x;
+        rq[2 * i + 1] = f.y;
+    }
+
+    float ro[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float running_max = -1e30f;
+    float running_sum = 0.0f;
+
+    for (int idx = 0; idx < num_keys; ++idx) {
+        int pos = use_topk ? tk_row[idx] : idx;
+        if (pos < 0 || pos > q_pos) continue;
+
+        uint4 kv = reinterpret_cast<const uint4*>(k_cache + (int64_t)pos * D)[lane];
+        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&kv);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 kf = __bfloat1622float2(k2[i]);
+            dot = fmaf(rq[2 * i + 0], kf.x, fmaf(rq[2 * i + 1], kf.y, dot));
+        }
+        dot = warp_reduce_sum(dot) * scale;
+
+        float new_max = fmaxf(running_max, dot);
+        float exp_old = (running_sum > 0.0f) ? __expf(running_max - new_max) : 0.0f;
+        float exp_cur = __expf(dot - new_max);
+        running_sum = running_sum * exp_old + exp_cur;
+        running_max = new_max;
+
+        uint4 vv = reinterpret_cast<const uint4*>(v_cache + (int64_t)pos * D)[lane];
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 vf = __bfloat1622float2(v2[i]);
+            ro[2 * i + 0] = fmaf(exp_cur, vf.x, ro[2 * i + 0] * exp_old);
+            ro[2 * i + 1] = fmaf(exp_cur, vf.y, ro[2 * i + 1] * exp_old);
+        }
+    }
+
+    float inv = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+    __nv_bfloat162 out2[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out2[i] = __floats2bfloat162_rn(ro[2 * i + 0] * inv, ro[2 * i + 1] * inv);
+    }
+    reinterpret_cast<uint4*>(out + ((int64_t)flat_t * HQ + h) * D)[lane] = *reinterpret_cast<const uint4*>(out2);
+}
+
+// ============================================================================
 // C FFI Launchers
 // ============================================================================
 extern "C" {
@@ -1937,6 +2210,49 @@ void launch_nemo_concat_2x_bf16(const void* a, const void* b, void* dst, int T, 
     int blocks = (int)((total + 255) / 256);
     nemo_concat_2x_bf16_kernel<<<blocks, 256, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)a, (const __nv_bfloat16*)b, (__nv_bfloat16*)dst, T, D);
+}
+
+void launch_nemo_causal_conv1d_silu_batched(
+    void* x, void* const* state_ptrs, void* const* hist_ptrs, const void* w,
+    int B, int step_t, int C
+) {
+    dim3 grid((C + 255) / 256, B);
+    nemo_causal_conv1d_silu_batched_kernel<<<grid, 256, 0, tortoise_get_stream()>>>(
+        (__nv_bfloat16*)x, (__nv_bfloat16* const*)state_ptrs, (__nv_bfloat16* const*)hist_ptrs,
+        (const __nv_bfloat16*)w, B, step_t, C);
+}
+
+void launch_nemo_gdp_recurrent_batched(
+    const void* q, const void* k, const void* v,
+    const float* g, const float* beta,
+    float* const* state_ptrs, float* const* hist_ptrs, void* out,
+    int B, int step_t, int H, int NH
+) {
+    dim3 grid(H, 2, B);
+    nemo_gdp_recurrent_batched_d128v64_kernel<<<grid, 64, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v,
+        g, beta, state_ptrs, hist_ptrs, (__nv_bfloat16*)out, B, step_t, H, NH);
+}
+
+void launch_nemo_kv_write_batched_bf16(
+    const void* src, void* const* cache_ptrs, const int32_t* seq_starts,
+    int B, int step_t, int D
+) {
+    int64_t total = (int64_t)step_t * D;
+    dim3 grid((int)((total + 255) / 256), B);
+    nemo_kv_write_batched_bf16_kernel<<<grid, 256, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)src, (__nv_bfloat16* const*)cache_ptrs, seq_starts, B, step_t, D);
+}
+
+void launch_nemo_dsa_mqa_attn_batched_bf16(
+    const void* q, const void* const* k_ptrs, const void* const* v_ptrs,
+    const int32_t* seq_starts, const int32_t* topk_indices, const int32_t* use_topk_flags,
+    void* out, int B, int step_t, int HQ, int D, int topk, float scale
+) {
+    dim3 grid(HQ, step_t, B);
+    nemo_dsa_mqa_attn_batched_bf16_kernel<<<grid, 32, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16* const*)k_ptrs, (const __nv_bfloat16* const*)v_ptrs,
+        seq_starts, topk_indices, use_topk_flags, (__nv_bfloat16*)out, B, step_t, HQ, D, topk, scale);
 }
 
 } // extern "C"
