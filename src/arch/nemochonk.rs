@@ -2179,6 +2179,82 @@ impl NemoChonkModel {
         Ok(())
     }
 
+    /// Batched projection-only MTP KV append for `B` active slots in a single pass over
+    /// `mtp_linear`, `wk`, `wv`. Keeps MTP KV synchronized during `B >= 3` plain decode
+    /// without paying `B` separate weight reads per step.
+    pub fn prefill_mtp_kv_batched(
+        &self,
+        cublas: &CublasHandle,
+        caches: &mut [&mut NemoSessionCache],
+        hiddens: &[&DeviceBuf],
+        ws: &NemoWorkspace,
+        next_tokens: &[i32],
+    ) -> Result<()> {
+        let Some(mtp) = &self.weights.mtp else {
+            return Ok(());
+        };
+        let b_cnt = caches.len();
+        if b_cnt == 0 || b_cnt > ws.max_t {
+            return Ok(());
+        }
+        let cfg = &self.weights.config;
+        let d = cfg.dim as i32;
+        let d_bytes = cfg.dim * 2;
+        let hd = cfg.head_dim as i32;
+        let bi = b_cnt as i32;
+        let eps = cfg.norm_eps;
+
+        let mut ptrs_u64: Vec<u64> = Vec::with_capacity(2 * b_cnt);
+        let mut seq_starts: Vec<i32> = Vec::with_capacity(b_cnt);
+        for c in caches.iter() {
+            ptrs_u64.push(c.mtp_k.as_ptr() as u64);
+            seq_starts.push(c.mtp_seq_len.min(c.max_ctx - 1) as i32);
+        }
+        for c in caches.iter() {
+            ptrs_u64.push(c.mtp_v.as_ptr() as u64);
+        }
+        ws.batch_ptrs.copy_from_host_async(unsafe {
+            std::slice::from_raw_parts(ptrs_u64.as_ptr() as *const u8, ptrs_u64.len() * 8)
+        })?;
+        ws.batch_seq_starts.copy_from_host_async(unsafe {
+            std::slice::from_raw_parts(seq_starts.as_ptr() as *const u8, b_cnt * 4)
+        })?;
+        ws.d_token_ids.copy_from_host_async(unsafe {
+            std::slice::from_raw_parts(next_tokens.as_ptr() as *const u8, b_cnt * 4)
+        })?;
+        for (b, h) in hiddens.iter().enumerate() {
+            unsafe {
+                let dst = ws.sub_out.as_mut_u8_ptr().add(b * d_bytes) as *mut std::ffi::c_void;
+                h.copy_to_raw_device(dst, d_bytes)?;
+            }
+        }
+        unsafe {
+            launch_embed_lookup_bf16(ws.d_token_ids.as_i32_ptr(), self.weights.tok_embeddings.as_ptr(), ws.emb.as_mut_ptr(), bi, d);
+            launch_rmsnorm_plain_bf16(ws.emb.as_ptr(), mtp.mtp_norm_e.as_ptr(), ws.mtp_e_norm.as_mut_ptr(), bi, d, eps);
+            launch_rmsnorm_plain_bf16(ws.sub_out.as_ptr(), mtp.mtp_norm_h.as_ptr(), ws.mtp_h_norm.as_mut_ptr(), bi, d, eps);
+            launch_nemo_concat_2x_bf16(ws.mtp_e_norm.as_ptr(), ws.mtp_h_norm.as_ptr(), ws.mtp_cat.as_mut_ptr(), bi, d);
+        }
+        cublas.linear_weight_nt(bi, &mtp.mtp_linear, ws.mtp_cat.as_ptr(), ws.mtp_h.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        unsafe {
+            launch_rmsnorm_plain_bf16(ws.mtp_h.as_ptr(), mtp.attn_norm.as_ptr(), ws.normed.as_mut_ptr(), bi, d, eps);
+        }
+        cublas.linear_weight_nt(bi, &mtp.wk, ws.normed.as_ptr(), ws.dsa_k.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        cublas.linear_weight_nt(bi, &mtp.wv, ws.normed.as_ptr(), ws.dsa_v.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        unsafe {
+            let pbase = ws.batch_ptrs.as_ptr() as *const *mut std::ffi::c_void;
+            let mk_p = pbase;
+            let mv_p = pbase.add(b_cnt);
+            launch_nemo_kv_write_batched_bf16(ws.dsa_k.as_ptr(), mk_p, ws.batch_seq_starts.as_i32_ptr(), bi, 1, hd);
+            launch_nemo_kv_write_batched_bf16(ws.dsa_v.as_ptr(), mv_p, ws.batch_seq_starts.as_i32_ptr(), bi, 1, hd);
+        }
+        for c in caches.iter_mut() {
+            if c.mtp_seq_len < c.max_ctx {
+                c.mtp_seq_len += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Draft `k` speculative tokens using native `mtp_layers.0` starting from `(start_token, ws.last_hidden)`.
     pub fn draft_mtp_k(
         &self,

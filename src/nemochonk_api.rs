@@ -117,7 +117,8 @@ fn estimate_snapshot_bytes(seq_len: usize) -> usize {
 
 /// Evict LRU turn-prefix entries and verify live GPU VRAM headroom before allocating a snapshot.
 /// Returns `true` iff it is safe to allocate a snapshot of `seq_len` tokens without exceeding
-/// `max_bytes` or risking a GPU OOM.
+/// `max_bytes` or risking a GPU OOM. Never evicts anything if the external VRAM shortfall is
+/// already larger than the entire `turn_cache` (e.g. OS page cache growth on unified memory).
 fn prepare_turn_prefix_budget(
     turn_cache: &mut Vec<PrefixEntry>,
     seq_len: usize,
@@ -128,6 +129,13 @@ fn prepare_turn_prefix_budget(
         return false;
     }
     let need_vram = est_new_bytes.saturating_add(MIN_VRAM_HEADROOM_BYTES);
+    let cache_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
+    if let Ok((free, _)) = crate::cuda::mem_get_info() {
+        let vram_deficit = need_vram.saturating_sub(free);
+        if vram_deficit > cache_bytes {
+            return false;
+        }
+    }
     loop {
         let total_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
         let vram_ok = crate::cuda::mem_get_info()
@@ -439,30 +447,27 @@ fn finish_slot_req(
             && r.fed_tokens.len() >= MIN_TURN_PREFIX_TOKENS
             && prepare_turn_prefix_budget(turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes)
         {
-            if let Ok(snap) = slot.cache.snapshot() {
-                let mut lh_host = vec![0u8; slot.last_hidden.len_bytes()];
-                let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
-                    Some(lh_host)
-                } else {
-                    None
-                };
-                *tick += 1;
-                let n_tok = r.fed_tokens.len();
-                insert_turn_prefix(
-                    turn_prefix_cache,
-                    r.fed_tokens,
-                    snap,
-                    lh_opt,
-                    None,
-                    *tick,
-                    max_turn_prefix_bytes,
-                );
-                tracing::debug!(
-                    "NemoChonk [slot {}] saved turn prefix ({} tokens, cache entries={})",
-                    slot.id,
-                    n_tok,
-                    turn_prefix_cache.len()
-                );
+            let mut lh_host = vec![0u8; slot.last_hidden.len_bytes()];
+            if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                if let Ok(snap) = slot.cache.snapshot() {
+                    *tick += 1;
+                    let n_tok = r.fed_tokens.len();
+                    insert_turn_prefix(
+                        turn_prefix_cache,
+                        r.fed_tokens,
+                        snap,
+                        Some(lh_host),
+                        None,
+                        *tick,
+                        max_turn_prefix_bytes,
+                    );
+                    tracing::debug!(
+                        "NemoChonk [slot {}] saved turn prefix ({} tokens, cache entries={})",
+                        slot.id,
+                        n_tok,
+                        turn_prefix_cache.len()
+                    );
+                }
             }
         }
         let dec_s = r.dec_t0.elapsed().as_secs_f64();
@@ -557,6 +562,10 @@ fn run_scheduler_loop(
         }
 
         // 2. Admit queued jobs into free slots (with instant prefix cache restore)
+        let n_decoding_before_admit = slots
+            .iter()
+            .filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false))
+            .count();
         for slot in slots.iter_mut() {
             if slot.req.is_some() {
                 continue;
@@ -734,7 +743,7 @@ fn run_scheduler_loop(
                     ttft_ms,
                 });
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, false);
+                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_before_admit > 0);
                 }
                 continue;
             }
@@ -761,6 +770,10 @@ fn run_scheduler_loop(
 
         // 3. Advance prefill by 1 chunk for any prefilling slot(s)
         let mut did_prefill = false;
+        let n_decoding_during_prefill = slots
+            .iter()
+            .filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false))
+            .count();
         for slot in slots.iter_mut() {
             let need_prefill = slot.req.as_ref().map(|r| !r.prefill_done).unwrap_or(false);
             if !need_prefill {
@@ -819,22 +832,19 @@ fn run_scheduler_loop(
             }
             if save_now {
                 let _ = model.extract_chunk_last_hidden(&ws, end - off, &slot.last_hidden);
-                if let Ok(snap) = slot.cache.snapshot() {
-                    let mut lh_host = vec![0u8; d_bytes];
-                    let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
-                        Some(lh_host)
-                    } else {
-                        None
-                    };
-                    let r = slot.req.as_ref().unwrap();
-                    tick += 1;
-                    insert_system_prefix(
-                        &mut sys_prefix_cache,
-                        r.prompt_ids[..end].to_vec(),
-                        snap,
-                        lh_opt,
-                        tick,
-                    );
+                let mut lh_host = vec![0u8; d_bytes];
+                if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                    if let Ok(snap) = slot.cache.snapshot() {
+                        let r = slot.req.as_ref().unwrap();
+                        tick += 1;
+                        insert_system_prefix(
+                            &mut sys_prefix_cache,
+                            r.prompt_ids[..end].to_vec(),
+                            snap,
+                            Some(lh_host),
+                            tick,
+                        );
+                    }
                 }
                 if end < total {
                     let next_tok = slot.req.as_ref().unwrap().prompt_ids[end];
@@ -861,29 +871,29 @@ fn run_scheduler_loop(
                         Ok(tok) => {
                             r.fed_tokens = r.prompt_ids.clone();
                             // Cache full prompt prefix (with last_hidden + first_tok for instant exact replay)
+                            let other_decoding = n_decoding_during_prefill > 0;
+                            let contended_huge_prompt = other_decoding && total > MAX_CONTENDED_TURN_SNAP_TOKENS;
                             if prefix_cache_enabled
+                                && !contended_huge_prompt
                                 && total >= MIN_TURN_PREFIX_TOKENS
                                 && total.saturating_sub(cached) >= MIN_TURN_PREFIX_TOKENS
                                 && slot.cache.seq_len == total
                                 && prepare_turn_prefix_budget(&mut turn_prefix_cache, total, max_turn_prefix_bytes)
                             {
-                                if let Ok(snap) = slot.cache.snapshot() {
-                                    let mut lh_host = vec![0u8; d_bytes];
-                                    let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
-                                        Some(lh_host)
-                                    } else {
-                                        None
-                                    };
-                                    tick += 1;
-                                    insert_turn_prefix(
-                                        &mut turn_prefix_cache,
-                                        r.prompt_ids.clone(),
-                                        snap,
-                                        lh_opt,
-                                        Some(tok),
-                                        tick,
-                                        max_turn_prefix_bytes,
-                                    );
+                                let mut lh_host = vec![0u8; d_bytes];
+                                if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                                    if let Ok(snap) = slot.cache.snapshot() {
+                                        tick += 1;
+                                        insert_turn_prefix(
+                                            &mut turn_prefix_cache,
+                                            r.prompt_ids.clone(),
+                                            snap,
+                                            Some(lh_host),
+                                            Some(tok),
+                                            tick,
+                                            max_turn_prefix_bytes,
+                                        );
+                                    }
                                 }
                             }
                             r.ttft_ms = r.req_t0.elapsed().as_secs_f64() * 1000.0;
@@ -914,7 +924,7 @@ fn run_scheduler_loop(
                 }
             }
             if let Some(fr) = finish_reason {
-                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, false);
+                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0);
             }
         }
         if did_prefill {
@@ -1112,20 +1122,30 @@ fn run_scheduler_loop(
             telemetry.record_decode_tokens(total_emitted);
             telemetry.record_spec_round(total_emitted, total_drafted);
         } else {
-            // Keep MTP KV synchronized during B >= 3 plain decode so turn-end snapshots and
-            // B >= 3 -> B <= 2 transitions never suffer an MTP KV gap.
+            // Keep MTP KV synchronized during B >= 3 plain decode in ONE batched pass over
+            // mtp_linear/wk/wv so turn-end snapshots and B >= 3 -> B <= 2 transitions stay aligned
+            // without paying B separate weight reads per step.
             if use_mtp_cfg {
+                let mut mtp_caches: Vec<&mut NemoSessionCache> = Vec::with_capacity(b_cnt);
+                let mut mtp_hiddens: Vec<&DeviceBuf> = Vec::with_capacity(b_cnt);
+                let mut mtp_toks: Vec<i32> = Vec::with_capacity(b_cnt);
                 for (b, &si) in active_idxs.iter().enumerate() {
-                    let slot = &mut slots[si];
-                    if slot.cache.mtp_seq_len + 1 == slot.cache.seq_len {
-                        let _ = model.prefill_mtp_kv_one(
-                            &cublas,
-                            &mut slot.cache,
-                            &ws,
-                            &slot.last_hidden,
-                            start_toks[b],
-                        );
+                    if slots[si].cache.mtp_seq_len + 1 == slots[si].cache.seq_len {
+                        let c_ptr = &mut slots[si].cache as *mut NemoSessionCache;
+                        let h_ptr = &slots[si].last_hidden as *const DeviceBuf;
+                        mtp_caches.push(unsafe { &mut *c_ptr });
+                        mtp_hiddens.push(unsafe { &*h_ptr });
+                        mtp_toks.push(start_toks[b]);
                     }
+                }
+                if !mtp_caches.is_empty() {
+                    let _ = model.prefill_mtp_kv_batched(
+                        &cublas,
+                        &mut mtp_caches,
+                        &mtp_hiddens,
+                        &ws,
+                        &mtp_toks,
+                    );
                 }
             }
             // Plain batched T=1 per active slot (B tokens in 1 forward pass!)
