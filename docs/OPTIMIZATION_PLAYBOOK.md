@@ -100,35 +100,29 @@ Every LLM inference workload falls into one of two regimes:
 - **CUDA-Graphed Batched Verify & Rollback:** Capture the decode + verify + rollback path into persistent CUDA Graphs with GPU-side `d_n_accept` early-exit to eliminate host launch overhead.
 - **Sampling correctness:** Greedy verify is trivially exact. With temperature sampling, use proper speculative *rejection sampling* (accept with `min(1, p_target / p_draft)`, resample from the normalized residual on rejection) — otherwise the output distribution silently changes.
 
-#### How Native MTP Works (Sequential Draft Rollout + Zero-Rollback Verify)
+#### How Native MTP Works (Sequential Draft Rollout)
 
-Built into the target checkpoint (e.g., `NemoChonk-Nano-95B`): a single lightweight MTP layer rolls out `K` draft tokens sequentially (`K = 2` default on GB10), then the full target model verifies all `K + 1` tokens in **one parallel pass**.
+Built into the checkpoint (e.g., `NemoChonk-Nano-95B`): one lightweight MTP layer rolls out `K` draft tokens sequentially (`K = 2` default), then the target model verifies all `K + 1` tokens in one parallel pass.
 
 ```mermaid
 flowchart LR
-    T0["Target Output: token t0 + hidden h0"] --> M1["MTP Head Step 1 (uses prompt-prefilled KV)"]
-    M1 -->|"draft d1, h1"| M2["MTP Head Step 2 (autoregressive)"]
-    M2 -->|"draft d2"| V["Target Parallel Verify: [t0, d1, d2] (T = 3, snapshots SSM/conv per pos)"]
-    V --> C{"Match vs target logits?"}
-    C -->|"All match"| A1["Accept 3 tokens (t0, d1, d2 + bonus t3)"]
-    C -->|"Mismatch at pos p"| A2["Accept p+1 tokens + 1-launch GPU restore of SSM/conv[p]"]
-    A1 --> T0
-    A2 --> T0
+    T["Target (t0, h0)"] --> D["MTP Head x K (d1..dK)"]
+    D --> V["Target Verify (T = K+1)"]
+    V --> A["Accept 1..K+1 + Restore"]
+    A --> T
 ```
 
-#### How DFlash2 Works (Single-Pass Parallel Block-Diffusion Draft + Target Verify)
+#### How DFlash2 Works (Parallel Block-Diffusion Draft)
 
-An external lightweight block-diffusion drafter (used on `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`): instead of drafting one token at a time, DFlash2 ingests multi-layer hidden context from the target model and predicts the **entire block of `K` draft tokens in one parallel forward pass**.
+External lightweight drafter (used on `Qwen4` and `Flash-Next`): ingests multi-layer target features and predicts all `K` draft tokens in **one parallel forward pass** (optionally paired with CPU Suffix Automaton).
 
 ```mermaid
 flowchart LR
-    H["Target Multi-Layer Hidden Features (h_ctx)"] --> ING["DFlash2 Context Ingest (updates drafter KV)"]
-    ING --> DIF["DFlash2 Parallel Block Draft: [t0, MASK..MASK] -> [d1..dK] in 1 pass"]
-    SUF["CPU Suffix Automaton (optional zero-cost match)"] -.->|"longer prefix match"| VER
-    DIF -->|"K draft tokens"| VER["Target Parallel Verify: [t0, d1..dK] (CUDA-graphed)"]
-    VER --> CHK{"Accept prefix (GPU d_n_accept)"}
-    CHK -->|"Accepted 1..K+1 tokens"| RB["CUDA-Graphed Rollback (early-exit if all accepted)"]
-    RB --> H
+    T["Target Features (h_ctx)"] --> D["DFlash2 1-Pass Block (d1..dK)"]
+    S["CPU Suffix (optional)"] -.-> V
+    D --> V["Target Verify (CUDA Graph)"]
+    V --> A["Accept 1..K+1 + Rollback"]
+    A --> T
 ```
 
 ### Concurrency-Aware Speculation (The MoE Scaling Law)
