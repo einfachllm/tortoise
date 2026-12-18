@@ -713,9 +713,9 @@ pub struct NemoWorkspace {
     pub dsa_idx_k_raw: DeviceBuf,    // [max_t, 128] BF16
     pub dsa_idx_k_norm: DeviceBuf,   // [max_t, 128] BF16
     pub dsa_idx_w: DeviceBuf,        // [max_t, 4] BF16
-    pub dsa_idx_scores: DeviceBuf,   // [max_t, max_ctx_scores] F32
+    pub dsa_idx_scores: DeviceBuf,   // [max_t, 135168] F32 (total idx_scores_elems floats)
     pub dsa_topk_ids: DeviceBuf,     // [max_t, 2048] i32
-    pub idx_scores_cap: usize,
+    pub idx_scores_elems: usize,
     // FFN / MoE scratch
     pub ffn_mid: DeviceBuf,          // [max_t, hidden_dim] BF16
     pub router_logits: DeviceBuf,    // [max_t, 512] F32
@@ -793,7 +793,7 @@ impl NemoWorkspace {
             dsa_idx_w: DeviceBuf::alloc(max_t * cfg.dsa.n_heads * 2)?,
             dsa_idx_scores: DeviceBuf::alloc(max_t * 135168 * 4)?,
             dsa_topk_ids: DeviceBuf::alloc(max_t * cfg.dsa.topk * 4)?,
-            idx_scores_cap: 135168,
+            idx_scores_elems: max_t * 135168,
             ffn_mid: DeviceBuf::alloc(max_t * cfg.hidden_dim * 2)?,
             router_logits: DeviceBuf::alloc(max_t * e * 4)?,
             router_bias_f32: DeviceBuf::alloc(e * 4)?,
@@ -1056,7 +1056,7 @@ impl NemoChonkModel {
                         );
                     }
                     let seq_end = cache.seq_len + t;
-                    let topk_ptr = if seq_end > cfg.dsa.topk && seq_end <= ws.idx_scores_cap {
+                    let topk_ptr = if seq_end > cfg.dsa.topk && t.saturating_mul(seq_end) <= ws.idx_scores_elems {
                         let w_scale = ((cfg.dsa.n_heads * cfg.dsa.head_dim) as f32).powf(-0.5);
                         unsafe {
                             launch_nemo_layernorm_affine(
@@ -1429,7 +1429,7 @@ impl NemoChonkModel {
             .iter()
             .map(|c| {
                 let se = c.seq_len + step_t;
-                if se > cfg.dsa.topk && se <= ws.idx_scores_cap { 1 } else { 0 }
+                if se > cfg.dsa.topk && t_tot.saturating_mul(se) <= ws.idx_scores_elems { 1 } else { 0 }
             })
             .collect();
         let any_topk = use_topk_flags.iter().any(|&f| f != 0);
