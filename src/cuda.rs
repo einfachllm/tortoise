@@ -627,6 +627,30 @@ extern "C" {
         accum_f32_scratch: *mut f32,
         t: i32, topk: i32, n: i32, k: i32,
     );
+    pub fn launch_nemo_mxfp4_moe_batched_prefill(
+        x_latent: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        w1_fp4: *const u8, w1_scale: *const u8,
+        w2_fp4: *const u8, w2_scale: *const u8,
+        h_mid: *mut c_void, out_latent: *mut c_void,
+        expert_counts: *mut i32, expert_offsets: *mut i32, sorted_ts: *mut i32,
+        accum_f32_scratch: *mut f32,
+        t: i32, e: i32, topk: i32, e_hid: i32, lat: i32, clamp_scale: f32,
+    );
+    pub fn launch_nemo_moe_bucket_experts(
+        topk_ids: *const i32, expert_counts: *mut i32, expert_offsets: *mut i32, sorted_ts: *mut i32,
+        m_tot: i32, e: i32,
+    );
+    pub fn launch_nemo_dequant_mxfp4_to_bf16(
+        w_fp4: *const u8, w_scale: *const u8, dst_bf16: *mut c_void, n: i32, k: i32,
+    );
+    pub fn launch_nemo_gather_rows_bf16(
+        src: *const c_void, sorted_ts: *const i32, dst: *mut c_void, cnt: i32, d: i32, div_topk: i32,
+    );
+    pub fn launch_nemo_scatter_add_weighted_f32(
+        src_bf16: *const c_void, sorted_ts: *const i32, topk_weights: *const f32,
+        dst_f32: *mut f32, cnt: i32, d: i32, topk: i32,
+    );
+    pub fn launch_nemo_f32_to_bf16(src: *const f32, dst_bf16: *mut c_void, n: i32);
     pub fn launch_nemo_sigmoid_bias_topk(
         logits: *const f32, bias: *const f32, topk_ids: *mut i32, topk_weights: *mut f32,
         t: i32, e: i32, topk: i32, routed_scale: f32,
@@ -665,6 +689,10 @@ extern "C" {
     pub fn launch_nemo_dsa_topk_select(
         scores: *const f32, topk_out: *mut i32, t: i32, seq_start: i32, seq_len_stride: i32, k: i32,
     );
+    pub fn launch_nemo_split_qkvz_bf16(
+        qkvz: *const c_void, q: *mut c_void, k: *mut c_void, v: *mut c_void, z: *mut c_void,
+        t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
+    );
     pub fn launch_nemo_concat_2x_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, t: i32, d: i32);
 }
 
@@ -680,6 +708,14 @@ pub fn sync() -> Result<()> {
     let err = unsafe { cuda_sync() };
     if err != 0 {
         bail!("cudaStreamSynchronize failed: {}", err);
+    }
+    Ok(())
+}
+
+pub fn memset_zero(dst: *mut c_void, bytes: usize) -> Result<()> {
+    let err = unsafe { cuda_memset_zero(dst, bytes) };
+    if err != 0 {
+        bail!("cuda_memset_zero failed: {}", err);
     }
     Ok(())
 }

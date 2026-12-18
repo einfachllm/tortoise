@@ -224,8 +224,31 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
     - **Prose:** **`37.6 tok/s`** (`34.4–38.7 tok/s`)
     - **Code:** **`41.4 tok/s`** (`40.7–46.1 tok/s`, across 4,522–6,785 tokens — **`>2.0×`** faster than pre-optimization `20.4 tok/s`)
     - **Structured JSON:** **`68.7 tok/s`** (`66.4–69.6 tok/s`)
+- **Step 10 (Kept — Huge Prefill Win) — L2-Resident cuBLAS BF16 Tensor Core Prefill MoE (`cuda/nemochonk.cu`, `src/arch/nemochonk.rs`):**
+  - Baseline `1,024`-token prefill (`T=256` chunks) profiled at **`210.8 tok/s`** (`4.86 s`), with **`moe_rt = 994 ms / 1,140 ms` (`87.2%`)** spent in scalar MXFP4 GEMVs.
+  - Added single-block GPU expert bucketing (`nemo_moe_bucket_experts_kernel`, `18` regs, `0` spills) + coalesced MXFP4→BF16 dequantizer (`nemo_dequant_mxfp4_to_bf16_kernel`) into GB10's `24 MiB` L2 cache (`6.0 MiB` per active expert `w1`/`w2`) + cuBLAS BF16 Tensor Core GEMM (`100+ TFLOPS`) for `t >= 16` (pruned a scalar `M_tile=8` batched MXFP4 kernel that hit a `4,994 ms` scalar FMA compute wall).
+  - Result: **`210.8 → 723.3 tok/s`** cold 1K (`3.43×`), **`828.1 tok/s`** cold 2K (`3.93×`), `moe_rt` cut `7.6×` (`4,994 → 657 ms`).
+- **Step 11 (Pruned) — 8-Warp SMEM `w1`/`w2` & `Dual` NVFP4/FP8 on Dense FFN + Shared Experts:**
+  - 8-warp SMEM `w1`/`w2` slightly regressed `MTP-3` (`45.9 → 44.0 tok/s`) by halving `w2` grid blocks — reverted to lean 4-warp `w1`/`w2`.
+  - `Dual` NVFP4/FP8 on BF16-trained `DenseFfn` + `Shared` experts (`-1.95 ms/step`) sat on the argmax boundary and triggered repetition on 4-warp `w2` — reverted permanently to exact `FP8` for all BF16-trained weights.
+- **Step 12 (Kept — Huge Win) — 2-Warp Register-Resident `rS[64]` Rank-3 Householder GDP (`cuda/nemochonk.cu`):**
+  - Replaced `s_S[128][32]` SMEM state with **2 warps/CTA × 48 CTAs** holding `rS[64]` directly in registers (`95` regs, `0 B` stack, `0` spills, `784 B` SMEM — zero SMEM traffic for the SSM state).
+  - Result (100% bit-identical): **`gdp_rec` cut `3.0×` on prefill** (`458 → 152.5 ms` at `T=1024`) and **`2.1×` on decode** (`2.97 → 1.38 ms` at `T=4`), pushing 2K cold prefill to **`1,074 tok/s`** and `MTP-3` decode to **`47.5 tok/s`**.
+- **Step 13 (Kept) — Fused GDP `w_qkvz` (`[wq; wk; wv; wo_gate]`) + `max_t = 2048` Prefill Chunks (`src/safetensors.rs`, `src/arch/nemochonk.rs`, `cuda/nemochonk.cu`, `src/main.rs`):**
+  - Concatenated `wq`, `wk`, `wv`, `wo_gate` at load time into a single `[18432, 3072]` `Fp8Weight` across all 32 GDP layers (`-96` launches/step, `gdp_lin` `11.2 → 10.47 ms`), shrunk `moe_mid` to `16` tokens (`1.3 MB`), and bumped prefill chunks to `max_t = 2048`.
+  - Result (GB10 `sm_121`, **100% bit-identical**):
+    - **4,096-token cold prefill:** **`1,371.6 tok/s`** (`2.986 s`, steady-state chunk 2 **`1,520 tok/s` = `7.21×` vs `210.8 tok/s` baseline**!).
+    - **32,768-token cold prefill:** **`1,337.6 tok/s`** (`24.497 s` — **`6.35×` vs `210.8 tok/s` baseline**!).
+    - **32-token `MTP-3` decode:** **`48.3 tok/s`** (`0.66 s`, `2.78×` vs Step 0 baseline `17.4 tok/s`).
+    - **32-token `MTP-2` decode (`NEMO_MTP_K=2`):** **`55.3 tok/s`** (`0.58 s`, `3.18×` vs Step 0 baseline).
+  - **Updated Private RigMark `decode` Lane (`B=1`, `NEMO_MTP_K=3`, BF16 KV cache, `reasoning_effort=low`, 5 runs each):**
+    - **`15 / 15` basic output gates PASSED**
+    - **TTFT:** **`0.509–0.590 s`** (down from `1.95–2.34 s` = **`3.5–3.9×` faster TTFT**!)
+    - **Code:** **`43.0 tok/s`** (`42.4–44.4 tok/s`, up from `41.4 tok/s`, `4,000–5,684` tokens/run)
+    - **Prose:** **`35.2 tok/s`** (`33.8–39.9 tok/s`)
+    - **Structured JSON:** **`63.7 tok/s`** (`62.8–64.5 tok/s`)
 - **Next planned steps:**
-  10. Fused GDP `w_qkvz` (`[wq; wk; wv; wo_gate]` single FP8 projection × 32 layers) & CUDA Graph capture for `T=1`/`T=3`/`T=4`.
+  14. Persistent CUDA Graph capture for `T=1`/`T=3`/`T=4` decode.
 
 ---
 

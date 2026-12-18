@@ -215,7 +215,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         let cublas = cuda::CublasHandle::new()?;
         let max_ctx = args.max_context.min(cfg.max_position_embeddings);
         let cache = crate::arch::nemochonk::NemoSessionCache::alloc(&cfg, max_ctx)?;
-        let ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, 256)?;
+        let ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, 2048)?;
         let mut inner = crate::nemochonk_api::NemoServerInner {
             model,
             cublas,
