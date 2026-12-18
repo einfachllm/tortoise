@@ -430,17 +430,15 @@ fn finish_slot_req(
     tick: &mut u64,
     max_turn_prefix_bytes: usize,
     other_decoding: bool,
+    prefix_cache_enabled: bool,
 ) {
     if let Some(r) = slot.req.take() {
-        let pc_on = std::env::var("TORTOISE_PREFIX_CACHE")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
         let gen_delta = r.fed_tokens.len().saturating_sub(r.prompt_ids.len());
         let worth_turn_snap = gen_delta >= MIN_TURN_DELTA_TOKENS
             || (gen_delta > 0 && r.prompt_ids.len() < MIN_TURN_PREFIX_TOKENS);
         let contended_huge = other_decoding && slot.cache.seq_len > MAX_CONTENDED_TURN_SNAP_TOKENS;
         // Save full conversation prefix (prompt + committed assistant tokens) for multi-turn reuse
-        if pc_on
+        if prefix_cache_enabled
             && worth_turn_snap
             && !contended_huge
             && r.fed_tokens.len() == slot.cache.seq_len
@@ -743,7 +741,7 @@ fn run_scheduler_loop(
                     ttft_ms,
                 });
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_before_admit > 0);
+                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_before_admit > 0, prefix_cache_enabled);
                 }
                 continue;
             }
@@ -924,7 +922,7 @@ fn run_scheduler_loop(
                 }
             }
             if let Some(fr) = finish_reason {
-                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0);
+                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0, prefix_cache_enabled);
             }
         }
         if did_prefill {
@@ -940,7 +938,7 @@ fn run_scheduler_loop(
         let n_active_dec = slots.iter().filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false)).count();
         for slot in slots.iter_mut() {
             if slot.req.as_ref().map(|r| r.tx.is_closed()).unwrap_or(false) {
-                finish_slot_req(slot, &telemetry, "stop", &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_active_dec > 1);
+                finish_slot_req(slot, &telemetry, "stop", &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_active_dec > 1, prefix_cache_enabled);
             }
         }
 
@@ -1115,7 +1113,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1, prefix_cache_enabled);
                 }
             }
 
@@ -1193,7 +1191,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1, prefix_cache_enabled);
                 }
             }
             telemetry.record_decode_tokens(b_cnt);

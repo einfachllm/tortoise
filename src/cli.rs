@@ -1275,6 +1275,8 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
 
         if ra.no_prefix_cache {
             unsafe { std::env::set_var("TORTOISE_PREFIX_CACHE", "0"); }
+        } else if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() && !cfg.prefix_cache {
+            unsafe { std::env::set_var("TORTOISE_PREFIX_CACHE", "0"); }
         }
 
         let serve = build_serve_args_for_dir(
@@ -1381,19 +1383,26 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                     let ans = prompter.ask("  Action [Enter]:", "")?;
                     match ans.to_ascii_lowercase().as_str() {
                         "" | "y" | "yes" | "s" | "start" => {
-                            unsafe {
-                                std::env::set_var(
-                                    "TORTOISE_PREFIX_CACHE",
-                                    if cfg.prefix_cache { "1" } else { "0" },
-                                );
+                            if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() {
+                                unsafe {
+                                    std::env::set_var(
+                                        "TORTOISE_PREFIX_CACHE",
+                                        if cfg.prefix_cache { "1" } else { "0" },
+                                    );
+                                }
                             }
+                            let (ctx_arg, slots_arg) = if spec.id == "decision" {
+                                (None, None)
+                            } else {
+                                (cfg.max_context, cfg.max_slots)
+                            };
                             let serve = build_serve_args_for_dir(
                                 dir,
                                 &cfg.models_dir,
                                 host,
                                 port,
-                                cfg.max_context,
-                                cfg.max_slots,
+                                ctx_arg,
+                                slots_arg,
                                 None,
                                 false,
                                 false,
@@ -1512,30 +1521,19 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             _ => None,
         };
 
-        // Step 3: Concurrent slots
-        let slot_presets: &[(&str, &str, Option<usize>)] = match chosen_spec.id {
-            "nemochonk" => &[
-                ("4 slots (default)", "balanced for 1M context on 128 GB", None),
-                ("1 slot (single user)", "lowest VRAM usage", Some(1)),
-                ("2 slots", "light concurrency", Some(2)),
-                ("8 slots (max)", "multi-agent throughput", Some(8)),
-            ],
-            _ => &[
-                ("8 slots (default)", "multi-agent ready", None),
-                ("1 slot (single user)", "lowest VRAM usage", Some(1)),
-                ("2 slots", "light concurrency", Some(2)),
-                ("4 slots", "balanced concurrency", Some(4)),
-            ],
-        };
+        // Step 3: Concurrent slots (direct count 1..=8 so typing "3" means 3 slots)
+        let def_slots_label = if chosen_spec.id == "nemochonk" { "4" } else { "8" };
         println!();
         println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
-        for (i, (label, detail, _)) in slot_presets.iter().enumerate() {
-            println!("    {}) {:<20} {}", i + 1, label, st.dim(detail));
-        }
-        let slot_choice = prompter.ask("  Choice [1]:", "1")?;
+        println!(
+            "    {}",
+            st.dim(&format!(
+                "Enter 1–8 (1 = lowest VRAM, 4 = balanced, 8 = max multi-agent; default: {def_slots_label})"
+            ))
+        );
+        let slot_choice = prompter.ask(&format!("  Slots [{def_slots_label}]:"), "")?;
         cfg.max_slots = match slot_choice.trim().parse::<usize>() {
-            Ok(idx) if idx >= 1 && idx <= slot_presets.len() => slot_presets[idx - 1].2,
-            Ok(custom) if (1..=8).contains(&custom) => Some(custom),
+            Ok(n) if (1..=8).contains(&n) => Some(n),
             _ => None,
         };
 
@@ -1669,15 +1667,21 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         }
     }
 
+    if chosen_spec.id == "decision" {
+        cfg.max_context = None;
+        cfg.max_slots = None;
+    }
     cfg.last_model = Some(chosen_spec.id.to_string());
     cfg.setup_completed = true;
     let _ = save_config(&cfg);
 
-    unsafe {
-        std::env::set_var(
-            "TORTOISE_PREFIX_CACHE",
-            if cfg.prefix_cache { "1" } else { "0" },
-        );
+    if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() {
+        unsafe {
+            std::env::set_var(
+                "TORTOISE_PREFIX_CACHE",
+                if cfg.prefix_cache { "1" } else { "0" },
+            );
+        }
     }
 
     let host = env_host.unwrap_or_else(|| cfg.host.clone());
