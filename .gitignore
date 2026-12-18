@@ -4,3 +4,5 @@
 *.model
 *.log
 .DS_Store
+docs/EXPERIMENTS.md
+docs/BATCHED_PREFILL_PLAN.md

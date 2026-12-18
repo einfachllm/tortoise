@@ -9,7 +9,7 @@ description: >-
 
 # Blackwell LLM Engine Optimization Skill (`sm_121` / `sm_120`)
 
-Use this runbook whenever optimizing prefill, decode, multi-stream concurrency, memory footprint, or bringing up a new model architecture in `qwen4-engine` (Tortoise). For concrete kernel patterns, quantization recipes, and pruned dead-ends, read [`docs/OPTIMIZATION_PLAYBOOK.md`](../../../docs/OPTIMIZATION_PLAYBOOK.md) and [`docs/EXPERIMENTS.md`](../../../docs/EXPERIMENTS.md).
+Use this runbook whenever optimizing prefill, decode, multi-stream concurrency, memory footprint, or bringing up a new model architecture in `qwen4-engine` (Tortoise). For concrete kernel patterns and quantization recipes, read [`docs/OPTIMIZATION_PLAYBOOK.md`](../../../docs/OPTIMIZATION_PLAYBOOK.md).
 
 ---
 
@@ -63,7 +63,7 @@ After **every** optimization step:
 1. **Build & Check Parity:** Verify 100% greedy output parity on `--selftest-prefill` (and zero `NaN`/`Inf`).
 2. **Measure Speed Delta:** Compare exact `ms/step`, `tok/s`, and `mtp_avg`/`df_avg`.
    - **Rule:** Gate decode changes on **both** `ms/step` AND speculative acceptance (`avg_accept`). A faster kernel with activation noise that drops acceptance can regress net `tok/s`.
-3. **Prune Ruthlessly:** If an optimization does not measurably improve end-to-end wall-clock speed OR degrades NLL/quality, **revert it immediately** and document *why* it was pruned in `docs/EXPERIMENTS.md` so it isn't retried later.
+3. **Prune Ruthlessly:** If an optimization does not measurably improve end-to-end wall-clock speed OR degrades NLL/quality, **revert it immediately** (optionally record notes locally in gitignored `docs/EXPERIMENTS.md`).
 4. **Full Quality Gate Before Release:** Run SparkModelBench `fidelity` (check `mean_nll` and `0` non-finite), `decode` (output gates + TTFT), `concurrency`, and `needles`/`quality` when attention/KV/tokenizer paths change.
 
 ---
@@ -73,7 +73,7 @@ After **every** optimization step:
 Before finishing any optimization session or tagging a release:
 
 1. **Stop all background servers** and verify `nvidia-smi` shows `0` GPU processes.
-2. **Update `docs/EXPERIMENTS.md`** with exact before/after numbers for both kept and pruned ideas.
-3. **Update `docs/OPTIMIZATION_PLAYBOOK.md`** if a new reusable technique or pitfall was discovered.
+2. **Keep local notes local:** `docs/EXPERIMENTS.md` is gitignored for local-only use; never commit it.
+3. **Update `docs/OPTIMIZATION_PLAYBOOK.md`** if a new reusable technique or guardrail was discovered.
 4. **Sync `README.md`, `start.sh`, and `src/cli.rs`** (mandatory per `AGENTS.md`: keep defaults, CLI flags, model recipes, and platform support explicit — Linux `aarch64` `sm_121`, Linux `x86_64` `sm_120`, WSL2, no native Windows binary).
 5. **Install local binary** (`cp target/release/qwen4-engine ~/.local/bin/tortoise`), bump `Cargo.toml` if releasing, commit, push to `origin/main`, and tag `vX.Y.Z`.

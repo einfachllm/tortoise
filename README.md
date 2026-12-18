@@ -239,7 +239,7 @@ TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --por
 
 - **Run & Configure:** [`docs/RUNNING.md`](docs/RUNNING.md)
 - **Performance & Benchmarks:** [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md)
-- **Engineering & Research Notes:** [`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md) · [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) · [`docs/BATCHED_PREFILL_PLAN.md`](docs/BATCHED_PREFILL_PLAN.md)
+- **Engineering & Optimization Guide:** [`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md)
 - **Releases & Support:** [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · [GitHub Issues](https://github.com/einfachllm/tortoise/issues) · [`AGENTS.md`](AGENTS.md)
 
 ## License
