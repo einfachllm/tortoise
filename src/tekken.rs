@@ -85,6 +85,15 @@ pub struct TekkenTokenizer {
     special_str_to_id: FxHashMap<String, i32>,
 }
 
+/// Structured chat turn for Tekken v15 prompt building (supports reasoning + tool calls + tool results).
+pub struct TekkenTurn<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
+    pub reasoning: Option<&'a str>,
+    /// (name, arguments_json) pairs for assistant tool calls
+    pub tool_calls: Vec<(&'a str, &'a str)>,
+}
+
 impl TekkenTokenizer {
     pub fn load(model_dir: &Path) -> Result<Self> {
         let path = model_dir.join("tekken.json");
@@ -286,6 +295,95 @@ impl TekkenTokenizer {
     /// `<s>` `[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS]`
     /// `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`
     /// `[INST]...[/INST]` `[THINK]...[/THINK]` assistant `</s>` ...
+    /// Build a Mistral 5 / NemoChonk chat prompt token sequence with full Tekken v15 tool support.
+    ///
+    /// Format (Tekken v15 / Mistral Common v13+):
+    /// `<s>` `[MODEL_SETTINGS]{"reasoning_effort":"low"}[/MODEL_SETTINGS]`
+    /// `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`
+    /// `[AVAILABLE_TOOLS][...][/AVAILABLE_TOOLS]`
+    /// `[INST]...[/INST]` `[THINK]...[/THINK]` text `[TOOL_CALLS]fn[ARGS]{...}` `</s>`
+    /// `[TOOL_RESULTS]...[/TOOL_RESULTS]` `[THINK]`
+    pub fn build_chat_tokens_with_tools(
+        &self,
+        system: Option<&str>,
+        tools_json: Option<&str>,
+        turns: &[TekkenTurn<'_>],
+        reasoning_effort: Option<&str>,
+        add_generation_prompt: bool,
+    ) -> Result<Vec<i32>> {
+        let mut ids = Vec::with_capacity(256);
+        ids.push(TEKKEN_BOS_ID);
+
+        if let Some(effort) = reasoning_effort {
+            let norm = match effort.to_ascii_lowercase().as_str() {
+                "low" => "low",
+                "high" | "medium" | "default" => "high",
+                "max" | "xhigh" => "max",
+                other => bail!("Unsupported NemoChonk reasoning_effort '{}'", other),
+            };
+            ids.push(TEKKEN_MODEL_SETTINGS_START_ID);
+            let settings_json = format!(r#"{{"reasoning_effort":"{}"}}"#, norm);
+            ids.extend(self.encode_ordinary(&settings_json));
+            ids.push(TEKKEN_MODEL_SETTINGS_END_ID);
+        }
+
+        if let Some(sys) = system {
+            if !sys.is_empty() {
+                ids.push(TEKKEN_SYS_START_ID);
+                ids.extend(self.encode_ordinary(sys));
+                ids.push(TEKKEN_SYS_END_ID);
+            }
+        }
+
+        if let Some(tj) = tools_json {
+            if !tj.is_empty() && tj != "[]" {
+                ids.push(TEKKEN_AVAIL_TOOLS_START_ID);
+                ids.extend(self.encode_ordinary(tj));
+                ids.push(TEKKEN_AVAIL_TOOLS_END_ID);
+            }
+        }
+
+        for turn in turns {
+            match turn.role {
+                "user" => {
+                    ids.push(TEKKEN_INST_START_ID);
+                    ids.extend(self.encode_ordinary(turn.content));
+                    ids.push(TEKKEN_INST_END_ID);
+                }
+                "assistant" => {
+                    if let Some(r) = turn.reasoning {
+                        if !r.is_empty() {
+                            ids.push(TEKKEN_THINK_START_ID);
+                            ids.extend(self.encode_ordinary(r));
+                            ids.push(TEKKEN_THINK_END_ID);
+                        }
+                    }
+                    if !turn.content.is_empty() {
+                        ids.extend(self.encode_ordinary(turn.content));
+                    }
+                    for &(name, args) in &turn.tool_calls {
+                        ids.push(TEKKEN_TOOL_CALLS_ID);
+                        ids.extend(self.encode_ordinary(name));
+                        ids.push(TEKKEN_ARGS_ID);
+                        ids.extend(self.encode_ordinary(args));
+                    }
+                    ids.push(TEKKEN_EOS_ID);
+                }
+                "tool" => {
+                    ids.push(TEKKEN_TOOL_RESULTS_START_ID);
+                    ids.extend(self.encode_ordinary(turn.content));
+                    ids.push(TEKKEN_TOOL_RESULTS_END_ID);
+                }
+                _ => {}
+            }
+        }
+
+        if add_generation_prompt && reasoning_effort.is_some() {
+            ids.push(TEKKEN_THINK_START_ID);
+        }
+        Ok(ids)
+    }
+
     pub fn build_chat_tokens(
         &self,
         system: Option<&str>,
