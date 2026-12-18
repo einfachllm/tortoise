@@ -189,7 +189,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Df
 TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 ```
 
-`tortoise-start` and environment variables (`MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `EXPERT_CACHE_GB`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_NO_PROMPT=1`) remain fully supported. Full reference: [`docs/RUNNING.md`](docs/RUNNING.md).
+`tortoise-start` and environment variables (`MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `EXPERT_CACHE_GB`, `TORTOISE_PREFIX_CACHE=0|1`, `NEMO_MAX_TOKENS_CAP`, `TORTOISE_NO_PROMPT=1`) remain fully supported (chat completions default to `4096` output tokens; set `NEMO_MAX_TOKENS_CAP` to impose a hard upper cap on NemoChonk). Full reference: [`docs/RUNNING.md`](docs/RUNNING.md).
 
 </details>
 

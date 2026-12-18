@@ -431,8 +431,8 @@ fn publish_scheduler_telemetry(
     for s in slots {
         if let Some(ref r) = s.req {
             running += 1;
-            out_sum += r.gen_count;
-            max_sum += r.max_new;
+            out_sum = out_sum.saturating_add(r.gen_count);
+            max_sum = max_sum.saturating_add(r.max_new);
             max_elapsed = max_elapsed.max(r.req_t0.elapsed().as_secs_f64());
             snaps.push(SlotSnapshot {
                 id: s.id,
@@ -765,6 +765,7 @@ fn run_scheduler_loop(
             let need_save_prefix = prefix_cache_enabled
                 && sys_end_pos.map(|sp| cached_tokens < sp).unwrap_or(false);
 
+            let max_new = job.max_new.min(slot.cache.max_ctx.saturating_sub(total));
             let now = Instant::now();
             if let Some(ft) = exact_hit_first_tok {
                 let ttft_ms = now.elapsed().as_secs_f64() * 1000.0;
@@ -781,7 +782,7 @@ fn run_scheduler_loop(
                     gen_count = 1;
                     if job.tx.send(NemoEvent::Token(ft)).is_err() {
                         finish_reason = Some("stop");
-                    } else if gen_count >= job.max_new || slot.cache.seq_len + 1 >= slot.cache.max_ctx {
+                    } else if gen_count >= max_new || slot.cache.seq_len + 1 >= slot.cache.max_ctx {
                         finish_reason = Some("length");
                     } else {
                         next_tok = ft;
@@ -799,7 +800,7 @@ fn run_scheduler_loop(
                     need_save_prefix: false,
                     prefill_done: true,
                     logprobs_out: None,
-                    max_new: job.max_new,
+                    max_new,
                     gen_count,
                     next_tok,
                     tx: job.tx,
@@ -824,7 +825,7 @@ fn run_scheduler_loop(
                 need_save_prefix,
                 prefill_done: false,
                 logprobs_out: None,
-                max_new: job.max_new,
+                max_new,
                 gen_count: 0,
                 next_tok: 0,
                 tx: job.tx,

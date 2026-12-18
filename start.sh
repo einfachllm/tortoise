@@ -14,7 +14,8 @@ BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/re
 
 # When called with no extra raw flags, delegate straight to `tortoise` (which handles
 # the interactive walkthrough as well as MODEL, MODEL_DIR, MODELS_DIR, HOST, PORT,
-# MAX_CONTEXT, MAX_SLOTS, EXPERT_CACHE_GB, TORTOISE_PREFIX_CACHE, TORTOISE_NO_PROMPT, etc.).
+# MAX_CONTEXT, MAX_SLOTS, EXPERT_CACHE_GB, TORTOISE_PREFIX_CACHE, NEMO_MAX_TOKENS_CAP,
+# TORTOISE_NO_PROMPT, etc.).
 if [[ $# -eq 0 ]]; then
   exec "$BIN"
 fi
