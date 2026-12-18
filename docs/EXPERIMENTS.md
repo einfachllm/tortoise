@@ -247,8 +247,11 @@ These optimizations were verified bit-exact / `0` memcheck errors and delivered 
     - **Code:** **`43.0 tok/s`** (`42.4–44.4 tok/s`, up from `41.4 tok/s`, `4,000–5,684` tokens/run)
     - **Prose:** **`35.2 tok/s`** (`33.8–39.9 tok/s`)
     - **Structured JSON:** **`63.7 tok/s`** (`62.8–64.5 tok/s`)
+- **Step 14 (Kept — Huge Concurrency Win) — True `B=1..8` Continuous Batching + MoE-Aware Dynamic MTP (`cuda/nemochonk.cu`, `src/arch/nemochonk.rs`, `src/nemochonk_api.rs`):**
+  - Replaced single-request time-slicing with a dedicated GPU continuous-batching scheduler (`spawn_nemo_scheduler`) + 4 zero-spill batched per-slot state CUDA kernels (`conv1d_silu_batched`, 2-warp register-resident `gdp_recurrent_batched`, `kv_write_batched`, zero-barrier `dsa_mqa_attn_batched`) + `forward_batched_slots` & `draft_mtp_batched`.
+  - **Key 512-expert MXFP4 MoE scaling discovery on GB10:** At `B=1`, dense/GDP weights dominate so `MTP-3` wins (`56.4 tok/s`). At `B=4` with `MTP-3`, `T=16` reads `15 GB/step` of MXFP4 experts (`~55%` rejected), capping `C4` at `68.5–71.2 tok/s`. Switching to **MoE-aware dynamic MTP** (`B=1 → MTP-3`, `B=2 → MTP-1`, `B>=3 → MTP-0`) jumped `C4` to **`79.7 tok/s`** wall (`~86 tok/s` pure decode) and `C8` to **`101.9 tok/s`** wall (`~115 tok/s` pure decode), with **100% bit-exact parity** across all 8 concurrent streams!
 - **Next planned steps:**
-  14. Persistent CUDA Graph capture for `T=1`/`T=3`/`T=4` decode.
+  15. Persistent CUDA Graph capture for `T=1`/`T=3`/`T=4`/`T=8` decode.
 
 ---
 
