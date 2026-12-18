@@ -265,6 +265,25 @@ impl TekkenTokenizer {
         }
     }
 
+    /// Return the raw byte slice for a single token ID (for incremental UTF-8 streaming).
+    pub fn decode_token_bytes(&self, id: i32, skip_special_tokens: bool) -> &[u8] {
+        if id < 0 {
+            return &[];
+        }
+        let uid = id as usize;
+        if uid < self.num_special_tokens {
+            if !skip_special_tokens {
+                if let Some(s) = self.special_id_to_str.get(uid) {
+                    return s.as_bytes();
+                }
+            }
+            &[]
+        } else {
+            let r = uid - self.num_special_tokens;
+            self.rank_to_bytes.get(r).map(|b| b.as_slice()).unwrap_or(&[])
+        }
+    }
+
     /// Decode a sequence of token IDs to UTF-8 text.
     pub fn decode(&self, ids: &[i32], skip_special_tokens: bool) -> String {
         let mut bytes = Vec::with_capacity(ids.len() * 4);

@@ -22,7 +22,7 @@ use crate::responses_api::{
     render_tools_block_flash_next, unix_now, AppState, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
 };
 use crate::scheduler::{InferenceJob, JobEvent};
-use crate::tokenizer::{ParseEvent, Qwen4OutputParser, ENDOFTEXT_ID, IM_END_ID};
+use crate::tokenizer::{ParseEvent, Qwen4OutputParser, Utf8Stream, ENDOFTEXT_ID, IM_END_ID};
 
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
@@ -979,6 +979,7 @@ pub async fn create_completion(
             let mut completion_tokens = 0usize;
             let mut hit_eos = false;
             let mut prefix_cached_tokens = 0usize;
+            let mut utf8 = Utf8Stream::default();
             while let Some(ev) = tok_rx.recv().await {
                 match ev {
                     JobEvent::Token(tok_id) => {
@@ -987,25 +988,46 @@ pub async fn create_completion(
                             continue;
                         }
                         completion_tokens += 1;
-                        let piece = String::from_utf8_lossy(state_clone.tokenizer.decode_token_bytes(tok_id)).into_owned();
-                        let _ = send_chunk(
-                            &tx,
-                            json!({
-                                "id": id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model,
-                                "choices": [{
-                                    "index": 0,
-                                    "text": piece,
-                                    "logprobs": Value::Null,
-                                    "finish_reason": Value::Null
-                                }]
-                            }),
-                        )
-                        .await;
+                        let piece = utf8.push(state_clone.tokenizer.decode_token_bytes(tok_id));
+                        if !piece.is_empty() {
+                            let _ = send_chunk(
+                                &tx,
+                                json!({
+                                    "id": id,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": model,
+                                    "choices": [{
+                                        "index": 0,
+                                        "text": piece,
+                                        "logprobs": Value::Null,
+                                        "finish_reason": Value::Null
+                                    }]
+                                }),
+                            )
+                            .await;
+                        }
                     }
                     JobEvent::Done { hit_eos: eos, prefill_ms, decode_tok_s, output_tokens, prefix_cached } => {
+                        let tail = utf8.flush();
+                        if !tail.is_empty() {
+                            let _ = send_chunk(
+                                &tx,
+                                json!({
+                                    "id": id,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": model,
+                                    "choices": [{
+                                        "index": 0,
+                                        "text": tail,
+                                        "logprobs": Value::Null,
+                                        "finish_reason": Value::Null
+                                    }]
+                                }),
+                            )
+                            .await;
+                        }
                         hit_eos = hit_eos || eos;
                         prefix_cached_tokens = prefix_cached;
                         let status = if hit_eos { "Done" } else { "Limit" };

@@ -303,12 +303,12 @@ impl Qwen4Tokenizer {
 
 /// Incremental UTF-8 decoder that buffers incomplete multi-byte sequences.
 #[derive(Default)]
-struct Utf8Stream {
+pub(crate) struct Utf8Stream {
     buf: Vec<u8>,
 }
 
 impl Utf8Stream {
-    fn push(&mut self, bytes: &[u8]) -> String {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
         self.buf.extend_from_slice(bytes);
         let mut out = String::new();
         loop {
@@ -336,7 +336,7 @@ impl Utf8Stream {
         out
     }
 
-    fn flush(&mut self) -> String {
+    pub(crate) fn flush(&mut self) -> String {
         let s = String::from_utf8_lossy(&self.buf).into_owned();
         self.buf.clear();
         s

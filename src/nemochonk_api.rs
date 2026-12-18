@@ -26,6 +26,7 @@ use crate::tekken::{
     TekkenTokenizer, TekkenTurn, TEKKEN_ARGS_ID, TEKKEN_BOS_ID, TEKKEN_CALL_ID, TEKKEN_EOS_ID,
     TEKKEN_SYS_END_ID, TEKKEN_THINK_END_ID, TEKKEN_THINK_START_ID, TEKKEN_TOOL_CALLS_ID,
 };
+use crate::tokenizer::Utf8Stream;
 
 pub struct NemoServerInner {
     pub model: NemoChonkModel,
@@ -67,6 +68,7 @@ struct RunningReq {
     sys_end_pos: Option<usize>,
     need_save_prefix: bool,
     prefill_done: bool,
+    logprobs_out: Option<Vec<Option<f32>>>,
     max_new: usize,
     gen_count: usize,
     next_tok: i32,
@@ -115,11 +117,12 @@ fn estimate_snapshot_bytes(seq_len: usize) -> usize {
     seq_len.saturating_mul(12 * 1024).saturating_add(32 * 1024 * 1024)
 }
 
-/// Evict LRU turn-prefix entries and verify live GPU VRAM headroom before allocating a snapshot.
-/// Returns `true` iff it is safe to allocate a snapshot of `seq_len` tokens without exceeding
-/// `max_bytes` or risking a GPU OOM. Never evicts anything if the external VRAM shortfall is
-/// already larger than the entire `turn_cache` (e.g. OS page cache growth on unified memory).
-fn prepare_turn_prefix_budget(
+/// Evict LRU prefix entries and verify live GPU VRAM headroom before allocating a snapshot.
+/// Accounts for BOTH `sys_cache` and `turn_cache` against the shared `max_bytes` budget,
+/// evicting transient turn snapshots before shared system-prompt snapshots.
+/// Never evicts anything if the external VRAM shortfall is already larger than both caches combined.
+fn prepare_prefix_budget(
+    sys_cache: &mut Vec<PrefixEntry>,
     turn_cache: &mut Vec<PrefixEntry>,
     seq_len: usize,
     max_bytes: usize,
@@ -129,7 +132,11 @@ fn prepare_turn_prefix_budget(
         return false;
     }
     let need_vram = est_new_bytes.saturating_add(MIN_VRAM_HEADROOM_BYTES);
-    let cache_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
+    let cache_bytes: usize = sys_cache
+        .iter()
+        .chain(turn_cache.iter())
+        .map(|e| e.snap.len_bytes())
+        .sum();
     if let Ok((free, _)) = crate::cuda::mem_get_info() {
         let vram_deficit = need_vram.saturating_sub(free);
         if vram_deficit > cache_bytes {
@@ -137,7 +144,11 @@ fn prepare_turn_prefix_budget(
         }
     }
     loop {
-        let total_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
+        let total_bytes: usize = sys_cache
+            .iter()
+            .chain(turn_cache.iter())
+            .map(|e| e.snap.len_bytes())
+            .sum();
         let vram_ok = crate::cuda::mem_get_info()
             .map(|(free, _)| free >= need_vram)
             .unwrap_or(true);
@@ -146,6 +157,8 @@ fn prepare_turn_prefix_budget(
         }
         if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
             turn_cache.remove(lru);
+        } else if let Some((lru, _)) = sys_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            sys_cache.remove(lru);
         } else {
             return vram_ok && est_new_bytes <= max_bytes;
         }
@@ -154,10 +167,12 @@ fn prepare_turn_prefix_budget(
 
 fn insert_system_prefix(
     sys_cache: &mut Vec<PrefixEntry>,
+    turn_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snap: NemoCacheSnapshot,
     last_hidden: Option<Vec<u8>>,
     tick: u64,
+    max_bytes: usize,
 ) {
     if let Some(e) = sys_cache.iter_mut().find(|e| e.tokens == tokens) {
         e.last_used = tick;
@@ -166,11 +181,6 @@ fn insert_system_prefix(
         }
         return;
     }
-    if sys_cache.len() >= MAX_SYSTEM_PREFIXES {
-        if let Some((lru, _)) = sys_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
-            sys_cache.remove(lru);
-        }
-    }
     sys_cache.push(PrefixEntry {
         tokens,
         snap,
@@ -178,9 +188,34 @@ fn insert_system_prefix(
         first_tok: None,
         last_used: tick,
     });
+    while sys_cache.len() > MAX_SYSTEM_PREFIXES {
+        if let Some((lru, _)) = sys_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            sys_cache.remove(lru);
+        } else {
+            break;
+        }
+    }
+    loop {
+        let total_bytes: usize = sys_cache
+            .iter()
+            .chain(turn_cache.iter())
+            .map(|e| e.snap.len_bytes())
+            .sum();
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            turn_cache.remove(lru);
+        } else if let Some((lru, _)) = sys_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
+            sys_cache.remove(lru);
+        } else {
+            break;
+        }
+    }
 }
 
 fn insert_turn_prefix(
+    sys_cache: &[PrefixEntry],
     turn_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snap: NemoCacheSnapshot,
@@ -222,9 +257,10 @@ fn insert_turn_prefix(
     } else {
         turn_cache.push(entry);
     }
+    let sys_bytes: usize = sys_cache.iter().map(|e| e.snap.len_bytes()).sum();
     loop {
-        let total_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
-        if turn_cache.len() <= MAX_TURN_PREFIXES && total_bytes <= max_bytes {
+        let turn_bytes: usize = turn_cache.iter().map(|e| e.snap.len_bytes()).sum();
+        if turn_cache.len() <= MAX_TURN_PREFIXES && sys_bytes.saturating_add(turn_bytes) <= max_bytes {
             break;
         }
         if let Some((lru, _)) = turn_cache.iter().enumerate().min_by_key(|(_, e)| e.last_used) {
@@ -260,7 +296,19 @@ struct ChatReq {
 }
 
 fn default_max_tokens() -> usize {
-    512
+    4096
+}
+
+fn clamp_max_tokens(requested: usize) -> usize {
+    let min_clamped = requested.max(1);
+    if let Ok(cap_str) = std::env::var("NEMO_MAX_TOKENS_CAP") {
+        if let Ok(cap) = cap_str.parse::<usize>() {
+            if cap > 0 {
+                return min_clamped.min(cap);
+            }
+        }
+    }
+    min_clamped
 }
 
 #[derive(Deserialize)]
@@ -426,6 +474,7 @@ fn finish_slot_req(
     slot: &mut BatchSlot,
     telemetry: &Telemetry,
     finish_reason: &'static str,
+    sys_prefix_cache: &mut Vec<PrefixEntry>,
     turn_prefix_cache: &mut Vec<PrefixEntry>,
     tick: &mut u64,
     max_turn_prefix_bytes: usize,
@@ -443,7 +492,7 @@ fn finish_slot_req(
             && !contended_huge
             && r.fed_tokens.len() == slot.cache.seq_len
             && r.fed_tokens.len() >= MIN_TURN_PREFIX_TOKENS
-            && prepare_turn_prefix_budget(turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes)
+            && prepare_prefix_budget(sys_prefix_cache, turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes)
         {
             let mut lh_host = vec![0u8; slot.last_hidden.len_bytes()];
             if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
@@ -451,6 +500,7 @@ fn finish_slot_req(
                     *tick += 1;
                     let n_tok = r.fed_tokens.len();
                     insert_turn_prefix(
+                        sys_prefix_cache,
                         turn_prefix_cache,
                         r.fed_tokens,
                         snap,
@@ -584,14 +634,30 @@ fn run_scheduler_loop(
             }
 
             if job.eval_prompt_logprobs {
-                match model.eval_prompt_logprobs(&cublas, &mut slot.cache, &ws, &job.prompt_ids) {
-                    Ok(lps) => {
-                        let _ = job.tx.send(NemoEvent::PromptLogprobs(lps));
-                    }
-                    Err(e) => {
-                        let _ = job.tx.send(NemoEvent::Error(e.to_string()));
-                    }
+                if let Err(e) = slot.cache.reset() {
+                    let _ = job.tx.send(NemoEvent::Error(e.to_string()));
+                    continue;
                 }
+                let now = Instant::now();
+                slot.req = Some(RunningReq {
+                    id: job.id,
+                    api: job.api,
+                    prompt_ids: job.prompt_ids,
+                    fed_tokens: Vec::new(),
+                    prefill_off: 0,
+                    cached_tokens: 0,
+                    sys_end_pos: None,
+                    need_save_prefix: false,
+                    prefill_done: false,
+                    logprobs_out: Some(vec![None; total]),
+                    max_new: 0,
+                    gen_count: 0,
+                    next_tok: 0,
+                    tx: job.tx,
+                    req_t0: now,
+                    dec_t0: now,
+                    ttft_ms: 0.0,
+                });
                 continue;
             }
 
@@ -732,6 +798,7 @@ fn run_scheduler_loop(
                     sys_end_pos,
                     need_save_prefix: false,
                     prefill_done: true,
+                    logprobs_out: None,
                     max_new: job.max_new,
                     gen_count,
                     next_tok,
@@ -741,7 +808,7 @@ fn run_scheduler_loop(
                     ttft_ms,
                 });
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_before_admit > 0, prefix_cache_enabled);
+                    finish_slot_req(slot, &telemetry, fr, &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_before_admit > 0, prefix_cache_enabled);
                 }
                 continue;
             }
@@ -756,6 +823,7 @@ fn run_scheduler_loop(
                 sys_end_pos,
                 need_save_prefix,
                 prefill_done: false,
+                logprobs_out: None,
                 max_new: job.max_new,
                 gen_count: 0,
                 next_tok: 0,
@@ -777,7 +845,58 @@ fn run_scheduler_loop(
             if !need_prefill {
                 continue;
             }
+            if slot.req.as_ref().map(|r| r.tx.is_closed()).unwrap_or(false) {
+                slot.req.take();
+                continue;
+            }
             did_prefill = true;
+
+            if slot.req.as_ref().map(|r| r.logprobs_out.is_some()).unwrap_or(false) {
+                let (off, total, end) = {
+                    let r = slot.req.as_ref().unwrap();
+                    let total = r.prompt_ids.len();
+                    let off = r.prefill_off;
+                    let mut chunk_max = ws.max_t;
+                    let est_seq_end = slot.cache.seq_len + chunk_max;
+                    if chunk_max.saturating_mul(est_seq_end) > ws.idx_scores_elems {
+                        chunk_max = (ws.idx_scores_elems / (slot.cache.seq_len + 256).max(1)).clamp(64, ws.max_t);
+                    }
+                    let end = (off + chunk_max).min(total);
+                    (off, total, end)
+                };
+                let ct0 = Instant::now();
+                let lp_res = {
+                    let r = slot.req.as_mut().unwrap();
+                    let out = r.logprobs_out.as_mut().unwrap();
+                    model.eval_prompt_logprobs_chunk(
+                        &cublas,
+                        &mut slot.cache,
+                        &ws,
+                        &r.prompt_ids,
+                        off,
+                        end,
+                        out,
+                    )
+                };
+                if let Err(e) = lp_res {
+                    if let Some(r) = slot.req.take() {
+                        let _ = r.tx.send(NemoEvent::Error(e.to_string()));
+                    }
+                    continue;
+                }
+                telemetry.record_prefill_tokens(end - off, ct0.elapsed().as_secs_f64() * 1000.0);
+                if end == total {
+                    if let Some(r) = slot.req.take() {
+                        if let Some(lps) = r.logprobs_out {
+                            let _ = r.tx.send(NemoEvent::PromptLogprobs(lps));
+                        }
+                    }
+                } else if let Some(r) = slot.req.as_mut() {
+                    r.prefill_off = end;
+                }
+                continue;
+            }
+
             let (off, total, end, is_last, save_now, req_id, cached) = {
                 let r = slot.req.as_ref().unwrap();
                 let total = r.prompt_ids.len();
@@ -830,18 +949,22 @@ fn run_scheduler_loop(
             }
             if save_now {
                 let _ = model.extract_chunk_last_hidden(&ws, end - off, &slot.last_hidden);
-                let mut lh_host = vec![0u8; d_bytes];
-                if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
-                    if let Ok(snap) = slot.cache.snapshot() {
-                        let r = slot.req.as_ref().unwrap();
-                        tick += 1;
-                        insert_system_prefix(
-                            &mut sys_prefix_cache,
-                            r.prompt_ids[..end].to_vec(),
-                            snap,
-                            Some(lh_host),
-                            tick,
-                        );
+                if prepare_prefix_budget(&mut sys_prefix_cache, &mut turn_prefix_cache, end, max_turn_prefix_bytes) {
+                    let mut lh_host = vec![0u8; d_bytes];
+                    if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                        if let Ok(snap) = slot.cache.snapshot() {
+                            let r = slot.req.as_ref().unwrap();
+                            tick += 1;
+                            insert_system_prefix(
+                                &mut sys_prefix_cache,
+                                &mut turn_prefix_cache,
+                                r.prompt_ids[..end].to_vec(),
+                                snap,
+                                Some(lh_host),
+                                tick,
+                                max_turn_prefix_bytes,
+                            );
+                        }
                     }
                 }
                 if end < total {
@@ -876,13 +999,14 @@ fn run_scheduler_loop(
                                 && total >= MIN_TURN_PREFIX_TOKENS
                                 && total.saturating_sub(cached) >= MIN_TURN_PREFIX_TOKENS
                                 && slot.cache.seq_len == total
-                                && prepare_turn_prefix_budget(&mut turn_prefix_cache, total, max_turn_prefix_bytes)
+                                && prepare_prefix_budget(&mut sys_prefix_cache, &mut turn_prefix_cache, total, max_turn_prefix_bytes)
                             {
                                 let mut lh_host = vec![0u8; d_bytes];
                                 if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
                                     if let Ok(snap) = slot.cache.snapshot() {
                                         tick += 1;
                                         insert_turn_prefix(
+                                            &sys_prefix_cache,
                                             &mut turn_prefix_cache,
                                             r.prompt_ids.clone(),
                                             snap,
@@ -922,13 +1046,20 @@ fn run_scheduler_loop(
                 }
             }
             if let Some(fr) = finish_reason {
-                finish_slot_req(slot, &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0, prefix_cache_enabled);
+                finish_slot_req(slot, &telemetry, fr, &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0, prefix_cache_enabled);
             }
         }
         if did_prefill {
             publish_scheduler_telemetry(&telemetry, &slots, queue.len(), "prefilling");
-            // Check if any more prefill chunks remain; prioritize draining quick prefills so all concurrent slots join the batch!
-            if slots.iter().any(|s| s.req.as_ref().map(|r| !r.prefill_done).unwrap_or(false)) {
+            // Prioritize draining quick normal prefills so concurrent slots join the batch,
+            // but yield to decode when only chunked logprobs requests remain so active users aren't stalled.
+            let has_non_logprobs_prefill = slots
+                .iter()
+                .any(|s| s.req.as_ref().map(|r| !r.prefill_done && r.logprobs_out.is_none()).unwrap_or(false));
+            let any_decoding = slots
+                .iter()
+                .any(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false));
+            if has_non_logprobs_prefill || !any_decoding {
                 continue;
             }
         }
@@ -938,7 +1069,7 @@ fn run_scheduler_loop(
         let n_active_dec = slots.iter().filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false)).count();
         for slot in slots.iter_mut() {
             if slot.req.as_ref().map(|r| r.tx.is_closed()).unwrap_or(false) {
-                finish_slot_req(slot, &telemetry, "stop", &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_active_dec > 1, prefix_cache_enabled);
+                finish_slot_req(slot, &telemetry, "stop", &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_active_dec > 1, prefix_cache_enabled);
             }
         }
 
@@ -1113,7 +1244,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1, prefix_cache_enabled);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1, prefix_cache_enabled);
                 }
             }
 
@@ -1191,7 +1322,7 @@ fn run_scheduler_loop(
                     }
                 }
                 if let Some(fr) = finish_reason {
-                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1, prefix_cache_enabled);
+                    finish_slot_req(&mut slots[si], &telemetry, fr, &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, b_cnt > 1, prefix_cache_enabled);
                 }
             }
             telemetry.record_decode_tokens(b_cnt);
@@ -1502,7 +1633,7 @@ async fn handle_chat(
         Ok(ids) => ids,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    let max_new = req.max_completion_tokens.unwrap_or(req.max_tokens).clamp(1, 8192);
+    let max_new = clamp_max_tokens(req.max_completion_tokens.unwrap_or(req.max_tokens));
     let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
     let cmpl_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
 
@@ -1533,11 +1664,15 @@ async fn handle_chat(
             }
             let mut mode = SMode::Think;
             let mut finish_reason = "stop";
+            let mut saw_done = false;
             let mut gen_count = 0usize;
             let mut tool_idx: isize = -1;
             let mut cur_name: Vec<i32> = Vec::new();
             let mut cur_id: Vec<i32> = Vec::new();
             let mut emitted_header = false;
+            let mut think_utf8 = Utf8Stream::default();
+            let mut content_utf8 = Utf8Stream::default();
+            let mut args_utf8 = Utf8Stream::default();
 
             let emit_tool_header = |idx: usize, name: &str, raw_id: &str| -> String {
                 let cid = if raw_id.is_empty() {
@@ -1565,20 +1700,76 @@ async fn handle_chat(
                 .to_string()
             };
 
+            let make_text_chunk = |is_think: bool, piece: &str| -> String {
+                let delta = if is_think {
+                    serde_json::json!({ "reasoning_content": piece })
+                } else {
+                    serde_json::json!({ "content": piece })
+                };
+                serde_json::json!({
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_id,
+                    "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }]
+                })
+                .to_string()
+            };
+
+            let make_args_chunk = |idx: usize, piece: &str| -> String {
+                serde_json::json!({
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "model": model_id,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": idx,
+                                "function": { "arguments": piece }
+                            }]
+                        },
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                })
+                .to_string()
+            };
+
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     NemoEvent::Token(tok) => {
                         gen_count += 1;
                         if tok == TEKKEN_THINK_START_ID {
+                            let tail = content_utf8.flush();
+                            if !tail.is_empty() && tx.send(Ok(Event::default().data(make_text_chunk(false, &tail)))).await.is_err() {
+                                return;
+                            }
                             mode = SMode::Think;
                         } else if tok == TEKKEN_THINK_END_ID {
+                            let tail = think_utf8.flush();
+                            if !tail.is_empty() && tx.send(Ok(Event::default().data(make_text_chunk(true, &tail)))).await.is_err() {
+                                return;
+                            }
                             mode = SMode::Content;
                         } else if tok == TEKKEN_TOOL_CALLS_ID {
-                            if tool_idx >= 0 && !emitted_header {
-                                let name = st_bg.tokenizer.decode(&cur_name, true).trim().to_string();
-                                let rid = st_bg.tokenizer.decode(&cur_id, true).trim().to_string();
-                                let payload = emit_tool_header(tool_idx as usize, &name, &rid);
-                                let _ = tx.send(Ok(Event::default().data(payload))).await;
+                            let tail_t = think_utf8.flush();
+                            if !tail_t.is_empty() && tx.send(Ok(Event::default().data(make_text_chunk(true, &tail_t)))).await.is_err() {
+                                return;
+                            }
+                            let tail_c = content_utf8.flush();
+                            if !tail_c.is_empty() && tx.send(Ok(Event::default().data(make_text_chunk(false, &tail_c)))).await.is_err() {
+                                return;
+                            }
+                            if tool_idx >= 0 {
+                                let tail_a = args_utf8.flush();
+                                if !tail_a.is_empty() && tx.send(Ok(Event::default().data(make_args_chunk(tool_idx as usize, &tail_a)))).await.is_err() {
+                                    return;
+                                }
+                                if !emitted_header {
+                                    let name = st_bg.tokenizer.decode(&cur_name, true).trim().to_string();
+                                    let rid = st_bg.tokenizer.decode(&cur_id, true).trim().to_string();
+                                    let payload = emit_tool_header(tool_idx as usize, &name, &rid);
+                                    let _ = tx.send(Ok(Event::default().data(payload))).await;
+                                }
                             }
                             tool_idx += 1;
                             cur_name.clear();
@@ -1601,20 +1792,15 @@ async fn handle_chat(
                         } else {
                             match mode {
                                 SMode::Think | SMode::Content => {
-                                    let piece = st_bg.tokenizer.decode(&[tok], true);
+                                    let bytes = st_bg.tokenizer.decode_token_bytes(tok, true);
+                                    let piece = if mode == SMode::Think {
+                                        think_utf8.push(bytes)
+                                    } else {
+                                        content_utf8.push(bytes)
+                                    };
                                     if !piece.is_empty() {
-                                        let delta = if mode == SMode::Think {
-                                            serde_json::json!({ "reasoning_content": piece })
-                                        } else {
-                                            serde_json::json!({ "content": piece })
-                                        };
-                                        let chunk = serde_json::json!({
-                                            "id": cmpl_id,
-                                            "object": "chat.completion.chunk",
-                                            "model": model_id,
-                                            "choices": [{ "index": 0, "delta": delta, "finish_reason": serde_json::Value::Null }]
-                                        });
-                                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                        let chunk = make_text_chunk(mode == SMode::Think, &piece);
+                                        if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
                                             return;
                                         }
                                     }
@@ -1622,24 +1808,11 @@ async fn handle_chat(
                                 SMode::ToolName => cur_name.push(tok),
                                 SMode::ToolCallId => cur_id.push(tok),
                                 SMode::ToolArgs => {
-                                    let piece = st_bg.tokenizer.decode(&[tok], true);
+                                    let bytes = st_bg.tokenizer.decode_token_bytes(tok, true);
+                                    let piece = args_utf8.push(bytes);
                                     if !piece.is_empty() && tool_idx >= 0 {
-                                        let chunk = serde_json::json!({
-                                            "id": cmpl_id,
-                                            "object": "chat.completion.chunk",
-                                            "model": model_id,
-                                            "choices": [{
-                                                "index": 0,
-                                                "delta": {
-                                                    "tool_calls": [{
-                                                        "index": tool_idx as usize,
-                                                        "function": { "arguments": piece }
-                                                    }]
-                                                },
-                                                "finish_reason": serde_json::Value::Null
-                                            }]
-                                        });
-                                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                        let chunk = make_args_chunk(tool_idx as usize, &piece);
+                                        if tx.send(Ok(Event::default().data(chunk))).await.is_err() {
                                             return;
                                         }
                                     }
@@ -1648,19 +1821,45 @@ async fn handle_chat(
                         }
                     }
                     NemoEvent::Done { output_tokens, finish_reason: fr, .. } => {
-                        if tool_idx >= 0 && !emitted_header {
-                            let name = st_bg.tokenizer.decode(&cur_name, true).trim().to_string();
-                            let rid = st_bg.tokenizer.decode(&cur_id, true).trim().to_string();
-                            let payload = emit_tool_header(tool_idx as usize, &name, &rid);
-                            let _ = tx.send(Ok(Event::default().data(payload))).await;
+                        let tail_t = think_utf8.flush();
+                        if !tail_t.is_empty() {
+                            let _ = tx.send(Ok(Event::default().data(make_text_chunk(true, &tail_t)))).await;
+                        }
+                        let tail_c = content_utf8.flush();
+                        if !tail_c.is_empty() {
+                            let _ = tx.send(Ok(Event::default().data(make_text_chunk(false, &tail_c)))).await;
+                        }
+                        if tool_idx >= 0 {
+                            if !emitted_header {
+                                let name = st_bg.tokenizer.decode(&cur_name, true).trim().to_string();
+                                let rid = st_bg.tokenizer.decode(&cur_id, true).trim().to_string();
+                                let payload = emit_tool_header(tool_idx as usize, &name, &rid);
+                                let _ = tx.send(Ok(Event::default().data(payload))).await;
+                            }
+                            let tail_a = args_utf8.flush();
+                            if !tail_a.is_empty() {
+                                let _ = tx.send(Ok(Event::default().data(make_args_chunk(tool_idx as usize, &tail_a)))).await;
+                            }
                         }
                         gen_count = output_tokens;
                         finish_reason = if tool_idx >= 0 { "tool_calls" } else { fr };
+                        saw_done = true;
                         break;
                     }
                     NemoEvent::PromptLogprobs(_) => {}
-                    NemoEvent::Error(_) => break,
+                    NemoEvent::Error(msg) => {
+                        let err_chunk = serde_json::json!({ "error": { "message": msg } });
+                        let _ = tx.send(Ok(Event::default().data(err_chunk.to_string()))).await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                        return;
+                    }
                 }
+            }
+            if !saw_done {
+                let err_chunk = serde_json::json!({ "error": { "message": "generation aborted" } });
+                let _ = tx.send(Ok(Event::default().data(err_chunk.to_string()))).await;
+                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                return;
             }
             let final_chunk = serde_json::json!({
                 "id": cmpl_id,
@@ -1776,7 +1975,7 @@ async fn handle_completions(
         return (StatusCode::OK, Json(body)).into_response();
     }
 
-    let max_new = req.max_tokens.clamp(1, 8192);
+    let max_new = clamp_max_tokens(req.max_tokens);
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<NemoEvent>();
     let job = NemoJob {
         id: cmpl_id.clone(),
