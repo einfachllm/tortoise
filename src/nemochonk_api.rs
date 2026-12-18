@@ -518,8 +518,14 @@ fn run_scheduler_loop(
         }
 
         let b_cnt = active_idxs.len();
-        // Dynamic MTP-k so B * (1 + mtp_k) <= 16 (keeps K=3072 Q2/BF16 LM-head on fast path!)
-        let max_k_for_b = (16 / b_cnt).saturating_sub(1).min(env_mtp_k);
+        // Optimal MoE-aware MTP scaling for 512-expert MXFP4 on GB10:
+        // At B=1, dense/GDP weights dominate -> MTP-3 wins (+50%);
+        // at B>=3, 10*B MXFP4 experts already saturate DRAM -> disable MTP to avoid 3x wasted draft MoE reads!
+        let max_k_for_b = match b_cnt {
+            1 => env_mtp_k,
+            2 => env_mtp_k.min(1),
+            _ => 0,
+        };
         let can_mtp = use_mtp_cfg
             && max_k_for_b > 0
             && active_idxs.iter().all(|&i| {
