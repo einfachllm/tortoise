@@ -757,7 +757,7 @@ pub fn build_serve_args_for_dir(
             env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
             "",
             "",
-            3usize,
+            2usize,
         )
     } else if is_flash_next {
             (
@@ -868,7 +868,7 @@ pub fn print_loading_banner(args: &ServeArgs) {
         "~20 s"
     };
     let spec_label = if is_nemochonk {
-        "MTP-3"
+        "MTP-2"
     } else if is_decision {
         "Classifier"
     } else if args.draft_dir.is_some() {

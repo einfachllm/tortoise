@@ -324,7 +324,7 @@ fn run_scheduler_loop(
     let env_mtp_k = std::env::var("NEMO_MTP_K")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(3)
+        .unwrap_or(2)
         .clamp(1, 3);
 
     publish_scheduler_telemetry(&telemetry, &slots, 0, "idle");
@@ -813,7 +813,7 @@ fn generate_greedy(
     let mtp_k = std::env::var("NEMO_MTP_K")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(3)
+        .unwrap_or(2)
         .clamp(1, 3);
     let mut steps = 0usize;
 
