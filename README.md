@@ -58,7 +58,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 
 ## Quick Start
 
-Run one command — Tortoise installs itself, asks which model you want, downloads it, and starts the server:
+Run one command — Tortoise installs itself, walks you through model, context, slots, prefix caching, folder, and network/port (press **Enter** for defaults), downloads the model, and starts the server:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/einfachllm/tortoise/main/install.sh | bash
@@ -146,7 +146,7 @@ curl http://localhost:8089/v1/decisions \
 | Command | What it does |
 | :--- | :--- |
 | `tortoise` | Guided launcher (press **Enter** on returning runs to start your last model) |
-| `tortoise run qwen4` | Start `Qwen4-35B-A3B` directly (downloads first if missing) |
+| `tortoise run qwen4` | Start `Qwen4-35B-A3B` directly (downloads first if missing; `--max-context`, `--max-slots`, `--no-prefix-cache`) |
 | `tortoise run flash-next` | Start `Qwen3.8-Flash-Next` directly |
 | `tortoise run nemochonk` | Start `NemoChonk-Nano-95B` (Mistral 5 Preview, MXFP4 + native MTP-3, **1M × 4 slots** default) |
 | `tortoise run decision` | Start `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`/v1/systemone` & `/v1/decisions`) |
@@ -189,7 +189,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Df
 TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
 ```
 
-`tortoise-start` and environment variables (`MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `EXPERT_CACHE_GB`, `TORTOISE_NO_PROMPT=1`) remain fully supported. Full reference: [`docs/RUNNING.md`](docs/RUNNING.md).
+`tortoise-start` and environment variables (`MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `EXPERT_CACHE_GB`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_NO_PROMPT=1`) remain fully supported. Full reference: [`docs/RUNNING.md`](docs/RUNNING.md).
 
 </details>
 

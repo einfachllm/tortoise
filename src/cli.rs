@@ -1535,7 +1535,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         let slot_choice = prompter.ask("  Choice [1]:", "1")?;
         cfg.max_slots = match slot_choice.trim().parse::<usize>() {
             Ok(idx) if idx >= 1 && idx <= slot_presets.len() => slot_presets[idx - 1].2,
-            Ok(custom) if (1..=32).contains(&custom) => Some(custom),
+            Ok(custom) if (1..=8).contains(&custom) => Some(custom),
             _ => None,
         };
 

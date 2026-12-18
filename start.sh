@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Backwards-compatible launcher for Tortoise (installed as `tortoise-start`).
 # The primary CLI is now `tortoise` itself:
-#   tortoise                     # Guided setup & launcher
-#   tortoise run qwen4           # Start Qwen4-35B-A3B directly
+#   tortoise                     # Guided 6-step setup & launcher (model, context, slots, prefix cache, folder, network/port)
+#   tortoise run qwen4           # Start Qwen4-35B-A3B directly (add --no-prefix-cache to disable prefix cache)
 #   tortoise run flash-next      # Start Qwen3.8-Flash-Next directly
+#   tortoise run nemochonk       # Start NemoChonk-Nano-95B (Mistral 5 Preview) directly
+#   tortoise run decision        # Start NVIDIA-Nemotron-3.5-Decision-8B directly
 #   tortoise models              # List models & download status
 #   tortoise doctor              # Check GPU, memory, disk, and port
 set -euo pipefail
@@ -12,7 +14,7 @@ BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/re
 
 # When called with no extra raw flags, delegate straight to `tortoise` (which handles
 # the interactive walkthrough as well as MODEL, MODEL_DIR, MODELS_DIR, HOST, PORT,
-# MAX_CONTEXT, MAX_SLOTS, EXPERT_CACHE_GB, TORTOISE_NO_PROMPT, etc.).
+# MAX_CONTEXT, MAX_SLOTS, EXPERT_CACHE_GB, TORTOISE_PREFIX_CACHE, TORTOISE_NO_PROMPT, etc.).
 if [[ $# -eq 0 ]]; then
   exec "$BIN"
 fi
