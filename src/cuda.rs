@@ -721,6 +721,26 @@ extern "C" {
         seq_starts: *const i32, topk_indices: *const i32, use_topk_flags: *const i32,
         out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32,
     );
+    pub fn launch_nemo_kv_write_fp8(
+        src: *const c_void, cache: *mut u8, scales: *mut f32,
+        t: i32, d: i32, seq_start: i32,
+    );
+    pub fn launch_nemo_kv_write_batched_fp8(
+        src: *const c_void, cache_ptrs: *const *mut u8, scale_ptrs: *const *mut f32,
+        seq_starts: *const i32, b: i32, step_t: i32, d: i32,
+    );
+    pub fn launch_nemo_dsa_mqa_attn_fp8(
+        q: *const c_void, k_cache: *const u8, v_cache: *const u8,
+        k_scales: *const f32, v_scales: *const f32,
+        topk_indices: *const i32, out: *mut c_void,
+        t: i32, hq: i32, d: i32, seq_start: i32, topk: i32, scale: f32,
+    );
+    pub fn launch_nemo_dsa_mqa_attn_batched_fp8(
+        q: *const c_void, k_ptrs: *const *const u8, v_ptrs: *const *const u8,
+        k_scale_ptrs: *const *const f32, v_scale_ptrs: *const *const f32,
+        seq_starts: *const i32, topk_indices: *const i32, use_topk_flags: *const i32,
+        out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32,
+    );
 }
 
 pub fn init_device(device_id: i32) -> Result<()> {

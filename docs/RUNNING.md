@@ -113,7 +113,7 @@ curl http://localhost:8089/v1/models
 
 ## 8. Advanced: precision & memory settings
 
-You normally never need these; every model ships with tuned defaults. NemoChonk ignores them (fixed MXFP4 + BF16 DSA KV).
+You normally never need these; every model ships with tuned defaults. On NemoChonk, `KV_DTYPE` (`fp8` default or `bf16`) controls the DSA KV cache; the other precision flags are ignored (fixed MXFP4/FP8).
 
 | Env var / flag | Default | Options |
 | :--- | :--- | :--- |

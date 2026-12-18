@@ -146,20 +146,45 @@ fn apply_sampling(
     Ok(())
 }
 
-fn read_mem_available_bytes() -> Option<usize> {
+fn read_mem_info_bytes() -> Option<(usize, usize)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb = None;
+    let mut avail_kb = None;
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb.saturating_mul(1024));
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok());
         }
     }
-    None
+    Some((avail_kb?.saturating_mul(1024), total_kb?.saturating_mul(1024)))
 }
 
-fn estimate_snapshot_bytes(seq_len: usize) -> usize {
-    // NemoChonk snapshot: ~28 MiB GDP states + ~11.2 KiB/tok BF16 DSA+MTP KV
-    seq_len.saturating_mul(12 * 1024).saturating_add(32 * 1024 * 1024)
+/// Live available GPU memory in bytes. On unified-memory GPUs (e.g. DGX Spark / GB10, where
+/// `cudaMemGetInfo().total` matches system `MemTotal`), `cudaMemGetInfo().free` excludes
+/// reclaimable Linux page cache, so use `max(cuda_free, MemAvailable)`. On discrete GPUs,
+/// use `cuda_free` strictly.
+fn available_vram_bytes() -> Option<usize> {
+    let cuda_info = crate::cuda::mem_get_info().ok();
+    let mem_info = read_mem_info_bytes();
+    match (cuda_info, mem_info) {
+        (Some((c_free, c_tot)), Some((m_avail, m_tot))) => {
+            if c_tot.saturating_mul(10) >= m_tot.saturating_mul(8) {
+                Some(c_free.max(m_avail))
+            } else {
+                Some(c_free)
+            }
+        }
+        (Some((c_free, _)), None) => Some(c_free),
+        (None, Some((m_avail, _))) => Some(m_avail),
+        (None, None) => None,
+    }
+}
+
+fn estimate_snapshot_bytes(seq_len: usize, kv_fp8: bool) -> usize {
+    // NemoChonk snapshot: ~28 MiB GDP states + ~6.7 KiB/tok FP8 or ~11.2 KiB/tok BF16 DSA+MTP KV
+    let bytes_per_tok = if kv_fp8 { 8 * 1024 } else { 12 * 1024 };
+    seq_len.saturating_mul(bytes_per_tok).saturating_add(32 * 1024 * 1024)
 }
 
 /// Evict LRU prefix entries and verify live GPU VRAM headroom before allocating a snapshot.
@@ -171,8 +196,9 @@ fn prepare_prefix_budget(
     turn_cache: &mut Vec<PrefixEntry>,
     seq_len: usize,
     max_bytes: usize,
+    kv_fp8: bool,
 ) -> bool {
-    let est_new_bytes = estimate_snapshot_bytes(seq_len);
+    let est_new_bytes = estimate_snapshot_bytes(seq_len, kv_fp8);
     if max_bytes == 0 || est_new_bytes > max_bytes {
         return false;
     }
@@ -182,7 +208,7 @@ fn prepare_prefix_budget(
         .chain(turn_cache.iter())
         .map(|e| e.snap.len_bytes())
         .sum();
-    if let Ok((free, _)) = crate::cuda::mem_get_info() {
+    if let Some(free) = available_vram_bytes() {
         let vram_deficit = need_vram.saturating_sub(free);
         if vram_deficit > cache_bytes {
             return false;
@@ -194,8 +220,8 @@ fn prepare_prefix_budget(
             .chain(turn_cache.iter())
             .map(|e| e.snap.len_bytes())
             .sum();
-        let vram_ok = crate::cuda::mem_get_info()
-            .map(|(free, _)| free >= need_vram)
+        let vram_ok = available_vram_bytes()
+            .map(|free| free >= need_vram)
             .unwrap_or(true);
         if total_bytes.saturating_add(est_new_bytes) <= max_bytes && vram_ok {
             return true;
@@ -319,6 +345,7 @@ fn insert_turn_prefix(
 pub struct NemoAppState {
     pub job_tx: std::sync::mpsc::Sender<NemoJob>,
     pub tokenizer: TekkenTokenizer,
+    pub vocab_size: usize,
     pub model_name: String,
     pub telemetry: Arc<Telemetry>,
 }
@@ -385,12 +412,22 @@ struct ChatToolFnIn {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum CompPrompt {
+    Text(String),
+    Tokens(Vec<i32>),
+    TextList(Vec<String>),
+}
+
+#[derive(Deserialize)]
 struct CompReq {
     #[serde(default)]
     model: Option<String>,
-    prompt: String,
+    prompt: CompPrompt,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
+    #[serde(default)]
+    stream: bool,
     #[serde(default)]
     echo: bool,
     #[serde(default)]
@@ -463,6 +500,7 @@ pub fn spawn_nemo_scheduler(
 ) -> Result<std::sync::mpsc::Sender<NemoJob>> {
     let num_slots = num_slots.clamp(1, 8);
     let max_ctx = slot0_cache.max_ctx;
+    let kv_fp8 = slot0_cache.kv_fp8;
     let dim_bytes = model.config().dim * 2;
     let mut slots = Vec::with_capacity(num_slots);
     slots.push(BatchSlot {
@@ -474,7 +512,7 @@ pub fn spawn_nemo_scheduler(
     for id in 1..num_slots {
         slots.push(BatchSlot {
             id,
-            cache: NemoSessionCache::alloc(model.config(), max_ctx)?,
+            cache: NemoSessionCache::alloc(model.config(), max_ctx, kv_fp8)?,
             last_hidden: DeviceBuf::alloc(dim_bytes)?,
             req: None,
         });
@@ -570,7 +608,13 @@ fn finish_slot_req(
             && !contended_huge
             && r.fed_tokens.len() == slot.cache.seq_len
             && r.fed_tokens.len() >= MIN_TURN_PREFIX_TOKENS
-            && prepare_prefix_budget(sys_prefix_cache, turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes)
+            && prepare_prefix_budget(
+                sys_prefix_cache,
+                turn_prefix_cache,
+                slot.cache.seq_len,
+                max_turn_prefix_bytes,
+                slot.cache.kv_fp8,
+            )
         {
             let mut lh_host = vec![0u8; slot.last_hidden.len_bytes()];
             if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
@@ -644,10 +688,9 @@ fn run_scheduler_loop(
     let prefix_cache_enabled = std::env::var("TORTOISE_PREFIX_CACHE")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
-    let vram_budget = crate::cuda::mem_get_info()
-        .ok()
-        .map(|(free, _)| free.saturating_sub(MIN_VRAM_HEADROOM_BYTES) / 2);
-    let ram_budget = read_mem_available_bytes().map(|avail| avail / 3);
+    let vram_budget = available_vram_bytes()
+        .map(|free| free.saturating_sub(MIN_VRAM_HEADROOM_BYTES) / 2);
+    let ram_budget = read_mem_info_bytes().map(|(avail, _)| avail / 3);
     let max_turn_prefix_bytes = match (vram_budget, ram_budget) {
         (Some(v), Some(r)) => v.min(r).min(MAX_TURN_PREFIX_BYTES),
         (Some(v), None) => v.min(MAX_TURN_PREFIX_BYTES),
@@ -700,7 +743,11 @@ fn run_scheduler_loop(
                 continue;
             }
             let total = job.prompt_ids.len();
-            if total == 0 || total + 2 >= slot.cache.max_ctx {
+            if total == 0 {
+                let _ = job.tx.send(NemoEvent::Error("Prompt must not be empty".to_string()));
+                continue;
+            }
+            if total + 2 >= slot.cache.max_ctx {
                 let _ = job.tx.send(NemoEvent::Error(format!(
                     "Prompt length {} exceeds max_ctx {}",
                     total, slot.cache.max_ctx
@@ -1034,7 +1081,13 @@ fn run_scheduler_loop(
             }
             if save_now {
                 let _ = model.extract_chunk_last_hidden(&ws, end - off, &slot.last_hidden);
-                if prepare_prefix_budget(&mut sys_prefix_cache, &mut turn_prefix_cache, end, max_turn_prefix_bytes) {
+                if prepare_prefix_budget(
+                    &mut sys_prefix_cache,
+                    &mut turn_prefix_cache,
+                    end,
+                    max_turn_prefix_bytes,
+                    slot.cache.kv_fp8,
+                ) {
                     let mut lh_host = vec![0u8; d_bytes];
                     if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
                         if let Ok(snap) = slot.cache.snapshot() {
@@ -1092,7 +1145,13 @@ fn run_scheduler_loop(
                                 && total >= MIN_TURN_PREFIX_TOKENS
                                 && total.saturating_sub(cached) >= MIN_TURN_PREFIX_TOKENS
                                 && slot.cache.seq_len == total
-                                && prepare_prefix_budget(&mut sys_prefix_cache, &mut turn_prefix_cache, total, max_turn_prefix_bytes)
+                                && prepare_prefix_budget(
+                                    &mut sys_prefix_cache,
+                                    &mut turn_prefix_cache,
+                                    total,
+                                    max_turn_prefix_bytes,
+                                    slot.cache.kv_fp8,
+                                )
                             {
                                 let mut lh_host = vec![0u8; d_bytes];
                                 if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
@@ -2029,8 +2088,60 @@ async fn handle_completions(
     State(st): State<Arc<NemoAppState>>,
     Json(req): Json<CompReq>,
 ) -> impl IntoResponse {
-    let mut prompt_ids = vec![TEKKEN_BOS_ID];
-    prompt_ids.extend(st.tokenizer.encode_ordinary(&req.prompt));
+    if req.stream && (req.echo || req.logprobs.is_some()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "stream=true cannot be combined with echo or logprobs",
+        )
+            .into_response();
+    }
+    if req.logprobs.is_some() && !req.echo {
+        return (
+            StatusCode::BAD_REQUEST,
+            "logprobs is only supported with echo=true",
+        )
+            .into_response();
+    }
+
+    let prompt_ids: Vec<i32> = match &req.prompt {
+        CompPrompt::Text(s) => {
+            let mut ids = vec![TEKKEN_BOS_ID];
+            ids.extend(st.tokenizer.encode_ordinary(s));
+            ids
+        }
+        CompPrompt::Tokens(toks) => toks.clone(),
+        CompPrompt::TextList(list) => {
+            if list.is_empty() {
+                return (StatusCode::BAD_REQUEST, "prompt list must not be empty").into_response();
+            }
+            if list.len() > 1 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "multiple prompts in a single request are not supported",
+                )
+                    .into_response();
+            }
+            let mut ids = vec![TEKKEN_BOS_ID];
+            ids.extend(st.tokenizer.encode_ordinary(&list[0]));
+            ids
+        }
+    };
+    if prompt_ids.is_empty() {
+        return (StatusCode::BAD_REQUEST, "prompt must not be empty").into_response();
+    }
+    if let Some(&bad_id) = prompt_ids
+        .iter()
+        .find(|&&id| id < 0 || (id as usize) >= st.vocab_size)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "prompt token ID {} is out of range (valid: 0..{})",
+                bad_id, st.vocab_size
+            ),
+        )
+            .into_response();
+    }
     let cmpl_id = format!("cmpl-{}", uuid::Uuid::new_v4());
 
     if req.echo && req.logprobs.is_some() {
@@ -2057,13 +2168,18 @@ async fn handle_completions(
             .iter()
             .map(|&id| st.tokenizer.decode(&[id], false))
             .collect();
+        let echo_text: String = match &req.prompt {
+            CompPrompt::Text(s) => s.clone(),
+            CompPrompt::TextList(list) => list[0].clone(),
+            CompPrompt::Tokens(_) => st.tokenizer.decode(&prompt_ids, false),
+        };
         let body = serde_json::json!({
             "id": cmpl_id,
             "object": "text_completion",
             "model": req.model.unwrap_or_else(|| st.model_name.clone()),
             "choices": [{
                 "index": 0,
-                "text": req.prompt,
+                "text": echo_text,
                 "finish_reason": "length",
                 "logprobs": {
                     "tokens": tokens_str,
@@ -2081,11 +2197,13 @@ async fn handle_completions(
 
     let max_new = clamp_max_tokens(req.max_tokens);
     let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
+    let model_id = req.model.unwrap_or_else(|| st.model_name.clone());
+    let prompt_len = prompt_ids.len();
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<NemoEvent>();
     let job = NemoJob {
         id: cmpl_id.clone(),
         api: "completions",
-        prompt_ids: prompt_ids.clone(),
+        prompt_ids,
         max_new,
         temperature,
         top_p,
@@ -2095,14 +2213,85 @@ async fn handle_completions(
     if st.job_tx.send(job).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, "scheduler unavailable").into_response();
     }
+
+    if req.stream {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+        let st_bg = st.clone();
+        let id_bg = cmpl_id.clone();
+        let model_bg = model_id.clone();
+        tokio::spawn(async move {
+            let mut utf8 = Utf8Stream::default();
+            let mut comp_toks = 0usize;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    NemoEvent::Token(tok) => {
+                        comp_toks += 1;
+                        let piece = utf8.push(st_bg.tokenizer.decode_token_bytes(tok, true));
+                        if !piece.is_empty() {
+                            let chunk = serde_json::json!({
+                                "id": id_bg,
+                                "object": "text_completion",
+                                "model": model_bg,
+                                "choices": [{
+                                    "index": 0,
+                                    "text": piece,
+                                    "finish_reason": serde_json::Value::Null,
+                                }],
+                            });
+                            if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    NemoEvent::PromptLogprobs(_) => {}
+                    NemoEvent::Done { cached_tokens, finish_reason, .. } => {
+                        let tail = utf8.flush();
+                        let chunk = serde_json::json!({
+                            "id": id_bg,
+                            "object": "text_completion",
+                            "model": model_bg,
+                            "choices": [{
+                                "index": 0,
+                                "text": tail,
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": {
+                                "prompt_tokens": prompt_len,
+                                "completion_tokens": comp_toks,
+                                "total_tokens": prompt_len + comp_toks,
+                                "prompt_tokens_details": {
+                                    "cached_tokens": cached_tokens,
+                                },
+                            },
+                        });
+                        let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                        break;
+                    }
+                    NemoEvent::Error(msg) => {
+                        let err_chunk = serde_json::json!({
+                            "error": { "message": msg, "type": "server_error" }
+                        });
+                        let _ = tx.send(Ok(Event::default().data(err_chunk.to_string()))).await;
+                        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        return Sse::new(ReceiverStream::new(rx)).into_response();
+    }
+
     let mut gen_ids = Vec::new();
     let mut finish_reason = "stop";
+    let mut cached_tokens = 0usize;
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             NemoEvent::Token(tok) => gen_ids.push(tok),
             NemoEvent::PromptLogprobs(_) => {}
-            NemoEvent::Done { finish_reason: fr, .. } => {
+            NemoEvent::Done { finish_reason: fr, cached_tokens: ct, .. } => {
                 finish_reason = fr;
+                cached_tokens = ct;
                 break;
             }
             NemoEvent::Error(msg) => {
@@ -2115,19 +2304,52 @@ async fn handle_completions(
     let body = serde_json::json!({
         "id": cmpl_id,
         "object": "text_completion",
-        "model": req.model.unwrap_or_else(|| st.model_name.clone()),
+        "model": model_id,
         "choices": [{
             "index": 0,
             "text": text,
             "finish_reason": finish_reason,
         }],
         "usage": {
-            "prompt_tokens": prompt_ids.len(),
+            "prompt_tokens": prompt_len,
             "completion_tokens": gen_ids.len(),
-            "total_tokens": prompt_ids.len() + gen_ids.len(),
+            "total_tokens": prompt_len + gen_ids.len(),
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
         }
     });
     (StatusCode::OK, Json(body)).into_response()
+}
+
+#[derive(Deserialize)]
+struct NemoTokenizeReq {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    add_special_tokens: Option<bool>,
+}
+
+async fn handle_tokenize(
+    State(st): State<Arc<NemoAppState>>,
+    Json(req): Json<NemoTokenizeReq>,
+) -> impl IntoResponse {
+    let text = req.prompt.or(req.content).unwrap_or_default();
+    let mut tokens = Vec::new();
+    if req.add_special_tokens.unwrap_or(false) {
+        tokens.push(TEKKEN_BOS_ID);
+    }
+    tokens.extend(st.tokenizer.encode_ordinary(&text));
+    let count = tokens.len();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "tokens": tokens,
+            "count": count,
+        })),
+    )
 }
 
 pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
@@ -2136,6 +2358,7 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
         .route("/v1/telemetry", get(handle_telemetry))
         .route("/v1/chat/completions", post(handle_chat))
         .route("/v1/completions", post(handle_completions))
+        .route("/tokenize", post(handle_tokenize))
         .with_state(state)
 }
 
@@ -2312,6 +2535,11 @@ mod tests {
         assert_eq!(comp.max_tokens, 2048);
         assert_eq!(comp.temperature, None);
         assert_eq!(comp.top_p, None);
+        assert!(matches!(comp.prompt, CompPrompt::Text(ref s) if s == "hello"));
+
+        let comp_toks: CompReq = serde_json::from_str(r#"{"prompt":[1,2,3],"stream":true}"#).unwrap();
+        assert!(comp_toks.stream);
+        assert!(matches!(comp_toks.prompt, CompPrompt::Tokens(ref v) if v == &[1, 2, 3]));
 
         crate::gen_defaults::init(
             crate::gen_defaults::DEFAULT_TEMPERATURE,
@@ -2332,5 +2560,14 @@ mod tests {
             "part1 part2"
         );
         assert_eq!(msg_text(&serde_json::json!(null)), "");
+    }
+
+    #[test]
+    fn snapshot_bytes_scales_with_kv_dtype() {
+        let fp8 = estimate_snapshot_bytes(1024, true);
+        let bf16 = estimate_snapshot_bytes(1024, false);
+        assert_eq!(fp8, 1024 * 8 * 1024 + 32 * 1024 * 1024);
+        assert_eq!(bf16, 1024 * 12 * 1024 + 32 * 1024 * 1024);
+        assert!(bf16 > fp8);
     }
 }

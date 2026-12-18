@@ -109,7 +109,7 @@ pub struct ServeArgs {
     /// Precision for PLE Engram n-gram table: auto (default: nf4 on Qwen4-35B-A3B, fp8 on Qwen3.8-Flash-Next), nf4 (-48% PLE RAM), or fp8.
     #[arg(long, default_value = "auto")]
     pub ple_dtype: String,
-    /// Precision for QSA full-attention KV cache: fp8 (default, full quality & decode speed) or q4 (Hadamard-rotated 4-bit Lloyd-Max, -50% KV VRAM).
+    /// Precision for attention KV cache: fp8 (default), q4 (Qwen4/Flash-Next Hadamard 4-bit Lloyd-Max), or bf16 (NemoChonk).
     #[arg(long, default_value = "fp8")]
     pub kv_dtype: String,
     /// Check batched prefill against sequential prefill on the loaded model, then exit.
@@ -233,7 +233,20 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         let nemo_mtp_k = crate::nemochonk_api::resolve_nemo_mtp_k(args.mtp, model.weights.mtp.is_some());
         let cublas = cuda::CublasHandle::new()?;
         let max_ctx = args.max_context.min(cfg.max_position_embeddings);
-        let cache = crate::arch::nemochonk::NemoSessionCache::alloc(&cfg, max_ctx)?;
+        let kv_fp8 = match args.kv_dtype.to_ascii_lowercase().as_str() {
+            "fp8" => true,
+            "bf16" => false,
+            other => anyhow::bail!(
+                "Unsupported --kv-dtype '{}' for NemoChonk (expected 'fp8' or 'bf16')",
+                other
+            ),
+        };
+        info!(
+            "NemoChonk DSA KV cache dtype: {} (max_ctx={})",
+            if kv_fp8 { "fp8 (per-token E4M3FN)" } else { "bf16" },
+            max_ctx
+        );
+        let cache = crate::arch::nemochonk::NemoSessionCache::alloc(&cfg, max_ctx, kv_fp8)?;
         let ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, 4096)?;
         let mut inner = crate::nemochonk_api::NemoServerInner {
             model,
@@ -269,6 +282,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         let state = Arc::new(crate::nemochonk_api::NemoAppState {
             job_tx,
             tokenizer,
+            vocab_size: cfg.vocab_size,
             model_name: model_name.clone(),
             telemetry: telemetry.clone(),
         });

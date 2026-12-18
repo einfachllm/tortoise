@@ -181,7 +181,7 @@ if [[ "$IS_NEMOCHONK" -eq 1 ]]; then
   HC_DTYPE="${HC_DTYPE:-fp8}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-q2bf16}"
   PLE_DTYPE="${PLE_DTYPE:-auto}"
-  KV_DTYPE="${KV_DTYPE:-bf16}"
+  KV_DTYPE="${KV_DTYPE:-fp8}"
   SPEC_ARGS=(--mtp "${MTP:-2}")
   EXTRA_ARGS=()
 elif [[ "$IS_FLASH_NEXT" -eq 1 ]]; then

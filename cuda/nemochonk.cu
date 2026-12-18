@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <float.h>
+#include <stdio.h>
 
 extern "C" cudaStream_t tortoise_get_stream();
 
@@ -1508,6 +1509,286 @@ __global__ void nemo_bf16_to_f32_kernel(
     if (i < n) dst[i] = __bfloat162float(src[i]);
 }
 
+// Quantize [T, D] BF16 into per-token-scaled FP8 E4M3FN KV cache at [seq_start .. seq_start + T, D]
+// Grid: (T), Block: (32) — D must be 256 (8 elements per lane).
+__device__ __forceinline__ float2 nemo_fp8x2_to_float2(uint16_t packed) {
+    __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)packed, __NV_E4M3);
+    return __half22float2(__half2(h2));
+}
+
+__device__ __forceinline__ uint2 nemo_pack8_fp8_e4m3(const float v[8], float inv_sc) {
+    uint8_t b[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        b[i] = (uint8_t)__nv_cvt_float_to_fp8(v[i] * inv_sc, __NV_SATFINITE, __NV_E4M3);
+    }
+    uint2 out;
+    out.x = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    out.y = (uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
+    return out;
+}
+
+__device__ __forceinline__ float warp_reduce_max_f32(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+    }
+    return v;
+}
+
+__global__ void nemo_kv_write_fp8_kernel(
+    const __nv_bfloat16* __restrict__ src, // [T, 256]
+    uint8_t* __restrict__ cache,           // [max_ctx, 256] FP8 E4M3FN
+    float* __restrict__ scales,            // [max_ctx] f32
+    int T, int D, int seq_start
+) {
+    int t = blockIdx.x;
+    int lane = threadIdx.x;
+    if (t >= T) return;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src + (int64_t)t * D);
+    uint4 sv = s4[lane];
+    const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    float vals[8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(sb[i]);
+        vals[2 * i] = f.x;
+        vals[2 * i + 1] = f.y;
+        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+    amax = warp_reduce_max_f32(amax);
+    float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+    float inv_sc = 1.0f / sc;
+    int pos = seq_start + t;
+    reinterpret_cast<uint2*>(cache + (int64_t)pos * D)[lane] = nemo_pack8_fp8_e4m3(vals, inv_sc);
+    if (lane == 0) scales[pos] = sc;
+}
+
+__global__ void nemo_kv_write_batched_fp8_kernel(
+    const __nv_bfloat16* __restrict__ src,       // [B, step_t, 256]
+    uint8_t* const* __restrict__ cache_ptrs,     // [B] -> [max_ctx, 256]
+    float* const* __restrict__ scale_ptrs,       // [B] -> [max_ctx]
+    const int32_t* __restrict__ seq_starts,      // [B]
+    int B, int step_t, int D
+) {
+    int t = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    if (t >= step_t || b >= B) return;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src + ((int64_t)b * step_t + t) * D);
+    uint4 sv = s4[lane];
+    const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    float vals[8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(sb[i]);
+        vals[2 * i] = f.x;
+        vals[2 * i + 1] = f.y;
+        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+    }
+    amax = warp_reduce_max_f32(amax);
+    float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+    float inv_sc = 1.0f / sc;
+    int pos = seq_starts[b] + t;
+    reinterpret_cast<uint2*>(cache_ptrs[b] + (int64_t)pos * D)[lane] = nemo_pack8_fp8_e4m3(vals, inv_sc);
+    if (lane == 0) scale_ptrs[b][pos] = sc;
+}
+
+// 16-warp shared-KV FP8 E4M3FN MQA Attention for HQ=16, D=256:
+// Grid: (T), Block: (512 = 16 warps). SMEM: 8 KiB (half of BF16) + 128 B scales.
+__global__ void __launch_bounds__(512, 2) nemo_dsa_mqa_attn_fp8_shared_kernel(
+    const __nv_bfloat16* __restrict__ q,            // [T, 16, 256]
+    const uint8_t* __restrict__ k_cache,            // [max_ctx, 256] FP8
+    const uint8_t* __restrict__ v_cache,            // [max_ctx, 256] FP8
+    const float* __restrict__ k_scales,             // [max_ctx]
+    const float* __restrict__ v_scales,             // [max_ctx]
+    const int32_t* __restrict__ topk_indices,       // optional [T, TOPK] or nullptr
+    __nv_bfloat16* __restrict__ out,                // [T, 16, 256]
+    int T, int seq_start, int topk, float scale
+) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int h = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    int q_pos = seq_start + t;
+    const uint4* q4 = reinterpret_cast<const uint4*>(q + ((int64_t)t * 16 + h) * 256);
+    uint4 qv = q4[lane];
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float q_reg[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(qb[i]);
+        q_reg[2 * i]     = f.x;
+        q_reg[2 * i + 1] = f.y;
+    }
+
+    int n_keys = topk_indices ? topk : (q_pos + 1);
+    const int32_t* idx_row = topk_indices ? (topk_indices + (int64_t)t * topk) : nullptr;
+
+    __shared__ uint2 s_k[16][32]; // 4 KiB
+    __shared__ uint2 s_v[16][32]; // 4 KiB
+    __shared__ float s_ks[16];
+    __shared__ float s_vs[16];
+    __shared__ int s_valid[16];
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_reg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int j0 = 0; j0 < n_keys; j0 += 16) {
+        int j = j0 + h;
+        int pos = -1;
+        if (j < n_keys) {
+            int p = idx_row ? idx_row[j] : j;
+            if (p >= 0 && p <= q_pos) pos = p;
+        }
+        if (lane == 0) {
+            s_valid[h] = (pos >= 0) ? 1 : 0;
+            if (pos >= 0) {
+                s_ks[h] = __ldg(&k_scales[pos]) * scale;
+                s_vs[h] = __ldg(&v_scales[pos]);
+            }
+        }
+        if (pos >= 0) {
+            const uint2* k2 = reinterpret_cast<const uint2*>(k_cache + (int64_t)pos * 256);
+            const uint2* v2 = reinterpret_cast<const uint2*>(v_cache + (int64_t)pos * 256);
+            s_k[h][lane] = __ldg(&k2[lane]);
+            s_v[h][lane] = __ldg(&v2[lane]);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            if (!s_valid[u]) continue;
+            uint2 kv = s_k[u][lane];
+            const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 kf = nemo_fp8x2_to_float2(kp[i]);
+                dot = fmaf(q_reg[2 * i],     kf.x, dot);
+                dot = fmaf(q_reg[2 * i + 1], kf.y, dot);
+            }
+            float score = warp_reduce_sum(dot) * s_ks[u];
+
+            float m_new = fmaxf(m_i, score);
+            float alpha = __expf(m_i - m_new);
+            float p = __expf(score - m_new);
+            float p_v = p * s_vs[u];
+
+            uint2 vv = s_v[u][lane];
+            const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 vf = nemo_fp8x2_to_float2(vp[i]);
+                o_reg[2 * i]     = fmaf(p_v, vf.x, o_reg[2 * i] * alpha);
+                o_reg[2 * i + 1] = fmaf(p_v, vf.y, o_reg[2 * i + 1] * alpha);
+            }
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+        }
+        __syncthreads();
+    }
+
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    uint4 ov;
+    __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        ob[i] = __floats2bfloat162_rn(o_reg[2 * i] * inv_l, o_reg[2 * i + 1] * inv_l);
+    }
+    uint4* out4 = reinterpret_cast<uint4*>(out + ((int64_t)t * 16 + h) * 256);
+    out4[lane] = ov;
+}
+
+__global__ void nemo_dsa_mqa_attn_batched_fp8_kernel(
+    const __nv_bfloat16* __restrict__ q,                 // [B, step_t, HQ, 256]
+    const uint8_t* const* __restrict__ k_ptrs,           // [B] -> [max_ctx, 256] FP8
+    const uint8_t* const* __restrict__ v_ptrs,           // [B] -> [max_ctx, 256] FP8
+    const float* const* __restrict__ k_scale_ptrs,       // [B] -> [max_ctx]
+    const float* const* __restrict__ v_scale_ptrs,       // [B] -> [max_ctx]
+    const int32_t* __restrict__ seq_starts,              // [B]
+    const int32_t* __restrict__ topk_indices,            // optional [B * step_t, topk]
+    const int32_t* __restrict__ use_topk_flags,          // [B]
+    __nv_bfloat16* __restrict__ out,                     // [B, step_t, HQ, 256]
+    int B, int step_t, int HQ, int D, int topk, float scale
+) {
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    int b = blockIdx.z;
+    int lane = threadIdx.x;
+    if (h >= HQ || t >= step_t || b >= B) return;
+
+    int q_pos = seq_starts[b] + t;
+    int kv_len = q_pos + 1;
+    int use_topk = (topk_indices != nullptr && use_topk_flags != nullptr && use_topk_flags[b] != 0 && kv_len > topk);
+    int num_keys = use_topk ? topk : kv_len;
+
+    const uint8_t* k_cache = k_ptrs[b];
+    const uint8_t* v_cache = v_ptrs[b];
+    const float* ks = k_scale_ptrs[b];
+    const float* vs = v_scale_ptrs[b];
+    int flat_t = b * step_t + t;
+    const __nv_bfloat16* q_row = q + ((int64_t)flat_t * HQ + h) * D;
+    const int32_t* tk_row = use_topk ? (topk_indices + (int64_t)flat_t * topk) : nullptr;
+
+    uint4 qv = reinterpret_cast<const uint4*>(q_row)[lane];
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float rq[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(q2[i]);
+        rq[2 * i + 0] = f.x;
+        rq[2 * i + 1] = f.y;
+    }
+
+    float ro[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float running_max = -1e30f;
+    float running_sum = 0.0f;
+
+    for (int idx = 0; idx < num_keys; ++idx) {
+        int pos = use_topk ? tk_row[idx] : idx;
+        if (pos < 0 || pos > q_pos) continue;
+
+        uint2 kv = reinterpret_cast<const uint2*>(k_cache + (int64_t)pos * D)[lane];
+        const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 kf = nemo_fp8x2_to_float2(kp[i]);
+            dot = fmaf(rq[2 * i + 0], kf.x, fmaf(rq[2 * i + 1], kf.y, dot));
+        }
+        dot = warp_reduce_sum(dot) * (__ldg(&ks[pos]) * scale);
+
+        float new_max = fmaxf(running_max, dot);
+        float exp_old = (running_sum > 0.0f) ? __expf(running_max - new_max) : 0.0f;
+        float exp_cur = __expf(dot - new_max);
+        running_sum = running_sum * exp_old + exp_cur;
+        running_max = new_max;
+
+        float p_v = exp_cur * __ldg(&vs[pos]);
+        uint2 vv = reinterpret_cast<const uint2*>(v_cache + (int64_t)pos * D)[lane];
+        const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vv);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 vf = nemo_fp8x2_to_float2(vp[i]);
+            ro[2 * i + 0] = fmaf(p_v, vf.x, ro[2 * i + 0] * exp_old);
+            ro[2 * i + 1] = fmaf(p_v, vf.y, ro[2 * i + 1] * exp_old);
+        }
+    }
+
+    float inv = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+    __nv_bfloat162 out2[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out2[i] = __floats2bfloat162_rn(ro[2 * i + 0] * inv, ro[2 * i + 1] * inv);
+    }
+    reinterpret_cast<uint4*>(out + ((int64_t)flat_t * HQ + h) * D)[lane] = *reinterpret_cast<const uint4*>(out2);
+}
+
 // Copy [T, D] BF16 into KV cache at [seq_start .. seq_start + T, D]
 __global__ void nemo_kv_write_bf16_kernel(
     const __nv_bfloat16* __restrict__ src,
@@ -2618,6 +2899,63 @@ void launch_nemo_dsa_mqa_attn_batched_bf16(
     nemo_dsa_mqa_attn_batched_bf16_kernel<<<grid, 32, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16* const*)k_ptrs, (const __nv_bfloat16* const*)v_ptrs,
         seq_starts, topk_indices, use_topk_flags, (__nv_bfloat16*)out, B, step_t, HQ, D, topk, scale);
+}
+
+#ifndef NDEBUG
+#define NEMO_DEBUG_CHECK_LAUNCH(name)                                                       \
+    do {                                                                                    \
+        cudaError_t _err = cudaGetLastError();                                              \
+        if (_err != cudaSuccess) {                                                          \
+            fprintf(stderr, "CUDA launch error in %s: %s\n", name, cudaGetErrorString(_err)); \
+        }                                                                                   \
+    } while (0)
+#else
+#define NEMO_DEBUG_CHECK_LAUNCH(name) ((void)0)
+#endif
+
+void launch_nemo_kv_write_fp8(
+    const void* src, uint8_t* cache, float* scales, int T, int D, int seq_start
+) {
+    if (T <= 0) return;
+    nemo_kv_write_fp8_kernel<<<T, 32, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)src, cache, scales, T, D, seq_start);
+    NEMO_DEBUG_CHECK_LAUNCH("nemo_kv_write_fp8_kernel");
+}
+
+void launch_nemo_kv_write_batched_fp8(
+    const void* src, uint8_t* const* cache_ptrs, float* const* scale_ptrs,
+    const int32_t* seq_starts, int B, int step_t, int D
+) {
+    if (B <= 0 || step_t <= 0) return;
+    dim3 grid(step_t, B);
+    nemo_kv_write_batched_fp8_kernel<<<grid, 32, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)src, cache_ptrs, scale_ptrs, seq_starts, B, step_t, D);
+    NEMO_DEBUG_CHECK_LAUNCH("nemo_kv_write_batched_fp8_kernel");
+}
+
+void launch_nemo_dsa_mqa_attn_fp8(
+    const void* q, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* k_scales, const float* v_scales,
+    const int32_t* topk_indices, void* out,
+    int T, int HQ, int D, int seq_start, int topk, float scale
+) {
+    nemo_dsa_mqa_attn_fp8_shared_kernel<<<T, 512, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)q, k_cache, v_cache, k_scales, v_scales,
+        topk_indices, (__nv_bfloat16*)out, T, seq_start, topk, scale);
+    NEMO_DEBUG_CHECK_LAUNCH("nemo_dsa_mqa_attn_fp8_shared_kernel");
+}
+
+void launch_nemo_dsa_mqa_attn_batched_fp8(
+    const void* q, const uint8_t* const* k_ptrs, const uint8_t* const* v_ptrs,
+    const float* const* k_scale_ptrs, const float* const* v_scale_ptrs,
+    const int32_t* seq_starts, const int32_t* topk_indices, const int32_t* use_topk_flags,
+    void* out, int B, int step_t, int HQ, int D, int topk, float scale
+) {
+    dim3 grid(HQ, step_t, B);
+    nemo_dsa_mqa_attn_batched_fp8_kernel<<<grid, 32, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)q, k_ptrs, v_ptrs, k_scale_ptrs, v_scale_ptrs,
+        seq_starts, topk_indices, use_topk_flags, (__nv_bfloat16*)out, B, step_t, HQ, D, topk, scale);
+    NEMO_DEBUG_CHECK_LAUNCH("nemo_dsa_mqa_attn_batched_fp8_kernel");
 }
 
 } // extern "C"
