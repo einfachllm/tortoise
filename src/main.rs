@@ -8,6 +8,9 @@ mod expert_cache;
 mod gen_defaults;
 mod arch;
 mod mtp;
+mod muse_dflash;
+mod muse_selftest;
+mod muse_tokenizer;
 mod nemochonk_api;
 mod responses_api;
 mod safetensors;
@@ -19,7 +22,7 @@ mod telemetry;
 mod tokenizer;
 mod tui;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use std::io;
 use std::path::PathBuf;
@@ -219,6 +222,27 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         }
         axum::serve(listener, app).await?;
         return Ok(());
+    }
+
+    if crate::arch::muse::MuseConfig::is_muse_dir(&args.model_dir) {
+        cuda::init_device(0)?;
+        if args.selftest_prefill {
+            let mut model = crate::arch::muse::MuseModel::load(&args.model_dir)?;
+            let golden = std::env::var("MUSE_GOLDEN").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("muse_golden.safetensors"));
+            let out = std::env::var("MUSE_GOLDEN_OUT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("muse_engine.safetensors"));
+            if let Ok(pf) = std::env::var("MUSE_SPEC_PROMPTS") {
+                let dd = args.draft_dir.clone().context("--draft-dir required for MUSE_SPEC_PROMPTS")?;
+                let max_new = std::env::var("MUSE_MAX_NEW").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
+                return crate::muse_selftest::spec_bench(&mut model, &dd, &PathBuf::from(pf), max_new);
+            }
+            if let Ok(ctx) = std::env::var("MUSE_BENCH") {
+                let ctx: usize = ctx.parse().unwrap_or(1024);
+                return crate::muse_selftest::bench(&mut model, ctx, 64);
+            }
+            let chunk = std::env::var("MUSE_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(2048);
+            return crate::muse_selftest::run(&mut model, &golden, &out, chunk);
+        }
+        anyhow::bail!("Muse server not implemented yet");
     }
 
     if crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&args.model_dir) {
