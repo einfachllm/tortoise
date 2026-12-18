@@ -2104,6 +2104,85 @@ impl NemoChonkModel {
         ws.last_hidden.copy_from_raw_device(src, d_bytes)
     }
 
+    /// Exact full-vocab prompt logprobs for NLL / SparkModelBench `fidelity` lane.
+    /// Returns `Vec<Option<f32>>` of length `prompt_ids.len()` (`[0] = None`, `[i] = Some(log P(tok[i] | tok[..i]))`).
+    pub fn eval_prompt_logprobs(
+        &self,
+        cublas: &CublasHandle,
+        cache: &mut NemoSessionCache,
+        ws: &NemoWorkspace,
+        prompt_ids: &[i32],
+    ) -> Result<Vec<Option<f32>>> {
+        let total = prompt_ids.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        cache.reset()?;
+        let cfg = &self.weights.config;
+        let d = cfg.dim as i32;
+        let s = cfg.num_residuals() as i32;
+        let eps = cfg.norm_eps;
+        let vocab = cfg.vocab_size as i32;
+
+        let mut out: Vec<Option<f32>> = vec![None; total];
+        let mut off = 0usize;
+        while off < total {
+            let end = (off + ws.max_t).min(total);
+            let t = end - off;
+            self.forward_chunk_internal(cublas, cache, ws, &prompt_ids[off..end], false, false)?;
+
+            // Compute post-readout hidden states for all `t` tokens in this chunk into `ws.sub_out`
+            unsafe {
+                launch_nemo_wide_read_rmsnorm(
+                    ws.streams.as_ptr(),
+                    self.weights.wide_residual_readout.as_ptr(),
+                    self.weights.norm.as_ptr(),
+                    ws.sub_out.as_mut_ptr(),
+                    t as i32, s, d, eps,
+                );
+            }
+
+            // Score positions in this chunk that have a next token in `prompt_ids`
+            let score_cnt = if end == total { t.saturating_sub(1) } else { t };
+            let mut local = 0usize;
+            while local < score_cnt {
+                let m = (score_cnt - local).min(32);
+                let h_ptr = unsafe {
+                    ws.sub_out.as_u8_ptr().add(local * (d as usize) * 2) as *const std::ffi::c_void
+                };
+                cublas.linear_weight_full_nt(
+                    m as i32,
+                    &self.weights.output,
+                    h_ptr,
+                    ws.logits.as_mut_ptr(),
+                    true,
+                    &ws.dequant_scratch,
+                )?;
+                let targets = &prompt_ids[off + local + 1..off + local + 1 + m];
+                ws.d_token_ids.copy_from_host_async(unsafe {
+                    std::slice::from_raw_parts(targets.as_ptr() as *const u8, m * 4)
+                })?;
+                unsafe {
+                    crate::cuda::launch_logprob_targets_f32(
+                        ws.logits.as_f32_ptr(),
+                        ws.d_token_ids.as_i32_ptr(),
+                        ws.argmax_out.as_mut_f32_ptr(),
+                        m as i32,
+                        vocab,
+                    );
+                }
+                let mut lps = vec![0.0f32; m];
+                ws.argmax_out.copy_to_host_slice(&mut lps)?;
+                for j in 0..m {
+                    out[off + local + 1 + j] = Some(lps[j]);
+                }
+                local += m;
+            }
+            off = end;
+        }
+        Ok(out)
+    }
+
     /// Greedy decode helper: returns argmax token ID from `ws.logits`.
     pub fn argmax_last(&self, ws: &NemoWorkspace) -> Result<i32> {
         unsafe {

@@ -36,6 +36,7 @@ pub struct NemoServerInner {
 
 enum NemoEvent {
     Token(i32),
+    PromptLogprobs(Vec<Option<f32>>),
     Done {
         prompt_tokens: usize,
         cached_tokens: usize,
@@ -52,6 +53,7 @@ pub struct NemoJob {
     api: &'static str,
     prompt_ids: Vec<i32>,
     max_new: usize,
+    eval_prompt_logprobs: bool,
     tx: tokio::sync::mpsc::UnboundedSender<NemoEvent>,
 }
 
@@ -125,6 +127,10 @@ struct CompReq {
     prompt: String,
     #[serde(default = "default_max_tokens")]
     max_tokens: usize,
+    #[serde(default)]
+    echo: bool,
+    #[serde(default)]
+    logprobs: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -334,6 +340,18 @@ fn run_scheduler_loop(
                     "Prompt length {} exceeds max_ctx {}",
                     total, slot.cache.max_ctx
                 )));
+                continue;
+            }
+
+            if job.eval_prompt_logprobs {
+                match model.eval_prompt_logprobs(&cublas, &mut slot.cache, &ws, &job.prompt_ids) {
+                    Ok(lps) => {
+                        let _ = job.tx.send(NemoEvent::PromptLogprobs(lps));
+                    }
+                    Err(e) => {
+                        let _ = job.tx.send(NemoEvent::Error(e.to_string()));
+                    }
+                }
                 continue;
             }
 
@@ -919,6 +937,7 @@ async fn handle_chat(
         api: "chat",
         prompt_ids: prompt_ids.clone(),
         max_new,
+        eval_prompt_logprobs: false,
         tx: ev_tx,
     };
     if st.job_tx.send(job).is_err() {
@@ -963,6 +982,7 @@ async fn handle_chat(
                         finish_reason = fr;
                         break;
                     }
+                    NemoEvent::PromptLogprobs(_) => {}
                     NemoEvent::Error(_) => break,
                 }
             }
@@ -988,6 +1008,7 @@ async fn handle_chat(
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             NemoEvent::Token(tok) => gen_ids.push(tok),
+            NemoEvent::PromptLogprobs(_) => {}
             NemoEvent::Done { finish_reason: fr, .. } => {
                 finish_reason = fr;
                 break;
@@ -1041,14 +1062,60 @@ async fn handle_completions(
 ) -> impl IntoResponse {
     let mut prompt_ids = vec![TEKKEN_BOS_ID];
     prompt_ids.extend(st.tokenizer.encode_ordinary(&req.prompt));
-    let max_new = req.max_tokens.clamp(1, 8192);
     let cmpl_id = format!("cmpl-{}", uuid::Uuid::new_v4());
+
+    if req.echo && req.logprobs.is_some() {
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<NemoEvent>();
+        let job = NemoJob {
+            id: cmpl_id.clone(),
+            api: "completions",
+            prompt_ids: prompt_ids.clone(),
+            max_new: 0,
+            eval_prompt_logprobs: true,
+            tx: ev_tx,
+        };
+        if st.job_tx.send(job).is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "scheduler unavailable").into_response();
+        }
+        let lps = match ev_rx.recv().await {
+            Some(NemoEvent::PromptLogprobs(v)) => v,
+            Some(NemoEvent::Error(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            _ => return (StatusCode::INTERNAL_SERVER_ERROR, "prompt logprobs aborted").into_response(),
+        };
+        let tokens_str: Vec<String> = prompt_ids
+            .iter()
+            .map(|&id| st.tokenizer.decode(&[id], false))
+            .collect();
+        let body = serde_json::json!({
+            "id": cmpl_id,
+            "object": "text_completion",
+            "model": req.model.unwrap_or_else(|| st.model_name.clone()),
+            "choices": [{
+                "index": 0,
+                "text": req.prompt,
+                "finish_reason": "length",
+                "logprobs": {
+                    "tokens": tokens_str,
+                    "token_logprobs": lps,
+                }
+            }],
+            "usage": {
+                "prompt_tokens": prompt_ids.len(),
+                "completion_tokens": 0,
+                "total_tokens": prompt_ids.len(),
+            }
+        });
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+
+    let max_new = req.max_tokens.clamp(1, 8192);
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<NemoEvent>();
     let job = NemoJob {
         id: cmpl_id.clone(),
         api: "completions",
         prompt_ids: prompt_ids.clone(),
         max_new,
+        eval_prompt_logprobs: false,
         tx: ev_tx,
     };
     if st.job_tx.send(job).is_err() {
@@ -1059,6 +1126,7 @@ async fn handle_completions(
     while let Some(ev) = ev_rx.recv().await {
         match ev {
             NemoEvent::Token(tok) => gen_ids.push(tok),
+            NemoEvent::PromptLogprobs(_) => {}
             NemoEvent::Done { finish_reason: fr, .. } => {
                 finish_reason = fr;
                 break;
