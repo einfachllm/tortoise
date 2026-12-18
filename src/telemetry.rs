@@ -344,7 +344,7 @@ pub fn spawn_headless_stats_logger(t: Arc<Telemetry>) {
             };
             let prefix_hit = snap
                 .recent_requests
-                .front()
+                .first()
                 .map(|r| r.cache_hit_pct)
                 .unwrap_or(0.0);
             tracing::info!(
