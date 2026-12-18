@@ -2098,6 +2098,87 @@ impl NemoChonkModel {
         Ok(())
     }
 
+    /// Extract the post-readout RMSNormed hidden state of the last token in the most recent
+    /// `forward_chunk` (`chunk_len >= 1`) from `ws.streams` into `dst` (`[dim]` BF16).
+    pub fn extract_chunk_last_hidden(
+        &self,
+        ws: &NemoWorkspace,
+        chunk_len: usize,
+        dst: &DeviceBuf,
+    ) -> Result<()> {
+        if chunk_len == 0 || chunk_len > ws.max_t {
+            return Ok(());
+        }
+        let cfg = &self.weights.config;
+        let d = cfg.dim as i32;
+        let s = cfg.num_residuals() as i32;
+        let eps = cfg.norm_eps;
+        let last_off = (chunk_len - 1) * (s as usize) * (d as usize) * 2;
+        unsafe {
+            let src = ws.streams.as_u8_ptr().add(last_off) as *const std::ffi::c_void;
+            launch_nemo_wide_read_rmsnorm(
+                src,
+                self.weights.wide_residual_readout.as_ptr(),
+                self.weights.norm.as_ptr(),
+                dst.as_mut_ptr(),
+                1,
+                s,
+                d,
+                eps,
+            );
+        }
+        Ok(())
+    }
+
+    /// Append a single MTP KV entry `(hidden_bf16, embed(next_token))` at `cache.mtp_seq_len`
+    /// and advance `cache.mtp_seq_len += 1`. Used to bridge prefix-cache restores and keep MTP
+    /// synchronized during `B >= 3` plain decode.
+    pub fn prefill_mtp_kv_one(
+        &self,
+        cublas: &CublasHandle,
+        cache: &mut NemoSessionCache,
+        ws: &NemoWorkspace,
+        hidden_bf16: &DeviceBuf,
+        next_token: i32,
+    ) -> Result<()> {
+        let Some(mtp) = &self.weights.mtp else {
+            return Ok(());
+        };
+        if cache.mtp_seq_len >= cache.max_ctx {
+            return Ok(());
+        }
+        let cfg = &self.weights.config;
+        let d = cfg.dim as i32;
+        let hd = cfg.head_dim as i32;
+        let eps = cfg.norm_eps;
+        let id_bytes = next_token.to_ne_bytes();
+        ws.d_token_ids.copy_from_host_async(&id_bytes)?;
+        unsafe {
+            launch_embed_lookup_bf16(
+                ws.d_token_ids.as_i32_ptr(),
+                self.weights.tok_embeddings.as_ptr(),
+                ws.emb.as_mut_ptr(),
+                1,
+                d,
+            );
+            launch_rmsnorm_plain_bf16(ws.emb.as_ptr(), mtp.mtp_norm_e.as_ptr(), ws.mtp_e_norm.as_mut_ptr(), 1, d, eps);
+            launch_rmsnorm_plain_bf16(hidden_bf16.as_ptr(), mtp.mtp_norm_h.as_ptr(), ws.mtp_h_norm.as_mut_ptr(), 1, d, eps);
+            launch_nemo_concat_2x_bf16(ws.mtp_e_norm.as_ptr(), ws.mtp_h_norm.as_ptr(), ws.mtp_cat.as_mut_ptr(), 1, d);
+        }
+        cublas.linear_weight_nt(1, &mtp.mtp_linear, ws.mtp_cat.as_ptr(), ws.mtp_h.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        unsafe {
+            launch_rmsnorm_plain_bf16(ws.mtp_h.as_ptr(), mtp.attn_norm.as_ptr(), ws.normed.as_mut_ptr(), 1, d, eps);
+        }
+        cublas.linear_weight_nt(1, &mtp.wk, ws.normed.as_ptr(), ws.dsa_k.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        cublas.linear_weight_nt(1, &mtp.wv, ws.normed.as_ptr(), ws.dsa_v.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        unsafe {
+            launch_nemo_kv_write_bf16(ws.dsa_k.as_ptr(), cache.mtp_k.as_mut_ptr(), 1, hd, cache.mtp_seq_len as i32);
+            launch_nemo_kv_write_bf16(ws.dsa_v.as_ptr(), cache.mtp_v.as_mut_ptr(), 1, hd, cache.mtp_seq_len as i32);
+        }
+        cache.mtp_seq_len += 1;
+        Ok(())
+    }
+
     /// Draft `k` speculative tokens using native `mtp_layers.0` starting from `(start_token, ws.last_hidden)`.
     pub fn draft_mtp_k(
         &self,

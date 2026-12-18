@@ -131,10 +131,14 @@ fn insert_system_prefix(
     sys_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snap: NemoCacheSnapshot,
+    last_hidden: Option<Vec<u8>>,
     tick: u64,
 ) {
     if let Some(e) = sys_cache.iter_mut().find(|e| e.tokens == tokens) {
         e.last_used = tick;
+        if e.last_hidden.is_none() && last_hidden.is_some() {
+            e.last_hidden = last_hidden;
+        }
         return;
     }
     if sys_cache.len() >= MAX_SYSTEM_PREFIXES {
@@ -145,7 +149,7 @@ fn insert_system_prefix(
     sys_cache.push(PrefixEntry {
         tokens,
         snap,
-        last_hidden: None,
+        last_hidden,
         first_tok: None,
         last_used: tick,
     });
@@ -413,13 +417,19 @@ fn finish_slot_req(
         {
             evict_turn_prefix_before_snapshot(turn_prefix_cache, slot.cache.seq_len, max_turn_prefix_bytes);
             if let Ok(snap) = slot.cache.snapshot() {
+                let mut lh_host = vec![0u8; slot.last_hidden.len_bytes()];
+                let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                    Some(lh_host)
+                } else {
+                    None
+                };
                 *tick += 1;
                 let n_tok = r.fed_tokens.len();
                 insert_turn_prefix(
                     turn_prefix_cache,
                     r.fed_tokens,
                     snap,
-                    None,
+                    lh_opt,
                     None,
                     *tick,
                     max_turn_prefix_bytes,
@@ -600,6 +610,19 @@ fn run_scheduler_loop(
                             } else {
                                 cached_tokens = 0;
                             }
+                        } else if slot.cache.mtp_seq_len + 1 == slot.cache.seq_len {
+                            // Fill the 1-token MTP KV bridge `(h[cached-1], prompt[cached])` so MTP stays aligned!
+                            if let Some(lh) = &entry.last_hidden {
+                                if slot.last_hidden.copy_from_host(lh).is_ok() {
+                                    let _ = model.prefill_mtp_kv_one(
+                                        &cublas,
+                                        &mut slot.cache,
+                                        &ws,
+                                        &slot.last_hidden,
+                                        job.prompt_ids[cached_tokens],
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -609,6 +632,19 @@ fn run_scheduler_loop(
                 entry.last_used = tick;
                 if slot.cache.restore(&entry.snap).is_ok() {
                     cached_tokens = entry.tokens.len();
+                    if cached_tokens < total && slot.cache.mtp_seq_len + 1 == slot.cache.seq_len {
+                        if let Some(lh) = &entry.last_hidden {
+                            if slot.last_hidden.copy_from_host(lh).is_ok() {
+                                let _ = model.prefill_mtp_kv_one(
+                                    &cublas,
+                                    &mut slot.cache,
+                                    &ws,
+                                    &slot.last_hidden,
+                                    job.prompt_ids[cached_tokens],
+                                );
+                            }
+                        }
+                    }
                 }
             }
             if cached_tokens == 0 {
@@ -735,7 +771,14 @@ fn run_scheduler_loop(
                 }
                 continue;
             }
-            let mtp_end = end.min(total.saturating_sub(1));
+            // When saving a mid-prefill system-prompt snapshot at `end = sp < total`, stop MTP KV
+            // at `end - 1` so Request 1's first user token (`prompt_ids[sp]`) is never baked into
+            // the shared system snapshot; bridge `prompt_ids[sp]` immediately after snapshotting.
+            let mtp_end = if save_now {
+                end.saturating_sub(1)
+            } else {
+                end.min(total.saturating_sub(1))
+            };
             if mtp_end > off {
                 let r = slot.req.as_ref().unwrap();
                 let _ = model.prefill_mtp_kv_from_streams(
@@ -746,14 +789,32 @@ fn run_scheduler_loop(
                 );
             }
             if save_now {
+                let _ = model.extract_chunk_last_hidden(&ws, end - off, &slot.last_hidden);
                 if let Ok(snap) = slot.cache.snapshot() {
+                    let mut lh_host = vec![0u8; d_bytes];
+                    let lh_opt = if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                        Some(lh_host)
+                    } else {
+                        None
+                    };
                     let r = slot.req.as_ref().unwrap();
                     tick += 1;
                     insert_system_prefix(
                         &mut sys_prefix_cache,
                         r.prompt_ids[..end].to_vec(),
                         snap,
+                        lh_opt,
                         tick,
+                    );
+                }
+                if end < total {
+                    let next_tok = slot.req.as_ref().unwrap().prompt_ids[end];
+                    let _ = model.prefill_mtp_kv_one(
+                        &cublas,
+                        &mut slot.cache,
+                        &ws,
+                        &slot.last_hidden,
+                        next_tok,
                     );
                 }
             }
@@ -870,7 +931,8 @@ fn run_scheduler_loop(
             && active_idxs.iter().all(|&i| {
                 let s = &slots[i];
                 let r = s.req.as_ref().unwrap();
-                s.cache.seq_len + max_k_for_b + 1 < s.cache.max_ctx
+                s.cache.mtp_seq_len + 1 == s.cache.seq_len
+                    && s.cache.seq_len + max_k_for_b + 1 < s.cache.max_ctx
                     && r.gen_count + max_k_for_b <= r.max_new
             });
 
@@ -1016,6 +1078,22 @@ fn run_scheduler_loop(
             telemetry.record_decode_tokens(total_emitted);
             telemetry.record_spec_round(total_emitted, total_drafted);
         } else {
+            // Keep MTP KV synchronized during B >= 3 plain decode so turn-end snapshots and
+            // B >= 3 -> B <= 2 transitions never suffer an MTP KV gap.
+            if use_mtp_cfg {
+                for (b, &si) in active_idxs.iter().enumerate() {
+                    let slot = &mut slots[si];
+                    if slot.cache.mtp_seq_len + 1 == slot.cache.seq_len {
+                        let _ = model.prefill_mtp_kv_one(
+                            &cublas,
+                            &mut slot.cache,
+                            &ws,
+                            &slot.last_hidden,
+                            start_toks[b],
+                        );
+                    }
+                }
+            }
             // Plain batched T=1 per active slot (B tokens in 1 forward pass!)
             let step_res = {
                 let mut cache_refs: Vec<&mut NemoSessionCache> = Vec::with_capacity(b_cnt);
