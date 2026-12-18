@@ -779,6 +779,35 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
 
 /// Quick smoke-test: loads NemoChonk, runs greedy 32-token generation, checks finite logits.
 pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer) -> Result<()> {
+    if let Ok(n_str) = std::env::var("NEMO_BENCH_PREFILL") {
+        if let Ok(n_tok) = n_str.parse::<usize>() {
+            if n_tok > 0 {
+                inner.cache.reset()?;
+                let mut ids = Vec::with_capacity(n_tok);
+                ids.push(crate::tekken::TEKKEN_BOS_ID);
+                let sample = tok.encode_ordinary("The quick brown fox jumps over the lazy dog in Paris. ");
+                while ids.len() < n_tok {
+                    ids.extend_from_slice(&sample);
+                }
+                ids.truncate(n_tok);
+                cuda::sync()?;
+                let t0 = Instant::now();
+                let chunk_sz = inner.ws.max_t;
+                let mut off = 0usize;
+                while off < n_tok {
+                    let end = (off + chunk_sz).min(n_tok);
+                    inner.model.forward_chunk(&inner.cublas, &mut inner.cache, &inner.ws, &ids[off..end], end == n_tok)?;
+                    off = end;
+                }
+                cuda::sync()?;
+                let dt = t0.elapsed().as_secs_f64();
+                println!(
+                    "NemoChonk prefill bench: {} tok in {:.3}s ({:.1} tok/s)",
+                    n_tok, dt, n_tok as f64 / dt
+                );
+            }
+        }
+    }
     let prompt = "The capital of France is";
     let mut ids = vec![crate::tekken::TEKKEN_BOS_ID];
     ids.extend(tok.encode_ordinary(prompt));

@@ -12,13 +12,16 @@ use crate::cuda::{
     launch_argmax_f32, launch_embed_lookup_bf16, launch_nemo_add_bf16, launch_nemo_bf16_to_f32,
     launch_nemo_causal_conv1d_silu, launch_nemo_clamped_relu2, launch_nemo_concat_2x_bf16,
     launch_nemo_dsa_indexer_scores, launch_nemo_dsa_mqa_attn_bf16, launch_nemo_dsa_topk_select,
+    launch_nemo_dequant_mxfp4_to_bf16, launch_nemo_f32_to_bf16, launch_nemo_gather_rows_bf16,
     launch_nemo_gdp_decay_beta, launch_nemo_gdp_recurrent, launch_nemo_kv_write_bf16,
-    launch_nemo_layernorm_affine, launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w2_accum,
-    launch_nemo_mxfp8_linear, launch_nemo_rmsnorm_gated, launch_nemo_sigmoid_bias_topk,
+    launch_nemo_layernorm_affine, launch_nemo_moe_bucket_experts,
+    launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w2_accum,
+    launch_nemo_mxfp8_linear, launch_nemo_rmsnorm_gated, launch_nemo_scatter_add_weighted_f32,
+    launch_nemo_sigmoid_bias_topk, launch_nemo_split_qkvz_bf16,
     launch_nemo_wide_init_from_emb, launch_nemo_wide_read_rmsnorm, launch_nemo_wide_write,
     launch_rmsnorm_plain_bf16, CublasHandle, DeviceBuf,
 };
-use crate::safetensors::{LinearDtype, LinearWeight, Mxfp4Weight, ShardedSafeTensors};
+use crate::safetensors::{Fp8Weight, LinearDtype, LinearWeight, Mxfp4Weight, ShardedSafeTensors};
 
 /// Sublayer kind decoded from `params.json`'s `hybrid_layer_pattern`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,11 +209,8 @@ impl NemoWideResidualWeights {
 pub struct NemoGdpLayerWeights {
     pub norm: DeviceBuf,
     pub conn: NemoWideResidualWeights,
-    pub wq: LinearWeight,
-    pub wk: LinearWeight,
-    pub wv: LinearWeight,
+    pub w_qkvz: LinearWeight, // fused [wq; wk; wv; wo_gate] = [18432, 3072] FP8
     pub wo: LinearWeight,
-    pub wo_gate: LinearWeight,
     pub w_beta: DeviceBuf,
     pub w_decay: DeviceBuf,
     pub a_log: DeviceBuf,
@@ -350,23 +350,32 @@ impl NemoChonkWeights {
         for (i, kind) in kinds.into_iter().enumerate() {
             let p = format!("layers.{}", i);
             let lw = match kind {
-                NemoLayerKind::Gdp => NemoLayerWeights::Gdp(NemoGdpLayerWeights {
-                    norm: st.upload_device(&format!("{}.attention_norm.weight", p))?,
-                    conn: NemoWideResidualWeights::load(&st, &format!("{}.attention_connection", p))?,
-                    wq: st.upload_device_linear(&format!("{}.attention.wq.weight", p), dense_dtype)?,
-                    wk: st.upload_device_linear(&format!("{}.attention.wk.weight", p), dense_dtype)?,
-                    wv: st.upload_device_linear(&format!("{}.attention.wv.weight", p), dense_dtype)?,
-                    wo: st.upload_device_linear(&format!("{}.attention.wo.weight", p), dense_dtype)?,
-                    wo_gate: st.upload_device_linear(&format!("{}.attention.wo_gate.weight", p), dense_dtype)?,
-                    w_beta: st.upload_device(&format!("{}.attention.w_beta.weight", p))?,
-                    w_decay: st.upload_device(&format!("{}.attention.w_decay.weight", p))?,
-                    a_log: st.upload_device(&format!("{}.attention.decay.A_log", p))?,
-                    dt_bias: st.upload_device(&format!("{}.attention.decay.dt_bias", p))?,
-                    q_conv1d: st.upload_device(&format!("{}.attention.q_conv1d.weight", p))?,
-                    k_conv1d: st.upload_device(&format!("{}.attention.k_conv1d.weight", p))?,
-                    v_conv1d: st.upload_device(&format!("{}.attention.v_conv1d.weight", p))?,
-                    o_norm: st.upload_device(&format!("{}.attention.o_norm.weight", p))?,
-                }),
+                NemoLayerKind::Gdp => {
+                    let wq = st.upload_device_linear(&format!("{}.attention.wq.weight", p), dense_dtype)?;
+                    let wk = st.upload_device_linear(&format!("{}.attention.wk.weight", p), dense_dtype)?;
+                    let wv = st.upload_device_linear(&format!("{}.attention.wv.weight", p), dense_dtype)?;
+                    let wo_gate = st.upload_device_linear(&format!("{}.attention.wo_gate.weight", p), dense_dtype)?;
+                    let w_qkvz = match (&wq, &wk, &wv, &wo_gate) {
+                        (LinearWeight::Fp8(a), LinearWeight::Fp8(b), LinearWeight::Fp8(c), LinearWeight::Fp8(d)) => {
+                            LinearWeight::Fp8(Fp8Weight::concat_rows(&[a, b, c, d])?)
+                        }
+                        _ => bail!("Expected FP8 weights for fused GDP w_qkvz"),
+                    };
+                    NemoLayerWeights::Gdp(NemoGdpLayerWeights {
+                        norm: st.upload_device(&format!("{}.attention_norm.weight", p))?,
+                        conn: NemoWideResidualWeights::load(&st, &format!("{}.attention_connection", p))?,
+                        w_qkvz,
+                        wo: st.upload_device_linear(&format!("{}.attention.wo.weight", p), dense_dtype)?,
+                        w_beta: st.upload_device(&format!("{}.attention.w_beta.weight", p))?,
+                        w_decay: st.upload_device(&format!("{}.attention.w_decay.weight", p))?,
+                        a_log: st.upload_device(&format!("{}.attention.decay.A_log", p))?,
+                        dt_bias: st.upload_device(&format!("{}.attention.decay.dt_bias", p))?,
+                        q_conv1d: st.upload_device(&format!("{}.attention.q_conv1d.weight", p))?,
+                        k_conv1d: st.upload_device(&format!("{}.attention.k_conv1d.weight", p))?,
+                        v_conv1d: st.upload_device(&format!("{}.attention.v_conv1d.weight", p))?,
+                        o_norm: st.upload_device(&format!("{}.attention.o_norm.weight", p))?,
+                    })
+                }
                 NemoLayerKind::Dsa => NemoLayerWeights::Dsa(NemoDsaLayerWeights {
                     norm: st.upload_device(&format!("{}.attention_norm.weight", p))?,
                     conn: NemoWideResidualWeights::load(&st, &format!("{}.attention_connection", p))?,
@@ -682,6 +691,7 @@ pub struct NemoWorkspace {
     pub sub_out: DeviceBuf,          // [max_t, dim] BF16
     pub extra_out: DeviceBuf,        // [max_t, dim] BF16
     // GDP scratch
+    pub gdp_qkvz: DeviceBuf,         // [max_t, 18432] BF16 (fused w_qkvz output)
     pub gdp_q: DeviceBuf,            // [max_t, 24*128] BF16
     pub gdp_k: DeviceBuf,            // [max_t, 24*3*128] BF16
     pub gdp_v: DeviceBuf,            // [max_t, 24*3*64] BF16
@@ -715,6 +725,9 @@ pub struct NemoWorkspace {
     pub moe_latent_norm: DeviceBuf,  // [max_t, 768] BF16
     pub moe_mid: DeviceBuf,          // [max_t, 10, 4096] BF16
     pub moe_latent_out: DeviceBuf,   // [max_t, 768] BF16
+    pub moe_expert_counts: DeviceBuf,  // [512] i32
+    pub moe_expert_offsets: DeviceBuf, // [513] i32
+    pub moe_sorted_ts: DeviceBuf,      // [max_t * 10] i32
     // Readout, MTP-3 & logits
     pub dequant_scratch: DeviceBuf,  // scratch for LinearWeight::Fp8 / Q2Bf16
     pub last_hidden: DeviceBuf,      // [dim] BF16 (last post-readout hidden state for MTP-3)
@@ -753,6 +766,7 @@ impl NemoWorkspace {
             normed_shortcut: DeviceBuf::alloc(max_t * d * 2)?,
             sub_out: DeviceBuf::alloc(max_t * d * 2)?,
             extra_out: DeviceBuf::alloc(max_t * d * 2)?,
+            gdp_qkvz: DeviceBuf::alloc(max_t * (h * dk + h * nh * dk + h * nh * dv + h * dv) * 2)?,
             gdp_q: DeviceBuf::alloc(max_t * h * dk * 2)?,
             gdp_k: DeviceBuf::alloc(max_t * h * nh * dk * 2)?,
             gdp_v: DeviceBuf::alloc(max_t * h * nh * dv * 2)?,
@@ -782,8 +796,11 @@ impl NemoWorkspace {
             topk_weights: DeviceBuf::alloc(max_t * topk * 4)?,
             moe_latent_in: DeviceBuf::alloc(max_t * lat * 2)?,
             moe_latent_norm: DeviceBuf::alloc(max_t * lat * 2)?,
-            moe_mid: DeviceBuf::alloc(max_t * topk * e_hid * 2)?,
+            moe_mid: DeviceBuf::alloc(16.min(max_t) * topk * e_hid * 2)?,
             moe_latent_out: DeviceBuf::alloc(max_t * lat * 2)?,
+            moe_expert_counts: DeviceBuf::alloc(e * 4)?,
+            moe_expert_offsets: DeviceBuf::alloc((e + 1) * 4)?,
+            moe_sorted_ts: DeviceBuf::alloc(max_t * topk * 4)?,
             dequant_scratch: DeviceBuf::alloc(cfg.hidden_dim * d * 2)?,
             last_hidden: DeviceBuf::alloc(d * 2)?,
             verify_hidden: DeviceBuf::alloc(8 * d * 2)?,
@@ -926,10 +943,17 @@ impl NemoChonkModel {
                     let k_dim = h_gdp * nh * dk;
                     let v_dim = h_gdp * nh * dv;
                     let o_dim = h_gdp * dv;
-                    cublas.linear_weight_nt(ti, &g.wq, ws.normed.as_ptr(), ws.gdp_q.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    cublas.linear_weight_nt(ti, &g.wk, ws.normed.as_ptr(), ws.gdp_k.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    cublas.linear_weight_nt(ti, &g.wv, ws.normed.as_ptr(), ws.gdp_v.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    cublas.linear_weight_nt(ti, &g.wo_gate, ws.normed.as_ptr(), ws.gdp_z.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    cublas.linear_weight_nt(ti, &g.w_qkvz, ws.normed.as_ptr(), ws.gdp_qkvz.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    unsafe {
+                        launch_nemo_split_qkvz_bf16(
+                            ws.gdp_qkvz.as_ptr(),
+                            ws.gdp_q.as_mut_ptr(),
+                            ws.gdp_k.as_mut_ptr(),
+                            ws.gdp_v.as_mut_ptr(),
+                            ws.gdp_z.as_mut_ptr(),
+                            ti, q_dim, k_dim, v_dim, o_dim,
+                        );
+                    }
                     cublas.linear_bf16_nt(ti, h_gdp, d, ws.normed.as_ptr(), g.w_decay.as_ptr(), ws.gdp_decay_bf16.as_mut_ptr(), false)?;
                     cublas.linear_bf16_nt(ti, h_gdp * nh, d, ws.normed.as_ptr(), g.w_beta.as_ptr(), ws.gdp_beta_bf16.as_mut_ptr(), false)?;
                     let lt_rec = if let Some(t0) = lt0 {
@@ -1163,26 +1187,101 @@ impl NemoChonkModel {
                     }
                     // Latent down-projection [T, 3072] -> [T, 768] -> MXFP4 routed experts -> RMSNorm -> up-projection
                     cublas.linear_weight_nt(ti, &m.routed_down_proj, ws.normed_shortcut.as_ptr(), ws.moe_latent_in.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    if t >= 16 && lat == 768 {
+                        // L2-resident cuBLAS BF16 Tensor Core prefill MoE:
+                        // Each active expert's 6.0 MiB w1/w2 dequants into GB10's 24 MiB L2 cache
+                        // and runs cuBLAS Tensor Cores (100+ TFLOPS) instead of scalar FP32 FMAs!
+                        unsafe {
+                            launch_nemo_moe_bucket_experts(
+                                ws.topk_ids.as_i32_ptr(),
+                                ws.moe_expert_counts.as_mut_i32_ptr(),
+                                ws.moe_expert_offsets.as_mut_i32_ptr(),
+                                ws.moe_sorted_ts.as_mut_i32_ptr(),
+                                ti * topk,
+                                e,
+                            );
+                        }
+                        let mut counts = vec![0i32; e as usize];
+                        let mut offsets = vec![0i32; (e as usize) + 1];
+                        ws.moe_expert_counts.copy_to_host_slice(&mut counts)?;
+                        ws.moe_expert_offsets.copy_to_host_slice(&mut offsets)?;
+
+                        // Partition ws.dequant_scratch (96 MB):
+                        // [0..6MB]: w_bf16 (4096*768*2 = 6,291,456 B)
+                        // [8MB..12MB]: accum_f32 (T*768*4 <= 3.1 MB)
+                        // [16MB..18MB]: x_buf (cnt*768*2 <= 1.5 MB)
+                        // [20MB..28MB]: h_buf (cnt*4096*2 <= 8.4 MB)
+                        // [32MB..34MB]: y_buf (cnt*768*2 <= 1.5 MB)
+                        let base = ws.dequant_scratch.as_mut_u8_ptr();
+                        let w_bf16 = base as *mut std::ffi::c_void;
+                        let accum_f32 = unsafe { base.add(8 * 1024 * 1024) as *mut f32 };
+                        let x_buf = unsafe { base.add(16 * 1024 * 1024) as *mut std::ffi::c_void };
+                        let h_buf = unsafe { base.add(20 * 1024 * 1024) as *mut std::ffi::c_void };
+                        let y_buf = unsafe { base.add(40 * 1024 * 1024) as *mut std::ffi::c_void };
+                        crate::cuda::memset_zero(accum_f32 as *mut std::ffi::c_void, t * (lat as usize) * 4)?;
+                        let w1_stride_data = (e_hid as usize) * ((lat as usize) / 2);
+                        let w1_stride_sc = (e_hid as usize) * ((lat as usize) / 32);
+                        let w2_stride_data = (lat as usize) * ((e_hid as usize) / 2);
+                        let w2_stride_sc = (lat as usize) * ((e_hid as usize) / 32);
+
+                        for exp_id in 0..(e as usize) {
+                            let cnt = counts[exp_id];
+                            if cnt <= 0 {
+                                continue;
+                            }
+                            let off = offsets[exp_id] as usize;
+                            let ts_ptr = unsafe { ws.moe_sorted_ts.as_i32_ptr().add(off) };
+                            unsafe {
+                                launch_nemo_gather_rows_bf16(ws.moe_latent_in.as_ptr(), ts_ptr, x_buf, cnt, lat, topk);
+                                launch_nemo_dequant_mxfp4_to_bf16(
+                                    m.experts_w1.data.as_u8_ptr().add(exp_id * w1_stride_data),
+                                    m.experts_w1.scale_ue8m0.as_u8_ptr().add(exp_id * w1_stride_sc),
+                                    w_bf16, e_hid, lat,
+                                );
+                            }
+                            cublas.linear_bf16_nt(cnt, e_hid, lat, x_buf, w_bf16, h_buf, false)?;
+                            unsafe {
+                                launch_nemo_clamped_relu2(h_buf, h_buf, (cnt as i64) * (e_hid as i64), clamp_scale);
+                                launch_nemo_dequant_mxfp4_to_bf16(
+                                    m.experts_w2.data.as_u8_ptr().add(exp_id * w2_stride_data),
+                                    m.experts_w2.scale_ue8m0.as_u8_ptr().add(exp_id * w2_stride_sc),
+                                    w_bf16, lat, e_hid,
+                                );
+                            }
+                            cublas.linear_bf16_nt(cnt, lat, e_hid, h_buf, w_bf16, y_buf, false)?;
+                            unsafe {
+                                launch_nemo_scatter_add_weighted_f32(
+                                    y_buf, ts_ptr, ws.topk_weights.as_f32_ptr(),
+                                    accum_f32, cnt, lat, topk,
+                                );
+                            }
+                        }
+                        unsafe {
+                            launch_nemo_f32_to_bf16(accum_f32, ws.moe_latent_out.as_mut_ptr(), ti * lat);
+                        }
+                    } else {
+                        unsafe {
+                            launch_nemo_mxfp4_moe_w1_relu2(
+                                ws.moe_latent_in.as_ptr(),
+                                ws.topk_ids.as_i32_ptr(),
+                                m.experts_w1.data.as_u8_ptr(),
+                                m.experts_w1.scale_ue8m0.as_u8_ptr(),
+                                ws.moe_mid.as_mut_ptr(),
+                                ti, topk, e_hid, lat, clamp_scale,
+                            );
+                            launch_nemo_mxfp4_moe_w2_accum(
+                                ws.moe_mid.as_ptr(),
+                                ws.topk_ids.as_i32_ptr(),
+                                ws.topk_weights.as_f32_ptr(),
+                                m.experts_w2.data.as_u8_ptr(),
+                                m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                                ws.moe_latent_out.as_mut_ptr(),
+                                ws.dequant_scratch.as_mut_f32_ptr(),
+                                ti, topk, lat, e_hid,
+                            );
+                        }
+                    }
                     unsafe {
-                        // MXFP4 routed experts w1+relu2 [T, 10, 4096] -> w2+accum [T, 768]
-                        launch_nemo_mxfp4_moe_w1_relu2(
-                            ws.moe_latent_in.as_ptr(),
-                            ws.topk_ids.as_i32_ptr(),
-                            m.experts_w1.data.as_u8_ptr(),
-                            m.experts_w1.scale_ue8m0.as_u8_ptr(),
-                            ws.moe_mid.as_mut_ptr(),
-                            ti, topk, e_hid, lat, clamp_scale,
-                        );
-                        launch_nemo_mxfp4_moe_w2_accum(
-                            ws.moe_mid.as_ptr(),
-                            ws.topk_ids.as_i32_ptr(),
-                            ws.topk_weights.as_f32_ptr(),
-                            m.experts_w2.data.as_u8_ptr(),
-                            m.experts_w2.scale_ue8m0.as_u8_ptr(),
-                            ws.moe_latent_out.as_mut_ptr(),
-                            ws.dequant_scratch.as_mut_f32_ptr(),
-                            ti, topk, lat, e_hid,
-                        );
                         launch_rmsnorm_plain_bf16(
                             ws.moe_latent_out.as_ptr(),
                             m.routed_norm.as_ptr(),
