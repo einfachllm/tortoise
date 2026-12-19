@@ -194,8 +194,8 @@ pub struct ConfigArgs {
     /// Save prefix caching on/off (true/false)
     #[arg(long)]
     pub prefix_cache: Option<bool>,
-    /// Save speculative decoding: auto (recommended), mtp, or off
-    #[arg(long, value_parser = ["auto", "mtp", "off"])]
+    /// Save speculative decoding: auto (recommended), mtp, suffix (CPU suffix drafting only), or off
+    #[arg(long, value_parser = ["auto", "mtp", "suffix", "off"])]
     pub speculative: Option<String>,
     /// Save the MTP depth (1..=3) used when MTP is active
     #[arg(long)]
@@ -362,8 +362,10 @@ pub fn lookup_model(name: &str) -> Option<&'static ModelSpec> {
 ///
 /// Every field is optional. A value is resolved, first match wins, from:
 /// command-line flags → environment variables → this saved profile → `builtin_profile(id)`.
+/// Only values the user chose are stored: anything left out follows the built-in default, so
+/// changed defaults in a new release reach existing users.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ModelProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context: Option<usize>,
@@ -394,6 +396,58 @@ pub struct ModelProfile {
     pub draft_block: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expert_cache_gb: Option<f64>,
+    /// Keys this version does not know (e.g. written by a newer Tortoise) and values it cannot
+    /// use. Reported at load and ignored, but written back unchanged so no setting is lost.
+    #[serde(flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Every setting key a profile can hold (the named fields of [`ModelProfile`]).
+pub const PROFILE_KEYS: [&str; 12] = [
+    "max_context", "max_slots", "prefix_cache", "speculative", "mtp_depth", "max_tokens",
+    "temperature", "top_p", "top_k", "reasoning_effort", "draft_block", "expert_cache_gb",
+];
+
+/// Closest known name within a small edit distance, for "did you mean" hints.
+fn closest<'a>(name: &str, known: &[&'a str]) -> Option<&'a str> {
+    fn dist(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut cur = vec![i + 1];
+            for (j, &cb) in b.iter().enumerate() {
+                cur.push((prev[j] + (ca != cb) as usize).min(prev[j + 1] + 1).min(cur[j] + 1));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    known.iter().map(|k| (dist(name, k), *k)).filter(|(d, _)| *d <= 3).min().map(|(_, k)| k)
+}
+
+/// Parses and validates one setting of a model's profile on its own.
+fn single_setting(model_id: &str, key: &str, value: &serde_json::Value) -> Result<ModelProfile> {
+    let mut m = serde_json::Map::new();
+    m.insert(key.to_string(), value.clone());
+    let p: ModelProfile = serde_json::from_value(serde_json::Value::Object(m))?;
+    p.validate(model_id)?;
+    Ok(p)
+}
+
+/// What the guided setup stores: values that differ from the built-in default, plus values that
+/// were already saved. Defaults the user just confirmed stay unsaved, so they keep following
+/// future releases.
+fn profile_to_save(chosen: &ModelProfile, saved: &ModelProfile, builtin: &ModelProfile) -> ModelProfile {
+    let map = |p: &ModelProfile| match serde_json::to_value(p) {
+        Ok(serde_json::Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    let (saved, builtin) = (map(saved), map(builtin));
+    let keep: serde_json::Map<String, serde_json::Value> = map(chosen)
+        .into_iter()
+        .filter(|(k, v)| saved.contains_key(k) || builtin.get(k) != Some(v))
+        .collect();
+    serde_json::from_value(serde_json::Value::Object(keep)).unwrap_or_default()
 }
 
 impl ModelProfile {
@@ -412,11 +466,24 @@ impl ModelProfile {
             reasoning_effort: self.reasoning_effort.clone().or_else(|| fallback.reasoning_effort.clone()),
             draft_block: self.draft_block.or(fallback.draft_block),
             expert_cache_gb: self.expert_cache_gb.or(fallback.expert_cache_gb),
+            extra: {
+                let mut extra = fallback.extra.clone();
+                extra.extend(self.extra.clone());
+                extra
+            },
         }
     }
 
     /// Settings taken from environment variables (`MAX_CONTEXT`, `TEMPERATURE`, `MUSE_REASONING_EFFORT`, ...).
     pub fn from_env(model_id: &str) -> ModelProfile {
+        Self::from_env_noted(model_id).0
+    }
+
+    /// Like [`from_env`](Self::from_env), plus notes about shared variables ignored for this model.
+    /// `MAX_SLOTS` / `MTP` are often exported for the other models; Muse has always ignored
+    /// them, so they must not stop it from starting.
+    pub fn from_env_noted(model_id: &str) -> (ModelProfile, Vec<String>) {
+        let mut notes = Vec::new();
         let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let num = |k: &str| env(k).and_then(|v| v.parse::<usize>().ok());
         let float = |k: &str| env(k).and_then(|v| v.parse::<f32>().ok());
@@ -425,7 +492,9 @@ impl ModelProfile {
             max_context: num("MAX_CONTEXT"),
             max_slots: num("MAX_SLOTS"),
             prefix_cache: env("TORTOISE_PREFIX_CACHE").map(|v| v != "0" && !v.eq_ignore_ascii_case("false")),
-            speculative: mtp.map(|k| if k == 0 { "off" } else { "mtp" }.to_string()),
+            // MTP=0 has always meant "no drafter, no MTP" with suffix drafting still on
+            // (unlike `--mtp 0` / `speculative: off`, which turn all speculation off)
+            speculative: mtp.map(|k| if k == 0 { "suffix" } else { "mtp" }.to_string()),
             mtp_depth: mtp.filter(|&k| k > 0).map(|k| k.min(3)),
             max_tokens: num("MAX_TOKENS"),
             temperature: float("TEMPERATURE"),
@@ -434,6 +503,19 @@ impl ModelProfile {
             ..Default::default()
         };
         if model_id == "muse" {
+            if let Some(s) = p.max_slots.filter(|&s| s != 1) {
+                notes.push(format!("ignoring MAX_SLOTS={s} for muse (it serves one request at a time)"));
+            }
+            p.max_slots = None;
+            match mtp {
+                Some(0) => p.speculative = Some("off".to_string()), // no drafter
+                Some(k) => {
+                    notes.push(format!("ignoring MTP={k} for muse (it has no MTP head; DFlash2 stays on)"));
+                    p.speculative = None;
+                }
+                None => {}
+            }
+            p.mtp_depth = None;
             p.top_k = num("MUSE_TOP_K");
             p.reasoning_effort = env("MUSE_REASONING_EFFORT");
             p.draft_block = num("MUSE_DRAFT_BLOCK");
@@ -441,7 +523,7 @@ impl ModelProfile {
                 p.speculative = Some("off".to_string());
             }
         }
-        p
+        (p, notes)
     }
 
     /// Checks ranges, and that Muse-only settings are not set for other models.
@@ -472,11 +554,11 @@ impl ModelProfile {
             }
         }
         if let Some(s) = self.speculative.as_deref() {
-            if !matches!(s, "auto" | "mtp" | "off") {
-                bail!("speculative must be auto, mtp, or off (got {s:?})");
+            if !matches!(s, "auto" | "mtp" | "suffix" | "off") {
+                bail!("speculative must be auto, mtp, suffix, or off (got {s:?})");
             }
-            if is_muse && s == "mtp" {
-                bail!("muse has no MTP head: speculative must be auto (DFlash2) or off");
+            if is_muse && matches!(s, "mtp" | "suffix") {
+                bail!("muse has no MTP head or suffix drafter: speculative must be auto (DFlash2) or off");
             }
         }
         if let Some(k) = self.mtp_depth {
@@ -508,8 +590,9 @@ impl ModelProfile {
             }
         }
         if let Some(g) = self.expert_cache_gb {
-            if !g.is_finite() || g <= 0.0 {
-                bail!("expert_cache_gb must be positive (got {g})");
+            // 0 = all experts resident (the engine's meaning of a non-positive budget)
+            if !g.is_finite() || g < 0.0 {
+                bail!("expert_cache_gb must be 0 (all experts resident) or a positive size in GB (got {g})");
             }
         }
         Ok(())
@@ -584,6 +667,7 @@ impl Overrides {
                 reasoning_effort: ra.reasoning_effort.clone(),
                 draft_block: ra.draft_block,
                 expert_cache_gb: ra.expert_cache_gb,
+                ..Default::default()
             },
             no_draft: ra.no_draft,
             no_suffix: ra.no_suffix,
@@ -618,6 +702,15 @@ pub struct UserConfig {
     max_tokens: Option<usize>,
     #[serde(default, skip_serializing)]
     temperature: Option<f32>,
+    /// Profiles under ids this version does not know: written back unchanged.
+    #[serde(skip)]
+    pub unknown_models: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Top-level keys this version does not know: written back unchanged.
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Problems found while loading (reported by `load_config`; never saved).
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl UserConfig {
@@ -654,8 +747,54 @@ impl UserConfig {
             legacy.temperature = None;
         }
         if id == "muse" && legacy.speculative.as_deref() == Some("mtp") { legacy.speculative = None; }
+        // keep only the moved settings that are valid for this model
+        let mut valid = ModelProfile::default();
+        if let Ok(serde_json::Value::Object(m)) = serde_json::to_value(&legacy) {
+            for (k, v) in m {
+                match single_setting(id, &k, &v) {
+                    Ok(one) => valid = one.or(&valid),
+                    Err(e) => self.warnings.push(format!("old setting \"{k}\" not moved to \"{id}\": {e:#}")),
+                }
+            }
+        }
         let entry = self.models.entry(id.to_string()).or_default();
-        *entry = entry.or(&legacy);
+        *entry = entry.or(&valid);
+    }
+
+    /// Loads one profile leniently: unknown keys and unusable values are reported and kept
+    /// (unused) so a later save writes them back; unknown model ids are kept the same way.
+    fn load_profile(&mut self, id: String, raw: serde_json::Value) {
+        if lookup_model(&id).map(|s| s.id) != Some(id.as_str()) {
+            let hint = match lookup_model(&id) {
+                Some(s) => format!("use the model id \"{}\"", s.id),
+                None => "models: qwen4, flash-next, nemochonk, muse, decision".to_string(),
+            };
+            self.warnings.push(format!("\"models\".\"{id}\": unknown model ({hint}); ignored"));
+            self.unknown_models.insert(id, raw);
+            return;
+        }
+        let serde_json::Value::Object(fields) = raw else {
+            self.warnings.push(format!("\"models\".\"{id}\" must be an object of settings; ignored"));
+            self.unknown_models.insert(id, raw);
+            return;
+        };
+        let mut p = ModelProfile::default();
+        for (k, v) in fields {
+            if !PROFILE_KEYS.contains(&k.as_str()) {
+                let hint = closest(&k, &PROFILE_KEYS).map(|c| format!(" (did you mean \"{c}\"?)")).unwrap_or_default();
+                self.warnings.push(format!("\"models\".\"{id}\".\"{k}\": unknown setting{hint}; ignored"));
+                p.extra.insert(k, v);
+                continue;
+            }
+            match single_setting(&id, &k, &v) {
+                Ok(one) => p = one.or(&p),
+                Err(e) => {
+                    self.warnings.push(format!("\"models\".\"{id}\".\"{k}\": {e:#}; using the default"));
+                    p.extra.insert(k, v);
+                }
+            }
+        }
+        self.models.insert(id, p);
     }
 
     /// The saved profile for a model (empty when nothing is saved).
@@ -668,12 +807,6 @@ impl UserConfig {
         self.saved_profile(model_id).or(&builtin_profile(model_id))
     }
 
-    /// Writes the built-in defaults into a model's profile where nothing is saved yet,
-    /// so the config file shows every setting that can be changed.
-    pub fn fill_profile_defaults(&mut self, model_id: &str) {
-        let filled = self.effective_profile(model_id);
-        self.models.insert(model_id.to_string(), filled);
-    }
 }
 
 /// Setup step: show the model's generation settings, let the user keep or change them.
@@ -793,6 +926,7 @@ fn spec_label_for(model_id: &str, spec_mode: Option<&str>, mtp_depth: Option<usi
     };
     match (model_id, spec_mode) {
         (_, Some("off")) => "Off (plain decoding)".to_string(),
+        (_, Some("suffix")) => "Suffix only (no drafter, no MTP)".to_string(),
         ("muse", _) => "DFlash2 (block 16)".to_string(),
         ("nemochonk", _) => format!("MTP-{}", mtp_depth.unwrap_or(default_k).clamp(1, 3)),
         (_, Some("mtp")) => format!("MTP-{} + Suffix", mtp_depth.unwrap_or(default_k).clamp(1, 3)),
@@ -844,6 +978,9 @@ impl Default for UserConfig {
             mtp_depth: None,
             max_tokens: None,
             temperature: None,
+            unknown_models: Default::default(),
+            extra: Default::default(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -892,11 +1029,31 @@ pub fn config_path() -> PathBuf {
 pub fn load_config() -> Result<UserConfig> {
     let path = config_path();
     let mut cfg = match fs::read_to_string(&path) {
-        Ok(text) => parse_config(&text)
-            .with_context(|| format!("invalid config file {}", display_path(&path)))?,
+        Ok(text) => match parse_config(&text) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                // Not readable at all (JSON syntax, wrong top-level types). Keep a copy and go on
+                // with defaults, so `tortoise config --reset`, `doctor` and launches still work.
+                let mut backup = path.clone().into_os_string();
+                backup.push(".broken");
+                let backup = PathBuf::from(backup);
+                fs::copy(&path, &backup).with_context(|| {
+                    format!("invalid config file {} ({e:#}), and it cannot be backed up", display_path(&path))
+                })?;
+                eprintln!(
+                    "Warning: cannot read {} ({e:#}); using defaults. A copy is kept in {}.",
+                    display_path(&path),
+                    display_path(&backup)
+                );
+                UserConfig::default()
+            }
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => UserConfig::default(),
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", display_path(&path))),
     };
+    for w in std::mem::take(&mut cfg.warnings) {
+        eprintln!("Warning: {}: {w}", display_path(&path));
+    }
     if let Ok(env_dir) = std::env::var("MODELS_DIR") {
         if !env_dir.trim().is_empty() {
             cfg.models_dir = expand_tilde(&env_dir);
@@ -905,20 +1062,27 @@ pub fn load_config() -> Result<UserConfig> {
     Ok(cfg)
 }
 
-/// Parses config JSON, migrates pre-profile settings, and validates every saved profile.
+/// Parses config JSON and migrates pre-profile settings. Fails only if the file is not a JSON
+/// object of the expected top-level shape; problems inside model profiles end up in
+/// `warnings` (the setting is ignored but kept for saving).
 pub fn parse_config(text: &str) -> Result<UserConfig> {
-    let mut cfg: UserConfig = serde_json::from_str(text)?;
+    let mut root: serde_json::Value = serde_json::from_str(text)?;
+    let models = root
+        .as_object_mut()
+        .context("the config file must contain a JSON object")?
+        .remove("models");
+    let mut cfg: UserConfig = serde_json::from_value(root)?;
     cfg.models_dir = expand_tilde(&cfg.models_dir.to_string_lossy());
-    cfg.migrate_legacy();
-    for (id, profile) in &cfg.models {
-        let spec = lookup_model(id).with_context(|| {
-            format!("unknown model \"{id}\" under \"models\" (use qwen4, flash-next, nemochonk, muse, or decision)")
-        })?;
-        if spec.id != id {
-            bail!("use the model id \"{}\" instead of \"{id}\" under \"models\"", spec.id);
+    match models {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(m)) => {
+            for (id, raw) in m {
+                cfg.load_profile(id, raw);
+            }
         }
-        profile.validate(id).with_context(|| format!("in \"models\".\"{id}\""))?;
+        Some(_) => cfg.warnings.push("\"models\" must be an object of model profiles; ignored".to_string()),
     }
+    cfg.migrate_legacy();
     Ok(cfg)
 }
 
@@ -929,9 +1093,24 @@ pub fn save_config(cfg: &UserConfig) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let json = serde_json::to_string_pretty(cfg)?;
-    fs::write(&path, format!("{json}\n"))
-        .with_context(|| format!("cannot write {}", display_path(&path)))?;
+    // Serialize the struct directly: going through `Value` would print f32 settings widened
+    // (0.9 -> 0.8999999761581421). Unknown model profiles are merged into the parsed text.
+    let mut json = serde_json::to_string_pretty(cfg)?;
+    if !cfg.unknown_models.is_empty() {
+        let mut value: serde_json::Value = serde_json::from_str(&json)?;
+        if let Some(models) = value.get_mut("models").and_then(|m| m.as_object_mut()) {
+            for (id, raw) in &cfg.unknown_models {
+                models.entry(id.clone()).or_insert_with(|| raw.clone());
+            }
+        }
+        json = serde_json::to_string_pretty(&value)?;
+    }
+    // write + rename: a crash mid-write must not leave a truncated config behind
+    let mut tmp = path.clone().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, format!("{json}\n")).with_context(|| format!("cannot write {}", display_path(&tmp)))?;
+    fs::rename(&tmp, &path).with_context(|| format!("cannot write {}", display_path(&path)))?;
     Ok(())
 }
 
@@ -1355,7 +1534,10 @@ pub fn resolve_profile(cfg: &UserConfig, model_id: &str, ov: &Overrides) -> Resu
     ov.profile
         .validate(model_id)
         .context("invalid command-line flag")?;
-    let env = ModelProfile::from_env(model_id);
+    let (env, notes) = ModelProfile::from_env_noted(model_id);
+    for n in notes {
+        eprintln!("Note: {n}");
+    }
     env.validate(model_id).context("invalid environment variable")?;
     let eff = ov.profile.or(&env).or(&cfg.effective_profile(model_id));
     eff.validate(model_id)?;
@@ -1406,7 +1588,8 @@ pub fn build_serve_args_for_dir(
     let speculative = p.speculative.as_deref().unwrap_or("auto");
     let spec_off = speculative == "off";
     let spec_mtp = speculative == "mtp";
-    let no_draft = ov.no_draft || spec_off || spec_mtp;
+    let spec_suffix = speculative == "suffix"; // no drafter, no MTP, suffix drafting on
+    let no_draft = ov.no_draft || spec_off || spec_mtp || spec_suffix;
     let no_suffix = ov.no_suffix || spec_off;
     // Muse has no MTP head: 0 tells it "no drafter" when DFlash2 is off.
     let mtp_depth = if is_muse { 0 } else { p.mtp_depth.unwrap_or(1).clamp(1, 3) };
@@ -1417,7 +1600,7 @@ pub fn build_serve_args_for_dir(
             .unwrap_or_else(|| resolve_model_folder(models_dir, s.draft_folder_name, Some(s.draft_hf_repo)));
         (!no_draft && model_status(&candidate) == DownloadStatus::Ready).then_some(candidate)
     });
-    let mtp = if draft_dir.is_some() || spec_off { 0 } else { mtp_depth };
+    let mtp = if draft_dir.is_some() || spec_off || spec_suffix { 0 } else { mtp_depth };
     let suffix = !no_suffix && env_opt("SUFFIX").map(|v| v != "0").unwrap_or(true);
 
     Ok(ServeArgs {
@@ -1797,6 +1980,7 @@ pub fn run_config_cmd(args: ConfigArgs) -> Result<()> {
         reasoning_effort: args.reasoning_effort.clone(),
         draft_block: args.draft_block,
         expert_cache_gb: args.expert_cache_gb,
+        ..Default::default()
     };
     let has_setters = setters != ModelProfile::default();
     let path = config_path();
@@ -1844,13 +2028,12 @@ pub fn run_config_cmd(args: ConfigArgs) -> Result<()> {
     let mut changed = apply_global_config_args(&mut cfg, &args);
     if args.reset {
         cfg.models.remove(id);
-        cfg.fill_profile_defaults(id);
         changed = true;
         println!("Reset {} to the built-in defaults.", spec.display_name);
     } else if has_setters {
         setters.validate(id)?;
-        let updated = setters.or(&cfg.effective_profile(id));
-        updated.validate(id)?;
+        // store only what was set now or before, never the defaults
+        let updated = setters.or(&cfg.saved_profile(id));
         cfg.models.insert(id.to_string(), updated);
         changed = true;
     }
@@ -2005,9 +2188,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             cfg.host = host.clone();
             cfg.port = port;
             cfg.setup_completed = true;
-            // Show this model's settings in the config file (only fills what is not saved yet;
-            // one-off command-line flags are never saved).
-            cfg.fill_profile_defaults(spec.id);
+            // one-off setting flags are never saved; the profile only ever holds explicit choices
             if let Err(e) = save_config(&cfg) {
                 eprintln!("Warning: could not save {}: {e:#}", display_path(&config_path()));
             }
@@ -2284,7 +2465,12 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         // Step 5: Generation (speculative decoding, output limit, temperature)
         ask_generation_settings(&mut prompter, &st, &mut profile, chosen_spec.id, total_steps)?;
     }
-    cfg.models.insert(chosen_spec.id.to_string(), profile);
+    let to_save = profile_to_save(&profile, &cfg.saved_profile(chosen_spec.id), &builtin);
+    if to_save == ModelProfile::default() {
+        cfg.models.remove(chosen_spec.id);
+    } else {
+        cfg.models.insert(chosen_spec.id.to_string(), to_save);
+    }
 
     // Step 5: Models folder (asked on first run or when reconfiguring)
     if run_full_setup {
@@ -2685,39 +2871,131 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_typos_unknown_models_and_bad_values() {
+    fn config_problems_are_reported_ignored_and_kept() {
         let base = |models: &str| {
-            format!(r#"{{"models_dir":"/tmp/m","last_model":null,"host":"h","port":1,"models":{models}}}"#)
+            format!(r#"{{"models_dir":"/tmp/m","last_model":null,"host":"h","port":1,"future_key":[1,2],"models":{models}}}"#)
         };
-        let err = parse_config(&base(r#"{"muse":{"temprature":1.0}}"#)).unwrap_err();
-        assert!(format!("{err:#}").contains("temprature"), "{err:#}");
-        let err = parse_config(&base(r#"{"gpt":{}}"#)).unwrap_err();
-        assert!(format!("{err:#}").contains("unknown model"), "{err:#}");
-        let err = parse_config(&base(r#"{"mistral5":{}}"#)).unwrap_err();
-        assert!(format!("{err:#}").contains("\"nemochonk\""), "{err:#}");
-        let err = parse_config(&base(r#"{"qwen4":{"top_k":40}}"#)).unwrap_err();
-        assert!(format!("{err:#}").contains("only applies to muse"), "{err:#}");
-        let err = parse_config(&base(r#"{"qwen4":{"temperature":3.0}}"#)).unwrap_err();
-        assert!(format!("{err:#}").contains("temperature"), "{err:#}");
-        assert!(parse_config(&base(r#"{"muse":{"speculative":"mtp"}}"#)).is_err());
+        let cfg = parse_config(&base(
+            r#"{"muse":{"temprature":1.0,"top_p":0.9,"min_p":0.05,"speculative":"mtp"},
+                "qwen4":{"top_k":40,"temperature":3.0,"max_slots":4},
+                "gpt":{"x":1},"mistral5":{"max_slots":2}}"#,
+        ))
+        .unwrap();
+        let w = cfg.warnings.join("\n");
+        for needle in [
+            "\"temprature\": unknown setting (did you mean \"temperature\"?)",
+            "\"min_p\": unknown setting",
+            "\"muse\".\"speculative\": muse has no MTP head",
+            "\"qwen4\".\"top_k\": `top_k` only applies to muse",
+            "\"qwen4\".\"temperature\": temperature must be 0..=2",
+            "\"gpt\": unknown model",
+            "\"mistral5\": unknown model (use the model id \"nemochonk\")",
+        ] {
+            assert!(w.contains(needle), "missing {needle:?} in:\n{w}");
+        }
+        // valid settings still apply, broken ones fall back to the default
+        let muse = cfg.effective_profile("muse");
+        assert_eq!(muse.top_p, Some(0.9));
+        assert_eq!(muse.speculative.as_deref(), Some("auto"));
+        let qwen = cfg.effective_profile("qwen4");
+        assert_eq!(qwen.max_slots, Some(4));
+        assert_eq!(qwen.temperature, Some(crate::gen_defaults::DEFAULT_TEMPERATURE));
+        assert_eq!(qwen.top_k, None);
+
+        // nothing is lost on save: unknown keys, unusable values, unknown models, top-level keys
+        let saved: serde_json::Value = {
+            let mut v = serde_json::to_value(&cfg).unwrap();
+            for (id, raw) in &cfg.unknown_models {
+                v["models"][id] = raw.clone();
+            }
+            v
+        };
+        assert_eq!(saved["future_key"], serde_json::json!([1, 2]));
+        assert_eq!(saved["models"]["muse"]["temprature"], 1.0);
+        assert_eq!(saved["models"]["muse"]["min_p"], 0.05);
+        assert_eq!(saved["models"]["muse"]["speculative"], "mtp");
+        assert_eq!(saved["models"]["qwen4"]["temperature"], 3.0);
+        assert_eq!(saved["models"]["gpt"], serde_json::json!({"x": 1}));
+        assert_eq!(saved["models"]["mistral5"], serde_json::json!({"max_slots": 2}));
+
+        // only unreadable files fail (load_config then backs them up and uses defaults)
+        assert!(parse_config("{ not json").is_err());
+        assert!(parse_config("[1, 2]").is_err());
     }
 
     #[test]
-    fn filled_profile_is_written_with_every_default() {
-        let mut cfg = UserConfig::default();
-        cfg.models.insert("muse".into(), ModelProfile { temperature: Some(1.0), ..Default::default() });
-        cfg.fill_profile_defaults("muse");
-        let muse = cfg.saved_profile("muse");
-        assert_eq!(muse.temperature, Some(1.0), "saved values are kept");
-        assert_eq!(muse.top_k, Some(64));
-        assert_eq!(muse.max_context, Some(131_072));
-        let json = serde_json::to_string_pretty(&cfg).unwrap();
-        assert!(json.contains("\"temperature\": 1.0") && json.contains("\"top_p\": 0.95"), "{json}");
-        let back = parse_config(&json).unwrap();
-        assert_eq!(back.saved_profile("muse"), muse);
+    fn broken_or_future_config_does_not_block_the_cli() {
+        let _lock = lock_global_state();
+        let dir = make_temp_dir("cfg_broken");
+        let path = dir.join("config.json");
+        let _ = CONFIG_PATH_OVERRIDE.set(path.clone());
+        if config_path() != path {
+            return; // another test already pinned the config path in this process
+        }
+        fs::write(&path, "{ \"models_dir\": ").unwrap();
+        let cfg = load_config().unwrap();
+        assert_eq!(cfg.port, UserConfig::default().port);
+        assert!(dir.join("config.json.broken").is_file());
+        let mut cfg = cfg;
+        cfg.models.insert("muse".into(), ModelProfile { temperature: Some(0.9), ..Default::default() });
+        cfg.unknown_models.insert("future-model".into(), serde_json::json!({"a": 1}));
+        save_config(&cfg).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"temperature\": 0.9\n") && text.contains("\"future-model\""), "{text}");
+        assert!(parse_config(&text).is_ok());
+        assert!(!dir.join("config.json.tmp").exists());
+    }
 
-        cfg.fill_profile_defaults("decision");
-        assert_eq!(cfg.saved_profile("decision"), ModelProfile::default());
+    #[test]
+    fn profiles_store_only_explicit_choices() {
+        let builtin = builtin_profile("muse");
+        // guided setup: Enter on every default saves nothing ...
+        let none = profile_to_save(&builtin, &ModelProfile::default(), &builtin);
+        assert_eq!(none, ModelProfile::default());
+        // ... a changed value is saved alone, and an earlier explicit choice is kept even if it
+        // equals the default
+        let saved = ModelProfile { top_p: Some(0.95), ..Default::default() };
+        let chosen = ModelProfile { temperature: Some(1.0), ..builtin.clone() };
+        let to_save = profile_to_save(&chosen, &saved, &builtin);
+        assert_eq!(to_save, ModelProfile { temperature: Some(1.0), top_p: Some(0.95), ..Default::default() });
+        let json = serde_json::to_string(&to_save).unwrap();
+        assert_eq!(json, r#"{"temperature":1.0,"top_p":0.95}"#);
+        // so a changed built-in default still reaches this user
+        let mut cfg = UserConfig::default();
+        cfg.models.insert("muse".into(), to_save);
+        assert_eq!(cfg.effective_profile("muse").top_k, builtin.top_k);
+        assert_eq!(cfg.effective_profile("muse").max_context, builtin.max_context);
+    }
+
+    #[test]
+    fn shared_env_vars_do_not_break_muse_and_mtp0_keeps_suffix() {
+        let _lock = lock_global_state();
+        let _env = clean_env();
+        {
+            let _e = EnvGuard::set(&[("MAX_SLOTS", Some("8")), ("MTP", Some("2"))]);
+            let (p, notes) = ModelProfile::from_env_noted("muse");
+            assert_eq!((p.max_slots, p.speculative.as_deref(), p.mtp_depth), (None, None, None));
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(resolve_profile(&UserConfig::default(), "muse", &Overrides::default()).is_ok());
+            // still applied to the models they are meant for
+            let q = resolve_profile(&UserConfig::default(), "qwen4", &Overrides::default()).unwrap();
+            assert_eq!((q.max_slots, q.speculative.as_deref(), q.mtp_depth), (Some(8), Some("mtp"), Some(2)));
+        }
+        {
+            // MTP=0: no drafter and no MTP, but suffix drafting stays on (as before profiles);
+            // for muse it means "no drafter"
+            let _e = EnvGuard::set(&[("MTP", Some("0"))]);
+            let q = resolve_profile(&UserConfig::default(), "qwen4", &Overrides::default()).unwrap();
+            assert_eq!(q.speculative.as_deref(), Some("suffix"));
+            let m = resolve_profile(&UserConfig::default(), "muse", &Overrides::default()).unwrap();
+            assert_eq!(m.speculative.as_deref(), Some("off"));
+        }
+        {
+            // EXPERT_CACHE_GB=0 means all experts resident
+            let _e = EnvGuard::set(&[("EXPERT_CACHE_GB", Some("0"))]);
+            let f = resolve_profile(&UserConfig::default(), "flash-next", &Overrides::default()).unwrap();
+            assert_eq!(f.expert_cache_gb, Some(0.0));
+        }
     }
 
     #[test]

@@ -164,20 +164,20 @@ curl http://localhost:8089/v1/decisions \
 <details>
 <summary><b>Per-model settings</b> (<code>~/.config/tortoise/config.json</code>)</summary>
 
-Each model keeps its own settings under `"models"`. The guided setup and the first `tortoise <model>` write that model's defaults there, so you can see and edit everything:
+Each model keeps its own settings under `"models"`. Only what you change is saved; everything else follows the built-in defaults (also when a new release improves them). `tortoise config muse` shows every setting and where it comes from:
 
 ```json
 "models": {
-  "muse":      { "max_context": 131072, "max_slots": 1, "speculative": "auto", "max_tokens": 4096,
-                 "temperature": 0.7, "top_p": 0.95, "top_k": 64, "reasoning_effort": "xhigh", "draft_block": 16 },
-  "nemochonk": { "max_context": 1048576, "max_slots": 4, "prefix_cache": true, "speculative": "auto", "mtp_depth": 2, ... }
+  "muse":      { "temperature": 1.0, "reasoning_effort": "high" },
+  "nemochonk": { "max_context": 524288 }
 }
 ```
 
 - **Change:** edit the file, or `tortoise config muse --temperature 1.0 --reasoning-effort high`. Back to defaults: `tortoise config muse --reset`.
-- **Precedence:** command-line flags → environment variables → saved profile → built-in defaults. Flags apply to one launch only and are never saved.
+- **Precedence:** command-line flags → environment variables → saved profile → built-in defaults. Flags apply to one launch only and are never saved. Shared variables that don't apply to a model (e.g. `MAX_SLOTS` or `MTP` for Muse) are ignored with a note.
 - **Other config files:** `tortoise --config ~/muse-long.json muse` or `TORTOISE_CONFIG=~/muse-long.json tortoise muse`, e.g. one file per project.
-- `speculative` is `auto` (recommended drafter), `mtp`, or `off`. `top_k`, `reasoning_effort`, and `draft_block` are Muse-only. Invalid values or typos stop the launch with an error naming the setting.
+- `speculative` is `auto` (recommended drafter), `mtp`, `suffix` (CPU suffix drafting only; what `MTP=0` selects), or `off`. `top_k`, `reasoning_effort`, and `draft_block` are Muse-only. Invalid flags or environment values stop the launch with an error naming the setting.
+- Typos, unknown keys (e.g. from a newer version) and invalid values in the file are reported and ignored, but kept in the file. A file that is not valid JSON is copied to `config.json.broken` and defaults are used.
 - Settings saved by older versions are moved into the profile of the last model you used.
 
 </details>

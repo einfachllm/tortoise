@@ -685,9 +685,7 @@ fn run_scheduler_loop(
     let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
     let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
     let mut tick: u64 = 0;
-    let prefix_cache_enabled = std::env::var("TORTOISE_PREFIX_CACHE")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true);
+    let prefix_cache_enabled = crate::gen_defaults::prefix_cache_enabled();
     let vram_budget = available_vram_bytes()
         .map(|free| free.saturating_sub(MIN_VRAM_HEADROOM_BYTES) / 2);
     let ram_budget = read_mem_info_bytes().map(|(avail, _)| avail / 3);
@@ -705,7 +703,7 @@ fn run_scheduler_loop(
             max_turn_prefix_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         );
     } else {
-        tracing::info!("NemoChonk prefix caching disabled via TORTOISE_PREFIX_CACHE");
+        tracing::info!("NemoChonk prefix caching disabled");
     }
     let d_bytes = model.config().dim * 2;
     let use_mtp_cfg = model.weights.mtp.is_some() && mtp_k > 0;

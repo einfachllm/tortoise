@@ -147,7 +147,7 @@ pub struct ServeArgs {
     /// Muse: DFlash2 draft block size 2..=16 (default: the drafter's block, or MUSE_DRAFT_BLOCK).
     #[arg(long)]
     pub draft_block: Option<usize>,
-    /// Prefix caching from the model profile; applied as TORTOISE_PREFIX_CACHE unless that is set.
+    /// Prefix caching resolved by the launcher (flag > env > profile); overrides TORTOISE_PREFIX_CACHE.
     #[arg(skip)]
     pub prefix_cache: Option<bool>,
 }
@@ -218,10 +218,8 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
 
     info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
     if let Some(pc) = args.prefix_cache {
-        if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() {
-            // SAFETY: set once at startup, before the engine threads that read it are spawned.
-            unsafe { std::env::set_var("TORTOISE_PREFIX_CACHE", if pc { "1" } else { "0" }) };
-        }
+        // already resolved by the launcher (flag > env > profile), so it wins over the env var
+        crate::gen_defaults::set_prefix_cache(pc);
     }
     crate::gen_defaults::init(args.temperature, args.top_p, args.default_max_tokens);
     info!(
@@ -312,7 +310,10 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             .or_else(|| std::env::var("MUSE_REASONING_EFFORT").ok())
             .unwrap_or_else(|| "xhigh".to_string());
         if !matches!(default_effort.as_str(), "low" | "medium" | "high" | "xhigh") {
-            anyhow::bail!("MUSE_REASONING_EFFORT must be one of low, medium, high, xhigh");
+            anyhow::bail!(
+                "reasoning effort must be one of low, medium, high, xhigh (got {:?} from --reasoning-effort or MUSE_REASONING_EFFORT)",
+                default_effort
+            );
         }
         let state = Arc::new(crate::muse_api::MuseAppState {
             job_tx: std::sync::Mutex::new(job_tx),
