@@ -373,3 +373,171 @@ pub fn template_test(file: &Path) -> Result<()> {
     println!("template: {} ok, {} mismatched", ok, bad);
     Ok(())
 }
+
+/// Mixed prefill + verify pass test (`MUSE_MIXED_TEST=<chunk>,<B>,<blk>`): compares
+/// [`MuseModel::forward_mixed`] against a separate prompt-chunk `forward` plus
+/// `forward_batched_verify_graphed` on identical caches, then times both variants.
+pub fn mixed_test(model: &mut MuseModel, chunk: usize, b: usize, blk: usize) -> Result<()> {
+    if b == 0 || blk == 0 || b * blk > crate::arch::muse::MUSE_MAX_BATCH {
+        bail!("mixed_test: need 1 <= B*blk <= {}", crate::arch::muse::MUSE_MAX_BATCH);
+    }
+    if chunk < 2 || chunk + b * blk > 2048 {
+        bail!("mixed_test: need chunk >= 2 and chunk + B*blk <= 2048 (got {} + {})", chunk, b * blk);
+    }
+    let cublas = CublasHandle::new()?;
+    let mut ws = model.alloc_workspace(2048, model.tap_layers.len())?;
+    let vocab = model.cfg.vocab;
+    let ctx = 16384;
+    let mut seed = 0x2545F491u64;
+    let mut rnd = |n: usize| -> Vec<i32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                1000 + (seed % 100_000) as i32
+            })
+            .collect()
+    };
+    let prefill = |cache: &mut crate::arch::muse::MuseCache, ws: &crate::arch::muse::MuseWorkspace, ids: &[i32]| -> Result<()> {
+        let mut off = 0;
+        while off < ids.len() {
+            let end = (off + 2048).min(ids.len());
+            model.forward(&cublas, cache, ws, &ids[off..end], 0)?;
+            off = end;
+        }
+        Ok(())
+    };
+
+    // Identical history for the prefilling slot (A) and the decoding slots (B_i), twice.
+    let hist_a = rnd(3000);
+    let hist_b: Vec<Vec<i32>> = (0..b).map(|i| rnd(700 + 450 * i)).collect();
+    let chunk_ids = rnd(chunk);
+    let v_ids = rnd(b * blk);
+    let mut a = model.alloc_cache(ctx)?;
+    let mut a_ref = model.alloc_cache(ctx)?;
+    prefill(&mut a, &ws, &hist_a)?;
+    prefill(&mut a_ref, &ws, &hist_a)?;
+    let mut bs: Vec<_> = (0..b).map(|_| model.alloc_cache(ctx)).collect::<Result<_>>()?;
+    let mut bs_ref: Vec<_> = (0..b).map(|_| model.alloc_cache(ctx)).collect::<Result<_>>()?;
+    for i in 0..b {
+        prefill(&mut bs[i], &ws, &hist_b[i])?;
+        prefill(&mut bs_ref[i], &ws, &hist_b[i])?;
+    }
+    let rows = |ws: &crate::arch::muse::MuseWorkspace, n: usize| -> Result<Vec<f32>> {
+        crate::cuda::sync()?;
+        let mut out = vec![0f32; n * vocab];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * vocab * 4) };
+        ws.logits.copy_to_host_offset(0, bytes)?;
+        Ok(out)
+    };
+    let argmax = |r: &[f32]| r.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).map(|(i, _)| i).unwrap();
+    let cmp = |name: &str, x: &[f32], y: &[f32], n: usize| {
+        let mut agree = 0;
+        let mut max_d = 0f32;
+        for r in 0..n {
+            let (xr, yr) = (&x[r * vocab..(r + 1) * vocab], &y[r * vocab..(r + 1) * vocab]);
+            if argmax(xr) == argmax(yr) {
+                agree += 1;
+            }
+            for (p, q) in xr.iter().zip(yr) {
+                max_d = max_d.max((p - q).abs());
+            }
+        }
+        println!("{:<28} argmax agree {:>2}/{:<2}  max |dlogit| {:.4}", name, agree, n, max_d);
+    };
+
+    // Reference: separate prompt-chunk pass, then batched verify.
+    model.forward(&cublas, &mut a_ref, &ws, &chunk_ids, 1)?;
+    let ref_pf = rows(&ws, 1)?;
+    {
+        let mut refs: Vec<&mut _> = bs_ref.iter_mut().collect();
+        model.forward_batched_verify_graphed(&cublas, &mut refs, &mut ws, &v_ids, b, blk)?;
+    }
+    let ref_v = rows(&ws, b * blk)?;
+
+    // Mixed.
+    {
+        let mut refs: Vec<&mut _> = bs.iter_mut().collect();
+        model.forward_mixed(&cublas, &mut a, &chunk_ids, true, &mut refs, &mut ws, &v_ids, b, blk)?;
+    }
+    let mix = rows(&ws, 1 + b * blk)?;
+    println!("mixed test: chunk={} B={} blk={} (history A={}, B={:?})", chunk, b, blk, hist_a.len(), hist_b.iter().map(|h| h.len()).collect::<Vec<_>>());
+    cmp("prompt chunk last row", &mix[..vocab], &ref_pf, 1);
+    cmp("verify rows (vs W4A16)", &mix[vocab..], &ref_v, b * blk);
+
+    // Baseline 1: same prompt chunk computed as two half chunks (only GEMM shape / order changes).
+    {
+        let mut a2 = model.alloc_cache(ctx)?;
+        prefill(&mut a2, &ws, &hist_a)?;
+        let h = chunk / 2;
+        model.forward(&cublas, &mut a2, &ws, &chunk_ids[..h], 0)?;
+        model.forward(&cublas, &mut a2, &ws, &chunk_ids[h..], 1)?;
+        let split = rows(&ws, 1)?;
+        cmp("baseline: chunk as 2 halves", &split, &ref_pf, 1);
+    }
+    // Isolation: the same verify rows next to a different, short prompt chunk must not change.
+    {
+        let pos: Vec<usize> = bs.iter().map(|c| c.seq_len - blk).collect();
+        for (c, &p) in bs.iter_mut().zip(&pos) {
+            c.seq_len = p;
+        }
+        let mut a3 = model.alloc_cache(ctx)?;
+        prefill(&mut a3, &ws, &rnd(500))?;
+        let other = rnd(40);
+        let mut refs: Vec<&mut _> = bs.iter_mut().collect();
+        model.forward_mixed(&cublas, &mut a3, &other, false, &mut refs, &mut ws, &v_ids, b, blk)?;
+        drop(refs);
+        let iso = rows(&ws, b * blk)?;
+        cmp("verify rows, other chunk", &iso, &mix[vocab..], b * blk);
+    }
+
+    // Follow-up passes read the K/V the mixed pass wrote.
+    let next_a = rnd(16);
+    let next_v = rnd(b * blk);
+    model.forward(&cublas, &mut a, &ws, &next_a, 16)?;
+    let fa = rows(&ws, 16)?;
+    model.forward(&cublas, &mut a_ref, &ws, &next_a, 16)?;
+    let fa_ref = rows(&ws, 16)?;
+    cmp("next 16 tokens of A (K/V)", &fa, &fa_ref, 16);
+    {
+        let mut refs: Vec<&mut _> = bs.iter_mut().collect();
+        model.forward_batched_verify_graphed(&cublas, &mut refs, &mut ws, &next_v, b, blk)?;
+    }
+    let fb = rows(&ws, b * blk)?;
+    {
+        let mut refs: Vec<&mut _> = bs_ref.iter_mut().collect();
+        model.forward_batched_verify_graphed(&cublas, &mut refs, &mut ws, &next_v, b, blk)?;
+    }
+    let fb_ref = rows(&ws, b * blk)?;
+    cmp("next verify of B_i (K/V)", &fb, &fb_ref, b * blk);
+
+    // Timing (positions are rewound, so the values are no longer meaningful).
+    let n = 10;
+    let (pa, pb): (usize, Vec<usize>) = (a.seq_len, bs.iter().map(|c| c.seq_len).collect());
+    let t0 = std::time::Instant::now();
+    for _ in 0..n {
+        a.seq_len = pa;
+        for (c, &p) in bs.iter_mut().zip(&pb) {
+            c.seq_len = p;
+        }
+        model.forward(&cublas, &mut a, &ws, &chunk_ids, 1)?;
+        let mut refs: Vec<&mut _> = bs.iter_mut().collect();
+        model.forward_batched_verify_graphed(&cublas, &mut refs, &mut ws, &v_ids, b, blk)?;
+    }
+    crate::cuda::sync()?;
+    let t_sep = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
+    let t1 = std::time::Instant::now();
+    for _ in 0..n {
+        a.seq_len = pa;
+        for (c, &p) in bs.iter_mut().zip(&pb) {
+            c.seq_len = p;
+        }
+        let mut refs: Vec<&mut _> = bs.iter_mut().collect();
+        model.forward_mixed(&cublas, &mut a, &chunk_ids, true, &mut refs, &mut ws, &v_ids, b, blk)?;
+    }
+    crate::cuda::sync()?;
+    let t_mix = t1.elapsed().as_secs_f64() * 1e3 / n as f64;
+    println!("time: separate {:.1} ms  mixed {:.1} ms  ({:+.1}%)", t_sep, t_mix, (t_mix / t_sep - 1.0) * 100.0);
+    Ok(())
+}
