@@ -491,8 +491,58 @@ pub fn nemo_mtp_label(mtp_k: usize) -> String {
     }
 }
 
+/// Default secondary slot context length when NemoChonk runs with > 4 tiered slots on 128 GB Spark
+/// (`4 x 1M` primary slots + up to `4 x 256K` secondary slots = 8 concurrent slots in ~103 GiB).
+const NEMO_SECONDARY_SLOT_CTX: usize = 262_144;
+
+/// Compute the per-slot `max_ctx` for slot `id` (`0..num_slots`).
+/// Slots `0..4` always receive full `primary_max_ctx`; slots `4..8` use `256K` when
+/// `num_slots > 4 && primary_max_ctx > 262_144` (override via `NEMO_SECONDARY_CTX`; `0` = uniform).
+pub(crate) fn nemo_slot_max_ctx(id: usize, num_slots: usize, primary_max_ctx: usize) -> usize {
+    if num_slots <= 4 || id < 4 || primary_max_ctx <= NEMO_SECONDARY_SLOT_CTX {
+        return primary_max_ctx;
+    }
+    if let Ok(v) = std::env::var("NEMO_SECONDARY_CTX") {
+        if let Ok(parsed) = v.trim().parse::<usize>() {
+            if parsed == 0 {
+                return primary_max_ctx;
+            }
+            return parsed.min(primary_max_ctx);
+        }
+    }
+    NEMO_SECONDARY_SLOT_CTX
+}
+
+/// Pick the best free slot index for a request of `prompt_len` tokens (`min_need = prompt_len + 2`).
+/// Prefers the smallest free slot that can fit `prompt_len + desired_reserve` (preserving 1M slots
+/// for long-context requests), falling back to the smallest free slot that fits `prompt_len + 2`.
+pub(crate) fn pick_best_free_slot(
+    slot_capacities: &[(bool, usize)], // (is_free, max_ctx)
+    prompt_len: usize,
+    max_new: usize,
+) -> Option<usize> {
+    let min_need = prompt_len.saturating_add(2);
+    let ideal_need = prompt_len.saturating_add(max_new.min(4096)).saturating_add(2);
+    // 1. Smallest free slot fitting prompt + ideal output reserve
+    if let Some((idx, _)) = slot_capacities
+        .iter()
+        .enumerate()
+        .filter(|(_, &(free, cap))| free && cap >= ideal_need)
+        .min_by_key(|(_, &(_, cap))| cap)
+    {
+        return Some(idx);
+    }
+    // 2. Otherwise smallest free slot fitting prompt + at least 2 tokens
+    slot_capacities
+        .iter()
+        .enumerate()
+        .filter(|(_, &(free, cap))| free && cap >= min_need)
+        .min_by_key(|(_, &(_, cap))| cap)
+        .map(|(idx, _)| idx)
+}
+
 /// Spawn the dedicated GPU continuous-batching scheduler for NemoChonk-Nano-95B.
-/// Runs up to `num_slots` (1..=8) concurrent sessions in true batched forward passes + batched MTP-3!
+/// Runs up to `num_slots` (1..=8) concurrent sessions in true batched forward passes + batched MTP-2!
 pub fn spawn_nemo_scheduler(
     model: NemoChonkModel,
     cublas: CublasHandle,
@@ -513,13 +563,26 @@ pub fn spawn_nemo_scheduler(
         last_hidden: DeviceBuf::alloc(dim_bytes)?,
         req: None,
     });
+    let mut secondary_ctx_used: Option<usize> = None;
     for id in 1..num_slots {
+        let s_ctx = nemo_slot_max_ctx(id, num_slots, max_ctx);
+        if s_ctx < max_ctx {
+            secondary_ctx_used = Some(s_ctx);
+        }
         slots.push(BatchSlot {
             id,
-            cache: NemoSessionCache::alloc(model.config(), max_ctx, kv_fp8)?,
+            cache: NemoSessionCache::alloc(model.config(), s_ctx, kv_fp8)?,
             last_hidden: DeviceBuf::alloc(dim_bytes)?,
             req: None,
         });
+    }
+    if let Some(sec_ctx) = secondary_ctx_used {
+        let n_pri = slots.iter().filter(|s| s.cache.max_ctx == max_ctx).count();
+        let n_sec = num_slots - n_pri;
+        tracing::info!(
+            "NemoChonk tiered slots ready: {}x{} + {}x{} ({} concurrent slots)",
+            n_pri, max_ctx, n_sec, sec_ctx, num_slots
+        );
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<NemoJob>();
@@ -734,33 +797,61 @@ fn run_scheduler_loop(
             queue.push_back(job);
         }
 
-        // 2. Admit queued jobs into free slots (with instant prefix cache restore)
+        // 2. Admit queued jobs into best-fitting free slots (smallest-fitting-tier first,
+        // preserving 1M primary slots for long prompts and avoiding head-of-line blocking)
         let n_decoding_before_admit = slots
             .iter()
             .filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false))
             .count();
-        for slot in slots.iter_mut() {
-            if slot.req.is_some() {
+        let global_max_ctx = slots.iter().map(|s| s.cache.max_ctx).max().unwrap_or(0);
+        // Drop closed / invalid jobs up front
+        let mut q_idx = 0usize;
+        while q_idx < queue.len() {
+            if queue[q_idx].tx.is_closed() {
+                queue.remove(q_idx);
                 continue;
             }
-            let Some(job) = queue.pop_front() else {
+            let total = queue[q_idx].prompt_ids.len();
+            if total == 0 {
+                if let Some(job) = queue.remove(q_idx) {
+                    let _ = job.tx.send(NemoEvent::Error("Prompt must not be empty".to_string()));
+                }
+                continue;
+            }
+            if total + 2 >= global_max_ctx {
+                if let Some(job) = queue.remove(q_idx) {
+                    let _ = job.tx.send(NemoEvent::Error(format!(
+                        "Prompt length {} exceeds max_ctx {}",
+                        total, global_max_ctx
+                    )));
+                }
+                continue;
+            }
+            q_idx += 1;
+        }
+
+        loop {
+            let caps: Vec<(bool, usize)> = slots
+                .iter()
+                .map(|s| (s.req.is_none(), s.cache.max_ctx))
+                .collect();
+            if !caps.iter().any(|&(free, _)| free) || queue.is_empty() {
+                break;
+            }
+            // Find the first queued job that fits in some free slot
+            let mut matched: Option<(usize, usize)> = None;
+            for (qi, job) in queue.iter().enumerate() {
+                if let Some(si) = pick_best_free_slot(&caps, job.prompt_ids.len(), job.max_new) {
+                    matched = Some((qi, si));
+                    break;
+                }
+            }
+            let Some((qi, si)) = matched else {
                 break;
             };
-            if job.tx.is_closed() {
-                continue;
-            }
+            let job = queue.remove(qi).unwrap();
+            let slot = &mut slots[si];
             let total = job.prompt_ids.len();
-            if total == 0 {
-                let _ = job.tx.send(NemoEvent::Error("Prompt must not be empty".to_string()));
-                continue;
-            }
-            if total + 2 >= slot.cache.max_ctx {
-                let _ = job.tx.send(NemoEvent::Error(format!(
-                    "Prompt length {} exceeds max_ctx {}",
-                    total, slot.cache.max_ctx
-                )));
-                continue;
-            }
 
             if job.eval_prompt_logprobs {
                 if let Err(e) = slot.cache.reset() {
@@ -2721,5 +2812,42 @@ mod tests {
         assert_eq!(fp8, 1024 * 8 * 1024 + 32 * 1024 * 1024);
         assert_eq!(bf16, 1024 * 12 * 1024 + 32 * 1024 * 1024);
         assert!(bf16 > fp8);
+    }
+
+    #[test]
+    fn tiered_slots_sizing_and_admission_preserve_1m_slots() {
+        let primary = 1_048_576usize;
+        // <= 4 slots: all uniform 1M
+        for id in 0..4 {
+            assert_eq!(nemo_slot_max_ctx(id, 4, primary), primary);
+        }
+        // 8 slots: 0..4 get 1M, 4..8 get 256K
+        for id in 0..4 {
+            assert_eq!(nemo_slot_max_ctx(id, 8, primary), primary);
+        }
+        for id in 4..8 {
+            assert_eq!(nemo_slot_max_ctx(id, 8, primary), 262_144);
+        }
+
+        // Short prompt picks a 256K slot (index 4) first, preserving 1M slots (0..4)
+        let mut caps = vec![
+            (true, primary), (true, primary), (true, primary), (true, primary),
+            (true, 262_144), (true, 262_144), (true, 262_144), (true, 262_144),
+        ];
+        assert_eq!(pick_best_free_slot(&caps, 8_192, 4096), Some(4));
+        // Long prompt (>256K) picks a 1M slot (index 0)
+        assert_eq!(pick_best_free_slot(&caps, 300_000, 4096), Some(0));
+        // When all 256K slots are busy, short prompt spills cleanly into a 1M slot
+        for c in &mut caps[4..8] {
+            c.0 = false;
+        }
+        assert_eq!(pick_best_free_slot(&caps, 8_192, 4096), Some(0));
+        // When all 1M slots are busy, >256K prompt returns None while <=256K still fits in 256K slot
+        for c in &mut caps[0..4] {
+            c.0 = false;
+        }
+        caps[4].0 = true;
+        assert_eq!(pick_best_free_slot(&caps, 300_000, 4096), None);
+        assert_eq!(pick_best_free_slot(&caps, 8_192, 4096), Some(4));
     }
 }

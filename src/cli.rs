@@ -280,7 +280,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
     ModelSpec {
         id: "nemochonk",
         display_name: "NemoChonk-Nano-95B",
-        tagline: "Mistral 5 95B-A7B MXFP4 hybrid (1M × 4 slots, MTP-3)",
+        tagline: "Mistral 5 95B-A7B MXFP4 hybrid (8 tiered slots: 4×1M + 4×256K, MTP-2)",
         folder_name: "NemoChonk-Nano-95B-A7B-Preview",
         hf_repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         draft_folder_name: "",
@@ -619,7 +619,7 @@ pub fn builtin_profile(model_id: &str) -> ModelProfile {
         },
         "nemochonk" => ModelProfile {
             max_context: Some(1_048_576),
-            max_slots: Some(4),
+            max_slots: Some(8),
             prefix_cache: Some(true),
             mtp_depth: Some(2),
             ..chat
@@ -3138,7 +3138,7 @@ mod tests {
 
         let s_def = build(&model_dir, &root, &empty, &Overrides::default()).unwrap();
         assert_eq!(s_def.max_context, 1_048_576);
-        assert_eq!(s_def.max_slots, 4);
+        assert_eq!(s_def.max_slots, 8);
         assert_eq!(s_def.mtp, Some(2));
         assert!(s_def.draft_dir.is_none());
 
