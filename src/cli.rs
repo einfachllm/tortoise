@@ -210,7 +210,9 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         draft_hf_repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
         disk_gb: 17,
         draft_size_label: "~1.8 GB",
-        ram_gib: 24,
+        // measured: ~34 GiB device memory at the 131K default (NVFP4 weights are held in two
+        // layouts, ~30 GB) + headroom
+        ram_gib: 36,
     },
 ];
 

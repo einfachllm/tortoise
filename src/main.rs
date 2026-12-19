@@ -276,7 +276,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             anyhow::bail!("MUSE_REASONING_EFFORT must be one of low, medium, high, xhigh");
         }
         let state = Arc::new(crate::muse_api::MuseAppState {
-            job_tx: std::sync::Mutex::new(job_tx),
+            job_tx,
             tokenizer,
             model_name: model_name.clone(),
             max_ctx,
