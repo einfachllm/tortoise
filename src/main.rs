@@ -336,6 +336,11 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
                 let max_new = std::env::var("MUSE_MAX_NEW").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
                 return crate::muse_selftest::spec_bench(&mut model, &dd, &PathBuf::from(pf), max_new);
             }
+            if let Ok(spec) = std::env::var("MUSE_MIXED_TEST") {
+                let v: Vec<usize> = spec.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                let (chunk, b, blk) = (v.first().copied().unwrap_or(512), v.get(1).copied().unwrap_or(4), v.get(2).copied().unwrap_or(4));
+                return crate::muse_selftest::mixed_test(&mut model, chunk, b, blk);
+            }
             if let Ok(ctx) = std::env::var("MUSE_BENCH") {
                 let ctx: usize = ctx.parse().unwrap_or(1024);
                 return crate::muse_selftest::bench(&mut model, ctx, 64);

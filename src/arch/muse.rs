@@ -762,6 +762,220 @@ impl MuseModel {
         Ok(())
     }
 
+    /// Upload per-slot / per-row positions and K/V pointers for a `B x blk` verify group into
+    /// `ws.b_pos`, `ws.b_*_ptrs` (per row) and `ws.bv_slot_*` (per slot). Returns the per-layer ring caps.
+    fn upload_verify_meta(&self, caches: &[&mut MuseCache], ws: &MuseWorkspace, b: usize, blk: usize) -> Result<Vec<usize>> {
+        let total_t = b * blk;
+        let n_layers = self.cfg.n_layers;
+        let mut slot_pos_host = [0i32; MUSE_MAX_BATCH];
+        let mut flat_pos_host = [0i32; MUSE_MAX_BATCH];
+        for (i, c) in caches.iter().enumerate() {
+            if c.seq_len + blk > c.max_ctx {
+                bail!("Muse verify: slot {} context overflow ({} + {} > {})", i, c.seq_len, blk, c.max_ctx);
+            }
+            slot_pos_host[i] = c.seq_len as i32;
+            for j in 0..blk {
+                flat_pos_host[i * blk + j] = (c.seq_len + j) as i32;
+            }
+        }
+        let mut slot_k_ptrs = vec![0u64; n_layers * b];
+        let mut slot_v_ptrs = vec![0u64; n_layers * b];
+        let mut flat_k_ptrs = vec![0u64; n_layers * total_t];
+        let mut flat_v_ptrs = vec![0u64; n_layers * total_t];
+        let mut cap_per_layer = vec![0usize; n_layers];
+        for l in 0..n_layers {
+            cap_per_layer[l] = caches[0].cap[l];
+            for (i, c) in caches.iter().enumerate() {
+                let kp = c.k[l].as_ptr() as u64;
+                let vp = c.v[l].as_ptr() as u64;
+                slot_k_ptrs[l * b + i] = kp;
+                slot_v_ptrs[l * b + i] = vp;
+                for j in 0..blk {
+                    flat_k_ptrs[l * total_t + i * blk + j] = kp;
+                    flat_v_ptrs[l * total_t + i * blk + j] = vp;
+                }
+            }
+        }
+        fn bytes<T>(v: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        }
+        ws.b_pos.copy_from_host_async(bytes(&flat_pos_host[..total_t]))?;
+        ws.b_k_ptrs.copy_from_host_async(bytes(&flat_k_ptrs))?;
+        ws.b_v_ptrs.copy_from_host_async(bytes(&flat_v_ptrs))?;
+        ws.bv_slot_pos.copy_from_host_async(bytes(&slot_pos_host[..b]))?;
+        ws.bv_slot_k_ptrs.copy_from_host_async(bytes(&slot_k_ptrs))?;
+        ws.bv_slot_v_ptrs.copy_from_host_async(bytes(&slot_v_ptrs))?;
+        Ok(cap_per_layer)
+    }
+
+    /// Mixed prefill + speculative-verify pass: one prompt chunk `pf_ids` for `pf_cache` (rows
+    /// `0..t_p`) and a `B x blk` verify group for `caches` (rows `t_p..t_p + B*blk`, packed like
+    /// [`forward_batched_verify_graphed`]) share every linear layer, so the weights are read once.
+    /// Attention runs per segment with the existing kernels.
+    ///
+    /// Logits: `ws.logits[0]` is the chunk's last row when `pf_logit`, followed by the `B*blk`
+    /// verify rows. Taps: `ws.taps[0..t_p]` chunk rows, `ws.taps[t_p..]` verify rows.
+    /// Advances `pf_cache` by `t_p` and every verify cache by `blk` (caller rolls verify back).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_mixed(
+        &self,
+        cublas: &CublasHandle,
+        pf_cache: &mut MuseCache,
+        pf_ids: &[i32],
+        pf_logit: bool,
+        caches: &mut [&mut MuseCache],
+        ws: &mut MuseWorkspace,
+        v_ids: &[i32],
+        b: usize,
+        blk: usize,
+    ) -> Result<()> {
+        let t_p = pf_ids.len();
+        let total_t = b * blk;
+        if t_p == 0 || b == 0 || blk == 0 || total_t > MUSE_MAX_BATCH || caches.len() != b || v_ids.len() != total_t {
+            bail!("Muse forward_mixed: invalid T_p={} B={} blk={} (caches={}, ids={})", t_p, b, blk, caches.len(), v_ids.len());
+        }
+        if t_p + total_t > ws.max_t {
+            bail!("Muse forward_mixed: {} + {} rows exceed workspace ({})", t_p, total_t, ws.max_t);
+        }
+        let p0 = pf_cache.seq_len;
+        if p0 + t_p > pf_cache.max_ctx {
+            bail!("Muse forward_mixed: context overflow ({} + {} > {})", p0, t_p, pf_cache.max_ctx);
+        }
+        let cap_per_layer = self.upload_verify_meta(caches, ws, b, blk)?;
+        let mut ids = Vec::with_capacity(t_p + total_t);
+        ids.extend_from_slice(pf_ids);
+        ids.extend_from_slice(v_ids);
+        let id_bytes = unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids.len() * 4) };
+        ws.ids.copy_from_host_async(id_bytes)?;
+
+        self.forward_mixed_device(cublas, pf_cache, ws, t_p, p0, b, blk, &cap_per_layer, pf_logit)?;
+
+        pf_cache.seq_len = p0 + t_p;
+        pf_cache.hwm = pf_cache.hwm.max(p0 + t_p);
+        for c in caches.iter_mut() {
+            c.seq_len += blk;
+            c.hwm = c.hwm.max(c.seq_len);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_mixed_device(
+        &self,
+        cublas: &CublasHandle,
+        pf_cache: &MuseCache,
+        ws: &MuseWorkspace,
+        t_p: usize,
+        p0: usize,
+        b: usize,
+        blk: usize,
+        cap_per_layer: &[usize],
+        pf_logit: bool,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let total_t = b * blk;
+        let t = t_p + total_t;
+        let ti = t as i32;
+        let hi = c.hidden as i32;
+        let n_taps = self.tap_layers.len();
+        let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let pf_split = self.attn_splits(t_p);
+        let row_tiles_per_slot = (blk * (c.nq / c.nkv) + 63) / 64;
+        let v_split = ((96 + 2 * b * row_tiles_per_slot - 1) / (2 * b * row_tiles_per_slot)).clamp(1, MUSE_MAX_SPLITS);
+        // Byte offsets of the verify rows inside the per-row activation buffers.
+        let off_qkvg = t_p * c.qkvg_dim() * 2;
+        let off_q = t_p * c.q_dim() * 2;
+        let off_kv = t_p * c.kv_dim() * 2;
+        let gate_col = (c.q_dim() + 2 * c.kv_dim()) * 2;
+        unsafe {
+            launch_muse_embed_nvfp4(
+                ws.ids.as_i32_ptr(), self.embed.data.as_u8_ptr(), self.embed.scale_fp8.as_u8_ptr(),
+                self.embed.row_scale.as_f32_ptr(), std::ptr::null_mut(), ws.x.as_mut_ptr(), ti, hi, c.rms_eps,
+            );
+            launch_muse_rmsnorm(ws.x.as_ptr(), self.layers[0].w_in.as_f32_ptr(), ws.h.as_mut_ptr(), ti, hi, c.rms_eps);
+        }
+        for (l, layer) in self.layers.iter().enumerate() {
+            self.linear(cublas, ws, t, &layer.qkvg, ws.h.as_ptr(), ws.qkvg.as_mut_ptr(), false)?;
+            let window = if c.sliding[l] { c.window } else { 0 };
+            let inv_freq = if c.rope_theta[l] > 0.0 { self.inv_freq.as_f32_ptr() } else { std::ptr::null() };
+            unsafe {
+                let qkvg = ws.qkvg.as_ptr() as *const u8;
+                let q = ws.q.as_mut_ptr() as *mut u8;
+                let k_new = ws.k_new.as_mut_ptr() as *mut u8;
+                let v_new = ws.v_new.as_mut_ptr() as *mut u8;
+                let attn = ws.attn.as_mut_ptr() as *mut u8;
+
+                // Segment 1: prompt chunk (contiguous positions p0.. in `pf_cache`).
+                launch_muse_qk_prep(
+                    qkvg as *const c_void, c.qkvg_dim() as i32, q as *mut c_void, k_new as *mut c_void, v_new as *mut c_void,
+                    t_p as i32, c.nq as i32, c.nkv as i32, p0 as i32, std::ptr::null(), inv_freq, c.qk_scale, c.rms_eps,
+                );
+                launch_muse_attn(
+                    q as *const c_void, pf_cache.k[l].as_ptr(), pf_cache.v[l].as_ptr(), pf_cache.cap[l] as i32,
+                    k_new as *const c_void, v_new as *const c_void, t_p as i32, p0 as i32, std::ptr::null(),
+                    window as i32, c.nq as i32, c.nkv as i32, scale, pf_split as i32,
+                    ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
+                    attn as *mut c_void, qkvg.add(gate_col) as *const c_void, c.qkvg_dim() as i32,
+                );
+                launch_muse_kv_store(
+                    k_new as *const c_void, v_new as *const c_void, pf_cache.k[l].as_mut_ptr(), pf_cache.v[l].as_mut_ptr(),
+                    t_p as i32, c.kv_dim() as i32, p0 as i32, std::ptr::null(), pf_cache.cap[l] as i32,
+                );
+
+                // Segment 2: B x blk verify rows (per-row positions / cache pointers).
+                let cap = cap_per_layer[l] as i32;
+                let skp = (ws.bv_slot_k_ptrs.as_ptr() as *const *const c_void).add(l * b);
+                let svp = (ws.bv_slot_v_ptrs.as_ptr() as *const *const c_void).add(l * b);
+                let fkp_mut = (ws.b_k_ptrs.as_ptr() as *const *mut c_void).add(l * total_t);
+                let fvp_mut = (ws.b_v_ptrs.as_ptr() as *const *mut c_void).add(l * total_t);
+                launch_muse_qk_prep_batched(
+                    qkvg.add(off_qkvg) as *const c_void, c.qkvg_dim() as i32,
+                    q.add(off_q) as *mut c_void, k_new.add(off_kv) as *mut c_void, v_new.add(off_kv) as *mut c_void,
+                    total_t as i32, c.nq as i32, c.nkv as i32, ws.b_pos.as_i32_ptr(), inv_freq, c.qk_scale, c.rms_eps,
+                );
+                launch_muse_attn_batched_blk(
+                    q.add(off_q) as *const c_void, skp, svp, cap,
+                    k_new.add(off_kv) as *const c_void, v_new.add(off_kv) as *const c_void,
+                    b as i32, blk as i32, ws.bv_slot_pos.as_i32_ptr(),
+                    window as i32, c.nq as i32, c.nkv as i32, scale, v_split as i32,
+                    ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
+                    attn.add(off_q) as *mut c_void, qkvg.add(off_qkvg + gate_col) as *const c_void, c.qkvg_dim() as i32,
+                );
+                launch_muse_kv_store_batched(
+                    k_new.add(off_kv) as *const c_void, v_new.add(off_kv) as *const c_void, fkp_mut, fvp_mut,
+                    total_t as i32, c.kv_dim() as i32, ws.b_pos.as_i32_ptr(), cap,
+                );
+            }
+            self.linear(cublas, ws, t, &layer.o, ws.attn.as_ptr(), ws.o.as_mut_ptr(), false)?;
+            unsafe {
+                launch_muse_norm_add_norm(
+                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_attn.as_f32_ptr(), c.post_eps,
+                    layer.w_pre_ff.as_f32_ptr(), c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
+                );
+            }
+            self.linear(cublas, ws, t, &layer.gate_up, ws.h.as_ptr(), ws.gu.as_mut_ptr(), true)?;
+            unsafe {
+                launch_muse_silu_mul(ws.gu.as_ptr(), ws.act.as_mut_ptr(), ti, c.inter as i32);
+            }
+            self.linear(cublas, ws, t, &layer.down, ws.act.as_ptr(), ws.o.as_mut_ptr(), true)?;
+            let next_w = if l + 1 < c.n_layers { self.layers[l + 1].w_in.as_f32_ptr() } else { self.w_final.as_f32_ptr() };
+            unsafe {
+                launch_muse_norm_add_norm(
+                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_ff.as_f32_ptr(), c.post_eps,
+                    next_w, c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
+                );
+            }
+            if let Some(tap_idx) = self.tap_layers.iter().position(|&x| x == l) {
+                unsafe {
+                    launch_copy_block_in_tap_bf16(ws.x.as_ptr(), ws.taps.as_mut_ptr(), ti, hi, tap_idx as i32, n_taps as i32);
+                }
+            }
+        }
+        // The chunk's last row (t_p - 1) directly precedes the verify rows, so "last rows" covers both.
+        self.compute_logits(cublas, ws, t, total_t + pf_logit as usize)?;
+        Ok(())
+    }
+
     fn forward_batched_verify_device(
         &self,
         cublas: &CublasHandle,
