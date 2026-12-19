@@ -79,8 +79,8 @@ EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start
 
 | Model | Load time | Single-stream speed | Multi-agent |
 | :--- | ---: | :--- | :--- |
-| `Qwen4-35B-A3B-NVFP4` | **~20 s** | ~125 tok/s code (peak 146) · ~152–212 tok/s structured (DFlash2 + SAM) | 187.6 tok/s @ 4 agents · 222.9 tok/s @ 8 agents (peak 234.4) |
-| `Qwen3.8-Flash-Next-NVFP4` | ~75–84 s | ~58–70 tok/s code / 65 tok/s structured (DFlash2 + Suffix; ~40–53 tok/s with native MTP-3) | 82.7 tok/s @ 2 agents · 133.4 tok/s @ 4 agents (batched DFlash2) |
+| `Qwen4-35B-A3B-NVFP4` | **~10–15 s** | ~125 tok/s code (peak 146) · ~152–212 tok/s structured (DFlash2 + SAM) | 187.6 tok/s @ 4 agents · 222.9 tok/s @ 8 agents (peak 234.4) |
+| `Qwen3.8-Flash-Next-NVFP4` | ~67–78 s | ~58–70 tok/s code / 65 tok/s structured (DFlash2 + Suffix; ~40–53 tok/s with native MTP-3) | 82.7 tok/s @ 2 agents · 133.4 tok/s @ 4 agents (batched DFlash2) |
 
 Prefill (Qwen4, cold): **~6,000 tok/s** from 32K to 262K tokens (262K prompt in ~44 s); cached re-prefill: 0.03 s (262K replay: 4.95M tok/s).
 

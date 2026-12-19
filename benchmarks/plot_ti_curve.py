@@ -83,7 +83,7 @@ def build_ti_svg() -> str:
         "</style>",
         f'<rect x="0" y="0" width="{W}" height="{H}" fill="#ffffff"/>',
         f'<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>',
-        f'<text x="{ml}" y="34" class="title">Tortoise (qwen4-engine) — Throughput–Interactivity Curve (v0.1.15)</text>',
+        f'<text x="{ml}" y="34" class="title">Tortoise — Throughput–Interactivity Curve (v0.1.15)</text>',
         f'<text x="{ml}" y="54" class="subtitle">'
         "NVIDIA DGX Spark (GB10, 273 GB/s) · Qwen4-35B-A3B-NVFP4 · Dual NVFP4/FP8 + Graphed Batched DFlash2 · RigMark Code (C = 1..8)"
         "</text>",

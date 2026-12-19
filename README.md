@@ -43,6 +43,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 
 | Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` | `Mistral 5 / NemoChonk-Nano-95B` | `Muse-Glimmer-1.5-30B` |
 | :--- | :--- | :--- | :--- | :--- |
+| **Start time** | **~10–15 s** | **~67–78 s** | **~87 s** | **~24–31 s** |
 | **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **40.1** code · **40.4** prose · **59.5** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
 | **Multi-agent** | **176.6** C4 · **231.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **74.0** C4 · **77.5** C8 tok/s *(6 slots)* | **83.4** C4 · **99.0** C8 · **143.0** C16 tok/s |
 | **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **1,761–1,843 tok/s** *(≤64K; 0.01 s cached replay)* | **1,830–2,110 tok/s** *(0.31 s TTFT)* |
@@ -50,9 +51,9 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~110 GiB w/ 4×1M)* | **~35 GiB** base *(~49 GiB w/ 8×131K)* |
 | **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | `11/12` RigMark checks · `0.997` NLL · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
 
-> **Decision Model (`tortoise decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
+> **Decision Model (`tortoise decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **~13 s** start time, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
-<sub>Full versioned history, progression charts, and throughput-interactivity curves: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md).</sub>
+<sub>Full versioned history, progression charts, and throughput-interactivity curves: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md). Start time = launch until the HTTP server is listening, with weights already in the OS page cache; the first start after a reboot reads weights from disk and takes longer.</sub>
 
 ---
 
@@ -194,7 +195,7 @@ git clone https://github.com/einfachllm/tortoise.git
 cd tortoise
 # Defaults to sm_121 on aarch64 and sm_120 on x86_64; override with TORTOISE_CUDA_ARCH if needed
 cargo build --release
-./target/release/qwen4-engine --help
+./target/release/tortoise --help
 ```
 
 > **WSL2 note:** Keep repositories and model weights on the Linux filesystem (`~/models`); `/mnt/<drive>` degrades model load times severely.
