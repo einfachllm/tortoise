@@ -1389,6 +1389,7 @@ impl MuseEngine {
     fn step_decode_batched(&mut self, active_ids: &[usize]) -> Result<()> {
         let b = active_ids.len();
         let mut anchors = Vec::with_capacity(b);
+        let mut anchor_positions = Vec::with_capacity(b);
         let mut params = Vec::with_capacity(b);
         let mut all_greedy = true;
         for &si in active_ids {
@@ -1397,6 +1398,7 @@ impl MuseEngine {
                 unreachable!();
             };
             anchors.push(anchor);
+            anchor_positions.push(self.slots[si].cache.seq_len);
             if act.job.temperature > 1e-5 {
                 all_greedy = false;
             }
@@ -1411,6 +1413,24 @@ impl MuseEngine {
         let mut cache_refs: Vec<&mut MuseCache> = cache_ptrs.into_iter().map(|p| unsafe { &mut *p }).collect();
         self.model.forward_batched_graphed(&self.cublas, &mut cache_refs, &mut self.ws, &anchors)?;
         drop(cache_refs);
+        self.ws_taps_owner = None;
+        if let (Some(d), Some(dws)) = (&self.drafter, &self.dws) {
+            let mut dc_ptrs: Vec<Option<(*mut DraftCache, usize)>> = Vec::with_capacity(b);
+            for (bi, &si) in active_ids.iter().enumerate() {
+                if !self.slots[si].dc_stale {
+                    if let Some(ref mut dc) = self.slots[si].dc {
+                        dc_ptrs.push(Some((dc as *mut DraftCache, anchor_positions[bi])));
+                        continue;
+                    }
+                }
+                dc_ptrs.push(None);
+            }
+            let mut targets: Vec<Option<(&mut DraftCache, usize)>> = dc_ptrs
+                .into_iter()
+                .map(|opt| opt.map(|(p, pos)| (unsafe { &mut *p }, pos)))
+                .collect();
+            d.ingest_batched_one(&self.cublas, dws, self.ws.taps.as_ptr(), &mut targets)?;
+        }
 
         let argmax_all = if all_greedy || params.iter().any(|&(t, _, _)| t <= 1e-5) {
             Some(self.model.argmax_rows(&self.ws, b)?)
@@ -1447,7 +1467,6 @@ impl MuseEngine {
                 self.sample_row(bi, argmax_all.as_deref(), temp, top_p, top_k)?
             };
             self.slots[si].cached.push(anchors[bi]);
-            self.slots[si].dc_stale = true;
             let cur_seq_len = self.slots[si].cache.seq_len;
             let act = self.slots[si].active.as_mut().unwrap();
             act.steps += 1;

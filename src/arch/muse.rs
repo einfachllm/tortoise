@@ -618,6 +618,7 @@ impl MuseModel {
         let c = &self.cfg;
         let bi = b as i32;
         let hi = c.hidden as i32;
+        let n_taps = self.tap_layers.len();
         let n_split = ((96 + 2 * b - 1) / (2 * b)).clamp(1, MUSE_MAX_SPLITS);
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
         unsafe {
@@ -672,6 +673,11 @@ impl MuseModel {
                     ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_ff.as_f32_ptr(), c.post_eps,
                     next_w, c.rms_eps, ws.h.as_mut_ptr(), bi, hi,
                 );
+            }
+            if let Some(tap_idx) = self.tap_layers.iter().position(|&x| x == l) {
+                unsafe {
+                    launch_copy_block_in_tap_bf16(ws.x.as_ptr(), ws.taps.as_mut_ptr(), bi, hi, tap_idx as i32, n_taps as i32);
+                }
             }
         }
         self.compute_logits(cublas, ws, b, b)?;

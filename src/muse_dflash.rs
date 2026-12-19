@@ -301,6 +301,57 @@ impl MuseDrafter {
         Ok(())
     }
 
+    /// Batched 1-token-per-slot ingest for `B` slots whose taps sit contiguously at
+    /// `taps[bi * n_taps * H ..]`. Shares `fc`, `hidden_norm`, and per-layer `k`/`v` projections
+    /// across all `B` rows so weights are read once instead of `B` times.
+    /// Entries with `None` in `targets` are skipped during KV scatter (e.g. stale slots).
+    pub fn ingest_batched_one(
+        &self,
+        cublas: &CublasHandle,
+        ws: &DraftWs,
+        taps: *const c_void,
+        targets: &mut [Option<(&mut DraftCache, usize)>],
+    ) -> Result<()> {
+        let b = targets.len();
+        if b == 0 || !targets.iter().any(|t| t.is_some()) {
+            return Ok(());
+        }
+        let c = &self.cfg;
+        let h = c.hidden;
+        let kv_dim = c.kv_dim();
+        let kv_row_bytes = kv_dim * 2;
+        self.lin(cublas, ws, b, &self.fc, taps, ws.ctx.as_mut_ptr())?;
+        unsafe {
+            launch_rmsnorm_plain_bf16(ws.ctx.as_ptr(), self.hidden_norm.as_ptr(), ws.ctx.as_mut_ptr(), b as i32, h as i32, c.eps);
+        }
+        for (l, layer) in self.layers.iter().enumerate() {
+            self.lin(cublas, ws, b, &layer.k, ws.ctx.as_ptr(), ws.ctx_k.as_mut_ptr())?;
+            self.lin(cublas, ws, b, &layer.v, ws.ctx.as_ptr(), ws.ctx_v.as_mut_ptr())?;
+            for (bi, slot) in targets.iter_mut().enumerate() {
+                if let Some((cache, pos)) = slot {
+                    unsafe {
+                        let k_row = (ws.ctx_k.as_mut_ptr() as *mut u8).add(bi * kv_row_bytes) as *mut c_void;
+                        let v_row = (ws.ctx_v.as_ptr() as *const u8).add(bi * kv_row_bytes) as *const c_void;
+                        launch_muse_df_qk_norm_rope(
+                            k_row, layer.k_norm.as_ptr(), 1, c.nkv as i32, kv_dim as i32,
+                            *pos as i32, std::ptr::null(), self.inv_freq.as_f32_ptr(), c.eps,
+                        );
+                        crate::arch::muse::launch_muse_kv_store(
+                            k_row as *const c_void, v_row, cache.k[l].as_mut_ptr(), cache.v[l].as_mut_ptr(),
+                            1, kv_dim as i32, *pos as i32, std::ptr::null(), c.window as i32,
+                        );
+                    }
+                }
+            }
+        }
+        for slot in targets.iter_mut() {
+            if let Some((cache, pos)) = slot {
+                cache.ctx_len = *pos + 1;
+            }
+        }
+        Ok(())
+    }
+
     fn draft_ops(&self, cublas: &CublasHandle, target: &MuseModel, ws: &DraftWs, cache: &DraftCache, blk: usize) -> Result<()> {
         let c = &self.cfg;
         let (b, h) = (blk as i32, c.hidden as i32);
