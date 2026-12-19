@@ -28,6 +28,24 @@ pub fn init(temperature: f32, top_p: f32, max_tokens: usize) {
     MAX_TOKENS.store(max_tokens.max(1), Ordering::Relaxed);
 }
 
+static PREFIX_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Prefix caching as resolved by the launcher (flag > env > saved profile > default). Call before
+/// the scheduler starts; later calls are ignored.
+pub fn set_prefix_cache(enabled: bool) {
+    let _ = PREFIX_CACHE.set(enabled);
+}
+
+/// Whether prefix caching is on: the launcher's resolved value, else `TORTOISE_PREFIX_CACHE`
+/// (raw `serve` launches), else on.
+pub fn prefix_cache_enabled() -> bool {
+    *PREFIX_CACHE.get_or_init(|| {
+        std::env::var("TORTOISE_PREFIX_CACHE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
 pub fn temperature() -> f32 {
     f32::from_bits(TEMPERATURE_BITS.load(Ordering::Relaxed))
 }

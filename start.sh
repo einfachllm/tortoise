@@ -2,13 +2,16 @@
 # Backwards-compatible launcher for Tortoise (installed as `tortoise-start`).
 # The primary CLI is now `tortoise` itself:
 #   tortoise                     # Guided 6-step setup & launcher (model, context, slots, prefix cache, folder, network/port)
-#   tortoise run qwen4           # Start Qwen4-35B-A3B directly (add --no-prefix-cache to disable prefix cache)
-#   tortoise run flash-next      # Start Qwen3.8-Flash-Next directly
-#   tortoise run nemochonk       # Start NemoChonk-Nano-95B (Mistral 5 Preview) directly
-#   tortoise run muse            # Start Muse-Glimmer-1.5-30B (Meta, DFlash2 block-16) directly
-#   tortoise run decision        # Start NVIDIA-Nemotron-3.5-Decision-8B directly
+#   tortoise qwen4               # Start Qwen4-35B-A3B with its saved settings (`tortoise run qwen4` also works)
+#   tortoise flash-next          # Start Qwen3.8-Flash-Next
+#   tortoise nemochonk           # Start NemoChonk-Nano-95B (Mistral 5 Preview)
+#   tortoise muse                # Start Muse-Glimmer-1.5-30B (Meta, DFlash2 block-16)
+#   tortoise decision            # Start NVIDIA-Nemotron-3.5-Decision-8B
+#   tortoise config muse         # Show / change a model's saved settings (--temperature 1.0, --reset, ...)
 #   tortoise models              # List models & download status
 #   tortoise doctor              # Check GPU, memory, disk, and port
+# Per-model settings live in ~/.config/tortoise/config.json (or --config FILE / TORTOISE_CONFIG).
+# With no arguments this script runs `tortoise`, which uses them; with raw flags it bypasses them.
 set -euo pipefail
 
 BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/release/qwen4-engine)}"
@@ -16,7 +19,7 @@ BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/re
 # When called with no extra raw flags, delegate straight to `tortoise` (which handles
 # the interactive walkthrough as well as MODEL, MODEL_DIR, MODELS_DIR, HOST, PORT,
 # MAX_CONTEXT, MAX_SLOTS, MTP, MAX_TOKENS, TEMPERATURE, TOP_P, EXPERT_CACHE_GB,
-# TORTOISE_PREFIX_CACHE, NEMO_MAX_TOKENS_CAP, TORTOISE_NO_PROMPT, etc.).
+# TORTOISE_PREFIX_CACHE, TORTOISE_CONFIG, MUSE_*, NEMO_MAX_TOKENS_CAP, TORTOISE_NO_PROMPT, etc.).
 if [[ $# -eq 0 ]]; then
   exec "$BIN"
 fi
@@ -199,7 +202,7 @@ fi
 
 if [[ "$IS_MUSE" -eq 1 ]]; then
   # Dense NVFP4 + DFlash2 block-16 drafter (sibling "<model>-assistant" folder), one generation slot.
-  # Muse-only env: MUSE_REASONING_EFFORT (default xhigh), MUSE_DRAFT_BLOCK (2..16), MUSE_NO_DRAFT=1.
+  # Muse-only env: MUSE_REASONING_EFFORT (default xhigh), MUSE_TOP_K (default 64), MUSE_DRAFT_BLOCK (2..16), MUSE_NO_DRAFT=1.
   MAX_CONTEXT="${MAX_CONTEXT:-131072}"
   MAX_SLOTS="${MAX_SLOTS:-1}"
   DENSE_DTYPE="${DENSE_DTYPE:-nvfp4}"

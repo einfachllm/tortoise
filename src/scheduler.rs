@@ -394,11 +394,9 @@ pub fn spawn_scheduler(
             let mut prefilling: Vec<PrefillJob> = Vec::new();
             let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
             let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
-            let prefix_cache_enabled = std::env::var("TORTOISE_PREFIX_CACHE")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
+            let prefix_cache_enabled = crate::gen_defaults::prefix_cache_enabled();
             if !prefix_cache_enabled {
-                info!("Prefix caching disabled via TORTOISE_PREFIX_CACHE");
+                info!("Prefix caching disabled");
             }
             let mut tick: u64 = 0;
             // Prefill credit in ms: decode steps earn it, prefill chunks spend it (only while agents decode).
