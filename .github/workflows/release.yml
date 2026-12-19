@@ -63,8 +63,8 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/tortoise dist/tortoise
-          cp README.md LICENSE install.sh start.sh dist/
-          tar -czf "tortoise-linux-${{ matrix.arch }}.tar.gz" -C dist tortoise README.md LICENSE install.sh start.sh
+          cp README.md LICENSE install.sh dist/
+          tar -czf "tortoise-linux-${{ matrix.arch }}.tar.gz" -C dist tortoise README.md LICENSE install.sh
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

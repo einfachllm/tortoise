@@ -56,8 +56,8 @@ The guided `tortoise` setup has a **Generation** step showing the recommended sp
 Override with `MAX_CONTEXT`:
 
 ```bash
-MAX_CONTEXT=262144 MODEL=flash-next tortoise-start   # Flash-Next full 256K
-MAX_CONTEXT=524288 tortoise-start                    # Qwen4 at 512K
+MAX_CONTEXT=262144 tortoise flash-next   # Flash-Next full 256K
+MAX_CONTEXT=524288 tortoise qwen4        # Qwen4 at 512K
 ```
 
 Larger context = larger KV cache = more memory. On Flash-Next, raising context may require `EXPERT_CACHE_GB` to free RAM headroom.
@@ -72,7 +72,7 @@ Larger context = larger KV cache = more memory. On Flash-Next, raising context m
 Defaults use `--ple-dtype auto` (`nf4` on `Qwen4-35B-A3B` — 4-bit NF4 PLE Engram cache built once in ~18 s, `-9.24 GiB` RAM — and `fp8` on `Qwen3.8-Flash-Next` for peak quality & decode speed; pass `--ple-dtype nf4` on Flash-Next for `-23.25 GiB` RAM) and `--kv-dtype fp8` (full quality & decode speed). Pass `--kv-dtype q4` (or `KV_DTYPE=q4`) to halve QSA KV VRAM for 1M context or full `8×270K` on Flash-Next. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
 
 ```bash
-EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start
+tortoise flash-next --expert-cache-gb 60
 ```
 
 ## 5. Load time & speed
@@ -106,10 +106,10 @@ curl http://localhost:8089/v1/models
 
 | Problem | Fix |
 | :--- | :--- |
-| `tortoise-start: command not found` | Open a new terminal, or `export PATH="$HOME/.local/bin:$PATH"` |
-| "Model not found" | Download not finished, or `MODEL_DIR=/your/folder tortoise-start` |
-| Out of memory | `MAX_SLOTS=2 tortoise-start`; for Flash-Next: `EXPERT_CACHE_GB=60 MODEL=flash-next tortoise-start` |
-| Port 8089 in use | `PORT=9000 tortoise-start` |
+| `tortoise: command not found` | Open a new terminal, or `export PATH="$HOME/.local/bin:$PATH"` |
+| "Model not found" | Download not finished, or `MODEL_DIR=/your/folder tortoise` |
+| Out of memory | `tortoise qwen4 --max-slots 2`; for Flash-Next: `tortoise flash-next --expert-cache-gb 60` |
+| Port 8089 in use | `tortoise qwen4 --port 9000` |
 
 ## 8. Advanced: precision & memory settings
 

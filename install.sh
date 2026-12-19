@@ -34,20 +34,6 @@ fi
 
 mkdir -p "$INSTALL_DIR"
 
-# Installs start.sh as `tortoise-start` (from the given file, else from GitHub main).
-install_start_script() {
-    local src="${1:-}"
-    if [ -n "$src" ] && [ -f "$src" ]; then
-        install -m 755 "$src" "$INSTALL_DIR/tortoise-start"
-    elif curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/start.sh" -o "$INSTALL_DIR/tortoise-start"; then
-        chmod 755 "$INSTALL_DIR/tortoise-start"
-    else
-        echo "Warning: could not install tortoise-start (start.sh)." >&2
-        return 0
-    fi
-    echo "Installed start script to $INSTALL_DIR/tortoise-start"
-}
-
 try_download_release() {
     local asset="tortoise-linux-${ARCH}.tar.gz"
     local url="https://github.com/${REPO}/releases/latest/download/${asset}"
@@ -64,17 +50,8 @@ try_download_release() {
             fi
         fi
         tar -xzf "$tmpdir/$asset" -C "$tmpdir"
-        local bin=""
         if [ -f "$tmpdir/tortoise" ]; then
-            bin="$tmpdir/tortoise"
-        elif [ -f "$tmpdir/qwen4-engine" ]; then
-            # Legacy release tarballs (<= v0.1.23) shipped the binary as qwen4-engine
-            bin="$tmpdir/qwen4-engine"
-        fi
-        if [ -n "$bin" ]; then
-            install -m 755 "$bin" "$INSTALL_DIR/tortoise"
-            ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"  # legacy alias
-            install_start_script "$tmpdir/start.sh"
+            install -m 755 "$tmpdir/tortoise" "$INSTALL_DIR/tortoise"
             echo "Installed prebuilt Tortoise binary to $INSTALL_DIR/tortoise"
             return 0
         fi
@@ -101,8 +78,6 @@ build_from_source() {
     git clone --depth 1 "https://github.com/${REPO}.git" "$tmpdir/tortoise"
     (cd "$tmpdir/tortoise" && cargo build --release)
     install -m 755 "$tmpdir/tortoise/target/release/tortoise" "$INSTALL_DIR/tortoise"
-    ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"  # legacy alias
-    install_start_script "$tmpdir/tortoise/start.sh"
     echo "Built and installed Tortoise to $INSTALL_DIR/tortoise"
 }
 

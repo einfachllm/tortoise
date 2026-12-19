@@ -2207,7 +2207,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         return Ok(Some(serve));
     }
 
-    // If MODEL_DIR or MODEL is set in the environment, skip prompts (backwards compat with start.sh)
+    // If MODEL_DIR or MODEL is set in the environment, skip prompts (scripted / headless use)
     if env_model_dir.is_some() || env_model.is_some() || !is_interactive(false) {
         let models_dir = cfg.models_dir.clone();
         let host = env_host.unwrap_or_else(|| cfg.host.clone());

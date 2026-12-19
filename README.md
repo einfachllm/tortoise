@@ -29,11 +29,11 @@
 
 ## News
 
+- **`v0.1.24`** — Renamed to `tortoise` (single binary, no extra launcher), `Muse-Glimmer-1.5-30B` 16-slot batching and `/v1/responses`, and hardened CUDA error handling.
 - **`v0.1.23`** — Added `NemoChonk-Nano-95B` temperature/top-p sampling, server-wide generation defaults (`--temperature`, `--top-p`, `--max-tokens`, `--mtp`), and expanded unit test coverage.
 - **`v0.1.22`** — Faster `NemoChonk-Nano-95B` prefill (`+47.5%`) and decode (`+13%` prose) with default MTP-2 and Blackwell MXFP8 prefill kernels.
 - **`v0.1.21`** — `NemoChonk-Nano-95B` 1M × 4 continuous batching and native OpenAI tool-calling.
 - **`v0.1.20`** — Added `NemoChonk-Nano-95B` (Mistral 5 Preview) and `NVIDIA-Nemotron-3.5-Decision-8B` (`/v1/systemone`, `/v1/decisions`).
-- **`v0.1.19`** — Added 4-bit NF4 PLE Engram (lower RAM), opt-in 4-bit KV cache (`--kv-dtype q4`), and faster DFlash2 decoding.
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
@@ -215,7 +215,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Df
 TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise qwen4 --host 127.0.0.1 --port 8089
 ```
 
-`tortoise-start` and environment variables remain fully supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_API_KEY` (optional Bearer auth for all routes except `/health`, or `--api-key`), `TORTOISE_MAX_QUEUE` (max queued Qwen4 requests before `429`, default `64`), `TORTOISE_CUDA_CHECK=1` (sync-on-check CUDA debug mode), `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`. They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
+Environment variables are also supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_API_KEY` (optional Bearer auth for all routes except `/health`, or `--api-key`), `TORTOISE_MAX_QUEUE` (max queued Qwen4 requests before `429`, default `64`), `TORTOISE_CUDA_CHECK=1` (sync-on-check CUDA debug mode), `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`. They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
 
 </details>
 

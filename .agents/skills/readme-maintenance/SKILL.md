@@ -25,7 +25,7 @@ Follow these rules whenever updating `README.md` so it stays clean, compact, and
 - Keep non-chat utility models (such as `NVIDIA-Nemotron-3.5-Decision-8B`) in a concise 1–2 line callout right below the table.
 
 ## 4. Sync & Platform Accuracy
-- Keep `start.sh`, `src/main.rs`, and `README.md` in sync whenever defaults, env vars, or model recipes change.
+- Keep `src/cli.rs`, `src/main.rs`, and `README.md` in sync whenever defaults, env vars, or model recipes change.
 - Always state supported platforms explicitly: Linux `aarch64` (DGX Spark `sm_121`), Linux `x86_64` (Blackwell `sm_120`), and WSL2 for Windows (no native Windows binary unless added).
 
 ## 5. Verification Checklist Before Pushing
