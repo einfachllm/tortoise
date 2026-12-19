@@ -1005,12 +1005,7 @@ fn run_scheduler_loop(
                     let r = slot.req.as_ref().unwrap();
                     let total = r.prompt_ids.len();
                     let off = r.prefill_off;
-                    let mut chunk_max = ws.max_t;
-                    let est_seq_end = slot.cache.seq_len + chunk_max;
-                    if chunk_max.saturating_mul(est_seq_end) > ws.idx_scores_elems {
-                        chunk_max = (ws.idx_scores_elems / (slot.cache.seq_len + 256).max(1)).clamp(64, ws.max_t);
-                    }
-                    let end = (off + chunk_max).min(total);
+                    let end = (off + ws.max_t).min(total);
                     (off, total, end)
                 };
                 let ct0 = Instant::now();
@@ -1050,13 +1045,7 @@ fn run_scheduler_loop(
                 let r = slot.req.as_ref().unwrap();
                 let total = r.prompt_ids.len();
                 let off = r.prefill_off;
-                let mut chunk_max = ws.max_t;
-                let est_seq_end = slot.cache.seq_len + chunk_max;
-                if chunk_max.saturating_mul(est_seq_end) > ws.idx_scores_elems {
-                    // Shrink prefill chunk beyond ~135K so sparse top-2048 DSA indexer stays active up to 1M context.
-                    chunk_max = (ws.idx_scores_elems / (slot.cache.seq_len + 256).max(1)).clamp(64, ws.max_t);
-                }
-                let mut end = (off + chunk_max).min(total);
+                let mut end = (off + ws.max_t).min(total);
                 if r.need_save_prefix {
                     if let Some(sp) = r.sys_end_pos {
                         if off < sp && end > sp {

@@ -888,9 +888,9 @@ impl NemoWorkspace {
             dsa_idx_k_raw: DeviceBuf::alloc(max_t * cfg.dsa.head_dim * 2)?,
             dsa_idx_k_norm: DeviceBuf::alloc(max_t * cfg.dsa.head_dim * 2)?,
             dsa_idx_w: DeviceBuf::alloc(max_t * cfg.dsa.n_heads * 2)?,
-            dsa_idx_scores: DeviceBuf::alloc(2048 * 135168 * 4)?,
+            dsa_idx_scores: DeviceBuf::alloc(32 * 1024 * 1024 * 4)?,
             dsa_topk_ids: DeviceBuf::alloc(max_t * cfg.dsa.topk * 4)?,
-            idx_scores_elems: 2048 * 135168,
+            idx_scores_elems: 32 * 1024 * 1024,
             ffn_mid: DeviceBuf::alloc(max_t * cfg.hidden_dim * 2)?,
             router_logits: DeviceBuf::alloc(max_t * e * 4)?,
             router_bias_f32: DeviceBuf::alloc(e * 4)?,
@@ -1198,7 +1198,7 @@ impl NemoChonkModel {
                         );
                     }
                     let seq_end = cache.seq_len + t;
-                    let topk_ptr = if seq_end > cfg.dsa.topk && t.saturating_mul(seq_end) <= ws.idx_scores_elems {
+                    let topk_ptr = if seq_end > cfg.dsa.topk && seq_end <= ws.idx_scores_elems {
                         let w_scale = ((cfg.dsa.n_heads * cfg.dsa.head_dim) as f32).powf(-0.5);
                         unsafe {
                             launch_nemo_layernorm_affine(
@@ -1209,10 +1209,13 @@ impl NemoChonkModel {
                         cublas.linear_weight_nt(ti, &a.idx_wq_b, ws.dsa_idx_q_in.as_ptr(), ws.dsa_idx_q.as_mut_ptr(), false, &ws.dequant_scratch)?;
                         cublas.linear_bf16_nt(ti, idx_h, d, ws.normed.as_ptr(), a.idx_weights_proj.as_ptr(), ws.dsa_idx_w.as_mut_ptr(), false)?;
                         if t >= 16 && cfg.dsa.n_heads == 4 {
-                            // Tensor-Core cuBLAS BF16 GEMM ([sub_t*4, 128] x [seq_end, 128]^T -> [sub_t*4, seq_end] FP32)
-                            // + coalesced ReLU-weighted head reduction (~15-50x faster than scalar indexer at 4K-64K!)
+                            // Sub-batched Tensor-Core cuBLAS BF16 GEMM + ReLU reduction + top-2048 select:
+                            // keeps full T=4096 prefill chunks + sparse top-2048 active all the way to 1M context!
                             let scratch_f32_cap = ws.dequant_scratch.len_bytes() / 4;
-                            let max_sub_t = (scratch_f32_cap / (4 * seq_end)).max(1).min(t);
+                            let max_sub_t = (scratch_f32_cap / (4 * seq_end))
+                                .min(ws.idx_scores_elems / seq_end)
+                                .max(1)
+                                .min(t);
                             let mut sub_off = 0usize;
                             while sub_off < t {
                                 let sub_t = (t - sub_off).min(max_sub_t);
@@ -1222,8 +1225,8 @@ impl NemoChonkModel {
                                 let w_sub = unsafe {
                                     ws.dsa_idx_w.as_u8_ptr().add(sub_off * 4 * 2) as *const std::ffi::c_void
                                 };
-                                let sc_sub = unsafe {
-                                    ws.dsa_idx_scores.as_mut_f32_ptr().add(sub_off * seq_end)
+                                let tk_sub = unsafe {
+                                    ws.dsa_topk_ids.as_mut_i32_ptr().add(sub_off * cfg.dsa.topk)
                                 };
                                 cublas.linear_bf16_nt(
                                     (sub_t * 4) as i32,
@@ -1238,32 +1241,43 @@ impl NemoChonkModel {
                                     launch_nemo_dsa_indexer_reduce_f32(
                                         ws.dequant_scratch.as_f32_ptr(),
                                         w_sub,
-                                        sc_sub,
+                                        ws.dsa_idx_scores.as_mut_f32_ptr(),
                                         sub_t as i32,
                                         seq_end as i32,
                                         (cache.seq_len + sub_off) as i32,
                                         w_scale,
                                     );
+                                    launch_nemo_dsa_topk_select(
+                                        ws.dsa_idx_scores.as_f32_ptr(),
+                                        tk_sub,
+                                        sub_t as i32,
+                                        (cache.seq_len + sub_off) as i32,
+                                        seq_end as i32,
+                                        cfg.dsa.topk as i32,
+                                    );
                                 }
                                 sub_off += sub_t;
                             }
-                            unsafe {
-                                launch_nemo_dsa_topk_select(
-                                    ws.dsa_idx_scores.as_f32_ptr(), ws.dsa_topk_ids.as_mut_i32_ptr(),
-                                    ti, cache.seq_len as i32, seq_end as i32, cfg.dsa.topk as i32,
-                                );
-                            }
                         } else {
-                            unsafe {
-                                launch_nemo_dsa_indexer_scores(
-                                    ws.dsa_idx_q.as_ptr(), ws.dsa_idx_w.as_ptr(), cache.dsa_idx_k[dsa_idx].as_ptr(),
-                                    ws.dsa_idx_scores.as_mut_f32_ptr(), ti, idx_h, idx_d,
-                                    cache.seq_len as i32, seq_end as i32, w_scale,
-                                );
-                                launch_nemo_dsa_topk_select(
-                                    ws.dsa_idx_scores.as_f32_ptr(), ws.dsa_topk_ids.as_mut_i32_ptr(),
-                                    ti, cache.seq_len as i32, seq_end as i32, cfg.dsa.topk as i32,
-                                );
+                            let max_sub_t = (ws.idx_scores_elems / seq_end).max(1).min(t);
+                            let mut sub_off = 0usize;
+                            while sub_off < t {
+                                let sub_t = (t - sub_off).min(max_sub_t);
+                                unsafe {
+                                    let q_sub = ws.dsa_idx_q.as_u8_ptr().add(sub_off * cfg.dsa.n_heads * cfg.dsa.head_dim * 2) as *const std::ffi::c_void;
+                                    let w_sub = ws.dsa_idx_w.as_u8_ptr().add(sub_off * cfg.dsa.n_heads * 2) as *const std::ffi::c_void;
+                                    let tk_sub = ws.dsa_topk_ids.as_mut_i32_ptr().add(sub_off * cfg.dsa.topk);
+                                    launch_nemo_dsa_indexer_scores(
+                                        q_sub, w_sub, cache.dsa_idx_k[dsa_idx].as_ptr(),
+                                        ws.dsa_idx_scores.as_mut_f32_ptr(), sub_t as i32, idx_h, idx_d,
+                                        (cache.seq_len + sub_off) as i32, seq_end as i32, w_scale,
+                                    );
+                                    launch_nemo_dsa_topk_select(
+                                        ws.dsa_idx_scores.as_f32_ptr(), tk_sub,
+                                        sub_t as i32, (cache.seq_len + sub_off) as i32, seq_end as i32, cfg.dsa.topk as i32,
+                                    );
+                                }
+                                sub_off += sub_t;
                             }
                         }
                         ws.dsa_topk_ids.as_i32_ptr()
@@ -1762,7 +1776,7 @@ impl NemoChonkModel {
             .iter()
             .map(|c| {
                 let se = c.seq_len + step_t;
-                if se > cfg.dsa.topk && t_tot.saturating_mul(se) <= ws.idx_scores_elems { 1 } else { 0 }
+                if se > cfg.dsa.topk && step_t.saturating_mul(se) <= ws.idx_scores_elems { 1 } else { 0 }
             })
             .collect();
         let any_topk = use_topk_flags.iter().any(|&f| f != 0);
@@ -2901,12 +2915,7 @@ impl NemoChonkModel {
         let mut out: Vec<Option<f32>> = vec![None; total];
         let mut off = 0usize;
         while off < total {
-            let mut chunk_max = ws.max_t;
-            let est_seq_end = cache.seq_len + chunk_max;
-            if chunk_max.saturating_mul(est_seq_end) > ws.idx_scores_elems {
-                chunk_max = (ws.idx_scores_elems / (cache.seq_len + 256).max(1)).clamp(64, ws.max_t);
-            }
-            let end = (off + chunk_max).min(total);
+            let end = (off + ws.max_t).min(total);
             self.eval_prompt_logprobs_chunk(cublas, cache, ws, prompt_ids, off, end, &mut out)?;
             off = end;
         }
