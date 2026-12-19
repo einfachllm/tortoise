@@ -880,7 +880,7 @@ impl MuseEngine {
             max_ctx,
             if prefix_cache_enabled { "on" } else { "off" },
             if drafter.is_some() { format!("block {}", draft_block) } else { "off".into() },
-            if mixed_chunk > 0 && drafter.is_some() { mixed_chunk.to_string() } else { "off".into() }
+            if mixed_chunk > 0 { mixed_chunk.to_string() } else { "off".into() }
         );
         Ok(Self {
             model,
@@ -1488,7 +1488,8 @@ impl MuseEngine {
         self.verify_finish(active_ids, blk, &prep, 0, 0)
     }
 
-    /// Draft `blk` tokens (anchor + `blk - 1` proposals) for every slot in `active_ids`.
+    /// Prepare `blk` tokens per slot in `active_ids`: `[anchor]` when `blk == 1` (plain decode,
+    /// no drafter required), or anchor + `blk - 1` DFlash2 proposals when `blk >= 2`.
     fn verify_prepare(&mut self, active_ids: &[usize], blk: usize) -> Result<VerifyPrep> {
         let b = active_ids.len();
         let mut prep = VerifyPrep {
@@ -1509,12 +1510,16 @@ impl MuseEngine {
             let anchor_pos = self.slots[si].cache.seq_len;
             prep.anchor_positions.push(anchor_pos);
             prep.params.push((temp, top_p, top_k));
-            let draft = match (&self.drafter, &self.slots[si].dc, &mut self.dws) {
-                (Some(d), Some(dc), Some(dws)) => d.draft(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk)?,
-                _ => bail!("verify_prepare called without drafter"),
-            };
-            debug_assert_eq!(draft.len(), blk);
-            prep.packed_ids.extend_from_slice(&draft);
+            if blk == 1 {
+                prep.packed_ids.push(anchor);
+            } else {
+                let draft = match (&self.drafter, &self.slots[si].dc, &mut self.dws) {
+                    (Some(d), Some(dc), Some(dws)) => d.draft(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk)?,
+                    _ => bail!("verify_prepare called without drafter"),
+                };
+                debug_assert_eq!(draft.len(), blk);
+                prep.packed_ids.extend_from_slice(&draft);
+            }
         }
         Ok(prep)
     }
@@ -1642,9 +1647,11 @@ impl MuseEngine {
             total_accepted += n_accept;
             self.slots[si].cache.seq_len = anchor_pos + n_accept;
             self.slots[si].cached.extend_from_slice(&draft[..n_accept]);
-            if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
-                let tap_ptr = unsafe { (self.ws.taps.as_ptr() as *const u8).add((tap_off + row_base) * n_taps * h * 2) as *const std::ffi::c_void };
-                d.ingest(&self.cublas, dws, dc, tap_ptr, n_accept, anchor_pos)?;
+            if !self.slots[si].dc_stale {
+                if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
+                    let tap_ptr = unsafe { (self.ws.taps.as_ptr() as *const u8).add((tap_off + row_base) * n_taps * h * 2) as *const std::ffi::c_void };
+                    d.ingest(&self.cublas, dws, dc, tap_ptr, n_accept, anchor_pos)?;
+                }
             }
 
             let mut emit: Vec<i32> = draft[1..n_accept].to_vec();
@@ -1693,7 +1700,9 @@ impl MuseEngine {
             }
         }
         self.telemetry.record_decode_tokens(total_emitted);
-        self.telemetry.record_spec_round(total_accepted, b * (blk - 1));
+        if blk >= 2 {
+            self.telemetry.record_spec_round(total_accepted, b * (blk - 1));
+        }
         for (si, fr) in to_finish {
             self.finish_slot(si, fr);
         }
@@ -1724,8 +1733,8 @@ impl MuseEngine {
         (MUSE_MAX_BATCH / b).min(self.draft_block).min(min_room).min(min_rem + 1)
     }
 
-    /// One mixed pass: a prompt chunk of prefilling slot `psi` plus a `blk`-token speculative
-    /// verify for every slot in `dec_ids`, sharing all linear layers (weights read once).
+    /// One mixed pass: a prompt chunk of prefilling slot `psi` plus `blk` tokens (`blk == 1` plain
+    /// decode or `blk >= 2` speculative verify) for every slot in `dec_ids`, sharing all linear layers.
     fn step_mixed(&mut self, psi: usize, dec_ids: &[usize], blk: usize) -> Result<()> {
         let b = dec_ids.len();
         let max_chunk = self.mixed_chunk.min(self.ws.max_t - b * blk);
@@ -1794,7 +1803,7 @@ impl MuseEngine {
                 self.finish_slot(si, "cancelled");
             }
 
-            // 0. Mixed pass: one prompt chunk + speculative verify of every decoding slot in one forward.
+            // 0. Mixed pass: one prompt chunk + decode/verify of decoding slots in one forward.
             if self.mixed_chunk > 0 {
                 let psi = self
                     .slots
@@ -1809,30 +1818,48 @@ impl MuseEngine {
                         _ => None,
                     })
                     .collect();
-                let blk = if psi.is_some() { self.hybrid_block(&dec_ids) } else { 1 };
-                if let (Some(psi), true) = (psi, blk >= 2) {
-                    self.publish_telemetry(queue.len(), "decoding");
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_mixed(psi, &dec_ids, blk)));
-                    let err = match res {
-                        Ok(Ok(())) => None,
-                        Ok(Err(e)) => Some(e.to_string()),
-                        Err(p) => Some(format!(
-                            "internal error: {}",
-                            p.downcast_ref::<&str>()
-                                .map(|s| s.to_string())
-                                .or_else(|| p.downcast_ref::<String>().cloned())
-                                .unwrap_or_else(|| "unknown panic".to_string())
-                        )),
-                    };
-                    if let Some(m) = err {
-                        error!("muse mixed pass (prefill slot {}, B={}) failed: {}", psi + 1, dec_ids.len(), m);
-                        for si in std::iter::once(psi).chain(dec_ids.iter().copied()) {
-                            if self.slots[si].active.is_some() {
-                                self.fail_slot(si, m.clone());
-                            }
+                if let (Some(psi), false) = (psi, dec_ids.is_empty()) {
+                    let mut mixed_dec = Vec::with_capacity(dec_ids.len().min(MUSE_MAX_BATCH));
+                    for &si in &dec_ids {
+                        if self.slots[si].cache.seq_len >= self.max_ctx {
+                            self.finish_slot(si, "length");
+                        } else if mixed_dec.len() < MUSE_MAX_BATCH {
+                            mixed_dec.push(si);
                         }
                     }
-                    continue;
+                    if !mixed_dec.is_empty() {
+                        let blk = self.hybrid_block(&mixed_dec).max(1);
+                        self.publish_telemetry(queue.len(), "decoding");
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.step_mixed(psi, &mixed_dec, blk)
+                        }));
+                        let err = match res {
+                            Ok(Ok(())) => None,
+                            Ok(Err(e)) => Some(e.to_string()),
+                            Err(p) => Some(format!(
+                                "internal error: {}",
+                                p.downcast_ref::<&str>()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| p.downcast_ref::<String>().cloned())
+                                    .unwrap_or_else(|| "unknown panic".to_string())
+                            )),
+                        };
+                        if let Some(m) = err {
+                            error!(
+                                "muse mixed pass (prefill slot {}, B={}, blk={}) failed: {}",
+                                psi + 1,
+                                mixed_dec.len(),
+                                blk,
+                                m
+                            );
+                            for si in std::iter::once(psi).chain(mixed_dec.iter().copied()) {
+                                if self.slots[si].active.is_some() {
+                                    self.fail_slot(si, m.clone());
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
 
