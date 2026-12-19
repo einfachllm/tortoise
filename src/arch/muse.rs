@@ -1,0 +1,628 @@
+//! Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-NVFP4`, `model_type: muse_glimmer`) — text model.
+//!
+//! Dense 52-layer transformer (H=6656, FFN 19968 SwiGLU), Gemma2-style sandwich norms with
+//! `(1 + w)` weights, gated GQA attention (32 Q / 2 KV heads, head_dim 128) with weightless
+//! per-head QK RMSNorm and `q *= qk_scale_factor`, RoPE (θ=5e5) on the 39 sliding-window
+//! (2048) layers only and NoPE on the 13 global layers, weightless-normed NVFP4 embedding,
+//! and `T * tanh(logits * output_multiplier / T)` softcapped logits.
+//!
+//! All linears (incl. embedding and lm_head) are ModelOpt NVFP4 (1x16 FP8 block scales +
+//! FP32 tensor scale). KV cache is BF16: ring buffers of `window + 64` for local layers and
+//! `max_ctx` for global layers.
+
+use anyhow::{bail, Context, Result};
+use std::ffi::c_void;
+use std::path::Path;
+use tracing::info;
+
+use crate::cuda::{
+    launch_argmax_batched_f32, launch_copy_block_in_tap_bf16, launch_dequant_nvfp4_group16_to_bf16,
+    launch_nvfp4_gemm_small_m_nt, launch_swizzle_fp8_scales, CublasHandle, DeviceBuf,
+};
+use crate::safetensors::{swizzled_scale_bytes, Nvfp4Weight, ShardedSafeTensors};
+
+extern "C" {
+    pub fn launch_muse_embed_nvfp4(
+        ids: *const i32, w_fp4: *const u8, w_sc: *const u8, w_row_scale: *const f32,
+        out_raw: *mut c_void, out_norm: *mut c_void, t: i32, h: i32, eps: f32,
+    );
+    fn launch_muse_rmsnorm(x: *const c_void, w: *const f32, out: *mut c_void, t: i32, h: i32, eps: f32);
+    fn launch_muse_norm_add_norm(
+        resid: *mut c_void, y: *const c_void, w1: *const f32, eps1: f32,
+        w2: *const f32, eps2: f32, h_out: *mut c_void, t: i32, h: i32,
+    );
+    fn launch_muse_qk_prep(
+        qkvg: *const c_void, ld: i32, q_out: *mut c_void, k_new: *mut c_void, v_new: *mut c_void,
+        t: i32, nq: i32, nkv: i32, p0: i32, d_p0: *const i32, inv_freq: *const f32, q_scale: f32, eps: f32,
+    );
+    pub fn launch_muse_kv_store(
+        k_new: *const c_void, v_new: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
+        t: i32, row_elems: i32, p0: i32, d_p0: *const i32, cap: i32,
+    );
+    fn launch_muse_attn(
+        q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, cap: i32,
+        k_new: *const c_void, v_new: *const c_void, t: i32, p0: i32, d_p0: *const i32, window: i32, nq: i32, nkv: i32,
+        scale: f32, n_split: i32, part_o: *mut f32, part_ml: *mut f32,
+        out: *mut c_void, gate: *const c_void, gate_ld: i32,
+    );
+    pub fn launch_muse_silu_mul(gu: *const c_void, out: *mut c_void, t: i32, i: i32);
+    pub fn launch_muse_softcap(x: *mut f32, n: i64, mult: f32, cap: f32);
+    fn launch_muse_repack_mma(w: *const u8, s: *const u8, wm: *mut u8, sm: *mut u8, n: i32, k: i32);
+    fn launch_muse_nvfp4_mma_gemm(
+        a: *const c_void, m: i32, lda: i32, wm: *const u8, sm: *const u8, row_scale: *const f32,
+        c: *mut c_void, ldc: i32, n: i32, k: i32, out_f32: i32,
+    );
+}
+
+/// NVFP4 linear with the original ModelOpt layout (prefill GEMMs) plus an mma-native repack
+/// (`M <= 16` tensor-core W4A16 kernel for decode / speculative verify).
+pub struct MuseLinear {
+    pub w: Nvfp4Weight,
+    pub wm: DeviceBuf,
+    pub sm: DeviceBuf,
+}
+
+impl MuseLinear {
+    pub fn new(w: Nvfp4Weight, keep_orig: bool) -> Result<Self> {
+        let (n, k) = (w.n as usize, w.k as usize);
+        if n % 32 != 0 || k % 128 != 0 {
+            bail!("MuseLinear: N={} K={} must be multiples of 32 / 128", n, k);
+        }
+        let wm = DeviceBuf::alloc(n * k / 2)?;
+        let sm = DeviceBuf::alloc(n * k / 16)?;
+        unsafe {
+            launch_muse_repack_mma(w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), wm.as_mut_u8_ptr(), sm.as_mut_u8_ptr(), w.n, w.k);
+        }
+        crate::cuda::sync()?;
+        let w = if keep_orig {
+            w
+        } else {
+            Nvfp4Weight { data: DeviceBuf::alloc(256)?, scale_fp8: DeviceBuf::alloc(256)?, scale_fp8_swz: DeviceBuf::alloc(256)?, row_scale: w.row_scale, n: w.n, k: w.k }
+        };
+        Ok(Self { w, wm, sm })
+    }
+
+    /// `c[m, N] = a[m, K] W^T` for `m <= 16` on tensor cores (BF16 activations).
+    pub fn gemm_small(&self, m: usize, a: *const c_void, c: *mut c_void, ldc: usize, out_f32: bool) {
+        self.gemm_small_rows(m, a, c, ldc, out_f32, self.w.n as usize);
+    }
+
+    /// Like [`gemm_small`] restricted to the first `n_rows` output rows (multiple of 32), e.g. a hot-vocab lm_head.
+    pub fn gemm_small_rows(&self, m: usize, a: *const c_void, c: *mut c_void, ldc: usize, out_f32: bool, n_rows: usize) {
+        debug_assert!(m <= 16 && n_rows % 32 == 0 && n_rows <= self.w.n as usize);
+        unsafe {
+            launch_muse_nvfp4_mma_gemm(
+                a, m as i32, self.w.k, self.wm.as_u8_ptr(), self.sm.as_u8_ptr(), self.w.row_scale.as_f32_ptr(),
+                c, ldc as i32, n_rows as i32, self.w.k, out_f32 as i32,
+            );
+        }
+    }
+}
+
+pub const MUSE_RING_SLACK: usize = 64;
+pub const MUSE_MAX_SPLITS: usize = 32;
+pub const MUSE_MAX_SPLIT_T: usize = 64;
+pub const MUSE_MAX_LOGIT_ROWS: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct MuseConfig {
+    pub hidden: usize,
+    pub inter: usize,
+    pub n_layers: usize,
+    pub nq: usize,
+    pub nkv: usize,
+    pub head_dim: usize,
+    pub vocab: usize,
+    pub window: usize,
+    pub rms_eps: f32,
+    pub post_eps: f32,
+    pub qk_scale: f32,
+    pub out_mult: f32,
+    pub softcap: f32,
+    pub rope_theta: Vec<f32>,
+    pub sliding: Vec<bool>,
+    pub max_pos: usize,
+    pub bos: i32,
+    pub eos: Vec<i32>,
+}
+
+impl MuseConfig {
+    pub fn is_muse_dir(dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .map(|v| v["model_type"].as_str() == Some("muse_glimmer"))
+            .unwrap_or(false)
+    }
+
+    pub fn from_model_dir(dir: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(dir.join("config.json"))?;
+        let v: serde_json::Value = serde_json::from_str(&raw)?;
+        let t = &v["text_config"];
+        let u = |k: &str| -> Result<usize> { t[k].as_u64().map(|x| x as usize).with_context(|| format!("text_config.{} missing", k)) };
+        let f = |k: &str, d: f64| -> f32 { t[k].as_f64().unwrap_or(d) as f32 };
+        let n_layers = u("num_hidden_layers")?;
+        let base_theta = t["rope_parameters"]["rope_theta"].as_f64().unwrap_or(500000.0) as f32;
+        let rope_theta: Vec<f32> = match t["layer_rope_theta"].as_array() {
+            Some(a) => a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect(),
+            None => (0..n_layers).map(|i| if (n_layers - 1 - i) % 4 == 0 { 0.0 } else { base_theta }).collect(),
+        };
+        let sliding: Vec<bool> = match t["layer_types"].as_array() {
+            Some(a) => a.iter().map(|x| x.as_str() == Some("sliding_attention")).collect(),
+            None => (0..n_layers).map(|i| (n_layers - 1 - i) % 4 != 0).collect(),
+        };
+        if rope_theta.len() != n_layers || sliding.len() != n_layers {
+            bail!("Muse config: layer_rope_theta/layer_types length mismatch");
+        }
+        let eos = match t["eos_token_id"].as_array() {
+            Some(a) => a.iter().filter_map(|x| x.as_i64().map(|y| y as i32)).collect(),
+            None => vec![t["eos_token_id"].as_i64().unwrap_or(200001) as i32],
+        };
+        let mut eos = eos;
+        for e in [200001, 200008] {
+            if !eos.contains(&e) {
+                eos.push(e);
+            }
+        }
+        let cfg = Self {
+            hidden: u("hidden_size")?,
+            inter: u("intermediate_size")?,
+            n_layers,
+            nq: u("num_attention_heads")?,
+            nkv: u("num_key_value_heads")?,
+            head_dim: u("head_dim")?,
+            vocab: u("vocab_size")?,
+            window: u("sliding_window")?,
+            rms_eps: f("rms_norm_eps", 1e-5),
+            post_eps: f("post_norm_eps", 1e-8),
+            qk_scale: f("qk_scale_factor", 3.87),
+            out_mult: f("output_multiplier", 0.19611613513818404),
+            softcap: f("final_logit_softcapping", 20.0),
+            rope_theta,
+            sliding,
+            max_pos: t["max_position_embeddings"].as_u64().unwrap_or(1 << 20) as usize,
+            bos: t["bos_token_id"].as_i64().unwrap_or(200000) as i32,
+            eos,
+        };
+        if cfg.head_dim != 128 || cfg.nq % cfg.nkv != 0 || cfg.nq / cfg.nkv != 16 {
+            bail!("Muse kernels require head_dim=128 and 16 Q heads per KV head (got {} / {}:{})", cfg.head_dim, cfg.nq, cfg.nkv);
+        }
+        Ok(cfg)
+    }
+
+    pub fn q_dim(&self) -> usize { self.nq * self.head_dim }
+    pub fn kv_dim(&self) -> usize { self.nkv * self.head_dim }
+    pub fn qkvg_dim(&self) -> usize { 2 * self.q_dim() + 2 * self.kv_dim() }
+}
+
+pub struct MuseLayer {
+    pub qkvg: MuseLinear,
+    pub o: MuseLinear,
+    pub gate_up: MuseLinear,
+    pub down: MuseLinear,
+    pub w_in: DeviceBuf,
+    pub w_post_attn: DeviceBuf,
+    pub w_pre_ff: DeviceBuf,
+    pub w_post_ff: DeviceBuf,
+}
+
+pub struct MuseModel {
+    pub cfg: MuseConfig,
+    pub layers: Vec<MuseLayer>,
+    pub embed: Nvfp4Weight,
+    pub lm_head: MuseLinear,
+    pub w_final: DeviceBuf,
+    pub inv_freq: DeviceBuf,
+    /// Layer indices whose output hidden state is captured as DFlash2 target taps.
+    pub tap_layers: Vec<usize>,
+}
+
+pub struct MuseCache {
+    pub k: Vec<DeviceBuf>,
+    pub v: Vec<DeviceBuf>,
+    pub cap: Vec<usize>,
+    pub seq_len: usize,
+    pub max_ctx: usize,
+}
+
+pub struct MuseWorkspace {
+    pub max_t: usize,
+    pub ids: DeviceBuf,
+    pub x: DeviceBuf,
+    pub h: DeviceBuf,
+    pub qkvg: DeviceBuf,
+    pub q: DeviceBuf,
+    pub k_new: DeviceBuf,
+    pub v_new: DeviceBuf,
+    pub attn: DeviceBuf,
+    pub o: DeviceBuf,
+    pub gu: DeviceBuf,
+    pub act: DeviceBuf,
+    pub part_o: DeviceBuf,
+    pub part_ml: DeviceBuf,
+    pub logits: DeviceBuf,
+    pub argmax: DeviceBuf,
+    pub scratch: DeviceBuf,
+    /// BF16 dequantized weight scratch for W4A16 prefill GEMMs (attention projections).
+    pub wdeq: DeviceBuf,
+    /// DFlash2 target taps `[max_t, n_taps, H]` bf16.
+    pub taps: DeviceBuf,
+    pub d_p0: DeviceBuf,
+    pub graphs: std::collections::HashMap<(usize, usize, usize, usize), crate::cuda::CudaGraphExec>,
+}
+
+fn f32_weight_from_bf16(st: &ShardedSafeTensors, name: &str, one_plus: bool) -> Result<DeviceBuf> {
+    let (bytes, meta) = st.get_bytes(name)?;
+    let vals: Vec<f32> = match meta.dtype.as_str() {
+        "BF16" => bytes.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+        "F32" => bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        other => bail!("{}: unexpected dtype {}", name, other),
+    };
+    let vals: Vec<f32> = if one_plus { vals.iter().map(|w| 1.0 + w).collect() } else { vals };
+    DeviceBuf::from_slice(&vals)
+}
+
+/// Load ModelOpt NVFP4 linears `prefix.weight` (+ `weight_scale`, `weight_scale_2`) and concatenate them along N.
+pub fn load_nvfp4_concat(st: &ShardedSafeTensors, prefixes: &[String], swizzle: bool) -> Result<Nvfp4Weight> {
+    let mut k = 0usize;
+    let mut total_n = 0usize;
+    let mut parts = Vec::new();
+    for p in prefixes {
+        let (wb, wm) = st.get_bytes(&format!("{}.weight", p))?;
+        if wm.dtype != "U8" || wm.shape.len() != 2 {
+            bail!("{}.weight: expected U8 [N, K/2] NVFP4, got {} {:?}", p, wm.dtype, wm.shape);
+        }
+        let (sb, sm) = st.get_bytes(&format!("{}.weight_scale", p))?;
+        if sm.dtype != "F8_E4M3" {
+            bail!("{}.weight_scale: expected F8_E4M3, got {}", p, sm.dtype);
+        }
+        let s2 = st.read_f32_scalar(&format!("{}.weight_scale_2", p))?;
+        let (n, kk) = (wm.shape[0], wm.shape[1] * 2);
+        if k == 0 {
+            k = kk;
+        } else if k != kk {
+            bail!("load_nvfp4_concat: K mismatch for {}", p);
+        }
+        total_n += n;
+        parts.push((wb, sb, s2, n));
+    }
+    let data = DeviceBuf::alloc(total_n * k / 2)?;
+    let scale_fp8 = DeviceBuf::alloc(total_n * k / 16)?;
+    let mut row_scale = Vec::with_capacity(total_n);
+    let (mut off_d, mut off_s) = (0usize, 0usize);
+    for (wb, sb, s2, n) in &parts {
+        data.copy_from_host_offset(off_d, wb)?;
+        scale_fp8.copy_from_host_offset(off_s, sb)?;
+        off_d += wb.len();
+        off_s += sb.len();
+        row_scale.extend(std::iter::repeat(*s2).take(*n));
+    }
+    let row_scale = DeviceBuf::from_slice(&row_scale)?;
+    let scale_fp8_swz = if swizzle {
+        let b = DeviceBuf::alloc(swizzled_scale_bytes(total_n, k / 16))?;
+        unsafe {
+            launch_swizzle_fp8_scales(scale_fp8.as_u8_ptr(), b.as_mut_u8_ptr(), total_n as i32, (k / 16) as i32);
+        }
+        b
+    } else {
+        DeviceBuf::alloc(256)?
+    };
+    Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, n: total_n as i32, k: k as i32 })
+}
+
+impl MuseModel {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let cfg = MuseConfig::from_model_dir(dir)?;
+        let t0 = std::time::Instant::now();
+        let st = ShardedSafeTensors::open(dir)?;
+        let pre = "model.language_model";
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for l in 0..cfg.n_layers {
+            let p = format!("{}.layers.{}", pre, l);
+            let a = |m: &str| format!("{}.self_attn.{}", p, m);
+            let f = |m: &str| format!("{}.mlp.{}", p, m);
+            layers.push(MuseLayer {
+                qkvg: MuseLinear::new(load_nvfp4_concat(&st, &[a("q_proj"), a("k_proj"), a("v_proj"), a("gate_proj")], false)?, true)?,
+                o: MuseLinear::new(load_nvfp4_concat(&st, &[a("o_proj")], false)?, true)?,
+                gate_up: MuseLinear::new(load_nvfp4_concat(&st, &[f("gate_proj"), f("up_proj")], true)?, true)?,
+                down: MuseLinear::new(load_nvfp4_concat(&st, &[f("down_proj")], true)?, true)?,
+                w_in: f32_weight_from_bf16(&st, &format!("{}.input_layernorm.weight", p), true)?,
+                w_post_attn: f32_weight_from_bf16(&st, &format!("{}.post_attention_layernorm.weight", p), true)?,
+                w_pre_ff: f32_weight_from_bf16(&st, &format!("{}.pre_feedforward_layernorm.weight", p), true)?,
+                w_post_ff: f32_weight_from_bf16(&st, &format!("{}.post_feedforward_layernorm.weight", p), true)?,
+            });
+        }
+        let embed = load_nvfp4_concat(&st, &[format!("{}.embed_tokens", pre)], false)?;
+        let lm_head = MuseLinear::new(load_nvfp4_concat(&st, &["lm_head".to_string()], false)?, false)?;
+        let w_final = f32_weight_from_bf16(&st, &format!("{}.norm.weight", pre), false)?;
+        let theta = cfg.rope_theta.iter().cloned().find(|&t| t > 0.0).unwrap_or(500000.0);
+        let inv: Vec<f32> = (0..64).map(|i| 1.0f32 / theta.powf((2 * i) as f32 / 128.0)).collect();
+        let inv_freq = DeviceBuf::from_slice(&inv)?;
+        if cfg.rope_theta.iter().any(|&t| t > 0.0 && t != theta) {
+            bail!("Muse: multiple distinct non-zero rope thetas are not supported");
+        }
+        crate::cuda::sync()?;
+        info!(
+            "Loaded Muse Glimmer text model: {} layers ({} local SWA-{} + {} global NoPE), H={}, FFN={}, vocab={} in {:.1}s",
+            cfg.n_layers,
+            cfg.sliding.iter().filter(|&&s| s).count(),
+            cfg.window,
+            cfg.sliding.iter().filter(|&&s| !s).count(),
+            cfg.hidden,
+            cfg.inter,
+            cfg.vocab,
+            t0.elapsed().as_secs_f32()
+        );
+        Ok(Self { cfg, layers, embed, lm_head, w_final, inv_freq, tap_layers: Vec::new() })
+    }
+
+    pub fn alloc_cache(&self, max_ctx: usize) -> Result<MuseCache> {
+        let row = self.cfg.kv_dim() * 2;
+        let mut k = Vec::new();
+        let mut v = Vec::new();
+        let mut cap = Vec::new();
+        for l in 0..self.cfg.n_layers {
+            let c = if self.cfg.sliding[l] { (self.cfg.window + MUSE_RING_SLACK).min(max_ctx) } else { max_ctx };
+            k.push(DeviceBuf::alloc(c * row)?);
+            v.push(DeviceBuf::alloc(c * row)?);
+            cap.push(c);
+        }
+        Ok(MuseCache { k, v, cap, seq_len: 0, max_ctx })
+    }
+
+    pub fn alloc_workspace(&self, max_t: usize, n_taps: usize) -> Result<MuseWorkspace> {
+        let c = &self.cfg;
+        let b = 2usize;
+        let split_rows = MUSE_MAX_SPLITS * MUSE_MAX_SPLIT_T * c.nq;
+        // linear scratch: NVFP4 activation quant for M=max_t, K up to inter (+ swizzled scales)
+        let k_max = c.inter.max(c.hidden);
+        let scratch = max_t * k_max / 2 + ((max_t + 127) / 128) * ((k_max / 16 + 3) / 4) * 512 + (1 << 20);
+        Ok(MuseWorkspace {
+            max_t,
+            ids: DeviceBuf::alloc(max_t * 4)?,
+            x: DeviceBuf::alloc(max_t * c.hidden * b)?,
+            h: DeviceBuf::alloc(max_t * c.hidden * b)?,
+            qkvg: DeviceBuf::alloc(max_t * c.qkvg_dim() * b)?,
+            q: DeviceBuf::alloc(max_t * c.q_dim() * b)?,
+            k_new: DeviceBuf::alloc(max_t * c.kv_dim() * b)?,
+            v_new: DeviceBuf::alloc(max_t * c.kv_dim() * b)?,
+            attn: DeviceBuf::alloc(max_t * c.q_dim() * b)?,
+            o: DeviceBuf::alloc(max_t * c.hidden * b)?,
+            gu: DeviceBuf::alloc(max_t * 2 * c.inter * b)?,
+            act: DeviceBuf::alloc(max_t * c.inter * b)?,
+            part_o: DeviceBuf::alloc(split_rows * 128 * 4)?,
+            part_ml: DeviceBuf::alloc(split_rows * 2 * 4)?,
+            logits: DeviceBuf::alloc(MUSE_MAX_LOGIT_ROWS * c.vocab * 4)?,
+            argmax: DeviceBuf::alloc(MUSE_MAX_LOGIT_ROWS * 4)?,
+            scratch: DeviceBuf::alloc(scratch)?,
+            wdeq: DeviceBuf::alloc(c.qkvg_dim().max(c.hidden) * c.hidden.max(c.q_dim()) * b)?,
+            taps: DeviceBuf::alloc(max_t.max(1) * n_taps.max(1) * c.hidden * b)?,
+            d_p0: DeviceBuf::alloc(16)?,
+            graphs: std::collections::HashMap::new(),
+        })
+    }
+
+    /// NVFP4 linear `c[m, N] = a[m, K] W^T`. Small m: W4A16 CUDA-core kernels (exact BF16 activations).
+    /// Large m: `a4 = true` -> FP4 tensor cores with dynamic NVFP4 activations (MLP, as trained);
+    /// `a4 = false` -> dequantized BF16 weight + cuBLAS BF16 GEMM (attention projections, as trained).
+    pub fn linear(&self, cublas: &CublasHandle, ws: &MuseWorkspace, m: usize, lin: &MuseLinear, a: *const c_void, c: *mut c_void, a4: bool) -> Result<()> {
+        let w = &lin.w;
+        if m <= 16 {
+            if std::env::var_os("MUSE_LEGACY_SMALLM").is_some() {
+                let mut off = 0usize;
+                while off < m {
+                    let chunk = (m - off).min(8);
+                    unsafe {
+                        let ap = (a as *const u8).add(off * w.k as usize * 2) as *const c_void;
+                        let cp = (c as *mut u8).add(off * w.n as usize * 2) as *mut c_void;
+                        launch_nvfp4_gemm_small_m_nt(ap, w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(), cp, chunk as i32, w.n, w.k, 0);
+                    }
+                    off += chunk;
+                }
+                return Ok(());
+            }
+            lin.gemm_small(m, a, c, w.n as usize, false);
+            return Ok(());
+        }
+        if a4 {
+            return cublas.linear_nvfp4_nt(m as i32, w, a, c, false, &ws.scratch);
+        }
+        unsafe {
+            launch_dequant_nvfp4_group16_to_bf16(
+                w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(), ws.wdeq.as_mut_ptr(), w.n, w.k,
+            );
+        }
+        cublas.linear_bf16_nt(m as i32, w.n, w.k, a, ws.wdeq.as_ptr(), c, false)
+    }
+
+    /// Split-K factor for attention: depends only on T so decode/verify steps can be CUDA-graphed
+    /// (the kernel divides the actual key range at run time; empty splits are skipped in the merge).
+    fn attn_splits(&self, t: usize) -> usize {
+        if t > MUSE_MAX_SPLIT_T {
+            return 1;
+        }
+        let row_tiles = (t * 16 + 63) / 64;
+        let want = (96 + 2 * row_tiles - 1) / (2 * row_tiles);
+        want.min(MUSE_MAX_SPLITS).max(1)
+    }
+
+    /// Like [`forward`] but replays a per-`(T, logit_rows)` CUDA graph for `T <= 16`.
+    pub fn forward_graphed(
+        &self,
+        cublas: &CublasHandle,
+        cache: &mut MuseCache,
+        ws: &mut MuseWorkspace,
+        ids: &[i32],
+        logit_rows: usize,
+    ) -> Result<()> {
+        let t = ids.len();
+        if t > 16 || std::env::var_os("MUSE_NO_GRAPH").is_some() {
+            return self.forward(cublas, cache, ws, ids, logit_rows);
+        }
+        let p0 = cache.seq_len;
+        if p0 + t > cache.max_ctx {
+            bail!("Muse forward: context overflow ({} + {} > {})", p0, t, cache.max_ctx);
+        }
+        let id_bytes = unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, t * 4) };
+        ws.ids.copy_from_host_async(id_bytes)?;
+        ws.d_p0.copy_from_host_async(&(p0 as i32).to_le_bytes())?;
+        let key = (t, logit_rows, cache.k[0].as_ptr() as usize, self.tap_layers.len());
+        if !ws.graphs.contains_key(&key) {
+            crate::cuda::sync()?;
+            crate::cuda::CudaGraphExec::begin_capture()?;
+            let res = self.forward_device_p(cublas, cache, ws, t, p0, ws.d_p0.as_i32_ptr(), logit_rows);
+            let g = crate::cuda::CudaGraphExec::end_capture()?;
+            res?;
+            ws.graphs.insert(key, g);
+        }
+        ws.graphs[&key].launch()?;
+        cache.seq_len = p0 + t;
+        Ok(())
+    }
+
+    /// Run `ids` (positions `cache.seq_len ..`) through the model, appending K/V to the cache.
+    /// `logit_rows`: compute softcapped f32 logits for the last `logit_rows` tokens into `ws.logits`.
+    pub fn forward(
+        &self,
+        cublas: &CublasHandle,
+        cache: &mut MuseCache,
+        ws: &MuseWorkspace,
+        ids: &[i32],
+        logit_rows: usize,
+    ) -> Result<()> {
+        let t = ids.len();
+        if t == 0 || t > ws.max_t {
+            bail!("Muse forward: T={} out of range (max {})", t, ws.max_t);
+        }
+        let p0 = cache.seq_len;
+        if p0 + t > cache.max_ctx {
+            bail!("Muse forward: context overflow ({} + {} > {})", p0, t, cache.max_ctx);
+        }
+        let id_bytes = unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, t * 4) };
+        ws.ids.copy_from_host_async(id_bytes)?;
+        self.forward_device(cublas, cache, ws, t, p0, logit_rows)?;
+        cache.seq_len = p0 + t;
+        Ok(())
+    }
+
+    /// Forward with token ids already in `ws.ids`. Does not advance `cache.seq_len`.
+    pub fn forward_device(
+        &self,
+        cublas: &CublasHandle,
+        cache: &MuseCache,
+        ws: &MuseWorkspace,
+        t: usize,
+        p0: usize,
+        logit_rows: usize,
+    ) -> Result<()> {
+        self.forward_device_p(cublas, cache, ws, t, p0, std::ptr::null(), logit_rows)
+    }
+
+    /// `d_p0`: optional device pointer holding the start position (CUDA-graph replay); overrides `p0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_device_p(
+        &self,
+        cublas: &CublasHandle,
+        cache: &MuseCache,
+        ws: &MuseWorkspace,
+        t: usize,
+        p0: usize,
+        d_p0: *const i32,
+        logit_rows: usize,
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let ti = t as i32;
+        let hi = c.hidden as i32;
+        let n_taps = self.tap_layers.len();
+        unsafe {
+            launch_muse_embed_nvfp4(
+                ws.ids.as_i32_ptr(), self.embed.data.as_u8_ptr(), self.embed.scale_fp8.as_u8_ptr(),
+                self.embed.row_scale.as_f32_ptr(), std::ptr::null_mut(), ws.x.as_mut_ptr(), ti, hi, c.rms_eps,
+            );
+            launch_muse_rmsnorm(ws.x.as_ptr(), self.layers[0].w_in.as_f32_ptr(), ws.h.as_mut_ptr(), ti, hi, c.rms_eps);
+        }
+        let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        for (l, layer) in self.layers.iter().enumerate() {
+            self.linear(cublas, ws, t, &layer.qkvg, ws.h.as_ptr(), ws.qkvg.as_mut_ptr(), false)?;
+            let window = if c.sliding[l] { c.window } else { 0 };
+            let n_split = self.attn_splits(t);
+            unsafe {
+                launch_muse_qk_prep(
+                    ws.qkvg.as_ptr(), c.qkvg_dim() as i32, ws.q.as_mut_ptr(), ws.k_new.as_mut_ptr(), ws.v_new.as_mut_ptr(),
+                    ti, c.nq as i32, c.nkv as i32, p0 as i32, d_p0,
+                    if c.rope_theta[l] > 0.0 { self.inv_freq.as_f32_ptr() } else { std::ptr::null() },
+                    c.qk_scale, c.rms_eps,
+                );
+                let gate = (ws.qkvg.as_ptr() as *const u8).add((c.q_dim() + 2 * c.kv_dim()) * 2) as *const c_void;
+                launch_muse_attn(
+                    ws.q.as_ptr(), cache.k[l].as_ptr(), cache.v[l].as_ptr(), cache.cap[l] as i32,
+                    ws.k_new.as_ptr(), ws.v_new.as_ptr(), ti, p0 as i32, d_p0, window as i32, c.nq as i32, c.nkv as i32,
+                    scale, n_split as i32, ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
+                    ws.attn.as_mut_ptr(), gate, c.qkvg_dim() as i32,
+                );
+                launch_muse_kv_store(
+                    ws.k_new.as_ptr(), ws.v_new.as_ptr(), cache.k[l].as_mut_ptr(), cache.v[l].as_mut_ptr(),
+                    ti, c.kv_dim() as i32, p0 as i32, d_p0, cache.cap[l] as i32,
+                );
+            }
+            self.linear(cublas, ws, t, &layer.o, ws.attn.as_ptr(), ws.o.as_mut_ptr(), false)?;
+            unsafe {
+                launch_muse_norm_add_norm(
+                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_attn.as_f32_ptr(), c.post_eps,
+                    layer.w_pre_ff.as_f32_ptr(), c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
+                );
+            }
+            self.linear(cublas, ws, t, &layer.gate_up, ws.h.as_ptr(), ws.gu.as_mut_ptr(), true)?;
+            unsafe {
+                launch_muse_silu_mul(ws.gu.as_ptr(), ws.act.as_mut_ptr(), ti, c.inter as i32);
+            }
+            self.linear(cublas, ws, t, &layer.down, ws.act.as_ptr(), ws.o.as_mut_ptr(), true)?;
+            let next_w = if l + 1 < c.n_layers { self.layers[l + 1].w_in.as_f32_ptr() } else { self.w_final.as_f32_ptr() };
+            unsafe {
+                launch_muse_norm_add_norm(
+                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_ff.as_f32_ptr(), c.post_eps,
+                    next_w, c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
+                );
+            }
+            if let Some(tap_idx) = self.tap_layers.iter().position(|&x| x == l) {
+                unsafe {
+                    launch_copy_block_in_tap_bf16(ws.x.as_ptr(), ws.taps.as_mut_ptr(), ti, hi, tap_idx as i32, n_taps as i32);
+                }
+            }
+        }
+        if logit_rows > 0 {
+            self.compute_logits(cublas, ws, t, logit_rows)?;
+        }
+        Ok(())
+    }
+
+    /// lm_head + softcap on the last `rows` of `ws.h` (already final-normed) -> `ws.logits[0..rows]`.
+    pub fn compute_logits(&self, cublas: &CublasHandle, ws: &MuseWorkspace, t: usize, rows: usize) -> Result<()> {
+        let c = &self.cfg;
+        let rows = rows.min(t).min(MUSE_MAX_LOGIT_ROWS);
+        let first = t - rows;
+        let mut off = 0usize;
+        let _ = cublas;
+        while off < rows {
+            let chunk = (rows - off).min(16);
+            let a = unsafe { (ws.h.as_ptr() as *const u8).add((first + off) * c.hidden * 2) as *const c_void };
+            let out = unsafe { (ws.logits.as_mut_ptr() as *mut f32).add(off * c.vocab) as *mut c_void };
+            self.lm_head.gemm_small(chunk, a, out, c.vocab, true);
+            off += chunk;
+        }
+        unsafe {
+            launch_muse_softcap(ws.logits.as_mut_f32_ptr(), (rows * c.vocab) as i64, c.out_mult, c.softcap);
+        }
+        Ok(())
+    }
+
+    /// Greedy argmax over the first `rows` logit rows.
+    pub fn argmax_rows(&self, ws: &MuseWorkspace, rows: usize) -> Result<Vec<i32>> {
+        unsafe {
+            launch_argmax_batched_f32(ws.logits.as_f32_ptr(), ws.argmax.as_mut_i32_ptr(), rows as i32, self.cfg.vocab as i32);
+        }
+        let mut out = vec![0i32; rows];
+        ws.argmax.copy_to_host_slice(&mut out)?;
+        Ok(out)
+    }
+}

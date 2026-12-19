@@ -8,6 +8,7 @@
 //!   [`EngineWorkspace`], and [`EngineSnapshot`] without touching the scheduler or API layers.
 
 pub mod decision;
+pub mod muse;
 pub mod nemochonk;
 pub mod qwen4;
 

@@ -25,7 +25,7 @@
 
 ---
 
-**Tortoise** is a fast, private Rust + Blackwell CUDA inference engine for local AI coding assistants and multi-agent workflows. Built for **NVIDIA Blackwell GPUs** (tested on **DGX Spark / GB10 `sm_121`**, with prebuilt **Linux `x86_64` `sm_120`** binaries; **Linux & WSL2 only**, no native Windows binary), it serves NVFP4 and MXFP4 chat/coding models (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, and **Mistral 5 / `NemoChonk-Nano-95B`**) with built-in speculative decoding over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), as well as **NVIDIA Nemotron 3.5 Decision 8B** over `/v1/systemone` and `/v1/decisions`.
+**Tortoise** is a fast, private Rust + Blackwell CUDA inference engine for local AI coding assistants and multi-agent workflows. Built for **NVIDIA Blackwell GPUs** (tested on **DGX Spark / GB10 `sm_121`**, with prebuilt **Linux `x86_64` `sm_120`** binaries; **Linux & WSL2 only**, no native Windows binary), it serves NVFP4 and MXFP4 chat/coding models (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, **Mistral 5 / `NemoChonk-Nano-95B`**, and Meta **`Muse-Glimmer-1.5-30B`**) with built-in speculative decoding over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), as well as **NVIDIA Nemotron 3.5 Decision 8B** over `/v1/systemone` and `/v1/decisions`.
 
 ## News
 
@@ -41,14 +41,14 @@
 
 All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** using a single `tortoise` binary (model architecture is auto-detected from `config.json`):
 
-| Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` | `Mistral 5 / NemoChonk-Nano-95B` |
-| :--- | :--- | :--- | :--- |
-| **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **43.5** code · **39.8** prose · **68.7** JSON tok/s |
-| **Multi-agent** | **176.6** C4 · **225.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **79.7** C4 · **101.9** C8 tok/s |
-| **Prefill (cold)** | **~6,150 tok/s** *(0.05 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **1,973–2,108 tok/s** *(0.46 s TTFT)* |
-| **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M × 4 slots** *(default)* |
-| **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~110 GiB w/ 4×1M)* |
-| **Quality** | **71.4** SMB · `20/20` Fidelity · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | `10/12` Quality · `18/18` Needles · `0.9972` NLL |
+| Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` | `Mistral 5 / NemoChonk-Nano-95B` | `Muse-Glimmer-1.5-30B` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **43.5** code · **39.8** prose · **68.7** JSON tok/s | **80.4** code · **31.6** prose · **121.1** JSON tok/s |
+| **Multi-agent** | **176.6** C4 · **225.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **79.7** C4 · **101.9** C8 tok/s | — *(1 slot, requests queue)* |
+| **Prefill (cold)** | **~6,150 tok/s** *(0.05 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **1,973–2,108 tok/s** *(0.46 s TTFT)* | **1,830–2,110 tok/s** *(0.33 s TTFT)* |
+| **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M × 4 slots** *(default)* | **131K × 1 slot** *(up to 1M)* |
+| **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~110 GiB w/ 4×1M)* | **~35 GiB** |
+| **Quality** | **71.4** SMB · `20/20` Fidelity · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | HF-reference match: `100%` argmax · `0.0002` KL |
 
 > **Decision Model (`tortoise run decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
@@ -91,7 +91,7 @@ Add an **OpenAI-compatible** provider in your editor or app (Claude Code, Kilo C
 | :--- | :--- |
 | **Base URL** | `http://localhost:8089/v1` *(or the LAN URL shown on the Ready card)* |
 | **API Key** | `tortoise` *(any value works — not checked)* |
-| **Model** | `qwen4-35b-a3b-nvfp4` or `qwen3.8-flash-next-nvfp4` *(auto-reported by `/v1/models`)* |
+| **Model** | `qwen4-35b-a3b-nvfp4`, `qwen3.8-flash-next-nvfp4`, or `muse-glimmer-1.5-30b` *(auto-reported by `/v1/models`)* |
 
 Quick check in another terminal:
 
@@ -149,6 +149,7 @@ curl http://localhost:8089/v1/decisions \
 | `tortoise run qwen4` | Start `Qwen4-35B-A3B` directly (downloads first if missing; `--max-context`, `--max-slots`, `--mtp`, `--max-tokens`, `--temperature`, `--no-prefix-cache`) |
 | `tortoise run flash-next` | Start `Qwen3.8-Flash-Next` directly |
 | `tortoise run nemochonk` | Start `NemoChonk-Nano-95B` (Mistral 5 Preview, MXFP4 + native MTP-3, **1M × 4 slots** default) |
+| `tortoise run muse` | Start Meta `Muse-Glimmer-1.5-30B` (dense NVFP4 with reasoning + DFlash2 block-16 drafter, **131K × 1 slot** default) |
 | `tortoise run decision` | Start `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`/v1/systemone` & `/v1/decisions`) |
 | `tortoise models` | List supported models, sizes, and local download status |
 | `tortoise pull qwen4` | Download a model and its DFlash2 drafter without starting the server |
@@ -199,10 +200,10 @@ TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --por
 
 | Dimension | Supported | Notes |
 | :--- | :--- | :--- |
-| **Models** | **`Qwen4-35B-A3B`** (`tortoise run qwen4`, [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), ~47 GB disk)<br>**`Qwen3.8-Flash-Next`** (`tortoise run flash-next`, [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), ~136 GB disk)<br>**`NemoChonk-Nano-95B`** (`tortoise run nemochonk`, [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), ~64 GB disk, MXFP4 + built-in MTP-3)<br>**`Nemotron-3.5-Decision-8B`** (`tortoise run decision`, [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4), ~7 GB disk, `/v1/systemone` & `/v1/decisions`) | Auto-detected from `config.json` / `params.json`; supports flat, org-grouped, and Hugging Face cache directories |
-| **Speculative drafters** | **DFlash2** ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) ~0.8 GB; [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) ~1.2 GB), CPU **Suffix Automaton**, native **MTP-3** | DFlash2 drafters are downloaded and attached automatically; NemoChonk MTP-3 is built into the checkpoint |
+| **Models** | **`Qwen4-35B-A3B`** (`tortoise run qwen4`, [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), ~47 GB disk)<br>**`Qwen3.8-Flash-Next`** (`tortoise run flash-next`, [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), ~136 GB disk)<br>**`NemoChonk-Nano-95B`** (`tortoise run nemochonk`, [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), ~64 GB disk, MXFP4 + built-in MTP-3)<br>**`Muse-Glimmer-1.5-30B`** (`tortoise run muse`, [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), ~17 GB disk, text-only, `reasoning_effort` `low`/`medium`/`high`/`xhigh`, native tool calls)<br>**`Nemotron-3.5-Decision-8B`** (`tortoise run decision`, [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4), ~7 GB disk, `/v1/systemone` & `/v1/decisions`) | Auto-detected from `config.json` / `params.json`; supports flat, org-grouped, and Hugging Face cache directories |
+| **Speculative drafters** | **DFlash2** ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) ~0.8 GB; [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) ~1.2 GB; [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) ~1.8 GB), CPU **Suffix Automaton**, native **MTP-3** | DFlash2 drafters are downloaded and attached automatically; NemoChonk MTP-3 is built into the checkpoint |
 | **Precision & quantization** | NVFP4, **MXFP4** (`E2M1` + `UE8M0` block-32), dual-resident NVFP4/FP8 Dense & HC, native MXFP8 prefill, Q2/BF16 rescore LM-head (`K=2048/2560/3072`), **4-bit NF4 PLE Engram** (`--ple-dtype auto`: `nf4` default on Qwen4, `fp8` default / `nf4` opt-in on Flash-Next), **FP8 KV** (`--kv-dtype fp8`, default for QSA & `NemoChonk` DSA; opt-in `--kv-dtype q4` Hadamard 4-bit Lloyd-Max for Qwen4/Flash-Next, `--kv-dtype bf16` for `NemoChonk`) | Tuned for Blackwell Tensor Cores |
-| **Context window** | **270,336** (~264K) default · up to **1M** (`Qwen4-35B-A3B`; `~5.5 GiB`/slot with `--kv-dtype q4`)<br>**270,336** (264K, full 256K + 8K output reserve) default (`Qwen3.8-Flash-Next`)<br>**1,048,576** (**1M** × 4 concurrent slots) default (`NemoChonk-Nano-95B`, FP8 DSA KV) | `Flash-Next` runs 8 tiered slots (`4×270K + 4×32K`) on 128 GB Spark by default, or full `8×270K` with `--kv-dtype q4`; optional SSD expert tiering via `--expert-cache-gb` |
+| **Context window** | **270,336** (~264K) default · up to **1M** (`Qwen4-35B-A3B`; `~5.5 GiB`/slot with `--kv-dtype q4`)<br>**270,336** (264K, full 256K + 8K output reserve) default (`Qwen3.8-Flash-Next`)<br>**1,048,576** (**1M** × 4 concurrent slots) default (`NemoChonk-Nano-95B`, FP8 DSA KV)<br>**131,072** × 1 slot default, up to **1M** (`Muse-Glimmer-1.5-30B`, BF16 KV: SWA-2048 ring on 39 local layers, full KV on 13 global layers) | `Flash-Next` runs 8 tiered slots (`4×270K + 4×32K`) on 128 GB Spark by default, or full `8×270K` with `--kv-dtype q4`; optional SSD expert tiering via `--expert-cache-gb` |
 | **GPUs** | **NVIDIA Blackwell** — **DGX Spark / GB10** (`sm_121`, tested) and **Blackwell `x86_64`** (`sm_120`, prebuilt binary) | Requires CUDA 13.0+ |
 | **Platforms** | **Linux `aarch64`** (DGX Spark `sm_121`), **Linux `x86_64`** (Blackwell `sm_120`), and **WSL2** for Windows | Prebuilt tarballs on [GitHub Releases](https://github.com/einfachllm/tortoise/releases); *no native Windows binary* |
 
@@ -216,6 +217,7 @@ TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --por
 | Check GPU, RAM, disk, or port | Run `tortoise doctor` |
 | Out of memory | Use fewer slots (`tortoise run qwen4 --max-slots 2`) or SSD tiering (`tortoise run flash-next --expert-cache-gb 60`) |
 | Port 8089 already in use | `tortoise run qwen4 --port 9000` (or `tortoise config --port 9000`) |
+| Muse answers too slowly / thinks too long | Pass `"reasoning_effort": "low"` per request, or start with `MUSE_REASONING_EFFORT=low` (server default is the model's own `xhigh`); `MUSE_NO_DRAFT=1` disables the DFlash2 drafter |
 | Use a model folder elsewhere | `tortoise run /path/to/model`, `tortoise config --models-dir /big/disk`, or place under `~/models/<org>/<model>` / standard HF cache (`~/.cache/huggingface/hub`) — auto-detected |
 
 ---

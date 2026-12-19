@@ -5,6 +5,7 @@
 #   tortoise run qwen4           # Start Qwen4-35B-A3B directly (add --no-prefix-cache to disable prefix cache)
 #   tortoise run flash-next      # Start Qwen3.8-Flash-Next directly
 #   tortoise run nemochonk       # Start NemoChonk-Nano-95B (Mistral 5 Preview) directly
+#   tortoise run muse            # Start Muse-Glimmer-1.5-30B (Meta, DFlash2 block-16) directly
 #   tortoise run decision        # Start NVIDIA-Nemotron-3.5-Decision-8B directly
 #   tortoise models              # List models & download status
 #   tortoise doctor              # Check GPU, memory, disk, and port
@@ -30,6 +31,8 @@ FLASH_NAME="Qwen3.8-Flash-Next-NVFP4";   FLASH_REPO="nvidia/Qwen3.8-Flash-Next-N
 FLASH_DRAFT_NAME="Qwen3.8-Flash-Next-DFlash2"; FLASH_DRAFT_REPO="incoai/Qwen3.8-Flash-Next-DFlash2"
 DECISION_NAME="NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"; DECISION_REPO="nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 NEMOCHONK_NAME="NemoChonk-Nano-95B-A7B-Preview"; NEMOCHONK_REPO="mistralai/NemoChonk-Nano-95B-A7B-Preview"
+MUSE_NAME="Muse-Glimmer-1.5-30B-NVFP4";   MUSE_REPO="meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+MUSE_DRAFT_NAME="Muse-Glimmer-1.5-30B-NVFP4-assistant"; MUSE_DRAFT_REPO="meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
 model_dir_for() { pick_dir "./$1" "$MODELS_DIR/$1"; }
 have_model() { # complete = config.json or params.json present and no unfinished download marker
   local d; d="$(model_dir_for "$1")"
@@ -89,6 +92,7 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
   printf '  1) Qwen4-35B-A3B       fast, recommended  ~47 GB   [%s]\n' "$(status_of "$QWEN4_NAME")"
   printf '  2) Qwen3.8-Flash-Next  larger model       ~136 GB  [%s]\n' "$(status_of "$FLASH_NAME")"
   printf '  3) NemoChonk-Nano-95B  Mistral 5 1M×4     ~64 GB   [%s]\n' "$(status_of "$NEMOCHONK_NAME")"
+  printf '  4) Muse-Glimmer-1.5-30B Meta, reasoning    ~19 GB   [%s]\n' "$(status_of "$MUSE_NAME")"
   echo "  q) Quit"
   while true; do
     choice="$(ask "Choice [$default]:" "$default")"
@@ -96,8 +100,9 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
       1|qwen4) MODEL=qwen4; break ;;
       2|flash-next) MODEL=flash-next; break ;;
       3|nemochonk|mistral5) MODEL=nemochonk; break ;;
+      4|muse|muse-glimmer) MODEL=muse; break ;;
       q|quit|exit) echo "Bye. Run tortoise-start again any time."; exit 0 ;;
-      *) echo "Please type 1, 2, 3, or q." ;;
+      *) echo "Please type 1, 2, 3, 4, or q." ;;
     esac
   done
 
@@ -110,6 +115,16 @@ if [[ -z "${MODEL:-}" && -z "${MODEL_DIR:-}" && "$INTERACTIVE" -eq 1 ]]; then
     fi
     if [[ -n "${just_downloaded:-}" ]] && ! have_model "$DRAFT_NAME" && yes_no "Also download DFlash2 (recommended — makes answers 2x faster)?" Y; then
       download_model "$DRAFT_REPO" "$DRAFT_NAME" "small"
+    fi
+  elif [[ "$MODEL" == muse ]]; then
+    if ! have_model "$MUSE_NAME"; then
+      yes_no "Muse-Glimmer-1.5-30B is not downloaded yet. Download the weights now (~17 GB)?" Y \
+        || { echo "Not downloading. Rerun tortoise-start when you're ready."; exit 0; }
+      download_model "$MUSE_REPO" "$MUSE_NAME" "~17 GB"
+      just_downloaded=1
+    fi
+    if [[ -n "${just_downloaded:-}" ]] && ! have_model "$MUSE_DRAFT_NAME" && yes_no "Also download the Muse DFlash2 drafter (recommended — ~4x faster answers)?" Y; then
+      download_model "$MUSE_DRAFT_REPO" "$MUSE_DRAFT_NAME" "~1.8 GB"
     fi
   elif [[ "$MODEL" == nemochonk ]]; then
     if ! have_model "$NEMOCHONK_NAME"; then
@@ -137,6 +152,7 @@ if [[ -z "${MODEL_DIR:-}" ]]; then
     flash-next|flashnext|qwen3.8|qwen3.8-flash-next*) MODEL_DIR="$(model_dir_for "$FLASH_NAME")" ;;
     decision|nemotron-decision|nemotron-3.5-decision*) MODEL_DIR="$(model_dir_for "$DECISION_NAME")" ;;
     nemochonk|nemochonk-nano-95b*|mistral5|mistral-5) MODEL_DIR="$(model_dir_for "$NEMOCHONK_NAME")" ;;
+    muse|muse-glimmer*) MODEL_DIR="$(model_dir_for "$MUSE_NAME")" ;;
     *) MODEL_DIR="$(model_dir_for "$QWEN4_NAME")" ;;
   esac
 fi
@@ -156,6 +172,10 @@ Download one of the supported models:
   Qwen3.8-Flash-Next (larger, ~136 GB):
     hf download nvidia/Qwen3.8-Flash-Next-NVFP4 --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4
 
+  Muse-Glimmer-1.5-30B (Meta, ~19 GB with drafter):
+    hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir ~/models/Muse-Glimmer-1.5-30B-NVFP4
+    hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ~/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+
 Or point to an existing folder:
   MODEL_DIR=/your/folder tortoise-start
 EOF
@@ -165,16 +185,35 @@ fi
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8089}"
 
-# Auto-detect Qwen3.8-Flash-Next (model_type: qwen4_exp) or NemoChonk (params.json with gdp)
+# Auto-detect Qwen3.8-Flash-Next (model_type: qwen4_exp), NemoChonk (params.json with gdp) or Muse (muse_glimmer)
 IS_FLASH_NEXT=0
 IS_NEMOCHONK=0
+IS_MUSE=0
 if [[ -f "$MODEL_DIR/params.json" ]] && grep -q '"gdp"' "$MODEL_DIR/params.json"; then
   IS_NEMOCHONK=1
+elif [[ -f "$MODEL_DIR/config.json" ]] && grep -q '"model_type": *"muse_glimmer"' "$MODEL_DIR/config.json"; then
+  IS_MUSE=1
 elif [[ -f "$MODEL_DIR/config.json" ]] && grep -q '"qwen4_exp"' "$MODEL_DIR/config.json"; then
   IS_FLASH_NEXT=1
 fi
 
-if [[ "$IS_NEMOCHONK" -eq 1 ]]; then
+if [[ "$IS_MUSE" -eq 1 ]]; then
+  # Dense NVFP4 + DFlash2 block-16 drafter (sibling "<model>-assistant" folder), one generation slot.
+  # Muse-only env: MUSE_REASONING_EFFORT (default xhigh), MUSE_DRAFT_BLOCK (2..16), MUSE_NO_DRAFT=1.
+  MAX_CONTEXT="${MAX_CONTEXT:-131072}"
+  MAX_SLOTS="${MAX_SLOTS:-1}"
+  DENSE_DTYPE="${DENSE_DTYPE:-nvfp4}"
+  HC_DTYPE="${HC_DTYPE:-nvfp4}"
+  LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-nvfp4}"
+  PLE_DTYPE="${PLE_DTYPE:-auto}"
+  KV_DTYPE="${KV_DTYPE:-fp8}"
+  DRAFT_DIR="${DRAFT_DIR:-$(model_dir_for "$MUSE_DRAFT_NAME")}"
+  SPEC_ARGS=()
+  if [[ -f "$DRAFT_DIR/config.json" ]]; then
+    SPEC_ARGS=(--draft-dir "$DRAFT_DIR")
+  fi
+  EXTRA_ARGS=()
+elif [[ "$IS_NEMOCHONK" -eq 1 ]]; then
   MAX_CONTEXT="${MAX_CONTEXT:-1048576}"
   MAX_SLOTS="${MAX_SLOTS:-4}"
   DENSE_DTYPE="${DENSE_DTYPE:-fp8}"

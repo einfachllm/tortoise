@@ -200,6 +200,18 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
         draft_size_label: "built-in MTP-3",
         ram_gib: 110,
     },
+    ModelSpec {
+        id: "muse",
+        display_name: "Muse-Glimmer-1.5-30B",
+        tagline: "Meta dense 30B NVFP4 with reasoning (DFlash2-16, 1 slot)",
+        folder_name: "Muse-Glimmer-1.5-30B-NVFP4",
+        hf_repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        draft_folder_name: "Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        draft_hf_repo: "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        disk_gb: 17,
+        draft_size_label: "~1.8 GB",
+        ram_gib: 24,
+    },
 ];
 
 // --- Minimal ANSI styling (auto-disabled when stdout is not a TTY or NO_COLOR is set) ---
@@ -252,6 +264,9 @@ pub fn lookup_model(name: &str) -> Option<&'static ModelSpec> {
         }
         "nemochonk" | "nemochonk-nano-95b" | "nemochonk-nano-95b-a7b-preview" | "mistral5" | "mistral-5" => {
             Some(&MODEL_CATALOG[3])
+        }
+        "muse" | "muse-glimmer" | "muse-glimmer-1.5" | "muse-glimmer-1.5-30b" | "muse-glimmer-1.5-30b-nvfp4" => {
+            Some(&MODEL_CATALOG[4])
         }
         _ => None,
     }
@@ -368,7 +383,12 @@ fn ask_generation_settings(
     // Speculative decoding
     println!();
     println!("  {}", st.bold("Speculative decoding"));
-    let options: Vec<(&str, &str, Option<&str>, Option<usize>)> = if model_id == "nemochonk" {
+    let options: Vec<(&str, &str, Option<&str>, Option<usize>)> = if model_id == "muse" {
+        vec![
+            ("DFlash2 (default)", "16-token block drafter, fastest", None, None),
+            ("Off", "plain decoding", Some("off"), None),
+        ]
+    } else if model_id == "nemochonk" {
         vec![
             ("MTP-2 (default)", "balanced speed for 1–2 users", None, None),
             ("MTP-3", "fastest for a single user", Some("mtp"), Some(3)),
@@ -425,6 +445,7 @@ fn spec_label_for(model_id: &str, spec_mode: Option<&str>, mtp_depth: Option<usi
     };
     match (model_id, spec_mode) {
         (_, Some("off")) => "Off (plain decoding)".to_string(),
+        ("muse", _) => "DFlash2 (block 16)".to_string(),
         ("nemochonk", _) => format!("MTP-{}", mtp_depth.unwrap_or(default_k).clamp(1, 3)),
         (_, Some("mtp")) => format!("MTP-{} + Suffix", mtp_depth.unwrap_or(default_k).clamp(1, 3)),
         _ => "DFlash2 + Suffix (fastest)".to_string(),
@@ -921,6 +942,7 @@ pub fn build_serve_args_for_dir(
     let cfg_text = fs::read_to_string(&cfg_path).unwrap_or_default();
     let is_flash_next = cfg_text.contains("\"qwen4_exp\"");
     let is_nemochonk = crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&model_dir);
+    let is_muse = crate::arch::muse::MuseConfig::is_muse_dir(&model_dir);
 
     let env_opt = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
 
@@ -933,7 +955,20 @@ pub fn build_serve_args_for_dir(
         default_draft_folder,
         default_draft_repo,
         default_mtp,
-    ) = if is_nemochonk {
+    ) = if is_muse {
+        (
+            max_context_override
+                .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
+                .unwrap_or(131_072),
+            1,
+            "nvfp4".to_string(),
+            "nvfp4".to_string(),
+            "nvfp4".to_string(),
+            MODEL_CATALOG[4].draft_folder_name,
+            MODEL_CATALOG[4].draft_hf_repo,
+            0usize,
+        )
+    } else if is_nemochonk {
         (
             max_context_override
                 .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
@@ -1076,6 +1111,7 @@ pub fn print_loading_banner(args: &ServeArgs) {
     let is_flash = folder_lower.contains("flash");
     let is_nemochonk = folder_lower.contains("nemochonk") || crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&args.model_dir);
     let is_decision = folder_lower.contains("decision");
+    let is_muse = crate::arch::muse::MuseConfig::is_muse_dir(&args.model_dir);
     let eta = if is_flash {
         "~75-84 s"
     } else if is_nemochonk {
@@ -1086,7 +1122,9 @@ pub fn print_loading_banner(args: &ServeArgs) {
         "~20 s"
     };
     let nemo_label;
-    let spec_label = if is_nemochonk {
+    let spec_label = if is_muse {
+        if args.draft_dir.is_some() { "DFlash2 (block 16)" } else { "Standard" }
+    } else if is_nemochonk {
         // Approximate (env overrides + checkpoint MTP head are resolved at load time).
         nemo_label = crate::nemochonk_api::nemo_mtp_label(
             crate::nemochonk_api::resolve_nemo_mtp_k(args.mtp, true),
@@ -1712,6 +1750,11 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     // Step 2 & 3: Context window & Prefix caching (for chat/coding models)
     if chosen_spec.id != "decision" {
         let ctx_presets: &[(&str, &str, Option<usize>)] = match chosen_spec.id {
+            "muse" => &[
+                ("131K (default)", "131,072 tokens · 1 slot", None),
+                ("262K (long)", "262,144 tokens", Some(262_144)),
+                ("1M (max)", "1,048,576 tokens", Some(1_048_576)),
+            ],
             "nemochonk" => &[
                 ("1M (default)", "1,048,576 tokens · 4 slots", None),
                 ("262K (less RAM)", "262,144 tokens", Some(262_144)),
@@ -1742,20 +1785,27 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         };
 
         // Step 3: Concurrent slots (direct count 1..=8 so typing "3" means 3 slots)
-        let def_slots_label = if chosen_spec.id == "nemochonk" { "4" } else { "8" };
-        println!();
-        println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
-        println!(
-            "    {}",
-            st.dim(&format!(
-                "Enter 1–8 (1 = lowest VRAM, 4 = balanced, 8 = max multi-agent; default: {def_slots_label})"
-            ))
-        );
-        let slot_choice = prompter.ask(&format!("  Slots [{def_slots_label}]:"), "")?;
-        cfg.max_slots = match slot_choice.trim().parse::<usize>() {
-            Ok(n) if (1..=8).contains(&n) => Some(n),
-            _ => None,
-        };
+        if chosen_spec.id == "muse" {
+            println!();
+            println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
+            println!("    {}", st.dim("Muse Glimmer serves one request at a time (1 slot); others wait in a queue."));
+            cfg.max_slots = None;
+        } else {
+            let def_slots_label = if chosen_spec.id == "nemochonk" { "4" } else { "8" };
+            println!();
+            println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
+            println!(
+                "    {}",
+                st.dim(&format!(
+                    "Enter 1–8 (1 = lowest VRAM, 4 = balanced, 8 = max multi-agent; default: {def_slots_label})"
+                ))
+            );
+            let slot_choice = prompter.ask(&format!("  Slots [{def_slots_label}]:"), "")?;
+            cfg.max_slots = match slot_choice.trim().parse::<usize>() {
+                Ok(n) if (1..=8).contains(&n) => Some(n),
+                _ => None,
+            };
+        }
 
         println!();
         println!("  {}  {}", st.bold("Prefix caching"), st.dim(&format!("(4/{total_steps})")));
@@ -1986,6 +2036,36 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join("model.safetensors"), b"stub").unwrap();
+    }
+
+    #[test]
+    fn build_serve_args_muse_defaults_draft_and_off() {
+        let _lock = lock_global_state();
+        let _env = EnvGuard::set(&[("MTP", None), ("DRAFT_DIR", None), ("MAX_CONTEXT", None), ("MAX_SLOTS", None)]);
+        let root = make_temp_dir("muse_def");
+        let model_dir = root.join(MODEL_CATALOG[4].folder_name);
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(model_dir.join("config.json"), r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#).unwrap();
+        fs::write(model_dir.join("model.safetensors"), b"stub").unwrap();
+        let draft_dir = root.join(MODEL_CATALOG[4].draft_folder_name);
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(draft_dir.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+        fs::write(draft_dir.join("model.safetensors"), b"stub").unwrap();
+
+        let s = build_serve_args_for_dir(model_dir.clone(), &root, "127.0.0.1".into(), 8089, None, None, None, &GenPrefs::default()).unwrap();
+        assert_eq!(s.max_context, 131_072);
+        assert_eq!(s.max_slots, 1);
+        assert_eq!(s.draft_dir.as_deref(), Some(draft_dir.as_path()));
+
+        let off = build_serve_args_for_dir(
+            model_dir, &root, "127.0.0.1".into(), 8089, None, None, None,
+            &GenPrefs { spec_mode: Some("off".into()), from_cli: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(off.draft_dir.is_none());
+        assert_eq!(off.mtp, Some(0));
+        assert_eq!(lookup_model("muse").map(|m| m.id), Some("muse"));
+        assert_eq!(spec_label_for("muse", None, None), "DFlash2 (block 16)");
     }
 
     #[test]
