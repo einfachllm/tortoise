@@ -138,6 +138,18 @@ pub struct ServeArgs {
     /// Default output token limit when a request omits `max_tokens` / `max_output_tokens`.
     #[arg(long, default_value_t = crate::gen_defaults::DEFAULT_MAX_TOKENS)]
     pub default_max_tokens: usize,
+    /// Muse: default top-k when a request omits `top_k` (0 = off; default 64, or MUSE_TOP_K).
+    #[arg(long)]
+    pub top_k: Option<usize>,
+    /// Muse: default reasoning effort: low, medium, high, xhigh (default xhigh, or MUSE_REASONING_EFFORT).
+    #[arg(long)]
+    pub reasoning_effort: Option<String>,
+    /// Muse: DFlash2 draft block size 2..=16 (default: the drafter's block, or MUSE_DRAFT_BLOCK).
+    #[arg(long)]
+    pub draft_block: Option<usize>,
+    /// Prefix caching from the model profile; applied as TORTOISE_PREFIX_CACHE unless that is set.
+    #[arg(skip)]
+    pub prefix_cache: Option<bool>,
 }
 
 #[tokio::main]
@@ -145,7 +157,9 @@ async fn main() -> Result<()> {
     let first_arg = std::env::args().nth(1);
     let is_raw_flag_mode = matches!(
         first_arg.as_deref(),
-        Some(a) if a.starts_with('-') && !matches!(a, "-h" | "--help" | "-V" | "--version")
+        Some(a) if a.starts_with('-')
+            && !matches!(a, "-h" | "--help" | "-V" | "--version" | "--config")
+            && !a.starts_with("--config=")
     );
 
     if is_raw_flag_mode {
@@ -154,6 +168,9 @@ async fn main() -> Result<()> {
     }
 
     let parsed = cli::Cli::parse();
+    if let Some(path) = parsed.config.as_deref() {
+        cli::set_config_path(path);
+    }
     match parsed.command {
         Some(cli::CliCommand::Models(a)) => cli::run_models_cmd(a),
         Some(cli::CliCommand::Doctor) => cli::run_doctor_cmd(),
@@ -161,6 +178,19 @@ async fn main() -> Result<()> {
         Some(cli::CliCommand::Config(a)) => cli::run_config_cmd(a),
         Some(cli::CliCommand::Pull(a)) => cli::run_pull_cmd(a),
         Some(cli::CliCommand::Serve(args)) => run_server(args, false).await,
+        Some(cli::CliCommand::Shortcut(argv)) => {
+            let (run_args, config) = cli::parse_shortcut(&argv)?;
+            if let Some(path) = config.as_deref() {
+                cli::set_config_path(path);
+            }
+            let no_tui = run_args.no_tui;
+            if let Some(mut args) = cli::resolve_guided_or_run(Some(run_args))? {
+                args.no_tui = no_tui;
+                run_server(args, true).await
+            } else {
+                Ok(())
+            }
+        }
         Some(cli::CliCommand::Run(run_args)) => {
             let no_tui = run_args.no_tui;
             if let Some(mut args) = cli::resolve_guided_or_run(Some(run_args))? {
@@ -187,6 +217,12 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         .try_init();
 
     info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
+    if let Some(pc) = args.prefix_cache {
+        if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() {
+            // SAFETY: set once at startup, before the engine threads that read it are spawned.
+            unsafe { std::env::set_var("TORTOISE_PREFIX_CACHE", if pc { "1" } else { "0" }) };
+        }
+    }
     crate::gen_defaults::init(args.temperature, args.top_p, args.default_max_tokens);
     info!(
         "Generation defaults: temperature={:.2}, top_p={:.2}, max_tokens={}",
@@ -264,14 +300,17 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             Some(ref d) if !no_draft => Some(crate::muse_dflash::MuseDrafter::load(d, &model)?),
             _ => None,
         };
-        let draft_block = std::env::var("MUSE_DRAFT_BLOCK").ok().and_then(|v| v.parse::<usize>().ok())
+        let draft_block = args.draft_block
+            .or_else(|| std::env::var("MUSE_DRAFT_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()))
             .unwrap_or(drafter.as_ref().map(|d| d.cfg.block).unwrap_or(1)).clamp(1, 16);
         let max_ctx = args.max_context.min(model.cfg.max_pos).max(4096);
         let model_name = "muse-glimmer-1.5-30b".to_string();
         let spec_label = if drafter.is_some() { format!("DFlash2 block {}", draft_block) } else { "no speculative decoding".to_string() };
         let engine = crate::muse_api::MuseEngine::new(model, drafter, max_ctx, draft_block)?;
         let job_tx = crate::muse_api::spawn_engine(engine);
-        let default_effort = std::env::var("MUSE_REASONING_EFFORT").unwrap_or_else(|_| "xhigh".to_string());
+        let default_effort = args.reasoning_effort.clone()
+            .or_else(|| std::env::var("MUSE_REASONING_EFFORT").ok())
+            .unwrap_or_else(|| "xhigh".to_string());
         if !matches!(default_effort.as_str(), "low" | "medium" | "high" | "xhigh") {
             anyhow::bail!("MUSE_REASONING_EFFORT must be one of low, medium, high, xhigh");
         }
@@ -282,6 +321,9 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             max_ctx,
             default_effort,
             default_max_tokens: args.default_max_tokens,
+            default_top_k: args.top_k
+                .or_else(|| std::env::var("MUSE_TOP_K").ok().and_then(|v| v.trim().parse().ok()))
+                .unwrap_or(crate::muse_api::MUSE_DEFAULT_TOP_K),
         });
         let app = crate::muse_api::build_router(state);
         let addr = format!("{}:{}", args.host, args.port);

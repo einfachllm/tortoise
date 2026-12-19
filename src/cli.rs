@@ -15,9 +15,13 @@ use crate::ServeArgs;
     name = "tortoise",
     version,
     about = "Tortoise — fast local AI inference engine for NVIDIA Blackwell GPUs",
-    long_about = "Tortoise — fast local AI inference engine for NVIDIA Blackwell GPUs.\n\nRun `tortoise` with no arguments for the interactive guided setup and launcher."
+    long_about = "Tortoise — fast local AI inference engine for NVIDIA Blackwell GPUs.\n\nRun `tortoise` with no arguments for the interactive guided setup and launcher.\nRun `tortoise <model>` (e.g. `tortoise muse`) to start a model with its saved profile.",
+    after_help = "Models: qwen4, flash-next, nemochonk, muse, decision — `tortoise muse` is short for `tortoise run muse`."
 )]
 pub struct Cli {
+    /// Use this config file instead of ~/.config/tortoise/config.json (or set TORTOISE_CONFIG)
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 }
@@ -26,6 +30,9 @@ pub struct Cli {
 pub enum CliCommand {
     /// Start a model with optimal presets (downloads it first if missing)
     Run(RunArgs),
+    /// `tortoise <model> [flags]` — shortcut for `tortoise run <model> [flags]`
+    #[command(external_subcommand)]
+    Shortcut(Vec<String>),
     /// Download a supported model (and its DFlash2 fast-mode drafter)
     Pull(PullArgs),
     /// List supported models and their local download status
@@ -43,7 +50,7 @@ pub enum CliCommand {
 
 #[derive(Args, Debug, Clone)]
 pub struct RunArgs {
-    /// Model name (`qwen4`, `flash-next`) or path to a local model folder
+    /// Model name (`qwen4`, `flash-next`, `nemochonk`, `muse`, `decision`) or path to a local model folder
     pub model: Option<String>,
     /// Bind address (default: saved preference or 0.0.0.0)
     #[arg(long)]
@@ -90,6 +97,46 @@ pub struct RunArgs {
     /// Default nucleus top-p when a request doesn't set one (default 0.95)
     #[arg(long)]
     pub top_p: Option<f32>,
+    /// Muse: default top-k when a request doesn't set one (default 64; 0 = off)
+    #[arg(long)]
+    pub top_k: Option<usize>,
+    /// Muse: default reasoning effort (low, medium, high, xhigh; default xhigh)
+    #[arg(long)]
+    pub reasoning_effort: Option<String>,
+    /// Muse: DFlash2 draft block size (2..=16; default 16)
+    #[arg(long)]
+    pub draft_block: Option<usize>,
+}
+
+/// `tortoise <model> [flags]`: the same flags as `tortoise run`.
+#[derive(Parser, Debug)]
+#[command(name = "tortoise <model>", no_binary_name = true)]
+struct ShortcutCli {
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+/// Turns `tortoise <model> [flags]` into `RunArgs` (+ an optional `--config` given after the model).
+pub fn parse_shortcut(argv: &[String]) -> Result<(RunArgs, Option<PathBuf>)> {
+    let (target, rest) = argv.split_first().context("missing model name")?;
+    let looks_like_path = target.contains('/') || target.starts_with('.') || target.starts_with('~');
+    if lookup_model(target).is_none() && !looks_like_path {
+        bail!(
+            "unknown command or model '{target}'. Models: qwen4, flash-next, nemochonk, muse, decision. Run `tortoise --help` for commands."
+        );
+    }
+    let parsed = match ShortcutCli::try_parse_from(rest) {
+        Ok(p) => p,
+        Err(e) => e.exit(),
+    };
+    if let Some(extra) = parsed.run.model.as_deref() {
+        bail!("unexpected argument '{extra}' after model '{target}'");
+    }
+    let mut run = parsed.run;
+    run.model = Some(target.clone());
+    Ok((run, parsed.config))
 }
 
 #[derive(Args, Debug, Clone)]
@@ -104,7 +151,7 @@ pub struct MonitorArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct PullArgs {
-    /// Model to download: `qwen4` or `flash-next`
+    /// Model to download: `qwen4`, `flash-next`, `nemochonk`, `muse`, or `decision`
     pub model: String,
     /// Directory where models are stored (default: saved preference or ~/models)
     #[arg(long)]
@@ -122,7 +169,10 @@ pub struct ModelsArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+#[command(after_help = "Examples:\n  tortoise config                          show global settings and saved model profiles\n  tortoise config muse                     show Muse's effective settings and where each comes from\n  tortoise config muse --temperature 1.0   save a Muse setting\n  tortoise config muse --reset             reset Muse to the built-in defaults\n  tortoise config --reset                  delete the whole config file")]
 pub struct ConfigArgs {
+    /// Model whose profile to show or change (qwen4, flash-next, nemochonk, muse, decision)
+    pub model: Option<String>,
     /// Set default models directory
     #[arg(long)]
     pub models_dir: Option<PathBuf>,
@@ -132,9 +182,45 @@ pub struct ConfigArgs {
     /// Set default port
     #[arg(long)]
     pub port: Option<u16>,
-    /// Reset saved configuration to defaults
+    /// Reset: with a model, its profile goes back to built-in defaults; without, the whole file is deleted
     #[arg(long)]
     pub reset: bool,
+    /// Save the model's context window (tokens)
+    #[arg(long)]
+    pub max_context: Option<usize>,
+    /// Save the model's concurrent slots (1..=8)
+    #[arg(long)]
+    pub max_slots: Option<usize>,
+    /// Save prefix caching on/off (true/false)
+    #[arg(long)]
+    pub prefix_cache: Option<bool>,
+    /// Save speculative decoding: auto (recommended), mtp, or off
+    #[arg(long, value_parser = ["auto", "mtp", "off"])]
+    pub speculative: Option<String>,
+    /// Save the MTP depth (1..=3) used when MTP is active
+    #[arg(long)]
+    pub mtp_depth: Option<usize>,
+    /// Save the default output token limit
+    #[arg(long)]
+    pub max_tokens: Option<usize>,
+    /// Save the default sampling temperature (0..=2)
+    #[arg(long)]
+    pub temperature: Option<f32>,
+    /// Save the default nucleus top-p (0..=1)
+    #[arg(long)]
+    pub top_p: Option<f32>,
+    /// Muse: save the default top-k (0 = off)
+    #[arg(long)]
+    pub top_k: Option<usize>,
+    /// Muse: save the default reasoning effort (low, medium, high, xhigh)
+    #[arg(long)]
+    pub reasoning_effort: Option<String>,
+    /// Muse: save the DFlash2 draft block size (2..=16)
+    #[arg(long)]
+    pub draft_block: Option<usize>,
+    /// Save the GPU/RAM budget in GiB for hot MoE experts
+    #[arg(long)]
+    pub expert_cache_gb: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -272,8 +358,237 @@ pub fn lookup_model(name: &str) -> Option<&'static ModelSpec> {
     }
 }
 
-fn default_prefix_cache() -> bool {
-    true
+/// Per-model settings, saved under `"models": { "<id>": { ... } }` in the config file.
+///
+/// Every field is optional. A value is resolved, first match wins, from:
+/// command-line flags → environment variables → this saved profile → `builtin_profile(id)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_slots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_cache: Option<bool>,
+    /// `auto` (recommended drafter / MTP for the model), `mtp`, or `off`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speculative: Option<String>,
+    /// MTP depth (1..=3) used whenever MTP drafting is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_depth: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    /// Muse only: default top-k (0 = off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<usize>,
+    /// Muse only: default reasoning effort (low, medium, high, xhigh).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Muse only: DFlash2 draft block size (2..=16).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_block: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expert_cache_gb: Option<f64>,
+}
+
+impl ModelProfile {
+    /// Field-wise `self.or(fallback)`: keeps every value set here, fills the rest from `fallback`.
+    pub fn or(&self, fallback: &ModelProfile) -> ModelProfile {
+        ModelProfile {
+            max_context: self.max_context.or(fallback.max_context),
+            max_slots: self.max_slots.or(fallback.max_slots),
+            prefix_cache: self.prefix_cache.or(fallback.prefix_cache),
+            speculative: self.speculative.clone().or_else(|| fallback.speculative.clone()),
+            mtp_depth: self.mtp_depth.or(fallback.mtp_depth),
+            max_tokens: self.max_tokens.or(fallback.max_tokens),
+            temperature: self.temperature.or(fallback.temperature),
+            top_p: self.top_p.or(fallback.top_p),
+            top_k: self.top_k.or(fallback.top_k),
+            reasoning_effort: self.reasoning_effort.clone().or_else(|| fallback.reasoning_effort.clone()),
+            draft_block: self.draft_block.or(fallback.draft_block),
+            expert_cache_gb: self.expert_cache_gb.or(fallback.expert_cache_gb),
+        }
+    }
+
+    /// Settings taken from environment variables (`MAX_CONTEXT`, `TEMPERATURE`, `MUSE_REASONING_EFFORT`, ...).
+    pub fn from_env(model_id: &str) -> ModelProfile {
+        let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let num = |k: &str| env(k).and_then(|v| v.parse::<usize>().ok());
+        let float = |k: &str| env(k).and_then(|v| v.parse::<f32>().ok());
+        let mtp = num("MTP");
+        let mut p = ModelProfile {
+            max_context: num("MAX_CONTEXT"),
+            max_slots: num("MAX_SLOTS"),
+            prefix_cache: env("TORTOISE_PREFIX_CACHE").map(|v| v != "0" && !v.eq_ignore_ascii_case("false")),
+            speculative: mtp.map(|k| if k == 0 { "off" } else { "mtp" }.to_string()),
+            mtp_depth: mtp.filter(|&k| k > 0).map(|k| k.min(3)),
+            max_tokens: num("MAX_TOKENS"),
+            temperature: float("TEMPERATURE"),
+            top_p: float("TOP_P"),
+            expert_cache_gb: env("EXPERT_CACHE_GB").and_then(|v| v.parse::<f64>().ok()),
+            ..Default::default()
+        };
+        if model_id == "muse" {
+            p.top_k = num("MUSE_TOP_K");
+            p.reasoning_effort = env("MUSE_REASONING_EFFORT");
+            p.draft_block = num("MUSE_DRAFT_BLOCK");
+            if env("MUSE_NO_DRAFT").as_deref() == Some("1") {
+                p.speculative = Some("off".to_string());
+            }
+        }
+        p
+    }
+
+    /// Checks ranges, and that Muse-only settings are not set for other models.
+    pub fn validate(&self, model_id: &str) -> Result<()> {
+        let is_muse = model_id == "muse";
+        if !is_muse {
+            for (name, set) in [
+                ("top_k", self.top_k.is_some()),
+                ("reasoning_effort", self.reasoning_effort.is_some()),
+                ("draft_block", self.draft_block.is_some()),
+            ] {
+                if set {
+                    bail!("`{name}` only applies to muse, not {model_id}");
+                }
+            }
+        }
+        if let Some(c) = self.max_context {
+            if c < 4096 {
+                bail!("max_context must be at least 4096 (got {c})");
+            }
+        }
+        if let Some(s) = self.max_slots {
+            if is_muse && s != 1 {
+                bail!("muse serves one request at a time: max_slots must be 1 (got {s})");
+            }
+            if !(1..=8).contains(&s) {
+                bail!("max_slots must be 1..=8 (got {s})");
+            }
+        }
+        if let Some(s) = self.speculative.as_deref() {
+            if !matches!(s, "auto" | "mtp" | "off") {
+                bail!("speculative must be auto, mtp, or off (got {s:?})");
+            }
+            if is_muse && s == "mtp" {
+                bail!("muse has no MTP head: speculative must be auto (DFlash2) or off");
+            }
+        }
+        if let Some(k) = self.mtp_depth {
+            if !(1..=3).contains(&k) {
+                bail!("mtp_depth must be 1..=3 (got {k})");
+            }
+        }
+        if self.max_tokens == Some(0) {
+            bail!("max_tokens must be at least 1");
+        }
+        if let Some(t) = self.temperature {
+            if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                bail!("temperature must be 0..=2 (got {t})");
+            }
+        }
+        if let Some(p) = self.top_p {
+            if !p.is_finite() || p <= 0.0 || p > 1.0 {
+                bail!("top_p must be in (0, 1] (got {p})");
+            }
+        }
+        if let Some(e) = self.reasoning_effort.as_deref() {
+            if !matches!(e, "low" | "medium" | "high" | "xhigh") {
+                bail!("reasoning_effort must be low, medium, high, or xhigh (got {e:?})");
+            }
+        }
+        if let Some(b) = self.draft_block {
+            if !(2..=16).contains(&b) {
+                bail!("draft_block must be 2..=16 (got {b})");
+            }
+        }
+        if let Some(g) = self.expert_cache_gb {
+            if !g.is_finite() || g <= 0.0 {
+                bail!("expert_cache_gb must be positive (got {g})");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Built-in defaults for a model id (what `tortoise config <model> --reset` restores).
+pub fn builtin_profile(model_id: &str) -> ModelProfile {
+    let chat = ModelProfile {
+        speculative: Some("auto".to_string()),
+        max_tokens: Some(crate::gen_defaults::DEFAULT_MAX_TOKENS),
+        temperature: Some(crate::gen_defaults::DEFAULT_TEMPERATURE),
+        top_p: Some(crate::gen_defaults::DEFAULT_TOP_P),
+        ..Default::default()
+    };
+    match model_id {
+        "muse" => ModelProfile {
+            max_context: Some(131_072),
+            max_slots: Some(1),
+            top_k: Some(crate::muse_api::MUSE_DEFAULT_TOP_K),
+            reasoning_effort: Some("xhigh".to_string()),
+            draft_block: Some(16),
+            ..chat
+        },
+        "nemochonk" => ModelProfile {
+            max_context: Some(1_048_576),
+            max_slots: Some(4),
+            prefix_cache: Some(true),
+            mtp_depth: Some(2),
+            ..chat
+        },
+        "flash-next" => ModelProfile {
+            max_context: Some(270_336),
+            max_slots: Some(8),
+            prefix_cache: Some(true),
+            mtp_depth: Some(3),
+            ..chat
+        },
+        // Nemotron Decision is a classifier: no chat generation settings.
+        "decision" => ModelProfile::default(),
+        _ => ModelProfile {
+            max_context: Some(270_336),
+            max_slots: Some(8),
+            prefix_cache: Some(true),
+            mtp_depth: Some(1),
+            ..chat
+        },
+    }
+}
+
+/// Explicit per-launch choices from `tortoise run` / `tortoise <model>` flags (never saved).
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    pub profile: ModelProfile,
+    pub no_draft: bool,
+    pub no_suffix: bool,
+}
+
+impl Overrides {
+    pub fn from_run_args(ra: &RunArgs) -> Self {
+        Self {
+            profile: ModelProfile {
+                max_context: ra.max_context,
+                max_slots: ra.max_slots,
+                prefix_cache: ra.no_prefix_cache.then_some(false),
+                speculative: ra.mtp.map(|k| if k == 0 { "off" } else { "mtp" }.to_string()),
+                mtp_depth: ra.mtp.filter(|&k| k > 0).map(|k| k.min(3)),
+                max_tokens: ra.max_tokens,
+                temperature: ra.temperature,
+                top_p: ra.top_p,
+                top_k: ra.top_k,
+                reasoning_effort: ra.reasoning_effort.clone(),
+                draft_block: ra.draft_block,
+                expert_cache_gb: ra.expert_cache_gb,
+            },
+            no_draft: ra.no_draft,
+            no_suffix: ra.no_suffix,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,86 +598,100 @@ pub struct UserConfig {
     pub host: String,
     pub port: u16,
     #[serde(default)]
-    pub max_context: Option<usize>,
-    #[serde(default)]
-    pub max_slots: Option<usize>,
-    #[serde(default = "default_prefix_cache")]
-    pub prefix_cache: bool,
-    /// Speculative decoding: None = recommended per model, "mtp" = built-in MTP, "off" = none.
-    #[serde(default)]
-    pub spec_mode: Option<String>,
-    /// MTP depth (1..=3) when `spec_mode == "mtp"`; None = model default.
-    #[serde(default)]
-    pub mtp_depth: Option<usize>,
-    /// Default output token limit; None = 4096.
-    #[serde(default)]
-    pub max_tokens: Option<usize>,
-    /// Default sampling temperature; None = 0.7.
-    #[serde(default)]
-    pub temperature: Option<f32>,
-    #[serde(default)]
     pub setup_completed: bool,
+    /// Saved settings per model id (`qwen4`, `flash-next`, `nemochonk`, `muse`, `decision`).
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<String, ModelProfile>,
+    // Pre-profile global settings: read from old config files, moved into the profile of
+    // `last_model` by `migrate_legacy`, never written back.
+    #[serde(default, skip_serializing)]
+    max_context: Option<usize>,
+    #[serde(default, skip_serializing)]
+    max_slots: Option<usize>,
+    #[serde(default, skip_serializing)]
+    prefix_cache: Option<bool>,
+    #[serde(default, skip_serializing)]
+    spec_mode: Option<String>,
+    #[serde(default, skip_serializing)]
+    mtp_depth: Option<usize>,
+    #[serde(default, skip_serializing)]
+    max_tokens: Option<usize>,
+    #[serde(default, skip_serializing)]
+    temperature: Option<f32>,
 }
 
-/// Generation preferences that shape `ServeArgs` (speculative decoding, output limit, temperature).
-#[derive(Debug, Clone, Default)]
-pub struct GenPrefs {
-    pub spec_mode: Option<String>,
-    pub mtp_depth: Option<usize>,
-    pub max_tokens: Option<usize>,
-    pub temperature: Option<f32>,
-    pub top_p: Option<f32>,
-    pub no_draft: bool,
-    pub no_suffix: bool,
-    /// When true (explicit CLI flags via `tortoise run`), fields take precedence over env vars.
-    /// When false (saved `UserConfig` in guided mode), env vars take precedence over saved prefs.
-    pub from_cli: bool,
-}
-
-impl GenPrefs {
-    pub fn from_config(cfg: &UserConfig) -> Self {
-        Self {
-            spec_mode: cfg.spec_mode.clone(),
-            mtp_depth: cfg.mtp_depth,
-            max_tokens: cfg.max_tokens,
-            temperature: cfg.temperature,
-            top_p: None,
-            no_draft: false,
-            no_suffix: false,
-            from_cli: false,
+impl UserConfig {
+    /// Moves pre-profile global settings into the profile of the model they were used with.
+    fn migrate_legacy(&mut self) {
+        let mut legacy = ModelProfile {
+            max_context: self.max_context.take(),
+            max_slots: self.max_slots.take(),
+            prefix_cache: self.prefix_cache.take(),
+            speculative: self.spec_mode.take(),
+            mtp_depth: self.mtp_depth.take(),
+            max_tokens: self.max_tokens.take(),
+            temperature: self.temperature.take(),
+            ..Default::default()
+        };
+        if legacy == ModelProfile::default() {
+            return;
         }
+        let id = self
+            .last_model
+            .as_deref()
+            .and_then(lookup_model)
+            .map(|s| s.id)
+            .unwrap_or("qwen4");
+        let builtin = builtin_profile(id);
+        // Drop values the model does not use (e.g. slots on muse, context on decision).
+        if builtin.max_context.is_none() { legacy.max_context = None; }
+        if builtin.max_slots.is_none() || id == "muse" { legacy.max_slots = None; }
+        if builtin.prefix_cache.is_none() { legacy.prefix_cache = None; }
+        if builtin.max_tokens.is_none() {
+            legacy.speculative = None;
+            legacy.mtp_depth = None;
+            legacy.max_tokens = None;
+            legacy.temperature = None;
+        }
+        if id == "muse" && legacy.speculative.as_deref() == Some("mtp") { legacy.speculative = None; }
+        let entry = self.models.entry(id.to_string()).or_default();
+        *entry = entry.or(&legacy);
     }
 
-    pub fn from_run_args(ra: &RunArgs) -> Self {
-        Self {
-            spec_mode: ra.mtp.map(|k| if k == 0 { "off".to_string() } else { "mtp".to_string() }),
-            mtp_depth: ra.mtp.filter(|&k| k > 0),
-            max_tokens: ra.max_tokens,
-            temperature: ra.temperature,
-            top_p: ra.top_p,
-            no_draft: ra.no_draft,
-            no_suffix: ra.no_suffix,
-            from_cli: true,
-        }
+    /// The saved profile for a model (empty when nothing is saved).
+    pub fn saved_profile(&self, model_id: &str) -> ModelProfile {
+        self.models.get(model_id).cloned().unwrap_or_default()
+    }
+
+    /// Saved profile filled up with built-in defaults (env vars and flags not applied).
+    pub fn effective_profile(&self, model_id: &str) -> ModelProfile {
+        self.saved_profile(model_id).or(&builtin_profile(model_id))
+    }
+
+    /// Writes the built-in defaults into a model's profile where nothing is saved yet,
+    /// so the config file shows every setting that can be changed.
+    pub fn fill_profile_defaults(&mut self, model_id: &str) {
+        let filled = self.effective_profile(model_id);
+        self.models.insert(model_id.to_string(), filled);
     }
 }
 
-/// Setup step: show recommended generation settings, let the user keep or change them.
+/// Setup step: show the model's generation settings, let the user keep or change them.
 fn ask_generation_settings(
     prompter: &mut Prompter,
     st: &Style,
-    cfg: &mut UserConfig,
+    profile: &mut ModelProfile,
     model_id: &str,
     total_steps: usize,
 ) -> Result<()> {
-    let cur_max = cfg.max_tokens.unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS);
-    let cur_temp = cfg.temperature.unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE);
+    let cur_max = profile.max_tokens.unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS);
+    let cur_temp = profile.temperature.unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE);
     println!();
     println!("  {}  {}", st.bold("Generation"), st.dim(&format!("(5/{total_steps})")));
     println!(
         "    {:<22} {}",
         "Speculative decoding",
-        spec_label_for(model_id, cfg.spec_mode.as_deref(), cfg.mtp_depth)
+        spec_label_for(model_id, profile.speculative.as_deref(), profile.mtp_depth)
     );
     println!(
         "    {:<22} {} {}",
@@ -376,30 +705,38 @@ fn ask_generation_settings(
         cur_temp,
         st.dim("(0 = deterministic; requests can override)")
     );
+    if model_id == "muse" {
+        println!(
+            "    {:<22} {} {}",
+            "Reasoning effort",
+            profile.reasoning_effort.as_deref().unwrap_or("xhigh"),
+            st.dim("(low, medium, high, xhigh; requests can override)")
+        );
+    }
     if prompter.yes_no("  Keep these?", true)? {
         return Ok(());
     }
 
-    // Speculative decoding
+    // Speculative decoding: (label, detail, speculative, mtp depth or None = keep)
     println!();
     println!("  {}", st.bold("Speculative decoding"));
-    let options: Vec<(&str, &str, Option<&str>, Option<usize>)> = if model_id == "muse" {
+    let options: Vec<(&str, &str, &str, Option<usize>)> = if model_id == "muse" {
         vec![
-            ("DFlash2 (default)", "16-token block drafter, fastest", None, None),
-            ("Off", "plain decoding", Some("off"), None),
+            ("DFlash2 (default)", "16-token block drafter, fastest", "auto", None),
+            ("Off", "plain decoding", "off", None),
         ]
     } else if model_id == "nemochonk" {
         vec![
-            ("MTP-2 (default)", "balanced speed for 1–2 users", None, None),
-            ("MTP-3", "fastest for a single user", Some("mtp"), Some(3)),
-            ("MTP-1", "lighter drafting", Some("mtp"), Some(1)),
-            ("Off", "plain decoding", Some("off"), None),
+            ("MTP-2 (default)", "balanced speed for 1–2 users", "auto", Some(2)),
+            ("MTP-3", "fastest for a single user", "mtp", Some(3)),
+            ("MTP-1", "lighter drafting", "mtp", Some(1)),
+            ("Off", "plain decoding", "off", None),
         ]
     } else {
         vec![
-            ("DFlash2 + Suffix (default)", "fastest; uses the small drafter model", None, None),
-            ("MTP + Suffix", "built-in, no drafter download", Some("mtp"), None),
-            ("Off", "plain decoding", Some("off"), None),
+            ("DFlash2 + Suffix (default)", "fastest; uses the small drafter model", "auto", None),
+            ("MTP + Suffix", "built-in, no drafter download", "mtp", None),
+            ("Off", "plain decoding", "off", None),
         ]
     };
     for (i, (label, detail, _, _)) in options.iter().enumerate() {
@@ -412,27 +749,38 @@ fn ask_generation_settings(
         .ok()
         .filter(|&i| i >= 1 && i <= options.len())
         .unwrap_or(1);
-    cfg.spec_mode = options[idx - 1].2.map(str::to_string);
-    cfg.mtp_depth = options[idx - 1].3;
+    profile.speculative = Some(options[idx - 1].2.to_string());
+    if let Some(k) = options[idx - 1].3 {
+        profile.mtp_depth = Some(k);
+    }
 
     // Output limit
     let def_max = cur_max.to_string();
     let max_raw = prompter.ask(&format!("  Output limit in tokens [{def_max}]:"), &def_max)?;
-    cfg.max_tokens = match max_raw.trim().replace(['_', ','], "").parse::<usize>() {
-        Ok(n) if n >= 1 && n != crate::gen_defaults::DEFAULT_MAX_TOKENS => Some(n),
-        Ok(n) if n == crate::gen_defaults::DEFAULT_MAX_TOKENS => None,
-        _ => cfg.max_tokens,
-    };
+    if let Ok(n) = max_raw.trim().replace(['_', ','], "").parse::<usize>() {
+        if n >= 1 {
+            profile.max_tokens = Some(n);
+        }
+    }
 
     // Temperature
     let def_temp = cur_temp.to_string();
     let temp_raw = prompter.ask(&format!("  Temperature 0–2 [{def_temp}]:"), &def_temp)?;
-    cfg.temperature = match temp_raw.trim().replace(',', ".").parse::<f32>() {
-        Ok(t) if t.is_finite() && (0.0..=2.0).contains(&t) => {
-            if (t - crate::gen_defaults::DEFAULT_TEMPERATURE).abs() < 1e-6 { None } else { Some(t) }
+    if let Ok(t) = temp_raw.trim().replace(',', ".").parse::<f32>() {
+        if t.is_finite() && (0.0..=2.0).contains(&t) {
+            profile.temperature = Some(t);
         }
-        _ => cfg.temperature,
-    };
+    }
+
+    // Reasoning effort (Muse)
+    if model_id == "muse" {
+        let def_eff = profile.reasoning_effort.clone().unwrap_or_else(|| "xhigh".to_string());
+        let eff_raw = prompter.ask(&format!("  Reasoning effort low/medium/high/xhigh [{def_eff}]:"), &def_eff)?;
+        let eff = eff_raw.trim().to_ascii_lowercase();
+        if matches!(eff.as_str(), "low" | "medium" | "high" | "xhigh") {
+            profile.reasoning_effort = Some(eff);
+        }
+    }
     Ok(())
 }
 
@@ -452,6 +800,34 @@ fn spec_label_for(model_id: &str, spec_mode: Option<&str>, mtp_depth: Option<usi
     }
 }
 
+/// One-line summary of a model's settings for the guided launcher.
+fn profile_summary(model_id: &str, p: &ModelProfile) -> String {
+    if model_id == "decision" {
+        return "classifier (/v1/systemone, /v1/decisions)".to_string();
+    }
+    let mut parts = Vec::new();
+    if let Some(c) = p.max_context {
+        parts.push(format!("{}K ctx", c / 1024));
+    }
+    if let Some(s) = p.max_slots {
+        parts.push(format!("{s} slot{}", if s == 1 { "" } else { "s" }));
+    }
+    if let Some(pc) = p.prefix_cache {
+        parts.push(if pc { "prefix cache on" } else { "prefix cache off" }.to_string());
+    }
+    parts.push(spec_label_for(model_id, p.speculative.as_deref(), p.mtp_depth));
+    if let Some(m) = p.max_tokens {
+        parts.push(format!("{m} max tok"));
+    }
+    if let Some(t) = p.temperature {
+        parts.push(format!("temp {t}"));
+    }
+    if let Some(e) = p.reasoning_effort.as_deref() {
+        parts.push(format!("effort {e}"));
+    }
+    parts.join(" · ")
+}
+
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
@@ -459,14 +835,15 @@ impl Default for UserConfig {
             last_model: None,
             host: "0.0.0.0".to_string(),
             port: 8089,
+            setup_completed: false,
+            models: Default::default(),
             max_context: None,
             max_slots: None,
-            prefix_cache: true,
+            prefix_cache: None,
             spec_mode: None,
             mtp_depth: None,
             max_tokens: None,
             temperature: None,
-            setup_completed: false,
         }
     }
 }
@@ -486,7 +863,22 @@ pub fn default_models_dir() -> PathBuf {
     home_dir().join("models")
 }
 
+static CONFIG_PATH_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Use `path` as the config file for this process (`--config` / `TORTOISE_CONFIG`).
+pub fn set_config_path(path: &Path) {
+    let _ = CONFIG_PATH_OVERRIDE.set(expand_tilde(&path.to_string_lossy()));
+}
+
 pub fn config_path() -> PathBuf {
+    if let Some(p) = CONFIG_PATH_OVERRIDE.get() {
+        return p.clone();
+    }
+    if let Ok(p) = std::env::var("TORTOISE_CONFIG") {
+        if !p.trim().is_empty() {
+            return expand_tilde(&p);
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         if !xdg.trim().is_empty() {
             return PathBuf::from(xdg).join("tortoise").join("config.json");
@@ -495,28 +887,51 @@ pub fn config_path() -> PathBuf {
     home_dir().join(".config").join("tortoise").join("config.json")
 }
 
-pub fn load_config() -> UserConfig {
+/// Loads the config file (defaults when it does not exist). A file that exists but cannot be
+/// parsed is an error, so a hand-edited typo is reported instead of silently overwritten.
+pub fn load_config() -> Result<UserConfig> {
     let path = config_path();
-    if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(mut cfg) = serde_json::from_str::<UserConfig>(&text) {
-            if let Ok(env_dir) = std::env::var("MODELS_DIR") {
-                if !env_dir.trim().is_empty() {
-                    cfg.models_dir = expand_tilde(&env_dir);
-                }
-            }
-            return cfg;
+    let mut cfg = match fs::read_to_string(&path) {
+        Ok(text) => parse_config(&text)
+            .with_context(|| format!("invalid config file {}", display_path(&path)))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => UserConfig::default(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", display_path(&path))),
+    };
+    if let Ok(env_dir) = std::env::var("MODELS_DIR") {
+        if !env_dir.trim().is_empty() {
+            cfg.models_dir = expand_tilde(&env_dir);
         }
     }
-    UserConfig::default()
+    Ok(cfg)
+}
+
+/// Parses config JSON, migrates pre-profile settings, and validates every saved profile.
+pub fn parse_config(text: &str) -> Result<UserConfig> {
+    let mut cfg: UserConfig = serde_json::from_str(text)?;
+    cfg.models_dir = expand_tilde(&cfg.models_dir.to_string_lossy());
+    cfg.migrate_legacy();
+    for (id, profile) in &cfg.models {
+        let spec = lookup_model(id).with_context(|| {
+            format!("unknown model \"{id}\" under \"models\" (use qwen4, flash-next, nemochonk, muse, or decision)")
+        })?;
+        if spec.id != id {
+            bail!("use the model id \"{}\" instead of \"{id}\" under \"models\"", spec.id);
+        }
+        profile.validate(id).with_context(|| format!("in \"models\".\"{id}\""))?;
+    }
+    Ok(cfg)
 }
 
 pub fn save_config(cfg: &UserConfig) -> Result<()> {
     let path = config_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
     let json = serde_json::to_string_pretty(cfg)?;
-    fs::write(&path, format!("{json}\n"))?;
+    fs::write(&path, format!("{json}\n"))
+        .with_context(|| format!("cannot write {}", display_path(&path)))?;
     Ok(())
 }
 
@@ -917,21 +1332,44 @@ fn download_repo(
     Ok(())
 }
 
+/// Which catalog model a weights folder holds (decides its profile and built-in defaults).
+pub fn detect_model_id(model_dir: &Path) -> &'static str {
+    if crate::arch::muse::MuseConfig::is_muse_dir(model_dir) {
+        "muse"
+    } else if crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(model_dir) {
+        "nemochonk"
+    } else if crate::arch::decision::is_decision_model(model_dir) {
+        "decision"
+    } else if fs::read_to_string(model_dir.join("config.json"))
+        .unwrap_or_default()
+        .contains("\"qwen4_exp\"")
+    {
+        "flash-next"
+    } else {
+        "qwen4"
+    }
+}
+
+/// The settings a launch uses: flags → env vars → saved profile → built-in defaults.
+pub fn resolve_profile(cfg: &UserConfig, model_id: &str, ov: &Overrides) -> Result<ModelProfile> {
+    ov.profile
+        .validate(model_id)
+        .context("invalid command-line flag")?;
+    let env = ModelProfile::from_env(model_id);
+    env.validate(model_id).context("invalid environment variable")?;
+    let eff = ov.profile.or(&env).or(&cfg.effective_profile(model_id));
+    eff.validate(model_id)?;
+    Ok(eff)
+}
+
 pub fn build_serve_args_for_dir(
     model_dir: PathBuf,
     models_dir: &Path,
     host: String,
     port: u16,
-    max_context_override: Option<usize>,
-    max_slots_override: Option<usize>,
-    expert_cache_gb: Option<f64>,
-    gen: &GenPrefs,
+    cfg: &UserConfig,
+    ov: &Overrides,
 ) -> Result<ServeArgs> {
-    let spec_off = gen.spec_mode.as_deref() == Some("off");
-    let spec_mtp = gen.spec_mode.as_deref() == Some("mtp");
-    let no_draft = gen.no_draft || spec_off || spec_mtp;
-    let no_suffix = gen.no_suffix || spec_off;
-    let cfg_path = model_dir.join("config.json");
     if !has_model_manifest(&model_dir) || model_dir.join(".tortoise-downloading").exists() {
         bail!(
             "Model not found (or download unfinished) in: {}\nRun `tortoise` to download and start a model.",
@@ -939,136 +1377,59 @@ pub fn build_serve_args_for_dir(
         );
     }
 
-    let cfg_text = fs::read_to_string(&cfg_path).unwrap_or_default();
-    let is_flash_next = cfg_text.contains("\"qwen4_exp\"");
-    let is_nemochonk = crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&model_dir);
-    let is_muse = crate::arch::muse::MuseConfig::is_muse_dir(&model_dir);
-
+    let model_id = detect_model_id(&model_dir);
+    let is_muse = model_id == "muse";
+    let p = resolve_profile(cfg, model_id, ov)?;
     let env_opt = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
 
-    let (
-        max_context,
-        max_slots,
-        dense_dtype,
-        hc_dtype,
-        lm_head_dtype,
-        default_draft_folder,
-        default_draft_repo,
-        default_mtp,
-    ) = if is_muse {
-        (
-            max_context_override
-                .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
-                .unwrap_or(131_072),
-            1,
-            "nvfp4".to_string(),
-            "nvfp4".to_string(),
-            "nvfp4".to_string(),
-            MODEL_CATALOG[4].draft_folder_name,
-            MODEL_CATALOG[4].draft_hf_repo,
-            0usize,
-        )
-    } else if is_nemochonk {
-        (
-            max_context_override
-                .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
-                .unwrap_or(1_048_576),
-            max_slots_override
-                .or_else(|| env_opt("MAX_SLOTS").and_then(|v| v.parse().ok()))
-                .unwrap_or(4),
+    // Fixed per-architecture choices (precision, drafter, fallback context/slots).
+    let (dense_dtype, hc_dtype, lm_head_dtype, draft_spec, fallback_ctx, fallback_slots) = match model_id {
+        "muse" => ("nvfp4".to_string(), "nvfp4".to_string(), "nvfp4".to_string(), lookup_model("muse"), 131_072, 1),
+        "nemochonk" => (
             env_opt("DENSE_DTYPE").unwrap_or_else(|| "fp8".to_string()),
             env_opt("HC_DTYPE").unwrap_or_else(|| "fp8".to_string()),
             env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
-            "",
-            "",
-            2usize,
-        )
-    } else if is_flash_next {
-            (
-                max_context_override
-                    .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
-                    .unwrap_or(270336),
-                max_slots_override
-                    .or_else(|| env_opt("MAX_SLOTS").and_then(|v| v.parse().ok()))
-                    .unwrap_or(8),
-                env_opt("DENSE_DTYPE").unwrap_or_else(|| "dual".to_string()),
-                env_opt("HC_DTYPE").unwrap_or_else(|| "dual".to_string()),
-                env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
-                MODEL_CATALOG[1].draft_folder_name,
-                MODEL_CATALOG[1].draft_hf_repo,
-                3usize,
-            )
-        } else {
-            (
-                max_context_override
-                    .or_else(|| env_opt("MAX_CONTEXT").and_then(|v| v.parse().ok()))
-                    .unwrap_or(270336),
-                max_slots_override
-                    .or_else(|| env_opt("MAX_SLOTS").and_then(|v| v.parse().ok()))
-                    .unwrap_or(8),
-                env_opt("DENSE_DTYPE").unwrap_or_else(|| "dual".to_string()),
-                env_opt("HC_DTYPE").unwrap_or_else(|| "dual".to_string()),
-                env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
-                MODEL_CATALOG[0].draft_folder_name,
-                MODEL_CATALOG[0].draft_hf_repo,
-                1usize,
-            )
-        };
-
-    // Precedence: explicit CLI flags > env vars > saved config > model defaults.
-    let gen_mtp = if spec_off {
-        Some(0)
-    } else if spec_mtp {
-        Some(gen.mtp_depth.unwrap_or(default_mtp))
-    } else {
-        None
-    };
-    let env_mtp = env_opt("MTP").and_then(|v| v.parse::<usize>().ok());
-    let explicit_mtp = if gen.from_cli {
-        gen_mtp.or(env_mtp)
-    } else {
-        env_mtp.or(gen_mtp)
-    }
-    .map(|k| k.min(3));
-    let draft_dir_candidate = env_opt("DRAFT_DIR")
-        .map(|s| expand_tilde(&s))
-        .unwrap_or_else(|| {
-            resolve_model_folder(models_dir, default_draft_folder, Some(default_draft_repo))
-        });
-
-    let use_draft = !no_draft
-        && !default_draft_repo.is_empty()
-        && explicit_mtp.is_none()
-        && model_status(&draft_dir_candidate) == DownloadStatus::Ready;
-
-    let draft_dir = if use_draft {
-        Some(draft_dir_candidate)
-    } else {
-        None
+            None,
+            1_048_576,
+            4,
+        ),
+        _ => (
+            env_opt("DENSE_DTYPE").unwrap_or_else(|| "dual".to_string()),
+            env_opt("HC_DTYPE").unwrap_or_else(|| "dual".to_string()),
+            env_opt("LM_HEAD_DTYPE").unwrap_or_else(|| "q2bf16".to_string()),
+            lookup_model(if model_id == "flash-next" { "flash-next" } else { "qwen4" }),
+            270_336,
+            8,
+        ),
     };
 
-    let draft_k = env_opt("DRAFT_K")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3);
-    let mtp = if draft_dir.is_some() {
-        0
-    } else {
-        explicit_mtp.unwrap_or(default_mtp)
-    };
+    let speculative = p.speculative.as_deref().unwrap_or("auto");
+    let spec_off = speculative == "off";
+    let spec_mtp = speculative == "mtp";
+    let no_draft = ov.no_draft || spec_off || spec_mtp;
+    let no_suffix = ov.no_suffix || spec_off;
+    // Muse has no MTP head: 0 tells it "no drafter" when DFlash2 is off.
+    let mtp_depth = if is_muse { 0 } else { p.mtp_depth.unwrap_or(1).clamp(1, 3) };
+
+    let draft_dir = draft_spec.filter(|s| !s.draft_hf_repo.is_empty()).and_then(|s| {
+        let candidate = env_opt("DRAFT_DIR")
+            .map(|d| expand_tilde(&d))
+            .unwrap_or_else(|| resolve_model_folder(models_dir, s.draft_folder_name, Some(s.draft_hf_repo)));
+        (!no_draft && model_status(&candidate) == DownloadStatus::Ready).then_some(candidate)
+    });
+    let mtp = if draft_dir.is_some() || spec_off { 0 } else { mtp_depth };
     let suffix = !no_suffix && env_opt("SUFFIX").map(|v| v != "0").unwrap_or(true);
-    let expert_cache_gb = expert_cache_gb
-        .or_else(|| env_opt("EXPERT_CACHE_GB").and_then(|v| v.parse().ok()));
 
     Ok(ServeArgs {
         model_dir,
         draft_dir,
-        draft_k,
+        draft_k: env_opt("DRAFT_K").and_then(|v| v.parse().ok()).unwrap_or(3),
         mtp: Some(mtp),
         suffix,
         host,
         port,
-        max_context,
-        max_slots,
+        max_context: p.max_context.unwrap_or(fallback_ctx),
+        max_slots: if is_muse { 1 } else { p.max_slots.unwrap_or(fallback_slots) },
         max_stored_responses: 32,
         prefill_chunk_busy: 2048,
         prefill_share: 1.0,
@@ -1079,24 +1440,16 @@ pub fn build_serve_args_for_dir(
         ple_dtype: env_opt("PLE_DTYPE").unwrap_or_else(|| "auto".to_string()),
         kv_dtype: env_opt("KV_DTYPE").unwrap_or_else(|| "fp8".to_string()),
         selftest_prefill: false,
-        expert_cache_gb,
+        expert_cache_gb: p.expert_cache_gb,
         print_config: false,
         no_tui: false,
-        temperature: {
-            let env_t = env_opt("TEMPERATURE").and_then(|v| v.parse().ok());
-            if gen.from_cli { gen.temperature.or(env_t) } else { env_t.or(gen.temperature) }
-                .unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE)
-        },
-        top_p: {
-            let env_p = env_opt("TOP_P").and_then(|v| v.parse().ok());
-            if gen.from_cli { gen.top_p.or(env_p) } else { env_p.or(gen.top_p) }
-                .unwrap_or(crate::gen_defaults::DEFAULT_TOP_P)
-        },
-        default_max_tokens: {
-            let env_m = env_opt("MAX_TOKENS").and_then(|v| v.parse().ok());
-            if gen.from_cli { gen.max_tokens.or(env_m) } else { env_m.or(gen.max_tokens) }
-                .unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS)
-        },
+        temperature: p.temperature.unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE),
+        top_p: p.top_p.unwrap_or(crate::gen_defaults::DEFAULT_TOP_P),
+        default_max_tokens: p.max_tokens.unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS),
+        top_k: p.top_k,
+        reasoning_effort: p.reasoning_effort.clone(),
+        draft_block: p.draft_block,
+        prefix_cache: p.prefix_cache,
     })
 }
 
@@ -1191,7 +1544,7 @@ pub fn print_ready_card(host: &str, port: u16, model_name: &str) {
 
 pub fn run_models_cmd(args: ModelsArgs) -> Result<()> {
     let st = Style::detect();
-    let cfg = load_config();
+    let cfg = load_config()?;
     let models_dir = args
         .models_dir
         .map(|p| expand_tilde(&p.to_string_lossy()))
@@ -1241,7 +1594,7 @@ pub fn run_models_cmd(args: ModelsArgs) -> Result<()> {
 
     println!(
         "  {}",
-        st.dim("Run `tortoise` for guided setup, or `tortoise run qwen4` to start.")
+        st.dim("Run `tortoise` for guided setup, or `tortoise qwen4` to start. `tortoise config <model>` shows its settings.")
     );
     println!();
     Ok(())
@@ -1249,7 +1602,7 @@ pub fn run_models_cmd(args: ModelsArgs) -> Result<()> {
 
 pub fn run_doctor_cmd() -> Result<()> {
     let st = Style::detect();
-    let cfg = load_config();
+    let cfg = load_config()?;
     let hw = detect_hardware();
 
     println!();
@@ -1371,57 +1724,174 @@ pub fn run_doctor_cmd() -> Result<()> {
     Ok(())
 }
 
-pub fn run_config_cmd(args: ConfigArgs) -> Result<()> {
-    if args.reset {
-        let path = config_path();
-        if path.is_file() {
-            fs::remove_file(&path)?;
-        }
-        println!("Reset configuration to defaults ({}).", display_path(&path));
-        return Ok(());
+/// (setting name, env var that overrides it, value) for every field of a profile.
+fn profile_rows(p: &ModelProfile) -> Vec<(&'static str, &'static str, Option<String>)> {
+    let s = |v: Option<String>| v;
+    vec![
+        ("max_context", "MAX_CONTEXT", s(p.max_context.map(|v| v.to_string()))),
+        ("max_slots", "MAX_SLOTS", s(p.max_slots.map(|v| v.to_string()))),
+        ("prefix_cache", "TORTOISE_PREFIX_CACHE", s(p.prefix_cache.map(|v| v.to_string()))),
+        ("speculative", "MTP", p.speculative.clone()),
+        ("mtp_depth", "MTP", s(p.mtp_depth.map(|v| v.to_string()))),
+        ("max_tokens", "MAX_TOKENS", s(p.max_tokens.map(|v| v.to_string()))),
+        ("temperature", "TEMPERATURE", s(p.temperature.map(|v| v.to_string()))),
+        ("top_p", "TOP_P", s(p.top_p.map(|v| v.to_string()))),
+        ("top_k", "MUSE_TOP_K", s(p.top_k.map(|v| v.to_string()))),
+        ("reasoning_effort", "MUSE_REASONING_EFFORT", p.reasoning_effort.clone()),
+        ("draft_block", "MUSE_DRAFT_BLOCK", s(p.draft_block.map(|v| v.to_string()))),
+        ("expert_cache_gb", "EXPERT_CACHE_GB", s(p.expert_cache_gb.map(|v| v.to_string()))),
+    ]
+}
+
+fn print_model_profile(cfg: &UserConfig, model_id: &str) {
+    let st = Style::detect();
+    let spec = lookup_model(model_id);
+    let rows_saved = profile_rows(&cfg.saved_profile(model_id));
+    let rows_builtin = profile_rows(&builtin_profile(model_id));
+    let rows_env = profile_rows(&ModelProfile::from_env(model_id));
+    let rows_eff = profile_rows(&cfg.effective_profile(model_id));
+    println!(
+        "{} profile ({}):",
+        spec.map(|s| s.display_name).unwrap_or(model_id),
+        display_path(&config_path())
+    );
+    let mut any = false;
+    for i in 0..rows_eff.len() {
+        let (name, env_name, value) = &rows_eff[i];
+        let Some(value) = value else { continue };
+        any = true;
+        let source = if rows_saved[i].2.is_some() {
+            if rows_saved[i].2 == rows_builtin[i].2 { "config (= default)" } else { "config" }
+        } else {
+            "default"
+        };
+        let env_note = match &rows_env[i].2 {
+            Some(v) => st.yellow(&format!("  ← {env_name}={v} overrides this at launch")),
+            None => String::new(),
+        };
+        println!("  {:<17} {:<10} {}{}", name, value, st.dim(&format!("({source})")), env_note);
     }
+    if !any {
+        println!("  {}", st.dim("(no settings: this model takes none)"));
+    }
+    println!();
+    println!(
+        "  {}",
+        st.dim(&format!(
+            "Change: tortoise config {model_id} --<setting> <value> · reset: tortoise config {model_id} --reset · one launch only: tortoise {model_id} --<setting> <value>"
+        ))
+    );
+}
 
-    let mut cfg = load_config();
+pub fn run_config_cmd(args: ConfigArgs) -> Result<()> {
+    let setters = ModelProfile {
+        max_context: args.max_context,
+        max_slots: args.max_slots,
+        prefix_cache: args.prefix_cache,
+        speculative: args.speculative.clone(),
+        mtp_depth: args.mtp_depth,
+        max_tokens: args.max_tokens,
+        temperature: args.temperature,
+        top_p: args.top_p,
+        top_k: args.top_k,
+        reasoning_effort: args.reasoning_effort.clone(),
+        draft_block: args.draft_block,
+        expert_cache_gb: args.expert_cache_gb,
+    };
+    let has_setters = setters != ModelProfile::default();
+    let path = config_path();
+
+    let Some(model) = args.model.as_deref() else {
+        if has_setters {
+            bail!("model settings need a model, e.g. `tortoise config muse --temperature 1.0`");
+        }
+        if args.reset {
+            if path.is_file() {
+                fs::remove_file(&path)?;
+            }
+            println!("Reset configuration to defaults ({}).", display_path(&path));
+            return Ok(());
+        }
+        let mut cfg = load_config()?;
+        if apply_global_config_args(&mut cfg, &args) {
+            save_config(&cfg)?;
+            println!("Updated {}.", display_path(&path));
+        }
+        println!("Current Tortoise configuration ({}):", display_path(&path));
+        println!("  models_dir: {}", display_path(&cfg.models_dir));
+        println!("  host:       {}", cfg.host);
+        println!("  port:       {}", cfg.port);
+        println!("  last_model: {}", cfg.last_model.as_deref().unwrap_or("(none)"));
+        if cfg.models.is_empty() {
+            println!("  profiles:   (none saved — every model uses its built-in defaults)");
+        } else {
+            let ids: Vec<&str> = cfg.models.keys().map(String::as_str).collect();
+            println!("  profiles:   {}", ids.join(", "));
+        }
+        println!();
+        println!("Show a model's settings with `tortoise config <model>` (e.g. `tortoise config muse`).");
+        return Ok(());
+    };
+
+    let spec = lookup_model(model).with_context(|| {
+        format!("unknown model '{model}'. Models: qwen4, flash-next, nemochonk, muse, decision")
+    })?;
+    let id = spec.id;
+    if args.reset && has_setters {
+        bail!("use either --reset or settings, not both");
+    }
+    let mut cfg = load_config()?;
+    let mut changed = apply_global_config_args(&mut cfg, &args);
+    if args.reset {
+        cfg.models.remove(id);
+        cfg.fill_profile_defaults(id);
+        changed = true;
+        println!("Reset {} to the built-in defaults.", spec.display_name);
+    } else if has_setters {
+        setters.validate(id)?;
+        let updated = setters.or(&cfg.effective_profile(id));
+        updated.validate(id)?;
+        cfg.models.insert(id.to_string(), updated);
+        changed = true;
+    }
+    if changed {
+        save_config(&cfg)?;
+        println!("Updated {}.", display_path(&path));
+        println!();
+    }
+    print_model_profile(&cfg, id);
+    Ok(())
+}
+
+/// Applies `--models-dir`, `--host`, `--port`; returns whether anything changed.
+fn apply_global_config_args(cfg: &mut UserConfig, args: &ConfigArgs) -> bool {
     let mut changed = false;
-
-    if let Some(dir) = args.models_dir {
+    if let Some(dir) = &args.models_dir {
         cfg.models_dir = expand_tilde(&dir.to_string_lossy());
         changed = true;
     }
-    if let Some(host) = args.host {
-        cfg.host = host;
+    if let Some(host) = &args.host {
+        cfg.host = host.clone();
         changed = true;
     }
     if let Some(port) = args.port {
         cfg.port = port;
         changed = true;
     }
-
     if changed {
         cfg.setup_completed = true;
-        save_config(&cfg)?;
-        println!("Updated {}.", display_path(&config_path()));
     }
-
-    println!("Current Tortoise configuration ({}):", display_path(&config_path()));
-    println!("  models_dir: {}", display_path(&cfg.models_dir));
-    println!("  host:       {}", cfg.host);
-    println!("  port:       {}", cfg.port);
-    println!(
-        "  last_model: {}",
-        cfg.last_model.as_deref().unwrap_or("(none)")
-    );
-    Ok(())
+    changed
 }
 
 pub fn run_pull_cmd(args: PullArgs) -> Result<()> {
     let spec = lookup_model(&args.model).ok_or_else(|| {
         anyhow::anyhow!(
-            "Unknown model '{}'. Supported models: qwen4, flash-next",
+            "Unknown model '{}'. Supported models: qwen4, flash-next, nemochonk, muse, decision",
             args.model
         )
     })?;
-    let cfg = load_config();
+    let cfg = load_config()?;
     let models_dir = args
         .models_dir
         .map(|p| expand_tilde(&p.to_string_lossy()))
@@ -1438,7 +1908,7 @@ pub fn run_pull_cmd(args: PullArgs) -> Result<()> {
         println!("{} is already downloaded at {}.", spec.display_name, display_path(&model_dir));
     }
 
-    if !args.no_draft {
+    if !args.no_draft && !spec.draft_hf_repo.is_empty() {
         let draft_dir =
             resolve_model_folder(&models_dir, spec.draft_folder_name, Some(spec.draft_hf_repo));
         if model_status(&draft_dir) != DownloadStatus::Ready {
@@ -1447,14 +1917,14 @@ pub fn run_pull_cmd(args: PullArgs) -> Result<()> {
     }
 
     println!();
-    println!("Done! Start it anytime with: tortoise run {}", spec.id);
+    println!("Done! Start it anytime with: tortoise {}", spec.id);
     Ok(())
 }
 
 /// Interactive walkthrough (`tortoise` with no args) or direct preset launch (`tortoise run ...`).
 /// Returns `Ok(Some(ServeArgs))` when ready to start the engine, or `Ok(None)` if user quit.
 pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeArgs>> {
-    let mut cfg = load_config();
+    let mut cfg = load_config()?;
     let env_host = std::env::var("HOST").ok().filter(|v| !v.trim().is_empty());
     let env_port = std::env::var("PORT")
         .ok()
@@ -1462,7 +1932,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     let env_model = std::env::var("MODEL").ok().filter(|v| !v.trim().is_empty());
     let env_model_dir = std::env::var("MODEL_DIR").ok().filter(|v| !v.trim().is_empty());
 
-    // Direct `tortoise run ...` or env-driven launch (e.g. `MODEL=qwen4 tortoise-start`)
+    // Direct `tortoise <model>` / `tortoise run ...` launch with the model's saved profile
     if let Some(ra) = run_args {
         let models_dir = ra
             .models_dir
@@ -1492,6 +1962,21 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         if let Some(spec) = spec_opt {
             if model_status(&model_dir) != DownloadStatus::Ready {
                 let mut prompter = if interactive { Prompter::open().ok() } else { None };
+                if let Some(p) = prompter.as_mut() {
+                    let ok = p.yes_no(
+                        &format!(
+                            "{} is not downloaded yet. Download it now (~{} GB) into {}?",
+                            spec.display_name,
+                            spec.disk_gb,
+                            display_path(&models_dir)
+                        ),
+                        true,
+                    )?;
+                    if !ok {
+                        println!("Not downloading. Run `tortoise pull {}` when you're ready.", spec.id);
+                        return Ok(None);
+                    }
+                }
                 let hf_bin = ensure_hf_cli(interactive, prompter.as_mut())?;
                 download_repo(
                     &hf_bin,
@@ -1499,7 +1984,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                     &model_dir,
                     &format!("~{} GB", spec.disk_gb),
                 )?;
-                if !ra.no_draft {
+                if !ra.no_draft && !spec.draft_hf_repo.is_empty() {
                     let draft_dir = resolve_model_folder(
                         &models_dir,
                         spec.draft_folder_name,
@@ -1520,13 +2005,12 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             cfg.host = host.clone();
             cfg.port = port;
             cfg.setup_completed = true;
-            let _ = save_config(&cfg);
-        }
-
-        if ra.no_prefix_cache {
-            unsafe { std::env::set_var("TORTOISE_PREFIX_CACHE", "0"); }
-        } else if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() && !cfg.prefix_cache {
-            unsafe { std::env::set_var("TORTOISE_PREFIX_CACHE", "0"); }
+            // Show this model's settings in the config file (only fills what is not saved yet;
+            // one-off command-line flags are never saved).
+            cfg.fill_profile_defaults(spec.id);
+            if let Err(e) = save_config(&cfg) {
+                eprintln!("Warning: could not save {}: {e:#}", display_path(&config_path()));
+            }
         }
 
         let serve = build_serve_args_for_dir(
@@ -1534,10 +2018,8 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             &models_dir,
             host,
             port,
-            ra.max_context,
-            ra.max_slots,
-            ra.expert_cache_gb,
-            &GenPrefs::from_run_args(&ra),
+            &cfg,
+            &Overrides::from_run_args(&ra),
         )?;
         print_loading_banner(&serve);
         return Ok(Some(serve));
@@ -1562,10 +2044,8 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             &models_dir,
             host,
             port,
-            None,
-            None,
-            None,
-            &GenPrefs::default(),
+            &cfg,
+            &Overrides::default(),
         )?;
         print_loading_banner(&serve);
         return Ok(Some(serve));
@@ -1604,34 +2084,12 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                         st.bold(spec.display_name),
                         st.dim(&format!("http://localhost:{port}/v1"))
                     );
-                    let ctx_note = cfg
-                        .max_context
-                        .map(|c| format!("{}K ctx", c / 1024))
-                        .unwrap_or_else(|| "default ctx".to_string());
-                    let slots_note = cfg
-                        .max_slots
-                        .map(|s| format!("{s} slots"))
-                        .unwrap_or_else(|| "default slots".to_string());
-                    let pc_note = if cfg.prefix_cache { "prefix cache on" } else { "prefix cache off" };
-                    let gen_note = if spec.id == "decision" {
-                        String::new()
-                    } else {
-                        format!(
-                            " · {} · {} max tok · temp {}",
-                            spec_label_for(spec.id, cfg.spec_mode.as_deref(), cfg.mtp_depth),
-                            cfg.max_tokens.unwrap_or(crate::gen_defaults::DEFAULT_MAX_TOKENS),
-                            cfg.temperature.unwrap_or(crate::gen_defaults::DEFAULT_TEMPERATURE)
-                        )
-                    };
                     println!(
                         "  {}",
                         st.dim(&format!(
-                            "local: {} · {} · {} · {}{}",
+                            "local: {} · {}",
                             display_path(&dir),
-                            ctx_note,
-                            slots_note,
-                            pc_note,
-                            gen_note
+                            profile_summary(spec.id, &cfg.effective_profile(spec.id))
                         ))
                     );
                     println!();
@@ -1642,28 +2100,13 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                     let ans = prompter.ask("  Action [Enter]:", "")?;
                     match ans.to_ascii_lowercase().as_str() {
                         "" | "y" | "yes" | "s" | "start" => {
-                            if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() {
-                                unsafe {
-                                    std::env::set_var(
-                                        "TORTOISE_PREFIX_CACHE",
-                                        if cfg.prefix_cache { "1" } else { "0" },
-                                    );
-                                }
-                            }
-                            let (ctx_arg, slots_arg) = if spec.id == "decision" {
-                                (None, None)
-                            } else {
-                                (cfg.max_context, cfg.max_slots)
-                            };
                             let serve = build_serve_args_for_dir(
                                 dir,
                                 &cfg.models_dir,
                                 host,
                                 port,
-                                ctx_arg,
-                                slots_arg,
-                                None,
-                                &GenPrefs::from_config(&cfg),
+                                &cfg,
+                                &Overrides::default(),
                             )?;
                             print_loading_banner(&serve);
                             return Ok(Some(serve));
@@ -1747,6 +2190,11 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         println!("  Please type 1-{}, a model name, or q.", MODEL_CATALOG.len());
     };
 
+    // This model's settings: saved profile filled up with built-in defaults. The steps below
+    // start from the current values, so pressing Enter keeps them.
+    let builtin = builtin_profile(chosen_spec.id);
+    let mut profile = cfg.effective_profile(chosen_spec.id);
+
     // Step 2 & 3: Context window & Prefix caching (for chat/coding models)
     if chosen_spec.id != "decision" {
         let ctx_presets: &[(&str, &str, Option<usize>)] = match chosen_spec.id {
@@ -1777,36 +2225,45 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         for (i, (label, detail, _)) in ctx_presets.iter().enumerate() {
             println!("    {}) {:<20} {}", i + 1, label, st.dim(detail));
         }
-        let ctx_choice = prompter.ask("  Choice [1]:", "1")?;
-        cfg.max_context = match ctx_choice.trim().parse::<usize>() {
-            Ok(idx) if idx >= 1 && idx <= ctx_presets.len() => ctx_presets[idx - 1].2,
-            Ok(custom) if custom >= 4096 => Some(custom),
-            _ => None,
-        };
+        println!("    {}", st.dim("or type a token count, e.g. 200000"));
+        let cur_ctx = profile.max_context.or(builtin.max_context).unwrap_or(270_336);
+        let ctx_choice = prompter.ask(&format!("  Choice [Enter = keep {cur_ctx}]:"), "")?;
+        profile.max_context = Some(match ctx_choice.trim().replace(['_', ','], "").parse::<usize>() {
+            Ok(idx) if idx >= 1 && idx <= ctx_presets.len() => {
+                ctx_presets[idx - 1].2.or(builtin.max_context).unwrap_or(cur_ctx)
+            }
+            Ok(custom) if custom >= 4096 => custom,
+            _ => cur_ctx,
+        });
 
         // Step 3: Concurrent slots (direct count 1..=8 so typing "3" means 3 slots)
         if chosen_spec.id == "muse" {
             println!();
             println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
             println!("    {}", st.dim("Muse Glimmer serves one request at a time (1 slot); others wait in a queue."));
-            cfg.max_slots = None;
+            profile.max_slots = Some(1);
         } else {
-            let def_slots_label = if chosen_spec.id == "nemochonk" { "4" } else { "8" };
+            let cur_slots = profile.max_slots.or(builtin.max_slots).unwrap_or(8);
+            let def_slots_label = cur_slots.to_string();
             println!();
             println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
             println!(
                 "    {}",
                 st.dim(&format!(
-                    "Enter 1–8 (1 = lowest VRAM, 4 = balanced, 8 = max multi-agent; default: {def_slots_label})"
+                    "Enter 1–8 (1 = lowest VRAM, 4 = balanced, 8 = max multi-agent; default: {})",
+                    builtin.max_slots.unwrap_or(8)
                 ))
             );
             let slot_choice = prompter.ask(&format!("  Slots [{def_slots_label}]:"), "")?;
-            cfg.max_slots = match slot_choice.trim().parse::<usize>() {
-                Ok(n) if (1..=8).contains(&n) => Some(n),
-                _ => None,
-            };
+            profile.max_slots = Some(match slot_choice.trim().parse::<usize>() {
+                Ok(n) if (1..=8).contains(&n) => n,
+                _ => cur_slots,
+            });
         }
 
+        if chosen_spec.id == "muse" {
+            // Muse has no prefix cache; skip the question.
+        } else {
         println!();
         println!("  {}  {}", st.bold("Prefix caching"), st.dim(&format!("(4/{total_steps})")));
         println!(
@@ -1819,13 +2276,15 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             "Disabled",
             st.dim("lower RAM usage, fresh prefill every turn")
         );
-        let def_pc = if cfg.prefix_cache { "1" } else { "2" };
+        let def_pc = if profile.prefix_cache.unwrap_or(true) { "1" } else { "2" };
         let pc_choice = prompter.ask(&format!("  Choice [{def_pc}]:"), def_pc)?;
-        cfg.prefix_cache = pc_choice.trim() != "2";
+        profile.prefix_cache = Some(pc_choice.trim() != "2");
+        }
 
         // Step 5: Generation (speculative decoding, output limit, temperature)
-        ask_generation_settings(&mut prompter, &st, &mut cfg, chosen_spec.id, total_steps)?;
+        ask_generation_settings(&mut prompter, &st, &mut profile, chosen_spec.id, total_steps)?;
     }
+    cfg.models.insert(chosen_spec.id.to_string(), profile);
 
     // Step 5: Models folder (asked on first run or when reconfiguring)
     if run_full_setup {
@@ -1940,21 +2399,19 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         }
     }
 
-    if chosen_spec.id == "decision" {
-        cfg.max_context = None;
-        cfg.max_slots = None;
-    }
     cfg.last_model = Some(chosen_spec.id.to_string());
     cfg.setup_completed = true;
-    let _ = save_config(&cfg);
-
-    if std::env::var_os("TORTOISE_PREFIX_CACHE").is_none() {
-        unsafe {
-            std::env::set_var(
-                "TORTOISE_PREFIX_CACHE",
-                if cfg.prefix_cache { "1" } else { "0" },
-            );
-        }
+    match save_config(&cfg) {
+        Ok(()) => println!(
+            "  {}",
+            st.dim(&format!(
+                "Saved to {} — next time just run `tortoise {}`; change settings with `tortoise config {}`.",
+                display_path(&config_path()),
+                chosen_spec.id,
+                chosen_spec.id
+            ))
+        ),
+        Err(e) => eprintln!("  Warning: could not save {}: {e:#}", display_path(&config_path())),
     }
 
     let host = env_host.unwrap_or_else(|| cfg.host.clone());
@@ -1964,10 +2421,8 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         &cfg.models_dir,
         host,
         port,
-        cfg.max_context,
-        cfg.max_slots,
-        None,
-        &GenPrefs::from_config(&cfg),
+        &cfg,
+        &Overrides::default(),
     )?;
     print_loading_banner(&serve);
     Ok(Some(serve))
@@ -2038,11 +2493,28 @@ mod tests {
         fs::write(dir.join("model.safetensors"), b"stub").unwrap();
     }
 
-    #[test]
-    fn build_serve_args_muse_defaults_draft_and_off() {
-        let _lock = lock_global_state();
-        let _env = EnvGuard::set(&[("MTP", None), ("DRAFT_DIR", None), ("MAX_CONTEXT", None), ("MAX_SLOTS", None)]);
-        let root = make_temp_dir("muse_def");
+    /// Clears every env var that feeds a model profile or the launcher.
+    fn clean_env() -> EnvGuard {
+        EnvGuard::set(&[
+            ("MTP", None),
+            ("DRAFT_DIR", None),
+            ("DRAFT_K", None),
+            ("MAX_CONTEXT", None),
+            ("MAX_SLOTS", None),
+            ("MAX_TOKENS", None),
+            ("TEMPERATURE", None),
+            ("TOP_P", None),
+            ("SUFFIX", None),
+            ("EXPERT_CACHE_GB", None),
+            ("TORTOISE_PREFIX_CACHE", None),
+            ("MUSE_TOP_K", None),
+            ("MUSE_REASONING_EFFORT", None),
+            ("MUSE_DRAFT_BLOCK", None),
+            ("MUSE_NO_DRAFT", None),
+        ])
+    }
+
+    fn write_ready_muse_dirs(root: &Path) -> (PathBuf, PathBuf) {
         let model_dir = root.join(MODEL_CATALOG[4].folder_name);
         fs::create_dir_all(&model_dir).unwrap();
         fs::write(model_dir.join("config.json"), r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#).unwrap();
@@ -2051,26 +2523,114 @@ mod tests {
         fs::create_dir_all(&draft_dir).unwrap();
         fs::write(draft_dir.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
         fs::write(draft_dir.join("model.safetensors"), b"stub").unwrap();
+        (model_dir, draft_dir)
+    }
 
-        let s = build_serve_args_for_dir(model_dir.clone(), &root, "127.0.0.1".into(), 8089, None, None, None, &GenPrefs::default()).unwrap();
+    fn build(dir: &Path, root: &Path, cfg: &UserConfig, ov: &Overrides) -> Result<ServeArgs> {
+        build_serve_args_for_dir(dir.to_path_buf(), root, "127.0.0.1".into(), 8089, cfg, ov)
+    }
+
+    fn cli_profile(p: ModelProfile) -> Overrides {
+        Overrides { profile: p, ..Default::default() }
+    }
+
+    #[test]
+    fn build_serve_args_muse_defaults_draft_and_off() {
+        let _lock = lock_global_state();
+        let _env = clean_env();
+        let root = make_temp_dir("muse_def");
+        let (model_dir, draft_dir) = write_ready_muse_dirs(&root);
+        let cfg = UserConfig::default();
+
+        let s = build(&model_dir, &root, &cfg, &Overrides::default()).unwrap();
         assert_eq!(s.max_context, 131_072);
         assert_eq!(s.max_slots, 1);
         assert_eq!(s.draft_dir.as_deref(), Some(draft_dir.as_path()));
+        assert_eq!(s.mtp, Some(0));
+        assert_eq!(s.top_k, Some(64));
+        assert_eq!(s.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(s.draft_block, Some(16));
+        assert_eq!(s.prefix_cache, None);
 
-        let off = build_serve_args_for_dir(
-            model_dir, &root, "127.0.0.1".into(), 8089, None, None, None,
-            &GenPrefs { spec_mode: Some("off".into()), from_cli: true, ..Default::default() },
+        let off = build(
+            &model_dir,
+            &root,
+            &cfg,
+            &cli_profile(ModelProfile { speculative: Some("off".into()), ..Default::default() }),
         )
         .unwrap();
         assert!(off.draft_dir.is_none());
         assert_eq!(off.mtp, Some(0));
         assert_eq!(lookup_model("muse").map(|m| m.id), Some("muse"));
         assert_eq!(spec_label_for("muse", None, None), "DFlash2 (block 16)");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn muse_saved_profile_env_and_flags_precedence() {
+        let _lock = lock_global_state();
+        let _env = clean_env();
+        let root = make_temp_dir("muse_prec");
+        let (model_dir, _) = write_ready_muse_dirs(&root);
+        let cfg = parse_config(
+            r#"{"models_dir":"/tmp/m","last_model":"muse","host":"127.0.0.1","port":8089,
+                "models":{"muse":{"max_context":262144,"temperature":1.0,"top_k":40,"reasoning_effort":"high","draft_block":8}}}"#,
+        )
+        .unwrap();
+
+        // Saved profile beats built-in defaults.
+        let s = build(&model_dir, &root, &cfg, &Overrides::default()).unwrap();
+        assert_eq!(s.max_context, 262_144);
+        assert_eq!(s.temperature, 1.0);
+        assert_eq!(s.top_p, crate::gen_defaults::DEFAULT_TOP_P);
+        assert_eq!(s.top_k, Some(40));
+        assert_eq!(s.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(s.draft_block, Some(8));
+
+        // Env beats the saved profile.
+        {
+            let _e = EnvGuard::set(&[("MUSE_REASONING_EFFORT", Some("low")), ("TEMPERATURE", Some("0.3"))]);
+            let s = build(&model_dir, &root, &cfg, &Overrides::default()).unwrap();
+            assert_eq!(s.reasoning_effort.as_deref(), Some("low"));
+            assert_eq!(s.temperature, 0.3);
+
+            // Flags beat env.
+            let s = build(
+                &model_dir,
+                &root,
+                &cfg,
+                &cli_profile(ModelProfile {
+                    reasoning_effort: Some("medium".into()),
+                    temperature: Some(0.0),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            assert_eq!(s.reasoning_effort.as_deref(), Some("medium"));
+            assert_eq!(s.temperature, 0.0);
+        }
+
+        // Bad values are rejected, wherever they come from.
+        let err = build(
+            &model_dir,
+            &root,
+            &cfg,
+            &cli_profile(ModelProfile { max_slots: Some(2), ..Default::default() }),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("max_slots must be 1"), "{err:#}");
+        {
+            let _e = EnvGuard::set(&[("MUSE_REASONING_EFFORT", Some("ultra"))]);
+            let err = build(&model_dir, &root, &cfg, &Overrides::default()).unwrap_err();
+            assert!(format!("{err:#}").contains("environment"), "{err:#}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn spec_label_for_all_models_and_modes() {
         assert_eq!(spec_label_for("qwen4", None, None), "DFlash2 + Suffix (fastest)");
+        assert_eq!(spec_label_for("qwen4", Some("auto"), Some(1)), "DFlash2 + Suffix (fastest)");
         assert_eq!(spec_label_for("qwen4", Some("mtp"), None), "MTP-1 + Suffix");
         assert_eq!(spec_label_for("qwen4", Some("mtp"), Some(3)), "MTP-3 + Suffix");
         assert_eq!(spec_label_for("qwen4", Some("mtp"), Some(9)), "MTP-3 + Suffix");
@@ -2078,65 +2638,154 @@ mod tests {
 
         assert_eq!(spec_label_for("flash-next", Some("mtp"), None), "MTP-3 + Suffix");
         assert_eq!(spec_label_for("nemochonk", None, None), "MTP-2");
+        assert_eq!(spec_label_for("nemochonk", Some("auto"), Some(2)), "MTP-2");
         assert_eq!(spec_label_for("nemochonk", Some("mtp"), Some(3)), "MTP-3");
         assert_eq!(spec_label_for("nemochonk", Some("mtp"), Some(0)), "MTP-1");
         assert_eq!(spec_label_for("nemochonk", Some("off"), None), "Off (plain decoding)");
     }
 
     #[test]
-    fn user_config_serde_is_backward_compatible() {
-        let old_json = r#"{
-            "models_dir": "/tmp/models",
-            "last_model": "qwen4",
-            "host": "127.0.0.1",
-            "port": 8089,
-            "setup_completed": true
-        }"#;
-        let cfg: UserConfig = serde_json::from_str(old_json).unwrap();
+    fn old_config_without_profiles_still_loads() {
+        let cfg = parse_config(
+            r#"{"models_dir":"/tmp/models","last_model":"qwen4","host":"127.0.0.1","port":8089,"setup_completed":true}"#,
+        )
+        .unwrap();
         assert_eq!(cfg.last_model.as_deref(), Some("qwen4"));
-        assert!(cfg.prefix_cache);
-        assert_eq!(cfg.spec_mode, None);
-        assert_eq!(cfg.mtp_depth, None);
-        assert_eq!(cfg.max_tokens, None);
-        assert_eq!(cfg.temperature, None);
+        assert!(cfg.models.is_empty());
+        assert_eq!(cfg.effective_profile("qwen4"), builtin_profile("qwen4"));
+    }
+
+    #[test]
+    fn legacy_global_settings_move_into_last_model_profile() {
+        let cfg = parse_config(
+            r#"{"models_dir":"/tmp/models","last_model":"nemochonk","host":"127.0.0.1","port":8099,
+                "max_context":null,"max_slots":6,"prefix_cache":true,"temperature":0.5,"setup_completed":true}"#,
+        )
+        .unwrap();
+        let nemo = cfg.saved_profile("nemochonk");
+        assert_eq!(nemo.max_slots, Some(6));
+        assert_eq!(nemo.prefix_cache, Some(true));
+        assert_eq!(nemo.temperature, Some(0.5));
+        assert_eq!(nemo.max_context, None);
+        assert!(cfg.saved_profile("qwen4") == ModelProfile::default());
+
+        // Legacy fields are not written back.
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("\"nemochonk\""), "{json}");
+        let top: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(top.get("max_slots").is_none() && top.get("temperature").is_none(), "{json}");
+
+        // Muse takes no slot count: a legacy one is dropped instead of breaking the config.
+        let muse = parse_config(
+            r#"{"models_dir":"/tmp/m","last_model":"muse","host":"h","port":1,"max_slots":6,"max_tokens":8192}"#,
+        )
+        .unwrap();
+        assert_eq!(muse.saved_profile("muse").max_slots, None);
+        assert_eq!(muse.saved_profile("muse").max_tokens, Some(8192));
+    }
+
+    #[test]
+    fn config_rejects_typos_unknown_models_and_bad_values() {
+        let base = |models: &str| {
+            format!(r#"{{"models_dir":"/tmp/m","last_model":null,"host":"h","port":1,"models":{models}}}"#)
+        };
+        let err = parse_config(&base(r#"{"muse":{"temprature":1.0}}"#)).unwrap_err();
+        assert!(format!("{err:#}").contains("temprature"), "{err:#}");
+        let err = parse_config(&base(r#"{"gpt":{}}"#)).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown model"), "{err:#}");
+        let err = parse_config(&base(r#"{"mistral5":{}}"#)).unwrap_err();
+        assert!(format!("{err:#}").contains("\"nemochonk\""), "{err:#}");
+        let err = parse_config(&base(r#"{"qwen4":{"top_k":40}}"#)).unwrap_err();
+        assert!(format!("{err:#}").contains("only applies to muse"), "{err:#}");
+        let err = parse_config(&base(r#"{"qwen4":{"temperature":3.0}}"#)).unwrap_err();
+        assert!(format!("{err:#}").contains("temperature"), "{err:#}");
+        assert!(parse_config(&base(r#"{"muse":{"speculative":"mtp"}}"#)).is_err());
+    }
+
+    #[test]
+    fn filled_profile_is_written_with_every_default() {
+        let mut cfg = UserConfig::default();
+        cfg.models.insert("muse".into(), ModelProfile { temperature: Some(1.0), ..Default::default() });
+        cfg.fill_profile_defaults("muse");
+        let muse = cfg.saved_profile("muse");
+        assert_eq!(muse.temperature, Some(1.0), "saved values are kept");
+        assert_eq!(muse.top_k, Some(64));
+        assert_eq!(muse.max_context, Some(131_072));
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        assert!(json.contains("\"temperature\": 1.0") && json.contains("\"top_p\": 0.95"), "{json}");
+        let back = parse_config(&json).unwrap();
+        assert_eq!(back.saved_profile("muse"), muse);
+
+        cfg.fill_profile_defaults("decision");
+        assert_eq!(cfg.saved_profile("decision"), ModelProfile::default());
+    }
+
+    #[test]
+    fn shortcut_parses_model_and_run_flags() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (ra, cfg) = parse_shortcut(&argv(&["muse", "--temperature", "1.0", "--reasoning-effort", "low"])).unwrap();
+        assert_eq!(ra.model.as_deref(), Some("muse"));
+        assert_eq!(ra.temperature, Some(1.0));
+        assert_eq!(ra.reasoning_effort.as_deref(), Some("low"));
+        assert!(cfg.is_none());
+
+        let (ra, cfg) = parse_shortcut(&argv(&["mistral5", "--config", "/tmp/x.json", "--no-tui"])).unwrap();
+        assert_eq!(ra.model.as_deref(), Some("mistral5"));
+        assert!(ra.no_tui);
+        assert_eq!(cfg.as_deref(), Some(Path::new("/tmp/x.json")));
+
+        let (ra, _) = parse_shortcut(&argv(&["./my-model"])).unwrap();
+        assert_eq!(ra.model.as_deref(), Some("./my-model"));
+
+        assert!(parse_shortcut(&argv(&["gpt5"])).is_err());
+        assert!(parse_shortcut(&argv(&["muse", "qwen4"])).is_err());
     }
 
     #[test]
     fn build_serve_args_qwen4_mtp_env_and_cli_precedence() {
         let _lock = lock_global_state();
-        let _env = EnvGuard::set(&[
-            ("MTP", None),
-            ("TEMPERATURE", None),
-            ("TOP_P", None),
-            ("MAX_TOKENS", None),
-            ("DRAFT_DIR", None),
-            ("SUFFIX", None),
-        ]);
+        let _env = clean_env();
 
         let root = make_temp_dir("qwen4_prec");
         let model_dir = root.join(MODEL_CATALOG[0].folder_name);
         let draft_dir = root.join(MODEL_CATALOG[0].draft_folder_name);
         write_ready_qwen_dir(&model_dir, false);
         write_ready_qwen_dir(&draft_dir, false);
+        let empty = UserConfig::default();
 
         // Default with ready DFlash2 draft: uses DFlash2 + Suffix, mtp = 0
-        let s_def = build_serve_args_for_dir(
-            model_dir.clone(),
-            &root,
-            "127.0.0.1".into(),
-            8089,
-            None,
-            None,
-            None,
-            &GenPrefs::default(),
-        )
-        .unwrap();
+        let s_def = build(&model_dir, &root, &empty, &Overrides::default()).unwrap();
         assert!(s_def.draft_dir.is_some());
         assert_eq!(s_def.mtp, Some(0));
         assert!(s_def.suffix);
+        assert_eq!(s_def.max_context, 270_336);
+        assert_eq!(s_def.max_slots, 8);
+        assert_eq!(s_def.prefix_cache, Some(true));
+        assert_eq!(s_def.top_k, None);
         assert_eq!(s_def.temperature, crate::gen_defaults::DEFAULT_TEMPERATURE);
         assert_eq!(s_def.top_p, crate::gen_defaults::DEFAULT_TOP_P);
         assert_eq!(s_def.default_max_tokens, crate::gen_defaults::DEFAULT_MAX_TOKENS);
+
+        // A saved profile is used by `tortoise qwen4` / `tortoise run qwen4` too.
+        let mut saved = UserConfig::default();
+        saved.models.insert(
+            "qwen4".into(),
+            ModelProfile {
+                speculative: Some("off".into()),
+                max_slots: Some(3),
+                max_tokens: Some(8192),
+                temperature: Some(0.0),
+                prefix_cache: Some(false),
+                ..Default::default()
+            },
+        );
+        let s_saved = build(&model_dir, &root, &saved, &Overrides::default()).unwrap();
+        assert!(s_saved.draft_dir.is_none());
+        assert_eq!(s_saved.mtp, Some(0));
+        assert!(!s_saved.suffix);
+        assert_eq!(s_saved.max_slots, 3);
+        assert_eq!(s_saved.default_max_tokens, 8192);
+        assert_eq!(s_saved.prefix_cache, Some(false));
 
         // Env MTP=1 disables DFlash2 on Qwen4 too (not just flash-next!)
         {
@@ -2146,43 +2795,32 @@ mod tests {
                 ("TOP_P", Some("0.8")),
                 ("MAX_TOKENS", Some("2048")),
             ]);
-            let s_env = build_serve_args_for_dir(
-                model_dir.clone(),
-                &root,
-                "127.0.0.1".into(),
-                8089,
-                None,
-                None,
-                None,
-                &GenPrefs::default(),
-            )
-            .unwrap();
+            let s_env = build(&model_dir, &root, &empty, &Overrides::default()).unwrap();
             assert!(s_env.draft_dir.is_none());
             assert_eq!(s_env.mtp, Some(1));
             assert_eq!(s_env.temperature, 0.2);
             assert_eq!(s_env.top_p, 0.8);
             assert_eq!(s_env.default_max_tokens, 2048);
 
-            // Explicit CLI flags (from_cli = true) override env vars!
-            let cli_prefs = GenPrefs {
-                spec_mode: Some("off".into()),
-                mtp_depth: None,
-                max_tokens: Some(8192),
-                temperature: Some(0.0),
-                top_p: Some(0.9),
-                no_draft: false,
-                no_suffix: false,
-                from_cli: true,
-            };
-            let s_cli = build_serve_args_for_dir(
-                model_dir.clone(),
+            // Env vars override the saved profile.
+            let s_cfg = build(&model_dir, &root, &saved, &Overrides::default()).unwrap();
+            assert_eq!(s_cfg.mtp, Some(1));
+            assert_eq!(s_cfg.temperature, 0.2);
+            assert_eq!(s_cfg.default_max_tokens, 2048);
+            assert_eq!(s_cfg.max_slots, 3);
+
+            // Explicit flags override env vars.
+            let s_cli = build(
+                &model_dir,
                 &root,
-                "127.0.0.1".into(),
-                8089,
-                None,
-                None,
-                None,
-                &cli_prefs,
+                &saved,
+                &cli_profile(ModelProfile {
+                    speculative: Some("off".into()),
+                    max_tokens: Some(8192),
+                    temperature: Some(0.0),
+                    top_p: Some(0.9),
+                    ..Default::default()
+                }),
             )
             .unwrap();
             assert!(s_cli.draft_dir.is_none());
@@ -2191,33 +2829,17 @@ mod tests {
             assert_eq!(s_cli.temperature, 0.0);
             assert_eq!(s_cli.top_p, 0.9);
             assert_eq!(s_cli.default_max_tokens, 8192);
-
-            // Saved UserConfig (from_cli = false) lets env vars override saved config!
-            let cfg_prefs = GenPrefs {
-                spec_mode: Some("off".into()),
-                mtp_depth: None,
-                max_tokens: Some(8192),
-                temperature: Some(0.0),
-                top_p: None,
-                no_draft: false,
-                no_suffix: false,
-                from_cli: false,
-            };
-            let s_cfg = build_serve_args_for_dir(
-                model_dir.clone(),
-                &root,
-                "127.0.0.1".into(),
-                8089,
-                None,
-                None,
-                None,
-                &cfg_prefs,
-            )
-            .unwrap();
-            assert_eq!(s_cfg.mtp, Some(1));
-            assert_eq!(s_cfg.temperature, 0.2);
-            assert_eq!(s_cfg.default_max_tokens, 2048);
         }
+
+        // Muse-only flags are refused for other models.
+        let err = build(
+            &model_dir,
+            &root,
+            &empty,
+            &cli_profile(ModelProfile { top_k: Some(40), ..Default::default() }),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("only applies to muse"), "{err:#}");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2225,50 +2847,32 @@ mod tests {
     #[test]
     fn build_serve_args_nemochonk_defaults_and_mtp_override() {
         let _lock = lock_global_state();
-        let _env = EnvGuard::set(&[
-            ("MTP", None),
-            ("TEMPERATURE", None),
-            ("TOP_P", None),
-            ("MAX_TOKENS", None),
-        ]);
+        let _env = clean_env();
 
         let root = make_temp_dir("nemochonk_def");
-        let model_dir = root.join(MODEL_CATALOG[2].folder_name);
+        let model_dir = root.join(MODEL_CATALOG[3].folder_name);
         write_ready_nemochonk_dir(&model_dir);
+        let empty = UserConfig::default();
 
-        let s_def = build_serve_args_for_dir(
-            model_dir.clone(),
-            &root,
-            "127.0.0.1".into(),
-            8089,
-            None,
-            None,
-            None,
-            &GenPrefs::default(),
-        )
-        .unwrap();
+        let s_def = build(&model_dir, &root, &empty, &Overrides::default()).unwrap();
         assert_eq!(s_def.max_context, 1_048_576);
         assert_eq!(s_def.max_slots, 4);
         assert_eq!(s_def.mtp, Some(2));
         assert!(s_def.draft_dir.is_none());
 
-        let s_mtp3 = build_serve_args_for_dir(
-            model_dir.clone(),
+        let s_mtp3 = build(
+            &model_dir,
             &root,
-            "127.0.0.1".into(),
-            8089,
-            None,
-            None,
-            None,
-            &GenPrefs {
-                spec_mode: Some("mtp".into()),
-                mtp_depth: Some(3),
-                from_cli: true,
-                ..Default::default()
-            },
+            &empty,
+            &cli_profile(ModelProfile { speculative: Some("mtp".into()), mtp_depth: Some(3), ..Default::default() }),
         )
         .unwrap();
         assert_eq!(s_mtp3.mtp, Some(3));
+
+        // A saved MTP depth applies with the default ("auto") speculative mode.
+        let mut saved = UserConfig::default();
+        saved.models.insert("nemochonk".into(), ModelProfile { mtp_depth: Some(3), ..Default::default() });
+        assert_eq!(build(&model_dir, &root, &saved, &Overrides::default()).unwrap().mtp, Some(3));
 
         let _ = fs::remove_dir_all(&root);
     }

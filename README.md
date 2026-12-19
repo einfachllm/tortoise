@@ -50,7 +50,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~110 GiB w/ 4×1M)* | **~35 GiB** |
 | **Quality** | **71.4** SMB · `20/20` Fidelity · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | HF-reference match: `100%` argmax · `0.0002` KL |
 
-> **Decision Model (`tortoise run decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
+> **Decision Model (`tortoise decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
 <sub>Full versioned history, progression charts, and throughput-interactivity curves: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md).</sub>
 
@@ -100,7 +100,7 @@ curl http://localhost:8089/v1/models
 ```
 
 <details>
-<summary><b>Decision Model quick check</b> (<code>tortoise run decision</code> → <code>/v1/systemone</code> &amp; <code>/v1/decisions</code>)</summary>
+<summary><b>Decision Model quick check</b> (<code>tortoise decision</code> → <code>/v1/systemone</code> &amp; <code>/v1/decisions</code>)</summary>
 
 **System One format (`/v1/systemone`):**
 ```bash
@@ -146,17 +146,41 @@ curl http://localhost:8089/v1/decisions \
 | Command | What it does |
 | :--- | :--- |
 | `tortoise` | Guided launcher (press **Enter** on returning runs to start your last model) |
-| `tortoise run qwen4` | Start `Qwen4-35B-A3B` directly (downloads first if missing; `--max-context`, `--max-slots`, `--mtp`, `--max-tokens`, `--temperature`, `--no-prefix-cache`) |
-| `tortoise run flash-next` | Start `Qwen3.8-Flash-Next` directly |
-| `tortoise run nemochonk` | Start `NemoChonk-Nano-95B` (Mistral 5 Preview, MXFP4 + native MTP-3, **1M × 4 slots** default) |
-| `tortoise run muse` | Start Meta `Muse-Glimmer-1.5-30B` (dense NVFP4 with reasoning + DFlash2 block-16 drafter, **131K × 1 slot** default) |
-| `tortoise run decision` | Start `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`/v1/systemone` & `/v1/decisions`) |
+| `tortoise qwen4` | Start `Qwen4-35B-A3B` with its saved settings (downloads first if missing; one-off flags: `--max-context`, `--max-slots`, `--mtp`, `--max-tokens`, `--temperature`, `--top-p`, `--no-prefix-cache`) |
+| `tortoise flash-next` | Start `Qwen3.8-Flash-Next` |
+| `tortoise nemochonk` | Start `NemoChonk-Nano-95B` (Mistral 5 Preview, MXFP4 + native MTP-3, **1M × 4 slots** default) |
+| `tortoise muse` | Start Meta `Muse-Glimmer-1.5-30B` (dense NVFP4 with reasoning + DFlash2 block-16 drafter, **131K × 1 slot** default; also `--reasoning-effort`, `--top-k`, `--draft-block`) |
+| `tortoise decision` | Start `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`/v1/systemone` & `/v1/decisions`) |
 | `tortoise models` | List supported models, sizes, and local download status |
 | `tortoise pull qwen4` | Download a model and its DFlash2 drafter without starting the server |
 | `tortoise doctor` | Check GPU, memory, disk space, Hugging Face CLI, and port |
 | `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (`--url`, `--demo`) |
-| `tortoise config` | View or update saved settings (`--models-dir`, `--host`, `--port`, `--reset`) |
+| `tortoise config muse` | Show a model's settings and where each comes from; `--temperature 1.0` etc. saves one, `--reset` restores the defaults |
+| `tortoise config` | View or update global settings (`--models-dir`, `--host`, `--port`, `--reset`) |
 | `tortoise serve ...` | Advanced: pass raw low-level engine flags directly |
+
+`tortoise run <model>` still works the same as `tortoise <model>`.
+
+<details>
+<summary><b>Per-model settings</b> (<code>~/.config/tortoise/config.json</code>)</summary>
+
+Each model keeps its own settings under `"models"`. The guided setup and the first `tortoise <model>` write that model's defaults there, so you can see and edit everything:
+
+```json
+"models": {
+  "muse":      { "max_context": 131072, "max_slots": 1, "speculative": "auto", "max_tokens": 4096,
+                 "temperature": 0.7, "top_p": 0.95, "top_k": 64, "reasoning_effort": "xhigh", "draft_block": 16 },
+  "nemochonk": { "max_context": 1048576, "max_slots": 4, "prefix_cache": true, "speculative": "auto", "mtp_depth": 2, ... }
+}
+```
+
+- **Change:** edit the file, or `tortoise config muse --temperature 1.0 --reasoning-effort high`. Back to defaults: `tortoise config muse --reset`.
+- **Precedence:** command-line flags → environment variables → saved profile → built-in defaults. Flags apply to one launch only and are never saved.
+- **Other config files:** `tortoise --config ~/muse-long.json muse` or `TORTOISE_CONFIG=~/muse-long.json tortoise muse`, e.g. one file per project.
+- `speculative` is `auto` (recommended drafter), `mtp`, or `off`. `top_k`, `reasoning_effort`, and `draft_block` are Muse-only. Invalid values or typos stop the launch with an error naming the setting.
+- Settings saved by older versions are moved into the profile of the last model you used.
+
+</details>
 
 Use `tortoise doctor` anytime to check your hardware, free disk space, and which models fit:
 
@@ -187,10 +211,10 @@ hf download nvidia/Qwen4-35B-A3B-NVFP4 --local-dir ~/models/Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
 
 # Headless / systemd (never prompts, disables TUI):
-TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --port 8089
+TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise qwen4 --host 127.0.0.1 --port 8089
 ```
 
-`tortoise-start` and environment variables remain fully supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_NO_PROMPT=1`. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
+`tortoise-start` and environment variables remain fully supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`. They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
 
 </details>
 
@@ -200,7 +224,7 @@ TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --por
 
 | Dimension | Supported | Notes |
 | :--- | :--- | :--- |
-| **Models** | **`Qwen4-35B-A3B`** (`tortoise run qwen4`, [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), ~47 GB disk)<br>**`Qwen3.8-Flash-Next`** (`tortoise run flash-next`, [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), ~136 GB disk)<br>**`NemoChonk-Nano-95B`** (`tortoise run nemochonk`, [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), ~64 GB disk, MXFP4 + built-in MTP-3)<br>**`Muse-Glimmer-1.5-30B`** (`tortoise run muse`, [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), ~17 GB disk, text-only, `reasoning_effort` `low`/`medium`/`high`/`xhigh`, native tool calls)<br>**`Nemotron-3.5-Decision-8B`** (`tortoise run decision`, [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4), ~7 GB disk, `/v1/systemone` & `/v1/decisions`) | Auto-detected from `config.json` / `params.json`; supports flat, org-grouped, and Hugging Face cache directories |
+| **Models** | **`Qwen4-35B-A3B`** (`tortoise qwen4`, [`nvidia/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4), ~47 GB disk)<br>**`Qwen3.8-Flash-Next`** (`tortoise flash-next`, [`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4), ~136 GB disk)<br>**`NemoChonk-Nano-95B`** (`tortoise nemochonk`, [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), ~64 GB disk, MXFP4 + built-in MTP-3)<br>**`Muse-Glimmer-1.5-30B`** (`tortoise muse`, [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), ~17 GB disk, text-only, `reasoning_effort` `low`/`medium`/`high`/`xhigh`, native tool calls)<br>**`Nemotron-3.5-Decision-8B`** (`tortoise decision`, [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4), ~7 GB disk, `/v1/systemone` & `/v1/decisions`) | Auto-detected from `config.json` / `params.json`; supports flat, org-grouped, and Hugging Face cache directories |
 | **Speculative drafters** | **DFlash2** ([`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) ~0.8 GB; [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) ~1.2 GB; [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) ~1.8 GB), CPU **Suffix Automaton**, native **MTP-3** | DFlash2 drafters are downloaded and attached automatically; NemoChonk MTP-3 is built into the checkpoint |
 | **Precision & quantization** | NVFP4, **MXFP4** (`E2M1` + `UE8M0` block-32), dual-resident NVFP4/FP8 Dense & HC, native MXFP8 prefill, Q2/BF16 rescore LM-head (`K=2048/2560/3072`), **4-bit NF4 PLE Engram** (`--ple-dtype auto`: `nf4` default on Qwen4, `fp8` default / `nf4` opt-in on Flash-Next), **FP8 KV** (`--kv-dtype fp8`, default for QSA & `NemoChonk` DSA; opt-in `--kv-dtype q4` Hadamard 4-bit Lloyd-Max for Qwen4/Flash-Next, `--kv-dtype bf16` for `NemoChonk`) | Tuned for Blackwell Tensor Cores |
 | **Context window** | **270,336** (~264K) default · up to **1M** (`Qwen4-35B-A3B`; `~5.5 GiB`/slot with `--kv-dtype q4`)<br>**270,336** (264K, full 256K + 8K output reserve) default (`Qwen3.8-Flash-Next`)<br>**1,048,576** (**1M** × 4 concurrent slots) default (`NemoChonk-Nano-95B`, FP8 DSA KV)<br>**131,072** × 1 slot default, up to **1M** (`Muse-Glimmer-1.5-30B`, BF16 KV: SWA-2048 ring on 39 local layers, full KV on 13 global layers) | `Flash-Next` runs 8 tiered slots (`4×270K + 4×32K`) on 128 GB Spark by default, or full `8×270K` with `--kv-dtype q4`; optional SSD expert tiering via `--expert-cache-gb` |
@@ -215,10 +239,11 @@ TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise run qwen4 --host 127.0.0.1 --por
 | :--- | :--- |
 | `tortoise: command not found` | Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` |
 | Check GPU, RAM, disk, or port | Run `tortoise doctor` |
-| Out of memory | Use fewer slots (`tortoise run qwen4 --max-slots 2`) or SSD tiering (`tortoise run flash-next --expert-cache-gb 60`) |
-| Port 8089 already in use | `tortoise run qwen4 --port 9000` (or `tortoise config --port 9000`) |
-| Muse answers too slowly / thinks too long | Pass `"reasoning_effort": "low"` per request, or start with `MUSE_REASONING_EFFORT=low` (server default is the model's own `xhigh`); `MUSE_NO_DRAFT=1` disables the DFlash2 drafter |
-| Use a model folder elsewhere | `tortoise run /path/to/model`, `tortoise config --models-dir /big/disk`, or place under `~/models/<org>/<model>` / standard HF cache (`~/.cache/huggingface/hub`) — auto-detected |
+| Out of memory | Use fewer slots (`tortoise qwen4 --max-slots 2`, or save it: `tortoise config qwen4 --max-slots 2`) or SSD tiering (`tortoise flash-next --expert-cache-gb 60`) |
+| Port 8089 already in use | `tortoise qwen4 --port 9000` (or `tortoise config --port 9000`) |
+| Muse answers too slowly / thinks too long | Pass `"reasoning_effort": "low"` per request, or save a lower default: `tortoise config muse --reasoning-effort low` (default is the model's own `xhigh`); `--speculative off` disables the DFlash2 drafter |
+| `invalid config file` on start | Fix the setting the error names in the file, or start over with `tortoise config --reset` (deletes the whole file) |
+| Use a model folder elsewhere | `tortoise /path/to/model`, `tortoise config --models-dir /big/disk`, or place under `~/models/<org>/<model>` / standard HF cache (`~/.cache/huggingface/hub`) — auto-detected |
 
 ---
 

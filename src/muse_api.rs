@@ -873,6 +873,8 @@ pub struct MuseAppState {
     pub max_ctx: usize,
     pub default_effort: String,
     pub default_max_tokens: usize,
+    /// Top-k when a request omits it (0 = off).
+    pub default_top_k: usize,
 }
 
 #[derive(Deserialize)]
@@ -912,7 +914,7 @@ pub struct CompletionReq {
 /// (`--temperature`, `--top-p`; the model card recommends temperature 1.0, top-p 0.95).
 pub const MUSE_DEFAULT_TOP_K: usize = 64;
 
-fn sampling(temp: Option<f32>, top_p: Option<f32>, top_k: Option<i64>) -> Result<(f32, f32, usize), String> {
+fn sampling(temp: Option<f32>, top_p: Option<f32>, top_k: Option<i64>, default_top_k: usize) -> Result<(f32, f32, usize), String> {
     if temp.is_some_and(|t| !t.is_finite() || !(0.0..=2.0).contains(&t)) {
         return Err("temperature must be between 0 and 2".into());
     }
@@ -921,7 +923,8 @@ fn sampling(temp: Option<f32>, top_p: Option<f32>, top_k: Option<i64>) -> Result
     }
     let (t, p) = crate::gen_defaults::sanitize_sampling(temp, top_p);
     let k = match top_k {
-        None => MUSE_DEFAULT_TOP_K,
+        None if default_top_k == 0 => usize::MAX,
+        None => default_top_k,
         Some(k) if k <= 0 => usize::MAX,
         Some(k) => k as usize,
     };
@@ -977,7 +980,7 @@ async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatRe
     if prompt.len() + 1 >= st.max_ctx {
         return bad_request(format!("prompt is {} tokens; the context window is {} tokens", prompt.len(), st.max_ctx));
     }
-    let s = match sampling(req.temperature, req.top_p, req.top_k) {
+    let s = match sampling(req.temperature, req.top_p, req.top_k, st.default_top_k) {
         Ok(s) => s,
         Err(e) => return bad_request(e),
     };
@@ -1133,7 +1136,7 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
     if prompt.iter().any(|&t| t < 0 || t as usize >= st.tokenizer.vocab_len()) {
         return bad_request("prompt contains out-of-range token ids");
     }
-    let s = match sampling(req.temperature, req.top_p, req.top_k) {
+    let s = match sampling(req.temperature, req.top_p, req.top_k, st.default_top_k) {
         Ok(s) => s,
         Err(e) => return bad_request(e),
     };
