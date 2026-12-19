@@ -8,6 +8,7 @@ mod expert_cache;
 mod gen_defaults;
 mod arch;
 mod mtp;
+mod muse_api;
 mod muse_dflash;
 mod muse_selftest;
 mod muse_tokenizer;
@@ -242,7 +243,58 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             let chunk = std::env::var("MUSE_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(2048);
             return crate::muse_selftest::run(&mut model, &golden, &out, chunk);
         }
-        anyhow::bail!("Muse server not implemented yet");
+        let tokenizer = std::sync::Arc::new(crate::muse_tokenizer::MuseTokenizer::load(&args.model_dir)?);
+        if let Ok(f) = std::env::var("MUSE_TEMPLATE_TEST") {
+            return crate::muse_selftest::template_test(&PathBuf::from(f));
+        }
+        if let Ok(f) = std::env::var("MUSE_TOK_TEST") {
+            return crate::muse_selftest::tokenizer_test(&tokenizer, &PathBuf::from(f));
+        }
+        let model = crate::arch::muse::MuseModel::load(&args.model_dir)?;
+        // DFlash2 drafter: --draft-dir, else a sibling "<model>-assistant" directory when present.
+        let draft_dir = args.draft_dir.clone().or_else(|| {
+            let name = args.model_dir.file_name()?.to_string_lossy().to_string();
+            let cand = args.model_dir.with_file_name(format!("{}-assistant", name));
+            cand.join("config.json").exists().then_some(cand)
+        });
+        // `--mtp 0` without `--draft-dir` (what `tortoise` passes for "Off") disables drafting.
+        let no_draft = std::env::var("MUSE_NO_DRAFT").map(|v| v == "1").unwrap_or(false)
+            || (args.draft_dir.is_none() && args.mtp == Some(0));
+        let drafter = match draft_dir {
+            Some(ref d) if !no_draft => Some(crate::muse_dflash::MuseDrafter::load(d, &model)?),
+            _ => None,
+        };
+        let draft_block = std::env::var("MUSE_DRAFT_BLOCK").ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(drafter.as_ref().map(|d| d.cfg.block).unwrap_or(1)).clamp(1, 16);
+        let max_ctx = args.max_context.min(model.cfg.max_pos).max(4096);
+        let model_name = "muse-glimmer-1.5-30b".to_string();
+        let spec_label = if drafter.is_some() { format!("DFlash2 block {}", draft_block) } else { "no speculative decoding".to_string() };
+        let engine = crate::muse_api::MuseEngine::new(model, drafter, max_ctx, draft_block)?;
+        let job_tx = crate::muse_api::spawn_engine(engine);
+        let default_effort = std::env::var("MUSE_REASONING_EFFORT").unwrap_or_else(|_| "xhigh".to_string());
+        if !matches!(default_effort.as_str(), "low" | "medium" | "high" | "xhigh") {
+            anyhow::bail!("MUSE_REASONING_EFFORT must be one of low, medium, high, xhigh");
+        }
+        let state = Arc::new(crate::muse_api::MuseAppState {
+            job_tx: std::sync::Mutex::new(job_tx),
+            tokenizer,
+            model_name: model_name.clone(),
+            max_ctx,
+            default_effort,
+            default_max_tokens: args.default_max_tokens,
+        });
+        let app = crate::muse_api::build_router(state);
+        let addr = format!("{}:{}", args.host, args.port);
+        let listener = tokio::net::TcpListener::bind(&addr).await?;
+        info!(
+            "Muse Glimmer 1.5 30B listening on http://{} (1 slot, {}, ctx {}; /v1/chat/completions, /v1/completions, /v1/models)",
+            addr, spec_label, max_ctx
+        );
+        if show_ready_card {
+            cli::print_ready_card(&args.host, args.port, &model_name);
+        }
+        axum::serve(listener, app).await?;
+        return Ok(());
     }
 
     if crate::arch::nemochonk::NemoChonkConfig::is_nemochonk_dir(&args.model_dir) {

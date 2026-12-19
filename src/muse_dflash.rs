@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use tracing::info;
 
-use crate::arch::muse::{launch_muse_embed_nvfp4, launch_muse_silu_mul, launch_muse_softcap, load_nvfp4_concat, MuseLinear, MuseModel};
+use crate::arch::muse::{launch_muse_embed_nvfp4, launch_muse_silu_mul, load_nvfp4_concat, MuseLinear, MuseModel};
 use crate::cuda::*;
 use crate::safetensors::ShardedSafeTensors;
 
@@ -98,7 +98,6 @@ pub struct MuseDrafter {
     succ_cb: DeviceBuf,
     inv_freq: DeviceBuf,
     pub hot_vocab: usize,
-    pub softcap_logits: bool,
 }
 
 pub struct DraftCache {
@@ -144,11 +143,6 @@ fn bf16_buf(st: &ShardedSafeTensors, name: &str) -> Result<DeviceBuf> {
 impl MuseDrafter {
     pub fn load(dir: &Path, target: &MuseModel) -> Result<Self> {
         let cfg = MuseDraftConfig::from_dir(dir)?;
-        let mut cfg = cfg;
-        if let Ok(sh) = std::env::var("MUSE_TAP_SHIFT") {
-            let sh: i64 = sh.parse().unwrap_or(0);
-            cfg.taps = cfg.taps.iter().map(|&t| (t as i64 + sh).max(0) as usize).collect();
-        }
         if cfg.hidden != target.cfg.hidden {
             bail!("drafter hidden {} != target hidden {}", cfg.hidden, target.cfg.hidden);
         }
@@ -178,7 +172,7 @@ impl MuseDrafter {
             });
         }
         let fc = MuseLinear::new(load_nvfp4_concat(&st, &["fc".to_string()], false)?, true)?;
-        let hot_vocab = std::env::var("MUSE_DF_HOT_VOCAB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(65536);
+        let hot_vocab = std::env::var("MUSE_DF_HOT_VOCAB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let hot_vocab = (hot_vocab.clamp(4096, target.cfg.vocab) / 32) * 32;
         let inv: Vec<f32> = (0..64).map(|i| 1.0f32 / cfg.theta.powf((2 * i) as f32 / 128.0)).collect();
         let me = Self {
@@ -191,7 +185,6 @@ impl MuseDrafter {
             succ_cb: bf16_buf(&st, "candidate_selector.successor_codebook")?,
             inv_freq: DeviceBuf::from_slice(&inv)?,
             hot_vocab,
-            softcap_logits: std::env::var("MUSE_DF_SOFTCAP").map(|v| v == "1").unwrap_or(false),
             cfg,
         };
         sync()?;
@@ -316,6 +309,7 @@ impl MuseDrafter {
         unsafe {
             launch_muse_embed_nvfp4(
                 ws.blk_ids.as_i32_ptr(), target.embed.data.as_u8_ptr(), target.embed.scale_fp8.as_u8_ptr(),
+                // raw (un-normalized) target embedding rows: measured best acceptance
                 target.embed.row_scale.as_f32_ptr(), ws.h.as_mut_ptr(), std::ptr::null_mut(), b, h, 0.0,
             );
         }
@@ -364,11 +358,7 @@ impl MuseDrafter {
         let slots = blk - 1;
         let prop = unsafe { (ws.norm.as_ptr() as *const u8).add(c.hidden * 2) as *const c_void };
         target.lm_head.gemm_small_rows(slots, prop, ws.logits.as_mut_ptr(), self.hot_vocab, true, self.hot_vocab);
-        if self.softcap_logits {
-            unsafe {
-                launch_muse_softcap(ws.logits.as_mut_f32_ptr(), (slots * self.hot_vocab) as i64, target.cfg.out_mult, target.cfg.softcap);
-            }
-        }
+        // raw lm_head logits (no Muse softcap / multiplier): measured best acceptance
         unsafe {
             launch_topk16_f32(ws.logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), slots as i32, self.hot_vocab as i32);
         }

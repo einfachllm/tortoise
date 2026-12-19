@@ -239,16 +239,21 @@ pub fn spec_generate(
     let t0 = std::time::Instant::now();
     let mut steps = 0usize;
     let eos = model.cfg.eos.clone();
+    let mut step_ms: Vec<f64> = Vec::new();
+    let (mut d_s, mut v_s, mut i_s) = (0.0f64, 0.0f64, 0.0f64);
     while out.len() < max_new && !eos.contains(&anchor) {
         let anchor_pos = cache.seq_len;
+        let ts = std::time::Instant::now();
         let draft = if blk >= 2 {
             drafter.draft(cublas, model, dws, dc, anchor, anchor_pos, blk)?
         } else {
             vec![anchor]
         };
         let t = draft.len();
+        let td = ts.elapsed().as_secs_f64();
         model.forward_graphed(cublas, cache, ws, &draft, t)?;
         let verified = model.argmax_rows(ws, t)?;
+        let tv = ts.elapsed().as_secs_f64();
         let mut k = 0;
         while k + 1 < t && verified[k] == draft[k + 1] {
             k += 1;
@@ -257,7 +262,11 @@ pub fn spec_generate(
         cache.seq_len = anchor_pos + n_accept;
         if blk >= 2 {
             drafter.ingest(cublas, dws, dc, ws.taps.as_ptr(), n_accept, anchor_pos)?;
+            crate::cuda::sync()?;
         }
+        let te = ts.elapsed().as_secs_f64();
+        d_s += td; v_s += tv - td; i_s += te - tv;
+        step_ms.push(te * 1e3);
         for i in 1..=k {
             out.push(draft[i]);
         }
@@ -269,6 +278,12 @@ pub fn spec_generate(
         }
     }
     crate::cuda::sync()?;
+    if steps > 0 {
+        step_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = steps as f64;
+        println!("   step ms: median {:.1} p90 {:.1} | avg draft {:.1} verify {:.1} ingest {:.1}",
+            step_ms[steps / 2], step_ms[steps * 9 / 10], d_s * 1e3 / n, v_s * 1e3 / n, i_s * 1e3 / n);
+    }
     Ok((out, t0.elapsed().as_secs_f64(), steps, prefill_s))
 }
 
@@ -305,5 +320,56 @@ pub fn spec_bench(model: &mut MuseModel, draft_dir: &Path, prompts_file: &Path, 
         }
     }
     println!("TOTAL: {:.1} tok/s", tot_tok as f64 / tot_s);
+    Ok(())
+}
+
+/// Compare `encode_with_special` with HF token ids. File: JSON lines {"text": ..., "ids": [...]}.
+pub fn tokenizer_test(tok: &crate::muse_tokenizer::MuseTokenizer, file: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(file)?;
+    let (mut ok, mut bad) = (0, 0);
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line)?;
+        let s = v["text"].as_str().unwrap_or("");
+        let want: Vec<i32> = v["ids"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap() as i32).collect();
+        let got = tok.encode_with_special(s);
+        let rt = tok.decode(&got);
+        if got == want {
+            ok += 1;
+        } else {
+            bad += 1;
+            let i = got.iter().zip(want.iter()).take_while(|(a, b)| a == b).count();
+            println!("MISMATCH at {} (len got {} want {}): got {:?} want {:?} | {:?}", i, got.len(), want.len(),
+                &got[i..(i + 5).min(got.len())], &want[i..(i + 5).min(want.len())], s.chars().take(80).collect::<String>());
+        }
+        if !v["render"].is_null() {
+            // chat template check: {"messages":..., "tools":..., "effort":..., "date":..., "render": "..."}
+        }
+        let _ = rt;
+    }
+    println!("tokenizer: {} ok, {} mismatched", ok, bad);
+    Ok(())
+}
+
+/// Compare `render_chat` with HF `apply_chat_template` text. File: JSON lines {"messages", "tools", "effort", "date", "text"}.
+pub fn template_test(file: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(file)?;
+    let (mut ok, mut bad) = (0, 0);
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line)?;
+        let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+        let tools = v["tools"].as_array().cloned().unwrap_or_default();
+        let got = crate::muse_api::render_chat(&msgs, &tools, v["effort"].as_str().unwrap_or("xhigh"), v["date"].as_str(), v.get("response_format"), true)?;
+        let want = v["text"].as_str().unwrap_or("");
+        if got == want {
+            ok += 1;
+        } else {
+            bad += 1;
+            let i = got.chars().zip(want.chars()).take_while(|(a, b)| a == b).count();
+            let g: String = got.chars().skip(i.saturating_sub(40)).take(120).collect();
+            let w: String = want.chars().skip(i.saturating_sub(40)).take(120).collect();
+            println!("TEMPLATE MISMATCH at char {}:\n got: {:?}\nwant: {:?}", i, g, w);
+        }
+    }
+    println!("template: {} ok, {} mismatched", ok, bad);
     Ok(())
 }
