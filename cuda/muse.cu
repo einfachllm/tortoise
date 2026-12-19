@@ -1211,4 +1211,444 @@ void launch_muse_attn_batched(const void* q, const void* const* k_ptrs, const vo
     }
 }
 
+// Batched multi-token speculative verify attention: B slots, each with `blk` contiguous tokens
+// starting at `d_pos_slot[b]`. Packed layout: token (b, t) is at flat index `b * blk + t`.
+// Grid: x = kv head, y = B * row_tiles_per_slot, z = split.
+__global__ void __launch_bounds__(128) muse_attn_batched_blk_kernel(
+    const __nv_bfloat16* __restrict__ q,                    // [B*blk, nq, 128]
+    const __nv_bfloat16* const* __restrict__ k_ptrs_slot,   // [B] -> [cap, nkv, 128]
+    const __nv_bfloat16* const* __restrict__ v_ptrs_slot,
+    int cap,
+    const __nv_bfloat16* __restrict__ k_new,                // [B*blk, nkv, 128]
+    const __nv_bfloat16* __restrict__ v_new,
+    int B, int blk, int row_tiles_per_slot,
+    const int* __restrict__ d_pos_slot,                     // [B]
+    int window, int nq, int nkv, float scale_log2,
+    int n_split,
+    float* __restrict__ part_o,                             // [n_split, B*blk, nq, 128]
+    float* __restrict__ part_ml,                            // [n_split, B*blk, nq, 2]
+    __nv_bfloat16* __restrict__ out,                        // [B*blk, nq, 128] (n_split == 1)
+    const __nv_bfloat16* __restrict__ gate, int gate_ld
+) {
+    __shared__ __align__(16) __nv_bfloat16 Ks[ATT_KT * ATT_PAD];
+    __shared__ __align__(16) __nv_bfloat16 Vs[ATT_KT * ATT_PAD];
+
+    const int g = blockIdx.x;
+    const int b = blockIdx.y / row_tiles_per_slot;
+    const int tile = blockIdx.y % row_tiles_per_slot;
+    const int split = blockIdx.z;
+    const int p0 = d_pos_slot[b];
+    const __nv_bfloat16* k_cache = k_ptrs_slot[b];
+    const __nv_bfloat16* v_cache = v_ptrs_slot[b];
+
+    const int group = nq / nkv; // 16
+    const int rows_total = blk * group;
+    const int total_T = B * blk;
+    const int tok_base = b * blk;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2, cid = lane & 3;
+    const int kv_stride = nkv * MUSE_HD;
+
+    const int r_first = tile * ATT_ROWS;
+    const int t_lo = r_first / group;
+    const int t_hi = min(blk - 1, (r_first + ATT_ROWS - 1) / group);
+    const int qp_lo = p0 + t_lo, qp_hi = p0 + t_hi;
+    const int kmin = window > 0 ? max(0, qp_lo - window + 1) : 0;
+    const int kmax = qp_hi + 1;
+    const int n_tiles = (kmax - kmin + ATT_KT - 1) / ATT_KT;
+    const int per = (n_tiles + n_split - 1) / n_split;
+    const int kt_begin = split * per;
+    const int kt_end = min(n_tiles, kt_begin + per);
+
+    int rowA = r_first + warp * 16 + gid;
+    int rowB = rowA + 8;
+    bool validA = rowA < rows_total, validB = rowB < rows_total;
+    int tA = validA ? rowA / group : 0, tB = validB ? rowB / group : 0;
+    int hA = g * group + (validA ? rowA % group : 0);
+    int hB = g * group + (validB ? rowB % group : 0);
+    int qpA = p0 + tA, qpB = p0 + tB;
+    int flatA = tok_base + tA, flatB = tok_base + tB;
+
+    uint32_t qa[8][4];
+    {
+        const uint32_t* qA = reinterpret_cast<const uint32_t*>(q + ((size_t)flatA * nq + hA) * MUSE_HD);
+        const uint32_t* qB = reinterpret_cast<const uint32_t*>(q + ((size_t)flatB * nq + hB) * MUSE_HD);
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            qa[ks][0] = validA ? qA[ks * 8 + cid] : 0u;
+            qa[ks][1] = validB ? qB[ks * 8 + cid] : 0u;
+            qa[ks][2] = validA ? qA[ks * 8 + 4 + cid] : 0u;
+            qa[ks][3] = validB ? qB[ks * 8 + 4 + cid] : 0u;
+        }
+    }
+
+    float o[16][4];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
+
+    for (int kt = kt_begin; kt < kt_end; ++kt) {
+        const int kbase = kmin + kt * ATT_KT;
+        __syncthreads();
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            int idx = threadIdx.x + it * 128;
+            int r = idx >> 4, c = idx & 15;
+            int kp = kbase + r;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kp < kmax) {
+                const __nv_bfloat16 *kr, *vr;
+                if (kp < p0) {
+                    int64_t slot = (int64_t)(kp % cap);
+                    kr = k_cache + slot * kv_stride + g * MUSE_HD;
+                    vr = v_cache + slot * kv_stride + g * MUSE_HD;
+                } else {
+                    kr = k_new + (size_t)(tok_base + (kp - p0)) * kv_stride + g * MUSE_HD;
+                    vr = v_new + (size_t)(tok_base + (kp - p0)) * kv_stride + g * MUSE_HD;
+                }
+                kv = reinterpret_cast<const uint4*>(kr)[c];
+                vv = reinterpret_cast<const uint4*>(vr)[c];
+            }
+            *reinterpret_cast<uint4*>(&Ks[r * ATT_PAD + c * 8]) = kv;
+            *reinterpret_cast<uint4*>(&Vs[r * ATT_PAD + c * 8]) = vv;
+        }
+        __syncthreads();
+
+        float s[8][4];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+            const __nv_bfloat16* krow = &Ks[(nt * 8 + gid) * ATT_PAD];
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(krow + ks * 16 + 2 * cid);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(krow + ks * 16 + 8 + 2 * cid);
+                muse_mma_bf16(s[nt], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+            }
+        }
+
+        float tmA = -INFINITY, tmB = -INFINITY;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                int kp = kbase + nt * 8 + 2 * cid + e;
+                bool okA = validA && kp < kmax && kp <= qpA && (window <= 0 || qpA - kp < window);
+                bool okB = validB && kp < kmax && kp <= qpB && (window <= 0 || qpB - kp < window);
+                float va = okA ? s[nt][e] * scale_log2 : -INFINITY;
+                float vb = okB ? s[nt][2 + e] * scale_log2 : -INFINITY;
+                s[nt][e] = va;
+                s[nt][2 + e] = vb;
+                tmA = fmaxf(tmA, va);
+                tmB = fmaxf(tmB, vb);
+            }
+        }
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 1));
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 2));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 1));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 2));
+        float nmA = fmaxf(mA, tmA), nmB = fmaxf(mB, tmB);
+        float alA = (nmA == -INFINITY) ? 1.0f : exp2f(mA - nmA);
+        float alB = (nmB == -INFINITY) ? 1.0f : exp2f(mB - nmB);
+        float sumA = 0.0f, sumB = 0.0f;
+        uint32_t pa[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            float p0a = (nmA == -INFINITY) ? 0.0f : exp2f(s[nt][0] - nmA);
+            float p1a = (nmA == -INFINITY) ? 0.0f : exp2f(s[nt][1] - nmA);
+            float p0b = (nmB == -INFINITY) ? 0.0f : exp2f(s[nt][2] - nmB);
+            float p1b = (nmB == -INFINITY) ? 0.0f : exp2f(s[nt][3] - nmB);
+            sumA += p0a + p1a;
+            sumB += p0b + p1b;
+            int ks = nt >> 1;
+            if ((nt & 1) == 0) {
+                pa[ks][0] = muse_pack_bf16(p0a, p1a);
+                pa[ks][1] = muse_pack_bf16(p0b, p1b);
+            } else {
+                pa[ks][2] = muse_pack_bf16(p0a, p1a);
+                pa[ks][3] = muse_pack_bf16(p0b, p1b);
+            }
+        }
+        lA = lA * alA + sumA;
+        lB = lB * alB + sumB;
+        mA = nmA;
+        mB = nmB;
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            o[dt][0] *= alA; o[dt][1] *= alA;
+            o[dt][2] *= alB; o[dt][3] *= alB;
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const __nv_bfloat16* vbase = &Vs[(ks * 16 + (lane & 15)) * ATT_PAD];
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                uint32_t b0, b1;
+                uint32_t addr = (uint32_t)__cvta_generic_to_shared(vbase + dt * 8);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                             : "=r"(b0), "=r"(b1) : "r"(addr));
+                muse_mma_bf16(o[dt], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
+            }
+        }
+    }
+
+    lA += __shfl_xor_sync(0xffffffff, lA, 1);
+    lA += __shfl_xor_sync(0xffffffff, lA, 2);
+    lB += __shfl_xor_sync(0xffffffff, lB, 1);
+    lB += __shfl_xor_sync(0xffffffff, lB, 2);
+
+    if (n_split == 1) {
+        float invA = lA > 0.0f ? 1.0f / lA : 0.0f;
+        float invB = lB > 0.0f ? 1.0f / lB : 0.0f;
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            int d = dt * 8 + 2 * cid;
+            if (validA) {
+                const __nv_bfloat162 gv = *reinterpret_cast<const __nv_bfloat162*>(gate + (size_t)flatA * gate_ld + hA * MUSE_HD + d);
+                float2 gf = __bfloat1622float2(gv);
+                float a0 = muse_bf16_round(o[dt][0] * invA), a1 = muse_bf16_round(o[dt][1] * invA);
+                float s0 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.x))), s1 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.y)));
+                *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)flatA * nq + hA) * MUSE_HD + d) = __floats2bfloat162_rn(a0 * s0, a1 * s1);
+            }
+            if (validB) {
+                const __nv_bfloat162 gv = *reinterpret_cast<const __nv_bfloat162*>(gate + (size_t)flatB * gate_ld + hB * MUSE_HD + d);
+                float2 gf = __bfloat1622float2(gv);
+                float a0 = muse_bf16_round(o[dt][2] * invB), a1 = muse_bf16_round(o[dt][3] * invB);
+                float s0 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.x))), s1 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.y)));
+                *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)flatB * nq + hB) * MUSE_HD + d) = __floats2bfloat162_rn(a0 * s0, a1 * s1);
+            }
+        }
+    } else {
+        size_t baseA = (((size_t)split * total_T + flatA) * nq + hA);
+        size_t baseB = (((size_t)split * total_T + flatB) * nq + hB);
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            int d = dt * 8 + 2 * cid;
+            if (validA) *reinterpret_cast<float2*>(part_o + baseA * MUSE_HD + d) = make_float2(o[dt][0], o[dt][1]);
+            if (validB) *reinterpret_cast<float2*>(part_o + baseB * MUSE_HD + d) = make_float2(o[dt][2], o[dt][3]);
+        }
+        if (cid == 0) {
+            if (validA) *reinterpret_cast<float2*>(part_ml + baseA * 2) = make_float2(mA, lA);
+            if (validB) *reinterpret_cast<float2*>(part_ml + baseB * 2) = make_float2(mB, lB);
+        }
+    }
+}
+
+void launch_muse_attn_batched_blk(const void* q, const void* const* k_ptrs_slot, const void* const* v_ptrs_slot, int cap,
+                                  const void* k_new, const void* v_new, int B, int blk, const int* d_pos_slot,
+                                  int window, int nq, int nkv, float scale, int n_split,
+                                  float* part_o, float* part_ml, void* out, const void* gate, int gate_ld) {
+    int group = nq / nkv;
+    int row_tiles_per_slot = (blk * group + ATT_ROWS - 1) / ATT_ROWS;
+    dim3 grid(nkv, B * row_tiles_per_slot, n_split);
+    float scale_log2 = scale * 1.4426950408889634f;
+    muse_attn_batched_blk_kernel<<<grid, 128, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16* const*)k_ptrs_slot, (const __nv_bfloat16* const*)v_ptrs_slot, cap,
+        (const __nv_bfloat16*)k_new, (const __nv_bfloat16*)v_new, B, blk, row_tiles_per_slot, d_pos_slot,
+        window, nq, nkv, scale_log2, n_split, part_o, part_ml, (__nv_bfloat16*)out, (const __nv_bfloat16*)gate, gate_ld);
+    if (n_split > 1) {
+        muse_attn_merge_kernel<<<B * blk * nq, 128, 0, tortoise_get_stream()>>>(
+            part_o, part_ml, n_split, B * blk, nq, (__nv_bfloat16*)out, (const __nv_bfloat16*)gate, gate_ld);
+    }
+}
+
 } // extern "C"
+
+// ----------------------------------------------------------------------------
+// 6. Exact GPU Top-K (K <= 128) over f32 logits [rows, V] -> sorted descending
+//    (out_ids[rows, K], out_vals[rows, K], out_cnt[rows]). Ignores non-finite logits.
+// ----------------------------------------------------------------------------
+__device__ __forceinline__ uint32_t muse_float_to_ord(float x) {
+    uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float muse_ord_to_float(uint32_t u) {
+    u = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u;
+    return __uint_as_float(u);
+}
+
+__global__ void __launch_bounds__(256) muse_topk_f32_kernel(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_cnt,
+    int V, int K
+) {
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_key[1024];
+    __shared__ int32_t  s_id[1024];
+    __shared__ uint32_t s_red_k[8];
+    __shared__ int32_t  s_red_idx[8];
+    __shared__ uint32_t s_cut1, s_cut2, s_use_refine;
+    __shared__ int32_t  s_cnt, s_total_fin;
+
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const float* row = logits + (size_t)r * V;
+
+    // Pass 1: 11-bit MSB histogram (2048 bins)
+    for (int i = tid; i < 2048; i += 256) s_hist[i] = 0;
+    __syncthreads();
+    for (int i = tid; i < V; i += 256) {
+        float v = row[i];
+        if (isfinite(v)) {
+            uint32_t b = muse_float_to_ord(v) >> 21;
+            atomicAdd(&s_hist[b], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t acc = 0;
+        uint32_t cut = 0;
+        uint32_t strict = 0;
+        for (int b = 2047; b >= 0; --b) {
+            uint32_t c = s_hist[b];
+            if (acc + c >= (uint32_t)K) {
+                cut = (uint32_t)b;
+                strict = acc;
+                acc += c;
+                break;
+            }
+            acc += c;
+        }
+        s_total_fin = (int32_t)acc;
+        s_cut1 = cut;
+        s_use_refine = (acc > 0 && (strict + s_hist[cut] > 1024u)) ? 1u : 0u;
+        s_cnt = 0;
+    }
+    __syncthreads();
+
+    if (s_total_fin == 0) {
+        if (tid == 0) out_cnt[r] = 0;
+        return;
+    }
+
+    if (s_use_refine) {
+        // Refine bin s_cut1 using the next 11 bits
+        for (int i = tid; i < 2048; i += 256) s_hist[i] = 0;
+        __syncthreads();
+        uint32_t cut1 = s_cut1;
+        for (int i = tid; i < V; i += 256) {
+            float v = row[i];
+            if (isfinite(v)) {
+                uint32_t ord = muse_float_to_ord(v);
+                uint32_t b1 = ord >> 21;
+                if (b1 > cut1) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < 1024) { s_key[pos] = ord; s_id[pos] = i; }
+                } else if (b1 == cut1) {
+                    atomicAdd(&s_hist[(ord >> 10) & 0x7ffu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t need = (uint32_t)max(0, K - s_cnt);
+            uint32_t acc = 0, cut2 = 0;
+            for (int b = 2047; b >= 0; --b) {
+                acc += s_hist[b];
+                if (acc >= need) { cut2 = (uint32_t)b; break; }
+            }
+            s_cut2 = cut2;
+        }
+        __syncthreads();
+        uint32_t cut2 = s_cut2;
+        // Collect strictly above cut2 first, then from cut2 up to 1024
+        for (int i = tid; i < V; i += 256) {
+            float v = row[i];
+            if (isfinite(v)) {
+                uint32_t ord = muse_float_to_ord(v);
+                if ((ord >> 21) == cut1 && ((ord >> 10) & 0x7ffu) > cut2) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < 1024) { s_key[pos] = ord; s_id[pos] = i; }
+                }
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < V; i += 256) {
+            float v = row[i];
+            if (isfinite(v)) {
+                uint32_t ord = muse_float_to_ord(v);
+                if ((ord >> 21) == cut1 && ((ord >> 10) & 0x7ffu) == cut2) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < 1024) { s_key[pos] = ord; s_id[pos] = i; }
+                }
+            }
+        }
+        __syncthreads();
+    } else {
+        uint32_t cut1 = s_cut1;
+        for (int i = tid; i < V; i += 256) {
+            float v = row[i];
+            if (isfinite(v)) {
+                uint32_t ord = muse_float_to_ord(v);
+                if ((ord >> 21) >= cut1) {
+                    int pos = atomicAdd(&s_cnt, 1);
+                    if (pos < 1024) { s_key[pos] = ord; s_id[pos] = i; }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    int cnt = min(s_cnt, 1024);
+    int m = min(cnt, K);
+    if (tid == 0) out_cnt[r] = m;
+
+    // Select exact top-m in descending order via parallel block-max over cnt <= 1024 candidates
+    for (int step = 0; step < m; ++step) {
+        uint32_t best_k = 0;
+        int32_t best_pos = -1;
+        for (int i = tid; i < cnt; i += 256) {
+            uint32_t k = s_key[i];
+            int32_t id = s_id[i];
+            if (id >= 0 && (best_pos < 0 || k > best_k || (k == best_k && id < s_id[best_pos]))) {
+                best_k = k;
+                best_pos = i;
+            }
+        }
+        // Warp reduce
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            uint32_t ok = __shfl_xor_sync(0xffffffff, best_k, o);
+            int32_t op = __shfl_xor_sync(0xffffffff, best_pos, o);
+            if (op >= 0 && (best_pos < 0 || ok > best_k || (ok == best_k && s_id[op] < s_id[best_pos]))) {
+                best_k = ok;
+                best_pos = op;
+            }
+        }
+        if (lane == 0) { s_red_k[wid] = best_k; s_red_idx[wid] = best_pos; }
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t bk = (lane < 8) ? s_red_k[lane] : 0u;
+            int32_t bp = (lane < 8) ? s_red_idx[lane] : -1;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                uint32_t ok = __shfl_xor_sync(0xffffffff, bk, o);
+                int32_t op = __shfl_xor_sync(0xffffffff, bp, o);
+                if (op >= 0 && (bp < 0 || ok > bk || (ok == bk && s_id[op] < s_id[bp]))) {
+                    bk = ok;
+                    bp = op;
+                }
+            }
+            if (lane == 0 && bp >= 0) {
+                out_ids[(size_t)r * K + step] = s_id[bp];
+                out_vals[(size_t)r * K + step] = muse_ord_to_float(bk);
+                s_id[bp] = -1; // mark consumed
+            }
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" void launch_muse_topk_f32(
+    const float* logits, int32_t* out_ids, float* out_vals, int32_t* out_cnt, int rows, int V, int K
+) {
+    if (rows <= 0 || K <= 0) return;
+    muse_topk_f32_kernel<<<rows, 256, 0, tortoise_get_stream()>>>(logits, out_ids, out_vals, out_cnt, V, K);
+}

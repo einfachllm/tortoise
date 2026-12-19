@@ -27,7 +27,7 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info};
 
-use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace, MUSE_MAX_BATCH};
+use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace, MUSE_GPU_TOPK_MAX, MUSE_MAX_BATCH};
 use crate::cuda::CublasHandle;
 use crate::muse_dflash::{DraftCache, DraftWs, MuseDrafter};
 use crate::muse_tokenizer::*;
@@ -787,6 +787,29 @@ fn sample_from(ids: &[i32], p: &[f32], rng: &mut impl Rng) -> i32 {
     *ids.last().unwrap()
 }
 
+/// Softmax + nucleus (`top_p`) distribution over an already-sorted-descending top-k slice.
+fn topk_dist(ids: &[i32], vals: &[f32], temp: f32, top_p: f32) -> Option<(Vec<i32>, Vec<f32>)> {
+    if ids.is_empty() {
+        return None;
+    }
+    let mx = vals[0];
+    let w: Vec<f64> = vals.iter().map(|&v| (((v - mx) / temp).exp()) as f64).collect();
+    let mut cut = w.len();
+    if top_p < 1.0 {
+        let target = top_p as f64 * w.iter().sum::<f64>();
+        let mut acc = 0.0f64;
+        if let Some(c) = w.iter().position(|&x| {
+            acc += x;
+            acc >= target
+        }) {
+            cut = c + 1;
+        }
+    }
+    let z: f64 = w[..cut].iter().sum();
+    let p: Vec<f32> = w[..cut].iter().map(|&x| (x / z) as f32).collect();
+    Some((ids[..cut].to_vec(), p))
+}
+
 impl MuseEngine {
     pub fn new(
         mut model: MuseModel,
@@ -870,8 +893,39 @@ impl MuseEngine {
             }
             return Ok((k, verified[k]));
         }
-        let v = self.model.cfg.vocab;
         let mut rng = rand::thread_rng();
+        if (1..=MUSE_GPU_TOPK_MAX).contains(&top_k) {
+            let (tk_ids, tk_vals, tk_cnt) = self.model.topk_rows(&self.ws, t, top_k)?;
+            for i in 0..t {
+                let m = (tk_cnt[i] as usize).min(top_k);
+                let base = i * top_k;
+                let Some((ids, mut p)) = topk_dist(&tk_ids[base..base + m], &tk_vals[base..base + m], temp, top_p) else {
+                    bail!("logits row {} has no finite value (numerical blow-up)", i);
+                };
+                if i + 1 < t {
+                    let d = draft[i + 1];
+                    let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
+                    if pd > 0.0 && rng.gen::<f32>() < pd {
+                        continue;
+                    }
+                    if let Some(j) = ids.iter().position(|&x| x == d) {
+                        p[j] = 0.0;
+                        let s: f32 = p.iter().sum();
+                        if s > 0.0 {
+                            for x in p.iter_mut() {
+                                *x /= s;
+                            }
+                        } else {
+                            return Ok((i, d));
+                        }
+                    }
+                    return Ok((i, sample_from(&ids, &p, &mut rng)));
+                }
+                return Ok((i, sample_from(&ids, &p, &mut rng)));
+            }
+            unreachable!()
+        }
+        let v = self.model.cfg.vocab;
         for i in 0..t {
             // copy only the rows we get to (most steps reject early), ~0.8 MB each
             let row_bytes = unsafe { std::slice::from_raw_parts_mut(self.host_logits.as_mut_ptr() as *mut u8, v * 4) };
@@ -1331,12 +1385,35 @@ impl MuseEngine {
         } else {
             None
         };
+        let gpu_k = params
+            .iter()
+            .filter(|&&(t, _, k)| t > 1e-5 && (1..=MUSE_GPU_TOPK_MAX).contains(&k))
+            .map(|&(_, _, k)| k)
+            .max()
+            .unwrap_or(0);
+        let topk_all = if gpu_k > 0 {
+            Some((gpu_k, self.model.topk_rows(&self.ws, b, gpu_k)?))
+        } else {
+            None
+        };
 
         let eos = self.model.cfg.eos.clone();
+        let mut rng = rand::thread_rng();
         let mut total_emitted = 0usize;
         let mut to_finish: Vec<(usize, &'static str)> = Vec::new();
         for (bi, &si) in active_ids.iter().enumerate() {
-            let next = self.sample_row(bi, argmax_all.as_deref(), params[bi].0, params[bi].1, params[bi].2)?;
+            let (temp, top_p, top_k) = params[bi];
+            let next = if temp > 1e-5 && gpu_k > 0 && (1..=gpu_k).contains(&top_k) {
+                let (gk, (ref tk_ids, ref tk_vals, ref tk_cnt)) = *topk_all.as_ref().unwrap();
+                let m = (tk_cnt[bi] as usize).min(top_k);
+                let base = bi * gk;
+                let Some((ids, p)) = topk_dist(&tk_ids[base..base + m], &tk_vals[base..base + m], temp, top_p) else {
+                    bail!("logits row {} has no finite value (numerical blow-up)", bi);
+                };
+                sample_from(&ids, &p, &mut rng)
+            } else {
+                self.sample_row(bi, argmax_all.as_deref(), temp, top_p, top_k)?
+            };
             self.slots[si].cached.push(anchors[bi]);
             self.slots[si].dc_stale = true;
             let cur_seq_len = self.slots[si].cache.seq_len;
@@ -1357,6 +1434,214 @@ impl MuseEngine {
             }
         }
         self.telemetry.record_decode_tokens(total_emitted);
+        for (si, fr) in to_finish {
+            self.finish_slot(si, fr);
+        }
+        Ok(())
+    }
+
+    /// Hybrid batched DFlash2 speculative verify across `active_ids` (`2..=4` decoding slots),
+    /// each drafting `blk` tokens (`B * blk <= MUSE_MAX_BATCH`).
+    fn step_decode_batched_verify(&mut self, active_ids: &[usize], blk: usize) -> Result<()> {
+        let b = active_ids.len();
+        let total_t = b * blk;
+        let mut anchor_positions = Vec::with_capacity(b);
+        let mut params = Vec::with_capacity(b);
+        let mut packed_ids = Vec::with_capacity(total_t);
+        let mut any_greedy = false;
+
+        for &si in active_ids {
+            let (anchor, temp, top_p, top_k) = {
+                let act = self.slots[si].active.as_ref().unwrap();
+                let SlotPhase::Decoding { anchor } = act.phase else { unreachable!() };
+                (anchor, act.job.temperature, act.job.top_p, act.job.top_k)
+            };
+            if temp <= 1e-5 {
+                any_greedy = true;
+            }
+            let anchor_pos = self.slots[si].cache.seq_len;
+            anchor_positions.push(anchor_pos);
+            params.push((temp, top_p, top_k));
+            let draft = match (&self.drafter, &self.slots[si].dc, &mut self.dws) {
+                (Some(d), Some(dc), Some(dws)) => d.draft(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk)?,
+                _ => bail!("step_decode_batched_verify called without drafter"),
+            };
+            debug_assert_eq!(draft.len(), blk);
+            packed_ids.extend_from_slice(&draft);
+        }
+
+        let mut cache_ptrs: Vec<*mut MuseCache> = Vec::with_capacity(b);
+        for &si in active_ids {
+            cache_ptrs.push(&mut self.slots[si].cache as *mut MuseCache);
+        }
+        let mut cache_refs: Vec<&mut MuseCache> = cache_ptrs.into_iter().map(|p| unsafe { &mut *p }).collect();
+        self.model.forward_batched_verify_graphed(&self.cublas, &mut cache_refs, &mut self.ws, &packed_ids, b, blk)?;
+        drop(cache_refs);
+        self.ws_taps_owner = None;
+
+        let argmax_all = if any_greedy {
+            Some(self.model.argmax_rows(&self.ws, total_t)?)
+        } else {
+            None
+        };
+        let gpu_k = params
+            .iter()
+            .filter(|&&(t, _, k)| t > 1e-5 && (1..=MUSE_GPU_TOPK_MAX).contains(&k))
+            .map(|&(_, _, k)| k)
+            .max()
+            .unwrap_or(0);
+        let topk_all = if gpu_k > 0 {
+            Some((gpu_k, self.model.topk_rows(&self.ws, total_t, gpu_k)?))
+        } else {
+            None
+        };
+
+        let eos = self.model.cfg.eos.clone();
+        let n_taps = self.model.tap_layers.len();
+        let h = self.model.cfg.hidden;
+        let v = self.model.cfg.vocab;
+        let mut rng = rand::thread_rng();
+        let mut total_emitted = 0usize;
+        let mut total_accepted = 0usize;
+        let mut to_finish: Vec<(usize, &'static str)> = Vec::new();
+
+        for (bi, &si) in active_ids.iter().enumerate() {
+            let (temp, top_p, top_k) = params[bi];
+            let row_base = bi * blk;
+            let draft = &packed_ids[row_base..row_base + blk];
+            let anchor_pos = anchor_positions[bi];
+
+            // Verify this slot's `blk` rows
+            let (k, next) = if temp <= 1e-5 {
+                let am = argmax_all.as_ref().unwrap();
+                let mut k = 0usize;
+                while k + 1 < blk && am[row_base + k] == draft[k + 1] {
+                    k += 1;
+                }
+                (k, am[row_base + k])
+            } else if gpu_k > 0 && (1..=gpu_k).contains(&top_k) {
+                let (gk, (ref tk_ids, ref tk_vals, ref tk_cnt)) = *topk_all.as_ref().unwrap();
+                let mut res = None;
+                for i in 0..blk {
+                    let r = row_base + i;
+                    let m = (tk_cnt[r] as usize).min(top_k);
+                    let off = r * gk;
+                    let Some((ids, mut p)) = topk_dist(&tk_ids[off..off + m], &tk_vals[off..off + m], temp, top_p) else {
+                        bail!("logits row {} has no finite value (numerical blow-up)", r);
+                    };
+                    if i + 1 < blk {
+                        let d = draft[i + 1];
+                        let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
+                        if pd > 0.0 && rng.gen::<f32>() < pd {
+                            continue;
+                        }
+                        if let Some(j) = ids.iter().position(|&x| x == d) {
+                            p[j] = 0.0;
+                            let s: f32 = p.iter().sum();
+                            if s > 0.0 {
+                                for x in p.iter_mut() { *x /= s; }
+                            } else {
+                                res = Some((i, d));
+                                break;
+                            }
+                        }
+                        res = Some((i, sample_from(&ids, &p, &mut rng)));
+                        break;
+                    }
+                    res = Some((i, sample_from(&ids, &p, &mut rng)));
+                    break;
+                }
+                res.unwrap()
+            } else {
+                let mut res = None;
+                for i in 0..blk {
+                    let r = row_base + i;
+                    let row_bytes = unsafe { std::slice::from_raw_parts_mut(self.host_logits.as_mut_ptr() as *mut u8, v * 4) };
+                    self.ws.logits.copy_to_host_offset(r * v * 4, row_bytes)?;
+                    let Some((ids, mut p)) = row_dist(&self.host_logits, temp, top_k, top_p, &mut self.sample_idx) else {
+                        bail!("logits row {} has no finite value (numerical blow-up)", r);
+                    };
+                    if i + 1 < blk {
+                        let d = draft[i + 1];
+                        let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
+                        if pd > 0.0 && rng.gen::<f32>() < pd {
+                            continue;
+                        }
+                        if let Some(j) = ids.iter().position(|&x| x == d) {
+                            p[j] = 0.0;
+                            let s: f32 = p.iter().sum();
+                            if s > 0.0 {
+                                for x in p.iter_mut() { *x /= s; }
+                            } else {
+                                res = Some((i, d));
+                                break;
+                            }
+                        }
+                        res = Some((i, sample_from(&ids, &p, &mut rng)));
+                        break;
+                    }
+                    res = Some((i, sample_from(&ids, &p, &mut rng)));
+                    break;
+                }
+                res.unwrap()
+            };
+
+            let n_accept = k + 1;
+            total_accepted += n_accept;
+            self.slots[si].cache.seq_len = anchor_pos + n_accept;
+            self.slots[si].cached.extend_from_slice(&draft[..n_accept]);
+            if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
+                let tap_ptr = unsafe { (self.ws.taps.as_ptr() as *const u8).add(row_base * n_taps * h * 2) as *const std::ffi::c_void };
+                d.ingest(&self.cublas, dws, dc, tap_ptr, n_accept, anchor_pos)?;
+            }
+
+            let mut emit: Vec<i32> = draft[1..n_accept].to_vec();
+            emit.push(next);
+            let mut n_out = 0usize;
+            let mut finish: Option<&'static str> = None;
+            {
+                let cur_seq_len = self.slots[si].cache.seq_len;
+                let act = self.slots[si].active.as_mut().unwrap();
+                act.steps += 1;
+                act.acc_total += n_accept;
+                for tkn in emit {
+                    if act.produced >= act.job.max_new {
+                        finish = Some("length");
+                        break;
+                    }
+                    act.produced += 1;
+                    n_out += 1;
+                    total_emitted += 1;
+                    if act.job.tx.send(EngineEv::Tok(tkn)).is_err() {
+                        info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
+                        finish = Some("cancelled");
+                        break;
+                    }
+                    if eos.contains(&tkn) {
+                        finish = Some("stop");
+                        break;
+                    }
+                }
+                if finish.is_none() && (act.produced >= act.job.max_new || cur_seq_len + 1 >= self.max_ctx) {
+                    finish = Some("length");
+                }
+                if finish.is_none() {
+                    act.phase = SlotPhase::Decoding { anchor: next };
+                }
+            }
+            if let Some(fr) = finish {
+                let keep = kept_after_stop(n_accept, n_out);
+                let new_len = anchor_pos + keep;
+                self.slots[si].cache.seq_len = new_len;
+                self.slots[si].cached.truncate(new_len);
+                if let Some(ref mut dc) = self.slots[si].dc {
+                    dc.ctx_len = dc.ctx_len.min(new_len);
+                }
+                to_finish.push((si, fr));
+            }
+        }
+        self.telemetry.record_decode_tokens(total_emitted);
+        self.telemetry.record_spec_round(total_accepted, b * (blk - 1));
         for (si, fr) in to_finish {
             self.finish_slot(si, fr);
         }
@@ -1458,7 +1743,40 @@ impl MuseEngine {
                 }
             } else if decoding_ids.len() >= 2 {
                 self.publish_telemetry(queue.len(), "decoding");
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_decode_batched(&decoding_ids)));
+                let b = decoding_ids.len();
+                // Hybrid batched DFlash2 for B = 2..=4 when all active slots have a valid DraftCache.
+                let hybrid_blk = if b <= 4
+                    && self.drafter.is_some()
+                    && self.draft_block >= 2
+                    && decoding_ids.iter().all(|&si| !self.slots[si].dc_stale && self.slots[si].dc.is_some())
+                {
+                    let min_room = decoding_ids
+                        .iter()
+                        .map(|&si| self.max_ctx.saturating_sub(self.slots[si].cache.seq_len))
+                        .min()
+                        .unwrap_or(0);
+                    let min_rem = decoding_ids
+                        .iter()
+                        .map(|&si| {
+                            let a = self.slots[si].active.as_ref().unwrap();
+                            a.job.max_new.saturating_sub(a.produced)
+                        })
+                        .min()
+                        .unwrap_or(0);
+                    (MUSE_MAX_BATCH / b).min(self.draft_block).min(min_room).min(min_rem + 1)
+                } else {
+                    1
+                };
+
+                let res = if hybrid_blk >= 2 {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.step_decode_batched_verify(&decoding_ids, hybrid_blk)
+                    }))
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.step_decode_batched(&decoding_ids)
+                    }))
+                };
                 match res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
@@ -2507,6 +2825,20 @@ mod tests {
             (1usize, s1.as_slice(), false, 12u64),
         ];
         assert_eq!(select_idle_slot(&full_cands, |_, _| true, &disjoint, true), Some((1, 0)));
+    }
+
+    #[test]
+    fn topk_dist_matches_row_dist() {
+        let mut idx = Vec::new();
+        let row = vec![-2.0f32, 5.0, 4.0, -1.0, 3.0, 4.5, 0.5];
+        let (r_ids, r_p) = row_dist(&row, 0.7, 4, 0.9, &mut idx).unwrap();
+        let sorted_ids = vec![1i32, 5, 2, 4];
+        let sorted_vals = vec![5.0f32, 4.5, 4.0, 3.0];
+        let (t_ids, t_p) = topk_dist(&sorted_ids, &sorted_vals, 0.7, 0.9).unwrap();
+        assert_eq!(r_ids, t_ids);
+        for (a, b) in r_p.iter().zip(t_p.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
     }
 
     #[test]

@@ -44,7 +44,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` | `Mistral 5 / NemoChonk-Nano-95B` | `Muse-Glimmer-1.5-30B` |
 | :--- | :--- | :--- | :--- | :--- |
 | **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **43.5** code · **39.8** prose · **68.7** JSON tok/s | **80.4** code · **31.6** prose · **121.1** JSON tok/s |
-| **Multi-agent** | **176.6** C4 · **225.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **79.7** C4 · **101.9** C8 tok/s | **84.9** C8 · **133.8** C16 tok/s |
+| **Multi-agent** | **176.6** C4 · **225.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **79.7** C4 · **101.9** C8 tok/s | **79.2** C4 · **87.9** C8 · **143.0** C16 tok/s |
 | **Prefill (cold)** | **~6,150 tok/s** *(0.05 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **1,973–2,108 tok/s** *(0.46 s TTFT)* | **1,830–2,110 tok/s** *(0.33 s TTFT)* |
 | **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M × 4 slots** *(default)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~110 GiB w/ 4×1M)* | **~35 GiB** base *(~49 GiB w/ 8×131K)* |
