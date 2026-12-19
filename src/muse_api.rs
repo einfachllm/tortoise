@@ -790,8 +790,17 @@ impl MuseEngine {
             dc.ctx_len = dc.ctx_len.min(start);
         }
         let mut off = start;
+        // last chunk forwarded without drafter ingest (it was outside the final drafter window)
+        let mut not_ingested: Option<(usize, usize)> = None;
         while off < n {
             if tx.is_closed() {
+                // The kept prefix ends here, so the drafter needs its last window after all. The
+                // skipped chunk's taps are still in `ws.taps`; a chunk is `ws.max_t` (2048) tokens,
+                // i.e. a full drafter window. (Only resetting `ctx_len` would not help: `ingest`
+                // sets it again and the ring slots would stay stale.)
+                if let (Some((a, b)), Some(d), Some(dc), Some(dws)) = (not_ingested, &self.drafter, &mut self.dc, &self.dws) {
+                    d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), b - a, a)?;
+                }
                 return Ok(false);
             }
             let end = (off + self.ws.max_t).min(n);
@@ -799,8 +808,10 @@ impl MuseEngine {
             if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.dc, &self.dws) {
                 if end + d.cfg.window > n {
                     d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), end - off, off)?;
+                    not_ingested = None;
                 } else {
                     dc.ctx_len = end;
+                    not_ingested = Some((off, end));
                 }
             }
             off = end;
@@ -1195,7 +1206,17 @@ fn async_stream_chat(
             true
         };
         let mut deltas = Vec::new();
-        while let Some(ev) = rx.recv().await {
+        loop {
+            // Race the disconnect: while the job is queued or prefilling no event arrives, and only
+            // dropping `rx` lets the engine see `tx.is_closed()` and skip / stop the prefill.
+            let ev = tokio::select! {
+                biased;
+                _ = otx.closed() => return,
+                ev = rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
             match ev {
                 EngineEv::Tok(t) => {
                     parser.push(&tok, t, &mut deltas);
@@ -1273,7 +1294,16 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
         };
         tokio::spawn(async move {
             let mut buf: Vec<u8> = Vec::new();
-            while let Some(ev) = rx.recv().await {
+            loop {
+                // see async_stream_chat: drop `rx` as soon as the client is gone, even mid-prefill
+                let ev = tokio::select! {
+                    biased;
+                    _ = otx.closed() => return,
+                    ev = rx.recv() => match ev {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                };
                 match ev {
                     EngineEv::Tok(t) => {
                         if !tok.is_special(t) {
