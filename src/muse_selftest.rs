@@ -381,6 +381,9 @@ pub fn mixed_test(model: &mut MuseModel, chunk: usize, b: usize, blk: usize) -> 
     if b == 0 || blk == 0 || b * blk > crate::arch::muse::MUSE_MAX_BATCH {
         bail!("mixed_test: need 1 <= B*blk <= {}", crate::arch::muse::MUSE_MAX_BATCH);
     }
+    if chunk < 2 || chunk + b * blk > 2048 {
+        bail!("mixed_test: need chunk >= 2 and chunk + B*blk <= 2048 (got {} + {})", chunk, b * blk);
+    }
     let cublas = CublasHandle::new()?;
     let mut ws = model.alloc_workspace(2048, model.tap_layers.len())?;
     let vocab = model.cfg.vocab;

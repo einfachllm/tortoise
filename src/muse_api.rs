@@ -873,7 +873,7 @@ impl MuseEngine {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(1024)
-            .min(ws.max_t - MUSE_MAX_BATCH);
+            .min(ws.max_t.saturating_sub(MUSE_MAX_BATCH));
         info!(
             "MuseEngine initialized: {} continuous-batching slot(s), max_ctx={}, prefix_cache={}, DFlash2={}, mixed prefill chunk={}",
             num_slots,
@@ -1732,8 +1732,8 @@ impl MuseEngine {
         let Some(chunk) = self.prefill_take_chunk(psi, max_chunk)? else {
             return Ok(()); // client went away; the decoding slots run on the next iteration
         };
-        let t0 = Instant::now();
         let prep = self.verify_prepare(dec_ids, blk)?;
+        let t0 = Instant::now();
         let pf_cache = &mut self.slots[psi].cache as *mut MuseCache;
         let mut cache_ptrs: Vec<*mut MuseCache> = Vec::with_capacity(b);
         for &si in dec_ids {
@@ -1895,7 +1895,6 @@ impl MuseEngine {
                 }
             } else if decoding_ids.len() >= 2 {
                 self.publish_telemetry(queue.len(), "decoding");
-                let b = decoding_ids.len();
                 // Hybrid batched DFlash2 for B = 2..=4 when all active slots have a valid DraftCache.
                 let hybrid_blk = self.hybrid_block(&decoding_ids);
 

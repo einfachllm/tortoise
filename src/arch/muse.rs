@@ -696,50 +696,9 @@ impl MuseModel {
         if b == 0 || blk == 0 || total_t > MUSE_MAX_BATCH || caches.len() != b || ids.len() != total_t {
             bail!("Muse forward_batched_verify: invalid B={} blk={} (caches={}, ids={})", b, blk, caches.len(), ids.len());
         }
-        let n_layers = self.cfg.n_layers;
-        let mut slot_pos_host = [0i32; MUSE_MAX_BATCH];
-        let mut flat_pos_host = [0i32; MUSE_MAX_BATCH];
-        for (i, c) in caches.iter().enumerate() {
-            if c.seq_len + blk > c.max_ctx {
-                bail!("Muse forward_batched_verify: slot {} context overflow ({} + {} > {})", i, c.seq_len, blk, c.max_ctx);
-            }
-            slot_pos_host[i] = c.seq_len as i32;
-            for j in 0..blk {
-                flat_pos_host[i * blk + j] = (c.seq_len + j) as i32;
-            }
-        }
-        let mut slot_k_ptrs = vec![0u64; n_layers * b];
-        let mut slot_v_ptrs = vec![0u64; n_layers * b];
-        let mut flat_k_ptrs = vec![0u64; n_layers * total_t];
-        let mut flat_v_ptrs = vec![0u64; n_layers * total_t];
-        let mut cap_per_layer = vec![0usize; n_layers];
-        for l in 0..n_layers {
-            cap_per_layer[l] = caches[0].cap[l];
-            for (i, c) in caches.iter().enumerate() {
-                let kp = c.k[l].as_ptr() as u64;
-                let vp = c.v[l].as_ptr() as u64;
-                slot_k_ptrs[l * b + i] = kp;
-                slot_v_ptrs[l * b + i] = vp;
-                for j in 0..blk {
-                    flat_k_ptrs[l * total_t + i * blk + j] = kp;
-                    flat_v_ptrs[l * total_t + i * blk + j] = vp;
-                }
-            }
-        }
+        let cap_per_layer = self.upload_verify_meta(caches, ws, b, blk)?;
         let id_bytes = unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, total_t * 4) };
-        let fpos_bytes = unsafe { std::slice::from_raw_parts(flat_pos_host.as_ptr() as *const u8, total_t * 4) };
-        let spos_bytes = unsafe { std::slice::from_raw_parts(slot_pos_host.as_ptr() as *const u8, b * 4) };
-        let fkp_bytes = unsafe { std::slice::from_raw_parts(flat_k_ptrs.as_ptr() as *const u8, flat_k_ptrs.len() * 8) };
-        let fvp_bytes = unsafe { std::slice::from_raw_parts(flat_v_ptrs.as_ptr() as *const u8, flat_v_ptrs.len() * 8) };
-        let skp_bytes = unsafe { std::slice::from_raw_parts(slot_k_ptrs.as_ptr() as *const u8, slot_k_ptrs.len() * 8) };
-        let svp_bytes = unsafe { std::slice::from_raw_parts(slot_v_ptrs.as_ptr() as *const u8, slot_v_ptrs.len() * 8) };
         ws.ids.copy_from_host_async(id_bytes)?;
-        ws.b_pos.copy_from_host_async(fpos_bytes)?;
-        ws.b_k_ptrs.copy_from_host_async(fkp_bytes)?;
-        ws.b_v_ptrs.copy_from_host_async(fvp_bytes)?;
-        ws.bv_slot_pos.copy_from_host_async(spos_bytes)?;
-        ws.bv_slot_k_ptrs.copy_from_host_async(skp_bytes)?;
-        ws.bv_slot_v_ptrs.copy_from_host_async(svp_bytes)?;
 
         let key = (b, blk, self.tap_layers.len());
         if std::env::var_os("MUSE_NO_GRAPH").is_some() {
@@ -786,6 +745,7 @@ impl MuseModel {
         for l in 0..n_layers {
             cap_per_layer[l] = caches[0].cap[l];
             for (i, c) in caches.iter().enumerate() {
+                debug_assert_eq!(c.cap[l], cap_per_layer[l]);
                 let kp = c.k[l].as_ptr() as u64;
                 let vp = c.v[l].as_ptr() as u64;
                 slot_k_ptrs[l * b + i] = kp;
