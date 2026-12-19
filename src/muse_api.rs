@@ -21,15 +21,17 @@ use axum::{
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info};
 
-use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace};
+use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace, MUSE_MAX_BATCH};
 use crate::cuda::CublasHandle;
 use crate::muse_dflash::{DraftCache, DraftWs, MuseDrafter};
 use crate::muse_tokenizer::*;
+use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 
 // ---------------------------------------------------------------------------------------------
 // Chat template
@@ -597,7 +599,7 @@ pub fn parse_atem(body: &str, recipient: &str, tools: &[Value]) -> (String, Stri
 }
 
 // ---------------------------------------------------------------------------------------------
-// Engine (single slot, runs on its own thread)
+// Engine (continuous batching, 1..=16 slots, LRU prefix reuse, hybrid DFlash2)
 // ---------------------------------------------------------------------------------------------
 
 pub enum EngineEv {
@@ -607,6 +609,8 @@ pub enum EngineEv {
 }
 
 pub struct EngineJob {
+    pub req_id: String,
+    pub api: &'static str,
     pub prompt: Vec<i32>,
     pub max_new: usize,
     pub temperature: f32,
@@ -615,17 +619,99 @@ pub struct EngineJob {
     pub tx: UnboundedSender<EngineEv>,
 }
 
+enum SlotPhase {
+    Prefilling {
+        off: usize,
+        not_ingested: Option<(usize, usize)>,
+    },
+    Decoding {
+        anchor: i32,
+    },
+}
+
+struct ActiveJob {
+    job: EngineJob,
+    reuse: usize,
+    phase: SlotPhase,
+    t_start: Instant,
+    t_dec: Option<Instant>,
+    prefill_ms: f64,
+    produced: usize,
+    steps: usize,
+    acc_total: usize,
+}
+
+struct MuseSlot {
+    id: usize,
+    cache: MuseCache,
+    dc: Option<DraftCache>,
+    cached: Vec<i32>,
+    last_used_tick: u64,
+    /// True if tokens were decoded in `B >= 2` batched mode without ingesting taps into `dc`.
+    dc_stale: bool,
+    active: Option<ActiveJob>,
+}
+
+impl MuseSlot {
+    fn reset_all(&mut self) {
+        self.cached.clear();
+        self.cache.reset();
+        if let Some(ref mut dc) = self.dc {
+            dc.ctx_len = 0;
+        }
+        self.dc_stale = false;
+    }
+}
+
+/// Choose the best idle slot for `prompt`: longest reusable prefix first, then empty slots,
+/// then least-recently-used. Returns `(slot_index, reusable_prefix_tokens)`.
+fn select_idle_slot(
+    candidates: &[(usize, &[i32], bool, u64)], // (slot_idx, cached_tokens, can_rollback_fn_result_or_unused, last_used_tick)
+    can_rollback: impl Fn(usize, usize) -> bool,
+    prompt: &[i32],
+    prefix_cache_enabled: bool,
+) -> Option<(usize, usize)> {
+    let n = prompt.len();
+    let mut best: Option<(usize, usize, bool, u64)> = None; // (slot_idx, reuse, is_empty, last_used_tick)
+    for &(idx, cached, _, tick) in candidates {
+        let reuse = if prefix_cache_enabled && n > 1 && !cached.is_empty() {
+            let mut lcp = cached.iter().zip(prompt.iter()).take_while(|(a, b)| a == b).count();
+            if lcp >= n {
+                lcp = n - 1;
+            }
+            if lcp > 0 && can_rollback(idx, lcp) { lcp } else { 0 }
+        } else {
+            0
+        };
+        let is_empty = cached.is_empty();
+        let better = match best {
+            None => true,
+            Some((_, b_reuse, b_empty, b_tick)) => {
+                (reuse, is_empty, std::cmp::Reverse(tick)) > (b_reuse, b_empty, std::cmp::Reverse(b_tick))
+            }
+        };
+        if better {
+            best = Some((idx, reuse, is_empty, tick));
+        }
+    }
+    best.map(|(idx, reuse, _, _)| (idx, reuse))
+}
+
 pub struct MuseEngine {
     pub model: MuseModel,
     pub drafter: Option<MuseDrafter>,
     pub cublas: CublasHandle,
-    pub cache: MuseCache,
+    slots: Vec<MuseSlot>,
     pub ws: MuseWorkspace,
-    pub dc: Option<DraftCache>,
     pub dws: Option<DraftWs>,
-    pub cached: Vec<i32>,
     pub draft_block: usize,
-    /// One logits row, copied from the device only when `accept` actually inspects it.
+    pub prefix_cache_enabled: bool,
+    pub max_ctx: usize,
+    telemetry: Arc<Telemetry>,
+    tick: u64,
+    /// Slot index that last wrote `ws.taps` (guards mid-prefill cancel drafter ingest).
+    ws_taps_owner: Option<usize>,
+    /// One logits row, copied from the device only when `accept` / batched sampling inspects it.
     host_logits: Vec<f32>,
     /// Reusable candidate-index scratch for [`row_dist`] (one vocab-sized allocation per engine).
     sample_idx: Vec<u32>,
@@ -702,37 +788,75 @@ fn sample_from(ids: &[i32], p: &[f32], rng: &mut impl Rng) -> i32 {
 }
 
 impl MuseEngine {
-    pub fn new(model: MuseModel, drafter: Option<MuseDrafter>, max_ctx: usize, draft_block: usize) -> Result<Self> {
+    pub fn new(
+        mut model: MuseModel,
+        drafter: Option<MuseDrafter>,
+        max_ctx: usize,
+        num_slots: usize,
+        draft_block: usize,
+        prefix_cache_enabled: bool,
+        telemetry: Arc<Telemetry>,
+    ) -> Result<Self> {
+        let num_slots = num_slots.clamp(1, MUSE_MAX_BATCH);
         let cublas = CublasHandle::new()?;
         let n_taps = drafter.as_ref().map(|d| d.cfg.taps.len()).unwrap_or(0);
-        let cache = model.alloc_cache(max_ctx)?;
         let ws = model.alloc_workspace(2048, n_taps)?;
-        let (dc, dws) = match drafter {
-            Some(ref d) => (Some(d.alloc_cache()?), Some(d.alloc_ws(2048)?)),
-            None => (None, None),
+        let dws = match drafter {
+            Some(ref d) => Some(d.alloc_ws(2048)?),
+            None => None,
         };
-        let mut model = model;
         if let Some(ref d) = drafter {
             model.tap_layers = d.cfg.taps.clone();
         }
+        let mut slots = Vec::with_capacity(num_slots);
+        for id in 0..num_slots {
+            let cache = model.alloc_cache(max_ctx)?;
+            let dc = match drafter {
+                Some(ref d) => Some(d.alloc_cache()?),
+                None => None,
+            };
+            slots.push(MuseSlot {
+                id,
+                cache,
+                dc,
+                cached: Vec::new(),
+                last_used_tick: 0,
+                dc_stale: false,
+                active: None,
+            });
+        }
         let vocab = model.cfg.vocab;
+        info!(
+            "MuseEngine initialized: {} continuous-batching slot(s), max_ctx={}, prefix_cache={}, DFlash2={}",
+            num_slots,
+            max_ctx,
+            if prefix_cache_enabled { "on" } else { "off" },
+            if drafter.is_some() { format!("block {}", draft_block) } else { "off".into() }
+        );
         Ok(Self {
             model,
             drafter,
             cublas,
-            cache,
+            slots,
             ws,
-            dc,
             dws,
-            cached: Vec::new(),
             draft_block,
+            prefix_cache_enabled,
+            max_ctx,
+            telemetry,
+            tick: 0,
+            ws_taps_owner: None,
             host_logits: vec![0.0; vocab],
             sample_idx: Vec::with_capacity(vocab),
         })
     }
 
     pub fn max_ctx(&self) -> usize {
-        self.cache.max_ctx
+        self.max_ctx
+    }
+
+    pub fn num_slots(&self) -> usize {
+        self.slots.len()
     }
 
     /// Choose the next token(s) from `t` logit rows given the draft (`draft[0]` = anchor).
@@ -780,202 +904,593 @@ impl MuseEngine {
         unreachable!()
     }
 
-    /// Prefill `ids[start..]` (positions `start..`), keeping drafter context for the last window.
-    /// Returns `false` if the client went away between chunks; `cache.seq_len` (and the drafter's
-    /// `ctx_len`) then mark the valid prefix `ids[..seq_len]`.
-    fn prefill(&mut self, ids: &[i32], start: usize, tx: &UnboundedSender<EngineEv>) -> Result<bool> {
-        let n = ids.len();
-        self.cache.seq_len = start;
-        if let Some(ref mut dc) = self.dc {
-            dc.ctx_len = dc.ctx_len.min(start);
+    /// Sample one token from logit row `row_idx` in `ws.logits`.
+    fn sample_row(&mut self, row_idx: usize, argmax_opt: Option<&[i32]>, temp: f32, top_p: f32, top_k: usize) -> Result<i32> {
+        if temp <= 1e-5 {
+            if let Some(am) = argmax_opt {
+                return Ok(am[row_idx]);
+            }
+            let am = self.model.argmax_rows(&self.ws, row_idx + 1)?;
+            return Ok(am[row_idx]);
         }
-        let mut off = start;
-        // last chunk forwarded without drafter ingest (it was outside the final drafter window)
-        let mut not_ingested: Option<(usize, usize)> = None;
-        while off < n {
-            if tx.is_closed() {
-                // The kept prefix ends here, so the drafter needs its last window after all. The
-                // skipped chunk's taps are still in `ws.taps`; a chunk is `ws.max_t` (2048) tokens,
-                // i.e. a full drafter window. (Only resetting `ctx_len` would not help: `ingest`
-                // sets it again and the ring slots would stay stale.)
-                if let (Some((a, b)), Some(d), Some(dc), Some(dws)) = (not_ingested, &self.drafter, &mut self.dc, &self.dws) {
+        let v = self.model.cfg.vocab;
+        let row_bytes = unsafe { std::slice::from_raw_parts_mut(self.host_logits.as_mut_ptr() as *mut u8, v * 4) };
+        self.ws.logits.copy_to_host_offset(row_idx * v * 4, row_bytes)?;
+        let Some((ids, p)) = row_dist(&self.host_logits, temp, top_k, top_p, &mut self.sample_idx) else {
+            bail!("logits row {} has no finite value (numerical blow-up)", row_idx);
+        };
+        let mut rng = rand::thread_rng();
+        Ok(sample_from(&ids, &p, &mut rng))
+    }
+
+    fn publish_telemetry(&self, queued: usize, state: &str) {
+        let mut running = 0usize;
+        let mut out_sum = 0usize;
+        let mut max_out_sum = 0usize;
+        let mut max_elapsed = 0.0f64;
+        let mut snaps = Vec::with_capacity(self.slots.len());
+        for s in &self.slots {
+            if let Some(ref act) = s.active {
+                running += 1;
+                out_sum += act.produced;
+                max_out_sum += act.job.max_new;
+                max_elapsed = max_elapsed.max(act.t_start.elapsed().as_secs_f64());
+                snaps.push(SlotSnapshot {
+                    id: s.id + 1,
+                    busy: true,
+                    seq_len: s.cache.seq_len,
+                    max_ctx: self.max_ctx,
+                    resp_id: Some(act.job.req_id.clone()),
+                    output_tokens: act.produced,
+                    max_output_tokens: act.job.max_new,
+                });
+            } else {
+                snaps.push(SlotSnapshot {
+                    id: s.id + 1,
+                    busy: false,
+                    seq_len: s.cache.seq_len,
+                    max_ctx: self.max_ctx,
+                    resp_id: None,
+                    output_tokens: 0,
+                    max_output_tokens: 0,
+                });
+            }
+        }
+        self.telemetry.update_scheduler_state(
+            running,
+            queued,
+            ActiveBanner {
+                state: state.to_string(),
+                output_tokens: out_sum,
+                max_output_tokens: max_out_sum,
+                active_sessions: running,
+                elapsed_s: max_elapsed,
+            },
+            snaps,
+        );
+    }
+
+    fn finish_slot(&mut self, si: usize, finish: &'static str) {
+        self.tick += 1;
+        let tick = self.tick;
+        let Some(act) = self.slots[si].active.take() else {
+            return;
+        };
+        self.slots[si].last_used_tick = tick;
+        let n = act.job.prompt.len();
+        let dec_s = act.t_dec.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let decode_tps = if dec_s > 0.0 && act.produced > 1 { (act.produced - 1) as f64 / dec_s } else { 0.0 };
+        let accept_avg = if act.steps > 0 { act.acc_total as f64 / act.steps as f64 } else { 0.0 };
+        let status = if finish == "cancelled" { "cancelled" } else { "ok" };
+        self.telemetry.record_completed_request(
+            act.job.api,
+            status,
+            n,
+            act.reuse,
+            act.produced,
+            decode_tps,
+            act.prefill_ms,
+        );
+        if finish != "cancelled" {
+            info!(
+                "muse[slot {}]: prompt={} (reused {}) gen={} prefill={:.0}ms decode={:.1} tok/s accept={:.2}/{} finish={}",
+                si + 1, n, act.reuse, act.produced, act.prefill_ms, decode_tps, accept_avg, self.draft_block, finish
+            );
+            let _ = act.job.tx.send(EngineEv::Done {
+                prompt_tokens: n,
+                completion_tokens: act.produced,
+                cached_tokens: act.reuse,
+                finish,
+                prefill_ms: act.prefill_ms,
+                decode_tps,
+                accept_avg,
+            });
+        }
+    }
+
+    fn fail_slot(&mut self, si: usize, msg: String) {
+        self.tick += 1;
+        let tick = self.tick;
+        self.slots[si].reset_all();
+        self.slots[si].last_used_tick = tick;
+        if let Some(act) = self.slots[si].active.take() {
+            self.telemetry.record_completed_request(
+                act.job.api,
+                "error",
+                act.job.prompt.len(),
+                act.reuse,
+                act.produced,
+                0.0,
+                act.prefill_ms,
+            );
+            let _ = act.job.tx.send(EngineEv::Err(msg));
+        }
+    }
+
+    fn admit_from_queue(&mut self, queue: &mut VecDeque<EngineJob>) {
+        while let Some(job) = queue.front() {
+            if job.tx.is_closed() {
+                queue.pop_front();
+                info!("muse request dropped while queued: client already gone");
+                continue;
+            }
+            let candidates: Vec<(usize, &[i32], bool, u64)> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.active.is_none())
+                .map(|(i, s)| (i, s.cached.as_slice(), false, s.last_used_tick))
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            let chosen = select_idle_slot(
+                &candidates,
+                |idx, lcp| self.slots[idx].cache.can_roll_back_to(lcp),
+                &job.prompt,
+                self.prefix_cache_enabled,
+            );
+            let Some((si, reuse)) = chosen else {
+                break;
+            };
+            let job = queue.pop_front().unwrap();
+            let n = job.prompt.len();
+            if n == 0 {
+                let _ = job.tx.send(EngineEv::Err("empty prompt".into()));
+                continue;
+            }
+            if n + 1 >= self.max_ctx {
+                let _ = job.tx.send(EngineEv::Err(format!(
+                    "prompt ({} tokens) exceeds the context window ({} tokens)",
+                    n, self.max_ctx
+                )));
+                continue;
+            }
+            self.tick += 1;
+            let slot = &mut self.slots[si];
+            slot.last_used_tick = self.tick;
+            if reuse == 0 {
+                slot.cache.reset();
+                slot.dc_stale = false;
+            }
+            slot.cache.seq_len = reuse;
+            slot.cached.truncate(reuse);
+            if let Some(ref mut dc) = slot.dc {
+                dc.ctx_len = dc.ctx_len.min(reuse);
+                if reuse == 0 {
+                    dc.ctx_len = 0;
+                }
+            }
+            slot.active = Some(ActiveJob {
+                job,
+                reuse,
+                phase: SlotPhase::Prefilling { off: reuse, not_ingested: None },
+                t_start: Instant::now(),
+                t_dec: None,
+                prefill_ms: 0.0,
+                produced: 0,
+                steps: 0,
+                acc_total: 0,
+            });
+        }
+    }
+
+    /// Run one prefill chunk (`<= ws.max_t` tokens) on slot `si`.
+    fn step_prefill_slot(&mut self, si: usize) -> Result<()> {
+        let (n, off, not_ingested, tx_closed, temp, top_p, top_k, max_new) = {
+            let act = self.slots[si].active.as_ref().unwrap();
+            let SlotPhase::Prefilling { off, not_ingested } = act.phase else {
+                return Ok(());
+            };
+            (
+                act.job.prompt.len(),
+                off,
+                not_ingested,
+                act.job.tx.is_closed(),
+                act.job.temperature,
+                act.job.top_p,
+                act.job.top_k,
+                act.job.max_new,
+            )
+        };
+
+        if tx_closed {
+            // Keep the already-prefilled prefix for reuse; ingest any skipped drafter window if
+            // `ws.taps` still belongs to this slot.
+            if self.ws_taps_owner == Some(si) {
+                if let (Some((a, b)), Some(d), Some(dc), Some(dws)) =
+                    (not_ingested, &self.drafter, &mut self.slots[si].dc, &self.dws)
+                {
                     d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), b - a, a)?;
+                    self.slots[si].dc_stale = false;
                 }
-                return Ok(false);
+            } else if not_ingested.is_some() {
+                self.slots[si].dc_stale = true;
             }
-            let end = (off + self.ws.max_t).min(n);
-            self.model.forward(&self.cublas, &mut self.cache, &mut self.ws, &ids[off..end], if end == n { 1 } else { 0 })?;
-            if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.dc, &self.dws) {
-                if end + d.cfg.window > n {
-                    d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), end - off, off)?;
-                    not_ingested = None;
-                } else {
-                    dc.ctx_len = end;
-                    not_ingested = Some((off, end));
-                }
+            let kept = self.slots[si].cache.seq_len;
+            if let Some(ref act) = self.slots[si].active {
+                self.slots[si].cached = act.job.prompt[..kept.min(n)].to_vec();
             }
-            off = end;
-        }
-        Ok(true)
-    }
-
-    pub fn run_job(&mut self, job: EngineJob) {
-        // A panic must not kill the engine thread: that would turn every later request into a 503.
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_job_inner(&job)));
-        let msg = match res {
-            Ok(Ok(())) => return,
-            Ok(Err(e)) => {
-                error!("muse job failed: {:?}", e);
-                e.to_string()
-            }
-            Err(p) => {
-                let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
-                let m = m.unwrap_or_else(|| "unknown panic".to_string());
-                error!("muse engine panicked (state reset, engine keeps serving): {}", m);
-                format!("internal error: {}", m)
-            }
-        };
-        self.cached.clear();
-        self.cache.reset();
-        if let Some(ref mut dc) = self.dc {
-            dc.ctx_len = 0;
-        }
-        let _ = job.tx.send(EngineEv::Err(msg));
-    }
-
-    fn run_job_inner(&mut self, job: &EngineJob) -> Result<()> {
-        let prompt = &job.prompt;
-        let n = prompt.len();
-        if n == 0 {
-            bail!("empty prompt");
-        }
-        if n + 1 >= self.max_ctx() {
-            bail!("prompt ({} tokens) exceeds the context window ({} tokens)", n, self.max_ctx());
-        }
-        if job.tx.is_closed() {
-            info!("muse request dropped before prefill: client already gone");
+            info!(
+                "muse[slot {}]: request cancelled during prefill at {}/{} tokens (prefix kept for reuse)",
+                si + 1, kept, n
+            );
+            self.finish_slot(si, "cancelled");
             return Ok(());
         }
-        let t_start = Instant::now();
-        // Prefix reuse. The SWA rings hold `window + MUSE_RING_SLACK` slots, so a rollback is exact
-        // only while every position written since (rejected draft slots included, see
-        // `MuseCache::hwm`) lies within the slack. The drafter ring has no slack: after a rollback
-        // to a prompt shorter than its old context it sees a few stale slots until decode passes
-        // them again. That only lowers acceptance (the target verifies every token).
-        let mut lcp = self.cached.iter().zip(prompt.iter()).take_while(|(a, b)| a == b).count();
-        if lcp >= n {
-            lcp = n - 1;
+
+        let end = (off + self.ws.max_t).min(n);
+        let is_last = end == n;
+        let t_chunk = Instant::now();
+        {
+            let prompt_slice = &self.slots[si].active.as_ref().unwrap().job.prompt[off..end];
+            // Copy slice to a small Vec to avoid overlapping immutable/mutable borrow on `self.slots[si]`.
+            let chunk_ids: Vec<i32> = prompt_slice.to_vec();
+            self.model.forward(
+                &self.cublas,
+                &mut self.slots[si].cache,
+                &self.ws,
+                &chunk_ids,
+                if is_last { 1 } else { 0 },
+            )?;
         }
-        let reuse = if lcp > 0 && self.cache.can_roll_back_to(lcp) { lcp } else { 0 };
-        if reuse == 0 {
-            self.cache.reset(); // a full rewrite from position 0 leaves no stale slot behind
+        self.ws_taps_owner = Some(si);
+
+        let mut next_not_ingested = None;
+        if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
+            if end + d.cfg.window > n {
+                d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), end - off, off)?;
+                self.slots[si].dc_stale = false;
+            } else {
+                dc.ctx_len = end;
+                next_not_ingested = Some((off, end));
+            }
         }
-        self.cached.truncate(reuse);
-        if !self.prefill(prompt, reuse, &job.tx)? {
-            self.cached = prompt[..self.cache.seq_len].to_vec();
-            info!("muse request cancelled during prefill at {}/{} tokens (prefix kept for reuse)", self.cache.seq_len, n);
+        let chunk_ms = t_chunk.elapsed().as_secs_f64() * 1e3;
+        self.telemetry.record_prefill_tokens(end - off, chunk_ms);
+
+        if !is_last {
+            if let Some(ref mut act) = self.slots[si].active {
+                act.phase = SlotPhase::Prefilling { off: end, not_ingested: next_not_ingested };
+            }
             return Ok(());
         }
-        self.cached = prompt.clone();
-        let (k0, mut anchor) = {
-            // first token from the last prompt row
-            self.accept(&[0], 1, job.temperature, job.top_p, job.top_k)?
-        };
+
+        // Prefill finished: sample first token from ws.logits[0].
+        let (k0, anchor) = self.accept(&[0], 1, temp, top_p, top_k)?;
         debug_assert_eq!(k0, 0);
         crate::cuda::sync()?;
-        let prefill_ms = t_start.elapsed().as_secs_f64() * 1e3;
+
         let eos = self.model.cfg.eos.clone();
-        let mut produced = 1usize;
-        let (mut steps, mut acc_total) = (0usize, 0usize);
-        let t_dec = Instant::now();
-        let mut finish = "length";
-        if job.tx.send(EngineEv::Tok(anchor)).is_err() {
+        let (prefill_ms, send_ok) = {
+            let slot = &mut self.slots[si];
+            let act = slot.active.as_mut().unwrap();
+            slot.cached = act.job.prompt.clone();
+            act.prefill_ms = act.t_start.elapsed().as_secs_f64() * 1e3;
+            act.produced = 1;
+            let ok = act.job.tx.send(EngineEv::Tok(anchor)).is_ok();
+            (act.prefill_ms, ok)
+        };
+        let _ = prefill_ms;
+        self.telemetry.record_decode_tokens(1);
+        if !send_ok {
+            self.finish_slot(si, "cancelled");
             return Ok(());
         }
         if eos.contains(&anchor) {
-            finish = "stop";
+            self.finish_slot(si, "stop");
+            return Ok(());
         }
-        while finish == "length" && produced < job.max_new {
-            let anchor_pos = self.cache.seq_len;
-            let room = self.max_ctx() - anchor_pos;
-            if room < 2 {
-                break;
-            }
-            let blk = self.draft_block.min(room).min(job.max_new - produced + 1);
-            let draft = match (&self.drafter, &self.dc, &mut self.dws) {
-                (Some(d), Some(dc), Some(dws)) if blk >= 2 => d.draft(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk)?,
-                _ => vec![anchor],
+        if 1 >= max_new {
+            self.finish_slot(si, "length");
+            return Ok(());
+        }
+        if let Some(ref mut act) = self.slots[si].active {
+            act.t_dec = Some(Instant::now());
+            act.phase = SlotPhase::Decoding { anchor };
+        }
+        Ok(())
+    }
+
+    /// Run one DFlash2 speculative decode step on a single active decoding slot `si`.
+    fn step_decode_single(&mut self, si: usize) -> Result<()> {
+        let (anchor, produced, max_new, temp, top_p, top_k) = {
+            let act = self.slots[si].active.as_ref().unwrap();
+            let SlotPhase::Decoding { anchor } = act.phase else {
+                return Ok(());
             };
-            let t = draft.len();
-            self.model.forward_graphed(&self.cublas, &mut self.cache, &mut self.ws, &draft, t)?;
-            let (k, next) = self.accept(&draft, t, job.temperature, job.top_p, job.top_k)?;
-            let n_accept = k + 1;
-            self.cache.seq_len = anchor_pos + n_accept;
-            self.cached.extend_from_slice(&draft[..n_accept]);
-            if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.dc, &self.dws) {
+            (anchor, act.produced, act.job.max_new, act.job.temperature, act.job.top_p, act.job.top_k)
+        };
+        let anchor_pos = self.slots[si].cache.seq_len;
+        let room = self.max_ctx.saturating_sub(anchor_pos);
+        if room < 2 {
+            self.finish_slot(si, "length");
+            return Ok(());
+        }
+        let blk = self.draft_block.min(room).min(max_new - produced + 1);
+        let use_draft = !self.slots[si].dc_stale && blk >= 2;
+        let draft = match (&self.drafter, &self.slots[si].dc, &mut self.dws) {
+            (Some(d), Some(dc), Some(dws)) if use_draft => {
+                d.draft(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk)?
+            }
+            _ => vec![anchor],
+        };
+        let t = draft.len();
+        self.model.forward_graphed(&self.cublas, &mut self.slots[si].cache, &mut self.ws, &draft, t)?;
+        self.ws_taps_owner = Some(si);
+        let (k, next) = self.accept(&draft, t, temp, top_p, top_k)?;
+        let n_accept = k + 1;
+        self.slots[si].cache.seq_len = anchor_pos + n_accept;
+        self.slots[si].cached.extend_from_slice(&draft[..n_accept]);
+        if !self.slots[si].dc_stale {
+            if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
                 d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), n_accept, anchor_pos)?;
             }
-            steps += 1;
-            acc_total += n_accept;
-            let mut emit: Vec<i32> = draft[1..n_accept].to_vec();
-            emit.push(next);
-            let (mut n_out, mut stopped) = (0usize, false);
+        }
+
+        let eos = self.model.cfg.eos.clone();
+        let mut emit: Vec<i32> = draft[1..n_accept].to_vec();
+        emit.push(next);
+        let mut n_out = 0usize;
+        let mut finish: Option<&'static str> = None;
+        {
+            let act = self.slots[si].active.as_mut().unwrap();
+            act.steps += 1;
+            act.acc_total += n_accept;
             for tkn in emit {
-                if produced >= job.max_new {
-                    stopped = true;
+                if act.produced >= act.job.max_new {
+                    finish = Some("length");
                     break;
                 }
-                produced += 1;
+                act.produced += 1;
                 n_out += 1;
-                if job.tx.send(EngineEv::Tok(tkn)).is_err() {
-                    info!("muse request cancelled by client after {} tokens", produced);
-                    return Ok(());
+                if act.job.tx.send(EngineEv::Tok(tkn)).is_err() {
+                    info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
+                    finish = Some("cancelled");
+                    break;
                 }
                 if eos.contains(&tkn) {
-                    finish = "stop";
-                    stopped = true;
+                    finish = Some("stop");
                     break;
                 }
             }
-            if stopped {
-                // drop accepted-but-unemitted tokens (after EOS / max_tokens) from the reusable prefix
-                let keep = kept_after_stop(n_accept, n_out);
-                self.cache.seq_len = anchor_pos + keep;
-                self.cached.truncate(self.cache.seq_len);
-                if let Some(ref mut dc) = self.dc {
-                    dc.ctx_len = dc.ctx_len.min(self.cache.seq_len);
+            if finish.is_none() && act.produced >= act.job.max_new {
+                finish = Some("length");
+            }
+            if finish.is_none() {
+                act.phase = SlotPhase::Decoding { anchor: next };
+            }
+        }
+        self.telemetry.record_decode_tokens(n_out);
+        if t > 1 {
+            self.telemetry.record_spec_round(n_accept, t - 1);
+        }
+        if let Some(fr) = finish {
+            // drop accepted-but-unemitted tokens (after EOS / max_tokens) from the reusable prefix
+            let keep = kept_after_stop(n_accept, n_out);
+            let new_len = anchor_pos + keep;
+            self.slots[si].cache.seq_len = new_len;
+            self.slots[si].cached.truncate(new_len);
+            if let Some(ref mut dc) = self.slots[si].dc {
+                dc.ctx_len = dc.ctx_len.min(new_len);
+            }
+            self.finish_slot(si, fr);
+        }
+        Ok(())
+    }
+
+    /// Run one graphed batched decode step across `active_ids` (`2..=16` decoding slots).
+    fn step_decode_batched(&mut self, active_ids: &[usize]) -> Result<()> {
+        let b = active_ids.len();
+        let mut anchors = Vec::with_capacity(b);
+        let mut params = Vec::with_capacity(b);
+        let mut all_greedy = true;
+        for &si in active_ids {
+            let act = self.slots[si].active.as_ref().unwrap();
+            let SlotPhase::Decoding { anchor } = act.phase else {
+                unreachable!();
+            };
+            anchors.push(anchor);
+            if act.job.temperature > 1e-5 {
+                all_greedy = false;
+            }
+            params.push((act.job.temperature, act.job.top_p, act.job.top_k));
+        }
+
+        // Gather mutable references to each active slot's MuseCache without aliasing.
+        let mut cache_ptrs: Vec<*mut MuseCache> = Vec::with_capacity(b);
+        for &si in active_ids {
+            cache_ptrs.push(&mut self.slots[si].cache as *mut MuseCache);
+        }
+        let mut cache_refs: Vec<&mut MuseCache> = cache_ptrs.into_iter().map(|p| unsafe { &mut *p }).collect();
+        self.model.forward_batched_graphed(&self.cublas, &mut cache_refs, &mut self.ws, &anchors)?;
+        drop(cache_refs);
+
+        let argmax_all = if all_greedy || params.iter().any(|&(t, _, _)| t <= 1e-5) {
+            Some(self.model.argmax_rows(&self.ws, b)?)
+        } else {
+            None
+        };
+
+        let eos = self.model.cfg.eos.clone();
+        let mut total_emitted = 0usize;
+        let mut to_finish: Vec<(usize, &'static str)> = Vec::new();
+        for (bi, &si) in active_ids.iter().enumerate() {
+            let next = self.sample_row(bi, argmax_all.as_deref(), params[bi].0, params[bi].1, params[bi].2)?;
+            self.slots[si].cached.push(anchors[bi]);
+            self.slots[si].dc_stale = true;
+            let cur_seq_len = self.slots[si].cache.seq_len;
+            let act = self.slots[si].active.as_mut().unwrap();
+            act.steps += 1;
+            act.acc_total += 1;
+            act.produced += 1;
+            total_emitted += 1;
+            if act.job.tx.send(EngineEv::Tok(next)).is_err() {
+                info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
+                to_finish.push((si, "cancelled"));
+            } else if eos.contains(&next) {
+                to_finish.push((si, "stop"));
+            } else if act.produced >= act.job.max_new || cur_seq_len + 1 >= self.max_ctx {
+                to_finish.push((si, "length"));
+            } else {
+                act.phase = SlotPhase::Decoding { anchor: next };
+            }
+        }
+        self.telemetry.record_decode_tokens(total_emitted);
+        for (si, fr) in to_finish {
+            self.finish_slot(si, fr);
+        }
+        Ok(())
+    }
+
+    /// Run the continuous-batching scheduler loop until `rx` is closed.
+    pub fn run_loop(&mut self, rx: std::sync::mpsc::Receiver<EngineJob>) {
+        let mut queue: VecDeque<EngineJob> = VecDeque::new();
+        self.publish_telemetry(0, "idle");
+        loop {
+            // Drain newly arrived jobs without blocking.
+            while let Ok(job) = rx.try_recv() {
+                queue.push_back(job);
+            }
+            let any_active = self.slots.iter().any(|s| s.active.is_some());
+            if !any_active && queue.is_empty() {
+                self.publish_telemetry(0, "idle");
+                match rx.recv() {
+                    Ok(job) => queue.push_back(job),
+                    Err(_) => break,
+                }
+                while let Ok(job) = rx.try_recv() {
+                    queue.push_back(job);
                 }
             }
-            anchor = next;
+
+            self.admit_from_queue(&mut queue);
+
+            // Drop any decoding slots whose client already disconnected.
+            let mut cancelled_dec = Vec::new();
+            for (si, s) in self.slots.iter().enumerate() {
+                if let Some(ref act) = s.active {
+                    if matches!(act.phase, SlotPhase::Decoding { .. }) && act.job.tx.is_closed() {
+                        cancelled_dec.push(si);
+                    }
+                }
+            }
+            for si in cancelled_dec {
+                self.finish_slot(si, "cancelled");
+            }
+
+            // 1. Run one prefill chunk if any slot is prefilling (interleaves smoothly with decoding slots).
+            if let Some(si) = self
+                .slots
+                .iter()
+                .position(|s| matches!(s.active.as_ref().map(|a| &a.phase), Some(SlotPhase::Prefilling { .. })))
+            {
+                self.publish_telemetry(queue.len(), "prefilling");
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_prefill_slot(si)));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!("muse[slot {}] prefill failed: {:?}", si + 1, e);
+                        self.fail_slot(si, e.to_string());
+                    }
+                    Err(p) => {
+                        let m = p
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| p.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        error!("muse[slot {}] prefill panicked (slot reset): {}", si + 1, m);
+                        self.fail_slot(si, format!("internal error: {}", m));
+                    }
+                }
+            }
+
+            // 2. Run one decode step across all active decoding slots.
+            let decoding_ids: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s.active.as_ref().map(|a| &a.phase) {
+                    Some(SlotPhase::Decoding { .. }) => Some(i),
+                    _ => None,
+                })
+                .collect();
+
+            if decoding_ids.len() == 1 {
+                let si = decoding_ids[0];
+                self.publish_telemetry(queue.len(), "decoding");
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_decode_single(si)));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!("muse[slot {}] decode failed: {:?}", si + 1, e);
+                        self.fail_slot(si, e.to_string());
+                    }
+                    Err(p) => {
+                        let m = p
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| p.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        error!("muse[slot {}] decode panicked (slot reset): {}", si + 1, m);
+                        self.fail_slot(si, format!("internal error: {}", m));
+                    }
+                }
+            } else if decoding_ids.len() >= 2 {
+                self.publish_telemetry(queue.len(), "decoding");
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_decode_batched(&decoding_ids)));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!("muse batched decode (B={}) failed: {:?}", decoding_ids.len(), e);
+                        for &si in &decoding_ids {
+                            self.fail_slot(si, e.to_string());
+                        }
+                    }
+                    Err(p) => {
+                        let m = p
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| p.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        error!("muse batched decode (B={}) panicked (slots reset): {}", decoding_ids.len(), m);
+                        for &si in &decoding_ids {
+                            self.fail_slot(si, format!("internal error: {}", m));
+                        }
+                    }
+                }
+            }
         }
-        let dec_s = t_dec.elapsed().as_secs_f64();
-        let decode_tps = if dec_s > 0.0 && produced > 1 { (produced - 1) as f64 / dec_s } else { 0.0 };
-        let accept_avg = if steps > 0 { acc_total as f64 / steps as f64 } else { 0.0 };
-        info!(
-            "muse request: prompt={} (reused {}) gen={} prefill={:.0}ms decode={:.1} tok/s accept={:.2}/{} finish={}",
-            n, reuse, produced, prefill_ms, decode_tps, accept_avg, self.draft_block, finish
-        );
-        let _ = job.tx.send(EngineEv::Done {
-            prompt_tokens: n,
-            completion_tokens: produced,
-            cached_tokens: reuse,
-            finish,
-            prefill_ms,
-            decode_tps,
-            accept_avg,
-        });
-        Ok(())
     }
 }
 
-pub fn spawn_engine(mut engine: MuseEngine) -> std::sync::mpsc::Sender<EngineJob> {
-    let (tx, rx) = std::sync::mpsc::channel::<EngineJob>();
+pub fn spawn_engine(mut engine: MuseEngine) -> std::sync::mpsc::SyncSender<EngineJob> {
+    let queue_cap = (engine.num_slots() * 4).max(32);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<EngineJob>(queue_cap);
     std::thread::Builder::new()
         .name("muse-engine".into())
         .spawn(move || {
-            while let Ok(job) = rx.recv() {
-                engine.run_job(job);
-            }
+            engine.run_loop(rx);
         })
         .expect("spawn muse engine thread");
     tx
@@ -985,9 +1500,36 @@ pub fn spawn_engine(mut engine: MuseEngine) -> std::sync::mpsc::Sender<EngineJob
 // HTTP
 // ---------------------------------------------------------------------------------------------
 
+pub struct MuseResponseStore {
+    map: HashMap<String, Vec<Value>>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl MuseResponseStore {
+    pub fn new(max_entries: usize) -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new(), max_entries: max_entries.max(8) }
+    }
+    pub fn get(&self, id: &str) -> Option<&Vec<Value>> {
+        self.map.get(id)
+    }
+    pub fn insert(&mut self, id: String, messages: Vec<Value>) {
+        if !self.map.contains_key(&id) {
+            self.order.push_back(id.clone());
+        }
+        self.map.insert(id, messages);
+        while self.map.len() > self.max_entries {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 pub struct MuseAppState {
-    /// `std::sync::mpsc::Sender` is `Sync` (Rust >= 1.72): no lock needed.
-    pub job_tx: std::sync::mpsc::Sender<EngineJob>,
+    pub job_tx: std::sync::mpsc::SyncSender<EngineJob>,
     pub tokenizer: Arc<MuseTokenizer>,
     pub model_name: String,
     pub max_ctx: usize,
@@ -995,6 +1537,8 @@ pub struct MuseAppState {
     pub default_max_tokens: usize,
     /// Top-k when a request omits it (0 = off).
     pub default_top_k: usize,
+    pub telemetry: Arc<Telemetry>,
+    pub responses: Mutex<MuseResponseStore>,
 }
 
 #[derive(Deserialize)]
@@ -1067,13 +1611,31 @@ async fn handle_health() -> impl IntoResponse {
     Json(json!({"status": "ok"}))
 }
 
-fn submit(st: &MuseAppState, prompt: Vec<i32>, max_new: usize, s: (f32, f32, usize)) -> Result<tokio::sync::mpsc::UnboundedReceiver<EngineEv>, Response> {
+async fn handle_telemetry(State(st): State<Arc<MuseAppState>>) -> impl IntoResponse {
+    Json(st.telemetry.snapshot())
+}
+
+fn submit(
+    st: &MuseAppState,
+    req_id: String,
+    api: &'static str,
+    prompt: Vec<i32>,
+    max_new: usize,
+    s: (f32, f32, usize),
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<EngineEv>, Response> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let job = EngineJob { prompt, max_new, temperature: s.0, top_p: s.1, top_k: s.2, tx };
-    if st.job_tx.send(job).is_err() {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "engine stopped").into_response());
+    let job = EngineJob { req_id, api, prompt, max_new, temperature: s.0, top_p: s.1, top_k: s.2, tx };
+    match st.job_tx.try_send(job) {
+        Ok(()) => Ok(rx),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": {"message": "server busy: request queue is full", "type": "rate_limit_error"}})),
+        )
+            .into_response()),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            Err((StatusCode::SERVICE_UNAVAILABLE, "engine stopped").into_response())
+        }
     }
-    Ok(rx)
 }
 
 async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatReq>) -> Response {
@@ -1108,7 +1670,7 @@ async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatRe
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_secs();
-    let mut rx = match submit(&st, prompt, max_new, s) {
+    let mut rx = match submit(&st, id.clone(), "chat", prompt, max_new, s) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1278,7 +1840,7 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let id = format!("cmpl-{}", uuid::Uuid::new_v4());
     let created = now_secs();
-    let mut rx = match submit(&st, prompt, max_new, s) {
+    let mut rx = match submit(&st, id.clone(), "cmpl", prompt, max_new, s) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -1355,12 +1917,423 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
     (StatusCode::INTERNAL_SERVER_ERROR, "generation aborted").into_response()
 }
 
+#[derive(Deserialize)]
+pub struct MuseResponsesReq {
+    model: Option<String>,
+    input: Value,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    previous_response_id: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    max_output_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<i64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default = "default_true")]
+    store: bool,
+    #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
+    text: Option<Value>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Convert OpenAI Responses API `input` (+ optional `instructions` and prior turn messages) into
+/// chat messages accepted by [`render_chat`].
+fn responses_input_to_messages(
+    prior: Option<&[Value]>,
+    instructions: Option<&str>,
+    input: &Value,
+) -> Result<Vec<Value>, String> {
+    let mut msgs: Vec<Value> = Vec::new();
+    if let Some(prev) = prior {
+        msgs.extend_from_slice(prev);
+        if let Some(inst) = instructions.filter(|s| !s.is_empty()) {
+            if msgs.first().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("system") {
+                msgs[0] = json!({"role": "system", "content": inst});
+            } else {
+                msgs.insert(0, json!({"role": "system", "content": inst}));
+            }
+        }
+    } else if let Some(inst) = instructions.filter(|s| !s.is_empty()) {
+        msgs.push(json!({"role": "system", "content": inst}));
+    }
+
+    match input {
+        Value::String(s) => {
+            msgs.push(json!({"role": "user", "content": s}));
+        }
+        Value::Array(items) => {
+            for item in items {
+                let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if item_type == "function_call_output" {
+                    let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let output = match item.get("output") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(v) => v.to_string(),
+                        None => String::new(),
+                    };
+                    msgs.push(json!({"role": "tool", "tool_call_id": call_id, "content": output}));
+                } else if item_type == "function_call" {
+                    let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let arguments = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                    msgs.push(json!({
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": arguments}
+                        }]
+                    }));
+                } else if let Some(role) = item.get("role").and_then(|r| r.as_str()) {
+                    let content = item.get("content").cloned().unwrap_or(Value::String(String::new()));
+                    msgs.push(json!({"role": role, "content": content}));
+                } else if let Some(text) = item.as_str() {
+                    msgs.push(json!({"role": "user", "content": text}));
+                }
+            }
+        }
+        _ => return Err("input must be a string or an array of items".into()),
+    }
+
+    if msgs.is_empty() {
+        return Err("input must not be empty".into());
+    }
+    Ok(msgs)
+}
+
+fn build_response_object(
+    resp_id: &str,
+    created: u64,
+    model_id: &str,
+    status: &str,
+    reasoning: &str,
+    content: &str,
+    calls: &[(String, String, String)], // (call_id, name, arguments)
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+) -> Value {
+    let mut output: Vec<Value> = Vec::new();
+    if !reasoning.is_empty() {
+        output.push(json!({
+            "id": format!("rs_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": reasoning}]
+        }));
+    }
+    if !content.is_empty() || calls.is_empty() {
+        output.push(json!({
+            "id": format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": content, "annotations": []}]
+        }));
+    }
+    for (call_id, name, arguments) in calls {
+        output.push(json!({
+            "id": format!("fc_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments
+        }));
+    }
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created,
+        "status": status,
+        "model": model_id,
+        "output": output,
+        "output_text": content,
+        "usage": {
+            "input_tokens": prompt_tokens,
+            "input_tokens_details": {"cached_tokens": cached_tokens},
+            "output_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        }
+    })
+}
+
+fn append_assistant_turn(msgs: &mut Vec<Value>, reasoning: &str, content: &str, calls: &[(String, String, String)]) {
+    let mut msg = json!({
+        "role": "assistant",
+        "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { Value::String(content.to_string()) }
+    });
+    if !reasoning.is_empty() {
+        msg["reasoning_content"] = Value::String(reasoning.to_string());
+    }
+    if !calls.is_empty() {
+        let tc: Vec<Value> = calls
+            .iter()
+            .map(|(cid, name, args)| {
+                json!({"id": cid, "type": "function", "function": {"name": name, "arguments": args}})
+            })
+            .collect();
+        msg["tool_calls"] = Value::Array(tc);
+    }
+    msgs.push(msg);
+}
+
+async fn handle_responses(State(st): State<Arc<MuseAppState>>, Json(req): Json<MuseResponsesReq>) -> Response {
+    let prior = if let Some(ref prev_id) = req.previous_response_id {
+        match st.responses.lock().unwrap().get(prev_id).cloned() {
+            Some(m) => Some(m),
+            None => return bad_request(format!("previous_response_id '{}' not found", prev_id)),
+        }
+    } else {
+        None
+    };
+    let messages = match responses_input_to_messages(prior.as_deref(), req.instructions.as_deref(), &req.input) {
+        Ok(m) => m,
+        Err(e) => return bad_request(e),
+    };
+    let tool_choice_none = matches!(req.tool_choice.as_ref().and_then(|v| v.as_str()), Some("none"));
+    let tools: Vec<Value> = if tool_choice_none { Vec::new() } else { req.tools.clone().unwrap_or_default() };
+    let effort = req
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.get("effort"))
+        .and_then(|e| e.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| st.default_effort.clone());
+    let effort = match effort.as_str() {
+        "minimal" | "none" => "low".to_string(),
+        e => e.to_string(),
+    };
+    let response_format = req.text.as_ref().and_then(|t| t.get("format"));
+    let today = civil_date_today();
+    let text = match render_chat(&messages, &tools, &effort, Some(&today), response_format, true) {
+        Ok(t) => t,
+        Err(e) => return bad_request(e.to_string()),
+    };
+    let prompt = st.tokenizer.encode_with_special(&text);
+    if prompt.len() + 1 >= st.max_ctx {
+        return bad_request(format!("prompt is {} tokens; the context window is {} tokens", prompt.len(), st.max_ctx));
+    }
+    let s = match sampling(req.temperature, req.top_p, req.top_k, st.default_top_k) {
+        Ok(s) => s,
+        Err(e) => return bad_request(e),
+    };
+    let max_new = req.max_output_tokens.unwrap_or(st.default_max_tokens).max(1).min(st.max_ctx - prompt.len() - 1);
+    let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
+    let resp_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
+    let created = now_secs();
+    let mut rx = match submit(&st, resp_id.clone(), "resp", prompt, max_new, s) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let tok = st.tokenizer.clone();
+    let mut parser = OutputParser::new(tools);
+    let store_flag = req.store;
+
+    if !req.stream {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let mut deltas = Vec::new();
+        let mut done = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                EngineEv::Tok(t) => parser.push(&tok, t, &mut deltas),
+                EngineEv::Done { .. } => {
+                    done = Some(ev);
+                    break;
+                }
+                EngineEv::Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response();
+                }
+            }
+        }
+        parser.finish(&mut deltas);
+        for d in deltas {
+            match d {
+                Delta::Reasoning(s) => reasoning.push_str(&s),
+                Delta::Content(s) => content.push_str(&s),
+                Delta::ToolCall { name, arguments } => {
+                    let cid = format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+                    calls.push((cid, name, arguments));
+                }
+            }
+        }
+        let Some(EngineEv::Done { prompt_tokens, completion_tokens, cached_tokens, finish, .. }) = done else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "generation aborted").into_response();
+        };
+        if store_flag {
+            let mut full_msgs = messages;
+            append_assistant_turn(&mut full_msgs, &reasoning, &content, &calls);
+            st.responses.lock().unwrap().insert(resp_id.clone(), full_msgs);
+        }
+        let status = if finish == "length" { "incomplete" } else { "completed" };
+        let obj = build_response_object(
+            &resp_id,
+            created,
+            &model_id,
+            status,
+            &reasoning,
+            &content,
+            &calls,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+        );
+        return Json(obj).into_response();
+    }
+
+    let (otx, orx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
+    let st_clone = st.clone();
+    tokio::spawn(async move {
+        let mut seq = 0usize;
+        let mut send_ev = |name: &str, mut payload: Value| -> bool {
+            payload["type"] = Value::String(name.to_string());
+            payload["sequence_number"] = json!(seq);
+            seq += 1;
+            otx.send(Ok(Event::default().event(name).data(payload.to_string()))).is_ok()
+        };
+        let initial = json!({
+            "response": {
+                "id": resp_id,
+                "object": "response",
+                "created_at": created,
+                "status": "in_progress",
+                "model": model_id,
+                "output": []
+            }
+        });
+        if !send_ev("response.created", initial) {
+            return;
+        }
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let mut deltas = Vec::new();
+        let msg_item_id = format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+        let rs_item_id = format!("rs_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = otx.closed() => return,
+                ev = rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
+            match ev {
+                EngineEv::Tok(t) => {
+                    parser.push(&tok, t, &mut deltas);
+                    for d in deltas.drain(..) {
+                        match d {
+                            Delta::Reasoning(s) => {
+                                reasoning.push_str(&s);
+                                if !send_ev("response.reasoning_summary_text.delta", json!({
+                                    "item_id": rs_item_id, "output_index": 0, "summary_index": 0, "delta": s
+                                })) {
+                                    return;
+                                }
+                            }
+                            Delta::Content(s) => {
+                                content.push_str(&s);
+                                if !send_ev("response.output_text.delta", json!({
+                                    "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": s
+                                })) {
+                                    return;
+                                }
+                            }
+                            Delta::ToolCall { name, arguments } => {
+                                let cid = format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+                                let fc_id = format!("fc_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+                                calls.push((cid.clone(), name.clone(), arguments.clone()));
+                                if !send_ev("response.output_item.done", json!({
+                                    "item": {
+                                        "id": fc_id, "type": "function_call", "status": "completed",
+                                        "call_id": cid, "name": name, "arguments": arguments
+                                    }
+                                })) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if otx.is_closed() {
+                        return;
+                    }
+                }
+                EngineEv::Done { prompt_tokens, completion_tokens, cached_tokens, finish, .. } => {
+                    parser.finish(&mut deltas);
+                    for d in deltas.drain(..) {
+                        match d {
+                            Delta::Reasoning(s) => {
+                                reasoning.push_str(&s);
+                                let _ = send_ev("response.reasoning_summary_text.delta", json!({
+                                    "item_id": rs_item_id, "output_index": 0, "summary_index": 0, "delta": s
+                                }));
+                            }
+                            Delta::Content(s) => {
+                                content.push_str(&s);
+                                let _ = send_ev("response.output_text.delta", json!({
+                                    "item_id": msg_item_id, "output_index": 0, "content_index": 0, "delta": s
+                                }));
+                            }
+                            Delta::ToolCall { name, arguments } => {
+                                let cid = format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+                                calls.push((cid, name, arguments));
+                            }
+                        }
+                    }
+                    if store_flag {
+                        let mut full_msgs = messages;
+                        append_assistant_turn(&mut full_msgs, &reasoning, &content, &calls);
+                        st_clone.responses.lock().unwrap().insert(resp_id.clone(), full_msgs);
+                    }
+                    let status = if finish == "length" { "incomplete" } else { "completed" };
+                    let obj = build_response_object(
+                        &resp_id,
+                        created,
+                        &model_id,
+                        status,
+                        &reasoning,
+                        &content,
+                        &calls,
+                        prompt_tokens,
+                        completion_tokens,
+                        cached_tokens,
+                    );
+                    let _ = send_ev("response.completed", json!({"response": obj}));
+                    break;
+                }
+                EngineEv::Err(e) => {
+                    let _ = send_ev("response.failed", json!({"error": {"message": e}}));
+                    break;
+                }
+            }
+        }
+    });
+    Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(orx)).keep_alive(KeepAlive::default()).into_response()
+}
+
 pub fn build_router(state: Arc<MuseAppState>) -> Router {
     Router::new()
         .route("/v1/models", get(handle_models))
+        .route("/v1/telemetry", get(handle_telemetry))
         .route("/health", get(handle_health))
         .route("/v1/chat/completions", post(handle_chat))
         .route("/v1/completions", post(handle_completions))
+        .route("/v1/responses", post(handle_responses))
         .with_state(state)
 }
 
@@ -1507,5 +2480,53 @@ mod tests {
         let d = civil_date_today();
         assert_eq!(d.len(), 10);
         assert!(d.starts_with("20"));
+    }
+
+    #[test]
+    fn select_idle_slot_prefers_longest_prefix_then_empty_then_lru() {
+        let s0 = vec![1, 2, 3, 4, 5];
+        let s1 = vec![1, 2, 3, 4, 5, 6, 7];
+        let s2: Vec<i32> = vec![];
+        let cands = vec![
+            (0usize, s0.as_slice(), false, 10u64),
+            (1usize, s1.as_slice(), false, 20u64),
+            (2usize, s2.as_slice(), false, 5u64),
+        ];
+        // Best prefix match wins (slot 1 matches 6 tokens vs slot 0 matching 5).
+        let prompt = vec![1, 2, 3, 4, 5, 6, 99];
+        assert_eq!(select_idle_slot(&cands, |_, _| true, &prompt, true), Some((1, 6)));
+        // If rollback is disallowed on slot 1, fall back to slot 0.
+        assert_eq!(select_idle_slot(&cands, |idx, _| idx != 1, &prompt, true), Some((0, 5)));
+        // If no prefix matches (or prefix cache disabled), empty slot wins over non-empty.
+        let disjoint = vec![9, 8, 7];
+        assert_eq!(select_idle_slot(&cands, |_, _| true, &disjoint, true), Some((2, 0)));
+        assert_eq!(select_idle_slot(&cands, |_, _| true, &prompt, false), Some((2, 0)));
+        // When all slots are non-empty and disjoint, LRU (lowest tick) wins.
+        let full_cands = vec![
+            (0usize, s0.as_slice(), false, 30u64),
+            (1usize, s1.as_slice(), false, 12u64),
+        ];
+        assert_eq!(select_idle_slot(&full_cands, |_, _| true, &disjoint, true), Some((1, 0)));
+    }
+
+    #[test]
+    fn responses_input_conversion() {
+        let m = responses_input_to_messages(None, Some("Be brief"), &json!("Hello")).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0]["role"], "system");
+        assert_eq!(m[1]["role"], "user");
+        assert_eq!(m[1]["content"], "Hello");
+
+        let arr = json!([
+            {"role": "user", "content": "Check weather"},
+            {"type": "function_call", "call_id": "c1", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "22C sunny"}
+        ]);
+        let m2 = responses_input_to_messages(None, None, &arr).unwrap();
+        assert_eq!(m2.len(), 3);
+        assert_eq!(m2[1]["role"], "assistant");
+        assert_eq!(m2[1]["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(m2[2]["role"], "tool");
+        assert_eq!(m2[2]["tool_call_id"], "c1");
     }
 }

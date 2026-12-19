@@ -201,10 +201,10 @@ elif [[ -f "$MODEL_DIR/config.json" ]] && grep -q '"qwen4_exp"' "$MODEL_DIR/conf
 fi
 
 if [[ "$IS_MUSE" -eq 1 ]]; then
-  # Dense NVFP4 + DFlash2 block-16 drafter (sibling "<model>-assistant" folder), one generation slot.
+  # Dense NVFP4 + DFlash2 block-16 drafter (sibling "<model>-assistant" folder), up to 16 continuous-batching slots.
   # Muse-only env: MUSE_REASONING_EFFORT (default xhigh), MUSE_TOP_K (default 64), MUSE_DRAFT_BLOCK (2..16), MUSE_NO_DRAFT=1.
   MAX_CONTEXT="${MAX_CONTEXT:-131072}"
-  MAX_SLOTS="${MAX_SLOTS:-1}"
+  MAX_SLOTS="${MAX_SLOTS:-8}"
   DENSE_DTYPE="${DENSE_DTYPE:-nvfp4}"
   HC_DTYPE="${HC_DTYPE:-nvfp4}"
   LM_HEAD_DTYPE="${LM_HEAD_DTYPE:-nvfp4}"

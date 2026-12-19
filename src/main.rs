@@ -302,9 +302,29 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             .or_else(|| std::env::var("MUSE_DRAFT_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()))
             .unwrap_or(drafter.as_ref().map(|d| d.cfg.block).unwrap_or(1)).clamp(1, 16);
         let max_ctx = args.max_context.min(model.cfg.max_pos).max(4096);
+        let num_slots = args.max_slots.clamp(1, crate::arch::muse::MUSE_MAX_BATCH);
+        let prefix_cache_enabled = crate::gen_defaults::prefix_cache_enabled();
         let model_name = "muse-glimmer-1.5-30b".to_string();
         let spec_label = if drafter.is_some() { format!("DFlash2 block {}", draft_block) } else { "no speculative decoding".to_string() };
-        let engine = crate::muse_api::MuseEngine::new(model, drafter, max_ctx, draft_block)?;
+        let drafter_max_k = if drafter.is_some() { draft_block.saturating_sub(1) } else { 0 };
+        let telemetry = Telemetry::new(
+            model_name.clone(),
+            spec_label.clone(),
+            drafter_max_k,
+            args.host.clone(),
+            args.port,
+            num_slots,
+            max_ctx,
+        );
+        let engine = crate::muse_api::MuseEngine::new(
+            model,
+            drafter,
+            max_ctx,
+            num_slots,
+            draft_block,
+            prefix_cache_enabled,
+            telemetry.clone(),
+        )?;
         let job_tx = crate::muse_api::spawn_engine(engine);
         let default_effort = args.reasoning_effort.clone()
             .or_else(|| std::env::var("MUSE_REASONING_EFFORT").ok())
@@ -325,13 +345,16 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             default_top_k: args.top_k
                 .or_else(|| std::env::var("MUSE_TOP_K").ok().and_then(|v| v.trim().parse().ok()))
                 .unwrap_or(crate::muse_api::MUSE_DEFAULT_TOP_K),
+            telemetry: telemetry.clone(),
+            responses: std::sync::Mutex::new(crate::muse_api::MuseResponseStore::new(128)),
         });
+        telemetry::spawn_headless_stats_logger(telemetry);
         let app = crate::muse_api::build_router(state);
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(
-            "Muse Glimmer 1.5 30B listening on http://{} (1 slot, {}, ctx {}; /v1/chat/completions, /v1/completions, /v1/models)",
-            addr, spec_label, max_ctx
+            "Muse Glimmer 1.5 30B listening on http://{} ({} continuous-batching slot(s), prefix cache {}, {}, ctx {}; /v1/chat/completions, /v1/responses, /v1/completions, /v1/models, /v1/telemetry)",
+            addr, num_slots, if prefix_cache_enabled { "ON" } else { "OFF" }, spec_label, max_ctx
         );
         if show_ready_card {
             cli::print_ready_card(&args.host, args.port, &model_name);

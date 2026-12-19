@@ -52,6 +52,20 @@ extern "C" {
         a: *const c_void, m: i32, lda: i32, wm: *const u8, sm: *const u8, row_scale: *const f32,
         c: *mut c_void, ldc: i32, n: i32, k: i32, out_f32: i32,
     );
+    fn launch_muse_qk_prep_batched(
+        qkvg: *const c_void, ld: i32, q_out: *mut c_void, k_new: *mut c_void, v_new: *mut c_void,
+        b: i32, nq: i32, nkv: i32, d_pos: *const i32, inv_freq: *const f32, q_scale: f32, eps: f32,
+    );
+    fn launch_muse_kv_store_batched(
+        k_new: *const c_void, v_new: *const c_void, k_ptrs: *const *mut c_void, v_ptrs: *const *mut c_void,
+        b: i32, row_elems: i32, d_pos: *const i32, cap: i32,
+    );
+    fn launch_muse_attn_batched(
+        q: *const c_void, k_ptrs: *const *const c_void, v_ptrs: *const *const c_void, cap: i32,
+        k_new: *const c_void, v_new: *const c_void, b: i32, d_pos: *const i32, window: i32, nq: i32, nkv: i32,
+        scale: f32, n_split: i32, part_o: *mut f32, part_ml: *mut f32,
+        out: *mut c_void, gate: *const c_void, gate_ld: i32,
+    );
 }
 
 /// NVFP4 linear with the original ModelOpt layout (prefill GEMMs) plus an mma-native repack
@@ -103,6 +117,7 @@ pub const MUSE_RING_SLACK: usize = 64;
 pub const MUSE_MAX_SPLITS: usize = 32;
 pub const MUSE_MAX_SPLIT_T: usize = 64;
 pub const MUSE_MAX_LOGIT_ROWS: usize = 64;
+pub const MUSE_MAX_BATCH: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct MuseConfig {
@@ -265,7 +280,11 @@ pub struct MuseWorkspace {
     /// DFlash2 target taps `[max_t, n_taps, H]` bf16.
     pub taps: DeviceBuf,
     pub d_p0: DeviceBuf,
+    pub b_pos: DeviceBuf,
+    pub b_k_ptrs: DeviceBuf,
+    pub b_v_ptrs: DeviceBuf,
     pub graphs: std::collections::HashMap<(usize, usize, usize, usize), crate::cuda::CudaGraphExec>,
+    pub graphs_batched: std::collections::HashMap<usize, crate::cuda::CudaGraphExec>,
 }
 
 fn f32_weight_from_bf16(st: &ShardedSafeTensors, name: &str, one_plus: bool) -> Result<DeviceBuf> {
@@ -415,7 +434,11 @@ impl MuseModel {
             wdeq: DeviceBuf::alloc(c.qkvg_dim().max(c.hidden) * c.hidden.max(c.q_dim()) * b)?,
             taps: DeviceBuf::alloc(max_t.max(1) * n_taps.max(1) * c.hidden * b)?,
             d_p0: DeviceBuf::alloc(16)?,
+            b_pos: DeviceBuf::alloc(MUSE_MAX_BATCH * 4)?,
+            b_k_ptrs: DeviceBuf::alloc(c.n_layers * MUSE_MAX_BATCH * 8)?,
+            b_v_ptrs: DeviceBuf::alloc(c.n_layers * MUSE_MAX_BATCH * 8)?,
             graphs: std::collections::HashMap::new(),
+            graphs_batched: std::collections::HashMap::new(),
         })
     }
 
@@ -495,6 +518,138 @@ impl MuseModel {
         ws.graphs[&key].launch()?;
         cache.seq_len = p0 + t;
         cache.hwm = cache.hwm.max(p0 + t);
+        Ok(())
+    }
+
+    /// Batched decode step for `B` active slots (`1 <= B <= MUSE_MAX_BATCH`), 1 token per slot.
+    /// Computes softcapped f32 logits for all `B` slots in `ws.logits[0..B]` and advances each
+    /// slot's `seq_len` and `hwm` by 1. Replays a per-`B` CUDA graph unless `MUSE_NO_GRAPH` is set.
+    pub fn forward_batched_graphed(
+        &self,
+        cublas: &CublasHandle,
+        caches: &mut [&mut MuseCache],
+        ws: &mut MuseWorkspace,
+        ids: &[i32],
+    ) -> Result<()> {
+        let b = ids.len();
+        if b == 0 || b > MUSE_MAX_BATCH || caches.len() != b {
+            bail!("Muse forward_batched: invalid batch size B={} (caches={})", b, caches.len());
+        }
+        let n_layers = self.cfg.n_layers;
+        let mut pos_host = [0i32; MUSE_MAX_BATCH];
+        for (i, c) in caches.iter().enumerate() {
+            if c.seq_len + 1 > c.max_ctx {
+                bail!("Muse forward_batched: slot {} context overflow ({} + 1 > {})", i, c.seq_len, c.max_ctx);
+            }
+            pos_host[i] = c.seq_len as i32;
+        }
+        let mut k_ptrs_host = vec![0u64; n_layers * b];
+        let mut v_ptrs_host = vec![0u64; n_layers * b];
+        let mut cap_per_layer = vec![0usize; n_layers];
+        for l in 0..n_layers {
+            cap_per_layer[l] = caches[0].cap[l];
+            for (i, c) in caches.iter().enumerate() {
+                debug_assert_eq!(c.cap[l], cap_per_layer[l]);
+                k_ptrs_host[l * b + i] = c.k[l].as_ptr() as u64;
+                v_ptrs_host[l * b + i] = c.v[l].as_ptr() as u64;
+            }
+        }
+        let id_bytes = unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, b * 4) };
+        let pos_bytes = unsafe { std::slice::from_raw_parts(pos_host.as_ptr() as *const u8, b * 4) };
+        let kp_bytes = unsafe { std::slice::from_raw_parts(k_ptrs_host.as_ptr() as *const u8, k_ptrs_host.len() * 8) };
+        let vp_bytes = unsafe { std::slice::from_raw_parts(v_ptrs_host.as_ptr() as *const u8, v_ptrs_host.len() * 8) };
+        ws.ids.copy_from_host_async(id_bytes)?;
+        ws.b_pos.copy_from_host_async(pos_bytes)?;
+        ws.b_k_ptrs.copy_from_host_async(kp_bytes)?;
+        ws.b_v_ptrs.copy_from_host_async(vp_bytes)?;
+
+        if std::env::var_os("MUSE_NO_GRAPH").is_some() {
+            self.forward_batched_device(cublas, ws, b, &cap_per_layer)?;
+        } else {
+            if !ws.graphs_batched.contains_key(&b) {
+                crate::cuda::sync()?;
+                crate::cuda::CudaGraphExec::begin_capture()?;
+                let res = self.forward_batched_device(cublas, ws, b, &cap_per_layer);
+                let g = crate::cuda::CudaGraphExec::end_capture()?;
+                res?;
+                ws.graphs_batched.insert(b, g);
+            }
+            ws.graphs_batched[&b].launch()?;
+        }
+        for c in caches.iter_mut() {
+            c.seq_len += 1;
+            c.hwm = c.hwm.max(c.seq_len);
+        }
+        Ok(())
+    }
+
+    fn forward_batched_device(
+        &self,
+        cublas: &CublasHandle,
+        ws: &MuseWorkspace,
+        b: usize,
+        cap_per_layer: &[usize],
+    ) -> Result<()> {
+        let c = &self.cfg;
+        let bi = b as i32;
+        let hi = c.hidden as i32;
+        let n_split = ((96 + 2 * b - 1) / (2 * b)).clamp(1, MUSE_MAX_SPLITS);
+        let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        unsafe {
+            launch_muse_embed_nvfp4(
+                ws.ids.as_i32_ptr(), self.embed.data.as_u8_ptr(), self.embed.scale_fp8.as_u8_ptr(),
+                self.embed.row_scale.as_f32_ptr(), std::ptr::null_mut(), ws.x.as_mut_ptr(), bi, hi, c.rms_eps,
+            );
+            launch_muse_rmsnorm(ws.x.as_ptr(), self.layers[0].w_in.as_f32_ptr(), ws.h.as_mut_ptr(), bi, hi, c.rms_eps);
+        }
+        for (l, layer) in self.layers.iter().enumerate() {
+            self.linear(cublas, ws, b, &layer.qkvg, ws.h.as_ptr(), ws.qkvg.as_mut_ptr(), false)?;
+            let window = if c.sliding[l] { c.window } else { 0 };
+            let cap = cap_per_layer[l] as i32;
+            unsafe {
+                let kp = (ws.b_k_ptrs.as_ptr() as *const *const c_void).add(l * b);
+                let vp = (ws.b_v_ptrs.as_ptr() as *const *const c_void).add(l * b);
+                let kp_mut = (ws.b_k_ptrs.as_ptr() as *const *mut c_void).add(l * b);
+                let vp_mut = (ws.b_v_ptrs.as_ptr() as *const *mut c_void).add(l * b);
+                launch_muse_qk_prep_batched(
+                    ws.qkvg.as_ptr(), c.qkvg_dim() as i32, ws.q.as_mut_ptr(), ws.k_new.as_mut_ptr(), ws.v_new.as_mut_ptr(),
+                    bi, c.nq as i32, c.nkv as i32, ws.b_pos.as_i32_ptr(),
+                    if c.rope_theta[l] > 0.0 { self.inv_freq.as_f32_ptr() } else { std::ptr::null() },
+                    c.qk_scale, c.rms_eps,
+                );
+                let gate = (ws.qkvg.as_ptr() as *const u8).add((c.q_dim() + 2 * c.kv_dim()) * 2) as *const c_void;
+                launch_muse_attn_batched(
+                    ws.q.as_ptr(), kp, vp, cap,
+                    ws.k_new.as_ptr(), ws.v_new.as_ptr(), bi, ws.b_pos.as_i32_ptr(), window as i32, c.nq as i32, c.nkv as i32,
+                    scale, n_split as i32, ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
+                    ws.attn.as_mut_ptr(), gate, c.qkvg_dim() as i32,
+                );
+                launch_muse_kv_store_batched(
+                    ws.k_new.as_ptr(), ws.v_new.as_ptr(), kp_mut, vp_mut,
+                    bi, c.kv_dim() as i32, ws.b_pos.as_i32_ptr(), cap,
+                );
+            }
+            self.linear(cublas, ws, b, &layer.o, ws.attn.as_ptr(), ws.o.as_mut_ptr(), false)?;
+            unsafe {
+                launch_muse_norm_add_norm(
+                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_attn.as_f32_ptr(), c.post_eps,
+                    layer.w_pre_ff.as_f32_ptr(), c.rms_eps, ws.h.as_mut_ptr(), bi, hi,
+                );
+            }
+            self.linear(cublas, ws, b, &layer.gate_up, ws.h.as_ptr(), ws.gu.as_mut_ptr(), true)?;
+            unsafe {
+                launch_muse_silu_mul(ws.gu.as_ptr(), ws.act.as_mut_ptr(), bi, c.inter as i32);
+            }
+            self.linear(cublas, ws, b, &layer.down, ws.act.as_ptr(), ws.o.as_mut_ptr(), true)?;
+            let next_w = if l + 1 < c.n_layers { self.layers[l + 1].w_in.as_f32_ptr() } else { self.w_final.as_f32_ptr() };
+            unsafe {
+                launch_muse_norm_add_norm(
+                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_ff.as_f32_ptr(), c.post_eps,
+                    next_w, c.rms_eps, ws.h.as_mut_ptr(), bi, hi,
+                );
+            }
+        }
+        self.compute_logits(cublas, ws, b, b)?;
         Ok(())
     }
 

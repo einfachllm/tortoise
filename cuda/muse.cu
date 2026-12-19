@@ -328,6 +328,60 @@ __global__ void muse_qk_prep_kernel(
     for (int k = 0; k < 4; ++k) dst[lane + 32 * k] = __float2bfloat16(v[k]);
 }
 
+// Batched decode Q/K prep: 1 token per batch item b in [0, B), position d_pos[b].
+__global__ void muse_qk_prep_batched_kernel(
+    const __nv_bfloat16* __restrict__ qkvg, int ld,
+    __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ k_new, __nv_bfloat16* __restrict__ v_new,
+    int B, int nq, int nkv, const int* __restrict__ d_pos, const float* __restrict__ inv_freq,
+    float q_scale, float eps
+) {
+    int units = nq + 2 * nkv;
+    int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (gw >= B * units) return;
+    int b = gw / units;
+    int u = gw % units;
+    int lane = threadIdx.x & 31;
+    const __nv_bfloat16* src = qkvg + (size_t)b * ld + (size_t)u * MUSE_HD;
+    float v[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) v[k] = __bfloat162float(src[lane + 32 * k]);
+    if (u >= nq + nkv) {
+        __nv_bfloat16* dst = v_new + ((size_t)b * nkv + (u - nq - nkv)) * MUSE_HD;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) dst[lane + 32 * k] = __float2bfloat16(v[k]);
+        return;
+    }
+    float ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) ss = fmaf(v[k], v[k], ss);
+    ss = muse_warp_sum(ss);
+    float inv = rsqrtf(ss / 128.0f + eps);
+    bool is_q = u < nq;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float x = muse_bf16_round(v[k] * inv);
+        if (is_q) x = muse_bf16_round(x * q_scale);
+        v[k] = x;
+    }
+    if (inv_freq) {
+        int pos = d_pos[b];
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            float ang = __fmul_rn((float)pos, inv_freq[lane + 32 * k]);
+            double s, c;
+            sincos((double)ang, &s, &c);
+            float cf = muse_bf16_round((float)c), sf = muse_bf16_round((float)s);
+            float a = v[k], bv = v[k + 2];
+            v[k] = muse_bf16_round(a * cf) - muse_bf16_round(bv * sf);
+            v[k + 2] = muse_bf16_round(bv * cf) + muse_bf16_round(a * sf);
+        }
+    }
+    __nv_bfloat16* dst = is_q ? (q_out + ((size_t)b * nq + u) * MUSE_HD)
+                              : (k_new + ((size_t)b * nkv + (u - nq)) * MUSE_HD);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) dst[lane + 32 * k] = __float2bfloat16(v[k]);
+}
+
 
 // DFlash2 drafter Q/K: Qwen3 RMSNorm with weight (per head) + rotate_half RoPE at positions p0 + t.
 // x: [T, row_stride] bf16 with heads at offset head*128. One warp per (t, head).
@@ -383,6 +437,22 @@ __global__ void muse_kv_store_kernel(
     int64_t slot = (int64_t)((p0 + t) % cap);
     reinterpret_cast<uint4*>(k_cache + slot * row_elems)[c] = reinterpret_cast<const uint4*>(k_new + (size_t)t * row_elems)[c];
     reinterpret_cast<uint4*>(v_cache + slot * row_elems)[c] = reinterpret_cast<const uint4*>(v_new + (size_t)t * row_elems)[c];
+}
+
+// Batched decode KV store: 1 token per batch item b -> k_ptrs[b][d_pos[b] % cap].
+__global__ void muse_kv_store_batched_kernel(
+    const __nv_bfloat16* __restrict__ k_new, const __nv_bfloat16* __restrict__ v_new,
+    __nv_bfloat16* const* __restrict__ k_ptrs, __nv_bfloat16* const* __restrict__ v_ptrs,
+    int B, int row_elems, const int* __restrict__ d_pos, int cap
+) {
+    int vec_per_row = row_elems / 8;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * vec_per_row) return;
+    int b = idx / vec_per_row;
+    int c = idx % vec_per_row;
+    int64_t slot = (int64_t)(d_pos[b] % cap);
+    reinterpret_cast<uint4*>(k_ptrs[b] + slot * row_elems)[c] = reinterpret_cast<const uint4*>(k_new + (size_t)b * row_elems)[c];
+    reinterpret_cast<uint4*>(v_ptrs[b] + slot * row_elems)[c] = reinterpret_cast<const uint4*>(v_new + (size_t)b * row_elems)[c];
 }
 
 // ----------------------------------------------------------------------------
@@ -618,6 +688,216 @@ __global__ void __launch_bounds__(128) muse_attn_kernel(
     } else {
         size_t baseA = (((size_t)split * T + tA) * nq + hA);
         size_t baseB = (((size_t)split * T + tB) * nq + hB);
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            int d = dt * 8 + 2 * cid;
+            if (validA) *reinterpret_cast<float2*>(part_o + baseA * MUSE_HD + d) = make_float2(o[dt][0], o[dt][1]);
+            if (validB) *reinterpret_cast<float2*>(part_o + baseB * MUSE_HD + d) = make_float2(o[dt][2], o[dt][3]);
+        }
+        if (cid == 0) {
+            if (validA) *reinterpret_cast<float2*>(part_ml + baseA * 2) = make_float2(mA, lA);
+            if (validB) *reinterpret_cast<float2*>(part_ml + baseB * 2) = make_float2(mB, lB);
+        }
+    }
+}
+
+// Batched decode tensor-core GQA flash attention (1 token per active slot b in [0, B)).
+// Grid: x = kv head, y = batch item b, z = split. Block: 128 threads (4 warps load K/V; warp 0 computes 16 Q heads).
+__global__ void __launch_bounds__(128) muse_attn_batched_kernel(
+    const __nv_bfloat16* __restrict__ q,                    // [B, nq, 128]
+    const __nv_bfloat16* const* __restrict__ k_ptrs,        // [B] -> [cap, nkv, 128]
+    const __nv_bfloat16* const* __restrict__ v_ptrs,
+    int cap,
+    const __nv_bfloat16* __restrict__ k_new,                // [B, nkv, 128]
+    const __nv_bfloat16* __restrict__ v_new,
+    int B, const int* __restrict__ d_pos, int window, int nq, int nkv, float scale_log2,
+    int n_split,
+    float* __restrict__ part_o,                             // [n_split, B, nq, 128]
+    float* __restrict__ part_ml,                            // [n_split, B, nq, 2]
+    __nv_bfloat16* __restrict__ out,                        // [B, nq, 128] (n_split == 1)
+    const __nv_bfloat16* __restrict__ gate, int gate_ld
+) {
+    __shared__ __align__(16) __nv_bfloat16 Ks[ATT_KT * ATT_PAD];
+    __shared__ __align__(16) __nv_bfloat16 Vs[ATT_KT * ATT_PAD];
+
+    const int g = blockIdx.x;
+    const int b = blockIdx.y;
+    const int split = blockIdx.z;
+    const int p0 = d_pos[b];
+    const __nv_bfloat16* k_cache = k_ptrs[b];
+    const __nv_bfloat16* v_cache = v_ptrs[b];
+
+    const int group = nq / nkv;  // 16
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2, cid = lane & 3;
+    const int kv_stride = nkv * MUSE_HD;
+
+    const int kmin = window > 0 ? max(0, p0 - window + 1) : 0;
+    const int kmax = p0 + 1;
+    const int n_tiles = (kmax - kmin + ATT_KT - 1) / ATT_KT;
+    const int per = (n_tiles + n_split - 1) / n_split;
+    const int kt_begin = split * per;
+    const int kt_end = min(n_tiles, kt_begin + per);
+
+    bool validA = (warp == 0) && (gid < group);
+    bool validB = (warp == 0) && (gid + 8 < group);
+    int hA = g * group + (validA ? gid : 0);
+    int hB = g * group + (validB ? gid + 8 : 0);
+
+    uint32_t qa[8][4];
+    {
+        const uint32_t* qA = reinterpret_cast<const uint32_t*>(q + ((size_t)b * nq + hA) * MUSE_HD);
+        const uint32_t* qB = reinterpret_cast<const uint32_t*>(q + ((size_t)b * nq + hB) * MUSE_HD);
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            qa[ks][0] = validA ? qA[ks * 8 + cid] : 0u;
+            qa[ks][1] = validB ? qB[ks * 8 + cid] : 0u;
+            qa[ks][2] = validA ? qA[ks * 8 + 4 + cid] : 0u;
+            qa[ks][3] = validB ? qB[ks * 8 + 4 + cid] : 0u;
+        }
+    }
+
+    float o[16][4];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
+
+    for (int kt = kt_begin; kt < kt_end; ++kt) {
+        const int kbase = kmin + kt * ATT_KT;
+        __syncthreads();
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            int idx = threadIdx.x + it * 128;
+            int r = idx >> 4, c = idx & 15;
+            int kp = kbase + r;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kp < kmax) {
+                const __nv_bfloat16 *kr, *vr;
+                if (kp < p0) {
+                    int64_t slot = (int64_t)(kp % cap);
+                    kr = k_cache + slot * kv_stride + g * MUSE_HD;
+                    vr = v_cache + slot * kv_stride + g * MUSE_HD;
+                } else {
+                    kr = k_new + (size_t)b * kv_stride + g * MUSE_HD;
+                    vr = v_new + (size_t)b * kv_stride + g * MUSE_HD;
+                }
+                kv = reinterpret_cast<const uint4*>(kr)[c];
+                vv = reinterpret_cast<const uint4*>(vr)[c];
+            }
+            *reinterpret_cast<uint4*>(&Ks[r * ATT_PAD + c * 8]) = kv;
+            *reinterpret_cast<uint4*>(&Vs[r * ATT_PAD + c * 8]) = vv;
+        }
+        __syncthreads();
+
+        float s[8][4];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+            const __nv_bfloat16* krow = &Ks[(nt * 8 + gid) * ATT_PAD];
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(krow + ks * 16 + 2 * cid);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(krow + ks * 16 + 8 + 2 * cid);
+                muse_mma_bf16(s[nt], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+            }
+        }
+
+        float tmA = -INFINITY, tmB = -INFINITY;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                int kp = kbase + nt * 8 + 2 * cid + e;
+                bool okA = validA && kp < kmax && kp <= p0 && (window <= 0 || p0 - kp < window);
+                bool okB = validB && kp < kmax && kp <= p0 && (window <= 0 || p0 - kp < window);
+                float va = okA ? s[nt][e] * scale_log2 : -INFINITY;
+                float vb = okB ? s[nt][2 + e] * scale_log2 : -INFINITY;
+                s[nt][e] = va;
+                s[nt][2 + e] = vb;
+                tmA = fmaxf(tmA, va);
+                tmB = fmaxf(tmB, vb);
+            }
+        }
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 1));
+        tmA = fmaxf(tmA, __shfl_xor_sync(0xffffffff, tmA, 2));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 1));
+        tmB = fmaxf(tmB, __shfl_xor_sync(0xffffffff, tmB, 2));
+        float nmA = fmaxf(mA, tmA), nmB = fmaxf(mB, tmB);
+        float alA = (nmA == -INFINITY) ? 1.0f : exp2f(mA - nmA);
+        float alB = (nmB == -INFINITY) ? 1.0f : exp2f(mB - nmB);
+        float sumA = 0.0f, sumB = 0.0f;
+        uint32_t pa[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            float p0a = (nmA == -INFINITY) ? 0.0f : exp2f(s[nt][0] - nmA);
+            float p1a = (nmA == -INFINITY) ? 0.0f : exp2f(s[nt][1] - nmA);
+            float p0b = (nmB == -INFINITY) ? 0.0f : exp2f(s[nt][2] - nmB);
+            float p1b = (nmB == -INFINITY) ? 0.0f : exp2f(s[nt][3] - nmB);
+            sumA += p0a + p1a;
+            sumB += p0b + p1b;
+            int ks = nt >> 1;
+            if ((nt & 1) == 0) {
+                pa[ks][0] = muse_pack_bf16(p0a, p1a);
+                pa[ks][1] = muse_pack_bf16(p0b, p1b);
+            } else {
+                pa[ks][2] = muse_pack_bf16(p0a, p1a);
+                pa[ks][3] = muse_pack_bf16(p0b, p1b);
+            }
+        }
+        lA = lA * alA + sumA;
+        lB = lB * alB + sumB;
+        mA = nmA;
+        mB = nmB;
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            o[dt][0] *= alA; o[dt][1] *= alA;
+            o[dt][2] *= alB; o[dt][3] *= alB;
+        }
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const __nv_bfloat16* vbase = &Vs[(ks * 16 + (lane & 15)) * ATT_PAD];
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                uint32_t b0, b1;
+                uint32_t addr = (uint32_t)__cvta_generic_to_shared(vbase + dt * 8);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                             : "=r"(b0), "=r"(b1) : "r"(addr));
+                muse_mma_bf16(o[dt], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
+            }
+        }
+    }
+
+    lA += __shfl_xor_sync(0xffffffff, lA, 1);
+    lA += __shfl_xor_sync(0xffffffff, lA, 2);
+    lB += __shfl_xor_sync(0xffffffff, lB, 1);
+    lB += __shfl_xor_sync(0xffffffff, lB, 2);
+
+    if (n_split == 1) {
+        float invA = lA > 0.0f ? 1.0f / lA : 0.0f;
+        float invB = lB > 0.0f ? 1.0f / lB : 0.0f;
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            int d = dt * 8 + 2 * cid;
+            if (validA) {
+                const __nv_bfloat162 gv = *reinterpret_cast<const __nv_bfloat162*>(gate + (size_t)b * gate_ld + hA * MUSE_HD + d);
+                float2 gf = __bfloat1622float2(gv);
+                float a0 = muse_bf16_round(o[dt][0] * invA), a1 = muse_bf16_round(o[dt][1] * invA);
+                float s0 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.x))), s1 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.y)));
+                *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)b * nq + hA) * MUSE_HD + d) = __floats2bfloat162_rn(a0 * s0, a1 * s1);
+            }
+            if (validB) {
+                const __nv_bfloat162 gv = *reinterpret_cast<const __nv_bfloat162*>(gate + (size_t)b * gate_ld + hB * MUSE_HD + d);
+                float2 gf = __bfloat1622float2(gv);
+                float a0 = muse_bf16_round(o[dt][2] * invB), a1 = muse_bf16_round(o[dt][3] * invB);
+                float s0 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.x))), s1 = muse_bf16_round(1.0f / (1.0f + __expf(-gf.y)));
+                *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)b * nq + hB) * MUSE_HD + d) = __floats2bfloat162_rn(a0 * s0, a1 * s1);
+            }
+        }
+    } else {
+        size_t baseA = (((size_t)split * B + b) * nq + hA);
+        size_t baseB = (((size_t)split * B + b) * nq + hB);
         #pragma unroll
         for (int dt = 0; dt < 16; ++dt) {
             int d = dt * 8 + 2 * cid;
@@ -896,6 +1176,39 @@ void launch_muse_df_qk_norm_rope(void* x, const void* w, int T, int heads, int r
     int units = T * heads;
     muse_df_qk_norm_rope_kernel<<<(units + 3) / 4, 128, 0, tortoise_get_stream()>>>(
         (__nv_bfloat16*)x, (const __nv_bfloat16*)w, T, heads, row_stride, p0, d_p0, inv_freq, eps);
+}
+
+void launch_muse_qk_prep_batched(const void* qkvg, int ld, void* q_out, void* k_new, void* v_new,
+                                 int B, int nq, int nkv, const int* d_pos, const float* inv_freq, float q_scale, float eps) {
+    int units = B * (nq + 2 * nkv);
+    muse_qk_prep_batched_kernel<<<(units + 3) / 4, 128, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)qkvg, ld, (__nv_bfloat16*)q_out, (__nv_bfloat16*)k_new, (__nv_bfloat16*)v_new,
+        B, nq, nkv, d_pos, inv_freq, q_scale, eps);
+}
+
+void launch_muse_kv_store_batched(const void* k_new, const void* v_new, void* const* k_ptrs, void* const* v_ptrs,
+                                  int B, int row_elems, const int* d_pos, int cap) {
+    int total = B * (row_elems / 8);
+    if (total <= 0) return;
+    muse_kv_store_batched_kernel<<<(total + 255) / 256, 256, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)k_new, (const __nv_bfloat16*)v_new,
+        (__nv_bfloat16* const*)k_ptrs, (__nv_bfloat16* const*)v_ptrs, B, row_elems, d_pos, cap);
+}
+
+void launch_muse_attn_batched(const void* q, const void* const* k_ptrs, const void* const* v_ptrs, int cap,
+                              const void* k_new, const void* v_new, int B, const int* d_pos, int window, int nq, int nkv,
+                              float scale, int n_split, float* part_o, float* part_ml,
+                              void* out, const void* gate, int gate_ld) {
+    dim3 grid(nkv, B, n_split);
+    float scale_log2 = scale * 1.4426950408889634f;
+    muse_attn_batched_kernel<<<grid, 128, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16* const*)k_ptrs, (const __nv_bfloat16* const*)v_ptrs, cap,
+        (const __nv_bfloat16*)k_new, (const __nv_bfloat16*)v_new, B, d_pos, window, nq, nkv, scale_log2,
+        n_split, part_o, part_ml, (__nv_bfloat16*)out, (const __nv_bfloat16*)gate, gate_ld);
+    if (n_split > 1) {
+        muse_attn_merge_kernel<<<B * nq, 128, 0, tortoise_get_stream()>>>(
+            part_o, part_ml, n_split, B, nq, (__nv_bfloat16*)out, (const __nv_bfloat16*)gate, gate_ld);
+    }
 }
 
 } // extern "C"

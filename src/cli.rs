@@ -505,10 +505,6 @@ impl ModelProfile {
             ..Default::default()
         };
         if model_id == "muse" {
-            if let Some(s) = p.max_slots.filter(|&s| s != 1) {
-                notes.push(format!("ignoring MAX_SLOTS={s} for muse (it serves one request at a time)"));
-            }
-            p.max_slots = None;
             match mtp {
                 Some(0) => p.speculative = Some("off".to_string()), // no drafter
                 Some(k) => {
@@ -548,11 +544,9 @@ impl ModelProfile {
             }
         }
         if let Some(s) = self.max_slots {
-            if is_muse && s != 1 {
-                bail!("muse serves one request at a time: max_slots must be 1 (got {s})");
-            }
-            if !(1..=8).contains(&s) {
-                bail!("max_slots must be 1..=8 (got {s})");
+            let max_allowed = if is_muse { crate::arch::muse::MUSE_MAX_BATCH } else { 8 };
+            if !(1..=max_allowed).contains(&s) {
+                bail!("max_slots must be 1..={max_allowed} (got {s})");
             }
         }
         if let Some(s) = self.speculative.as_deref() {
@@ -613,7 +607,8 @@ pub fn builtin_profile(model_id: &str) -> ModelProfile {
     match model_id {
         "muse" => ModelProfile {
             max_context: Some(131_072),
-            max_slots: Some(1),
+            max_slots: Some(8),
+            prefix_cache: Some(true),
             top_k: Some(crate::muse_api::MUSE_DEFAULT_TOP_K),
             reasoning_effort: Some("xhigh".to_string()),
             draft_block: Some(16),
@@ -740,7 +735,7 @@ impl UserConfig {
         let builtin = builtin_profile(id);
         // Drop values the model does not use (e.g. slots on muse, context on decision).
         if builtin.max_context.is_none() { legacy.max_context = None; }
-        if builtin.max_slots.is_none() || id == "muse" { legacy.max_slots = None; }
+        if builtin.max_slots.is_none() { legacy.max_slots = None; }
         if builtin.prefix_cache.is_none() { legacy.prefix_cache = None; }
         if builtin.max_tokens.is_none() {
             legacy.speculative = None;
@@ -1568,7 +1563,7 @@ pub fn build_serve_args_for_dir(
 
     // Fixed per-architecture choices (precision, drafter, fallback context/slots).
     let (dense_dtype, hc_dtype, lm_head_dtype, draft_spec, fallback_ctx, fallback_slots) = match model_id {
-        "muse" => ("nvfp4".to_string(), "nvfp4".to_string(), "nvfp4".to_string(), lookup_model("muse"), 131_072, 1),
+        "muse" => ("nvfp4".to_string(), "nvfp4".to_string(), "nvfp4".to_string(), lookup_model("muse"), 131_072, 8),
         "nemochonk" => (
             env_opt("DENSE_DTYPE").unwrap_or_else(|| "fp8".to_string()),
             env_opt("HC_DTYPE").unwrap_or_else(|| "fp8".to_string()),
@@ -1614,7 +1609,7 @@ pub fn build_serve_args_for_dir(
         host,
         port,
         max_context: p.max_context.unwrap_or(fallback_ctx),
-        max_slots: if is_muse { 1 } else { p.max_slots.unwrap_or(fallback_slots) },
+        max_slots: p.max_slots.unwrap_or(fallback_slots),
         max_stored_responses: 32,
         prefill_chunk_busy: 2048,
         prefill_share: 1.0,
@@ -2382,7 +2377,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
     if chosen_spec.id != "decision" {
         let ctx_presets: &[(&str, &str, Option<usize>)] = match chosen_spec.id {
             "muse" => &[
-                ("131K (default)", "131,072 tokens · 1 slot", None),
+                ("131K (default)", "131,072 tokens · up to 16 slots", None),
                 ("262K (long)", "262,144 tokens", Some(262_144)),
                 ("1M (max)", "1,048,576 tokens", Some(1_048_576)),
             ],
@@ -2419,13 +2414,9 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             _ => cur_ctx,
         });
 
-        // Step 3: Concurrent slots (direct count 1..=8 so typing "3" means 3 slots)
-        if chosen_spec.id == "muse" {
-            println!();
-            println!("  {}  {}", st.bold("Concurrent slots"), st.dim(&format!("(3/{total_steps})")));
-            println!("    {}", st.dim("Muse Glimmer serves one request at a time (1 slot); others wait in a queue."));
-            profile.max_slots = Some(1);
-        } else {
+        // Step 3: Concurrent slots (1..=16 for Muse, 1..=8 for other models)
+        {
+            let max_s = if chosen_spec.id == "muse" { crate::arch::muse::MUSE_MAX_BATCH } else { 8 };
             let cur_slots = profile.max_slots.or(builtin.max_slots).unwrap_or(8);
             let def_slots_label = cur_slots.to_string();
             println!();
@@ -2433,20 +2424,18 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             println!(
                 "    {}",
                 st.dim(&format!(
-                    "Enter 1–8 (1 = lowest VRAM, 4 = balanced, 8 = max multi-agent; default: {})",
+                    "Enter 1–{max_s} (1 = lowest VRAM, 4 = balanced, {max_s} = max multi-agent; default: {})",
                     builtin.max_slots.unwrap_or(8)
                 ))
             );
             let slot_choice = prompter.ask(&format!("  Slots [{def_slots_label}]:"), "")?;
             profile.max_slots = Some(match slot_choice.trim().parse::<usize>() {
-                Ok(n) if (1..=8).contains(&n) => n,
+                Ok(n) if (1..=max_s).contains(&n) => n,
                 _ => cur_slots,
             });
         }
 
-        if chosen_spec.id == "muse" {
-            // Muse has no prefix cache; skip the question.
-        } else {
+        {
         println!();
         println!("  {}  {}", st.bold("Prefix caching"), st.dim(&format!("(4/{total_steps})")));
         println!(
@@ -2732,13 +2721,13 @@ mod tests {
 
         let s = build(&model_dir, &root, &cfg, &Overrides::default()).unwrap();
         assert_eq!(s.max_context, 131_072);
-        assert_eq!(s.max_slots, 1);
+        assert_eq!(s.max_slots, 8);
         assert_eq!(s.draft_dir.as_deref(), Some(draft_dir.as_path()));
         assert_eq!(s.mtp, Some(0));
         assert_eq!(s.top_k, Some(64));
         assert_eq!(s.reasoning_effort.as_deref(), Some("xhigh"));
         assert_eq!(s.draft_block, Some(16));
-        assert_eq!(s.prefix_cache, None);
+        assert_eq!(s.prefix_cache, Some(true));
 
         let off = build(
             &model_dir,
@@ -2798,15 +2787,23 @@ mod tests {
             assert_eq!(s.temperature, 0.0);
         }
 
-        // Bad values are rejected, wherever they come from.
+        // Muse accepts up to 16 slots, and rejects > 16.
+        let s16 = build(
+            &model_dir,
+            &root,
+            &cfg,
+            &cli_profile(ModelProfile { max_slots: Some(16), ..Default::default() }),
+        )
+        .unwrap();
+        assert_eq!(s16.max_slots, 16);
         let err = build(
             &model_dir,
             &root,
             &cfg,
-            &cli_profile(ModelProfile { max_slots: Some(2), ..Default::default() }),
+            &cli_profile(ModelProfile { max_slots: Some(17), ..Default::default() }),
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains("max_slots must be 1"), "{err:#}");
+        assert!(format!("{err:#}").contains("max_slots must be 1..=16"), "{err:#}");
         {
             let _e = EnvGuard::set(&[("MUSE_REASONING_EFFORT", Some("ultra"))]);
             let err = build(&model_dir, &root, &cfg, &Overrides::default()).unwrap_err();
@@ -2863,12 +2860,12 @@ mod tests {
         let top: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(top.get("max_slots").is_none() && top.get("temperature").is_none(), "{json}");
 
-        // Muse takes no slot count: a legacy one is dropped instead of breaking the config.
+        // Muse supports multi-slot: legacy max_slots is preserved into muse's profile.
         let muse = parse_config(
             r#"{"models_dir":"/tmp/m","last_model":"muse","host":"h","port":1,"max_slots":6,"max_tokens":8192}"#,
         )
         .unwrap();
-        assert_eq!(muse.saved_profile("muse").max_slots, None);
+        assert_eq!(muse.saved_profile("muse").max_slots, Some(6));
         assert_eq!(muse.saved_profile("muse").max_tokens, Some(8192));
     }
 
@@ -2974,12 +2971,13 @@ mod tests {
         let _lock = lock_global_state();
         let _env = clean_env();
         {
-            let _e = EnvGuard::set(&[("MAX_SLOTS", Some("8")), ("MTP", Some("2"))]);
+            let _e = EnvGuard::set(&[("MAX_SLOTS", Some("16")), ("MTP", Some("2"))]);
             let (p, notes) = ModelProfile::from_env_noted("muse");
-            assert_eq!((p.max_slots, p.speculative.as_deref(), p.mtp_depth), (None, None, None));
-            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert_eq!((p.max_slots, p.speculative.as_deref(), p.mtp_depth), (Some(16), None, None));
+            assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(resolve_profile(&UserConfig::default(), "muse", &Overrides::default()).is_ok());
             // still applied to the models they are meant for
+            let _e2 = EnvGuard::set(&[("MAX_SLOTS", Some("8")), ("MTP", Some("2"))]);
             let q = resolve_profile(&UserConfig::default(), "qwen4", &Overrides::default()).unwrap();
             assert_eq!((q.max_slots, q.speculative.as_deref(), q.mtp_depth), (Some(8), Some("mtp"), Some(2)));
         }
