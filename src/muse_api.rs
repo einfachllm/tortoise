@@ -1666,7 +1666,7 @@ impl MuseEngine {
             total_accepted += n_accept;
             self.slots[si].cache.seq_len = anchor_pos + n_accept;
             self.slots[si].cached.extend_from_slice(&draft[..n_accept]);
-            if !self.slots[si].dc_stale {
+            if blk >= 2 && !self.slots[si].dc_stale {
                 if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
                     let tap_ptr = unsafe { (self.ws.taps.as_ptr() as *const u8).add((tap_off + row_base) * n_taps * h * 2) as *const std::ffi::c_void };
                     d.ingest(&self.cublas, dws, dc, tap_ptr, n_accept, anchor_pos)?;
@@ -1718,6 +1718,28 @@ impl MuseEngine {
                 to_finish.push((si, fr));
             }
         }
+        if blk == 1 {
+            if let (Some(d), Some(dws)) = (&self.drafter, &self.dws) {
+                let mut dc_ptrs: Vec<Option<(*mut DraftCache, usize)>> = Vec::with_capacity(b);
+                for (bi, &si) in active_ids.iter().enumerate() {
+                    if !self.slots[si].dc_stale {
+                        if let Some(ref mut dc) = self.slots[si].dc {
+                            dc_ptrs.push(Some((dc as *mut DraftCache, prep.anchor_positions[bi])));
+                            continue;
+                        }
+                    }
+                    dc_ptrs.push(None);
+                }
+                let mut targets: Vec<Option<(&mut DraftCache, usize)>> = dc_ptrs
+                    .into_iter()
+                    .map(|opt| opt.map(|(p, pos)| (unsafe { &mut *p }, pos)))
+                    .collect();
+                let tap_ptr = unsafe {
+                    (self.ws.taps.as_ptr() as *const u8).add(tap_off * n_taps * h * 2) as *const std::ffi::c_void
+                };
+                d.ingest_batched_one(&self.cublas, dws, tap_ptr, &mut targets)?;
+            }
+        }
         self.telemetry.record_decode_tokens(total_emitted);
         if blk >= 2 {
             self.telemetry.record_spec_round(total_accepted, b * (blk - 1));
@@ -1728,12 +1750,12 @@ impl MuseEngine {
         Ok(())
     }
 
-    /// Draft block for a speculative verify over `ids` (`1..=4` decoding slots that all have a
+    /// Draft block for a speculative verify over `ids` (`1..=5` decoding slots that all have a
     /// fresh DraftCache), bounded by context room and remaining output; `< 2` means no speculation.
     fn hybrid_block(&self, ids: &[usize]) -> usize {
         let b = ids.len();
         if b == 0
-            || b > 4
+            || b > 5
             || self.drafter.is_none()
             || self.draft_block < 2
             || !ids.iter().all(|&si| !self.slots[si].dc_stale && self.slots[si].dc.is_some())
