@@ -883,6 +883,14 @@ impl DeviceBuf {
         if err != 0 { bail!("cudaMemcpy D2H failed: {}", err); }
         Ok(())
     }
+    /// Copy `dst.len()` bytes starting at byte `offset` of this buffer to the host.
+    pub fn copy_to_host_offset(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        assert!(offset + dst.len() <= self.bytes);
+        let src = unsafe { (self.ptr as *const u8).add(offset) as *const c_void };
+        let err = unsafe { cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, src, dst.len()) };
+        if err != 0 { bail!("cudaMemcpy D2H offset failed: {}", err); }
+        Ok(())
+    }
     pub fn copy_to_host_slice<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, std::mem::size_of_val(dst))

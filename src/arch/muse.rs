@@ -223,6 +223,23 @@ pub struct MuseCache {
     pub cap: Vec<usize>,
     pub seq_len: usize,
     pub max_ctx: usize,
+    /// One past the highest position ever written into the ring buffers, including speculative
+    /// draft slots that were later rejected (`seq_len` is rolled back, the K/V writes are not).
+    /// A rollback to `p` keeps the sliding-window rings exact only while `hwm - p <= MUSE_RING_SLACK`.
+    pub hwm: usize,
+}
+
+impl MuseCache {
+    /// Forget everything (next prefill starts at 0; the full rewrite makes every ring slot valid again).
+    pub fn reset(&mut self) {
+        self.seq_len = 0;
+        self.hwm = 0;
+    }
+
+    /// Whether rolling back to `pos` keeps every sliding-window slot the new queries can see intact.
+    pub fn can_roll_back_to(&self, pos: usize) -> bool {
+        self.hwm.max(self.seq_len).saturating_sub(pos) <= MUSE_RING_SLACK
+    }
 }
 
 pub struct MuseWorkspace {
@@ -367,7 +384,7 @@ impl MuseModel {
             v.push(DeviceBuf::alloc(c * row)?);
             cap.push(c);
         }
-        Ok(MuseCache { k, v, cap, seq_len: 0, max_ctx })
+        Ok(MuseCache { k, v, cap, seq_len: 0, max_ctx, hwm: 0 })
     }
 
     pub fn alloc_workspace(&self, max_t: usize, n_taps: usize) -> Result<MuseWorkspace> {
@@ -477,6 +494,7 @@ impl MuseModel {
         }
         ws.graphs[&key].launch()?;
         cache.seq_len = p0 + t;
+        cache.hwm = cache.hwm.max(p0 + t);
         Ok(())
     }
 
@@ -502,6 +520,7 @@ impl MuseModel {
         ws.ids.copy_from_host_async(id_bytes)?;
         self.forward_device(cublas, cache, ws, t, p0, logit_rows)?;
         cache.seq_len = p0 + t;
+        cache.hwm = cache.hwm.max(p0 + t);
         Ok(())
     }
 

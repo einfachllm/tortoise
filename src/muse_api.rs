@@ -415,26 +415,44 @@ pub struct OutputParser {
     tools: Vec<Value>,
 }
 
+/// Decode the complete UTF-8 prefix of `b`, keeping a trailing incomplete sequence for the next
+/// token. Each invalid byte run becomes U+FFFD and decoding continues after it, so a valid
+/// sequence that follows an invalid byte is not lost.
 fn utf8_prefix(b: &mut Vec<u8>) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => {
-            let s = s.to_string();
-            b.clear();
-            s
-        }
-        Err(e) => {
-            let n = e.valid_up_to();
-            // drop invalid bytes that can never complete
-            if e.error_len().is_some() {
-                let s = String::from_utf8_lossy(b).to_string();
-                b.clear();
-                return s;
+    let mut out = String::new();
+    let mut pos = 0;
+    while pos < b.len() {
+        match std::str::from_utf8(&b[pos..]) {
+            Ok(s) => {
+                out.push_str(s);
+                pos = b.len();
             }
-            let s = std::str::from_utf8(&b[..n]).unwrap().to_string();
-            b.drain(..n);
-            s
+            Err(e) => {
+                let n = e.valid_up_to();
+                out.push_str(std::str::from_utf8(&b[pos..pos + n]).unwrap_or_default());
+                match e.error_len() {
+                    Some(bad) => {
+                        out.push(char::REPLACEMENT_CHARACTER);
+                        pos += n + bad;
+                    }
+                    None => {
+                        pos += n; // incomplete sequence at the end: wait for more bytes
+                        break;
+                    }
+                }
+            }
         }
     }
+    b.drain(..pos);
+    out
+}
+
+/// Decode everything left in `b`, an incomplete trailing sequence included (lossily): use when no
+/// more bytes can follow (end of a message or of the generation).
+fn utf8_flush(b: &mut Vec<u8>) -> String {
+    let s = String::from_utf8_lossy(b).into_owned();
+    b.clear();
+    s
 }
 
 impl OutputParser {
@@ -460,7 +478,7 @@ impl OutputParser {
     }
 
     fn end_message(&mut self, out: &mut Vec<Delta>) {
-        let rest = utf8_prefix(&mut self.body_bytes);
+        let rest = utf8_flush(&mut self.body_bytes);
         self.emit_text(rest, out);
         if self.is_tool_recipient() {
             let body = std::mem::take(&mut self.tool_body);
@@ -525,7 +543,7 @@ impl OutputParser {
         if self.state == PState::Body {
             if self.is_tool_recipient() {
                 // incomplete tool call: surface as content
-                let rest = utf8_prefix(&mut self.body_bytes);
+                let rest = utf8_flush(&mut self.body_bytes);
                 self.tool_body.push_str(&rest);
                 let body = std::mem::take(&mut self.tool_body);
                 out.push(Delta::Content(body));
@@ -607,42 +625,68 @@ pub struct MuseEngine {
     pub dws: Option<DraftWs>,
     pub cached: Vec<i32>,
     pub draft_block: usize,
+    /// One logits row, copied from the device only when `accept` actually inspects it.
     host_logits: Vec<f32>,
+    /// Reusable candidate-index scratch for [`row_dist`] (one vocab-sized allocation per engine).
+    sample_idx: Vec<u32>,
 }
 
+/// Nucleus (`top_p`) candidates are first looked for in a sorted head of this many tokens; the
+/// whole candidate set is sorted only if the head holds less than `top_p` of the mass.
+const NUCLEUS_HEAD: usize = 1024;
+
 /// Sampling distribution for one logits row: (ids, probs) after temperature / top-k / top-p.
-fn row_dist(row: &[f32], temp: f32, top_k: usize, top_p: f32) -> (Vec<i32>, Vec<f32>) {
-    let k = top_k.clamp(1, row.len());
-    let mut idx: Vec<u32> = (0..row.len() as u32).collect();
-    if k < row.len() {
-        idx.select_nth_unstable_by(k - 1, |&a, &b| row[b as usize].partial_cmp(&row[a as usize]).unwrap_or(std::cmp::Ordering::Equal));
+/// Non-finite logits are never candidates; `None` if no finite logit is left. `idx` is scratch.
+/// Without top-p the ids are unordered (sorted only for small sets): callers must not rely on order.
+fn row_dist(row: &[f32], temp: f32, top_k: usize, top_p: f32, idx: &mut Vec<u32>) -> Option<(Vec<i32>, Vec<f32>)> {
+    idx.clear();
+    idx.extend((0..row.len() as u32).filter(|&i| row[i as usize].is_finite()));
+    if idx.is_empty() {
+        return None;
+    }
+    // total order: no comparator panics, deterministic ties
+    let desc = |a: &u32, b: &u32| row[*b as usize].total_cmp(&row[*a as usize]);
+    let k = top_k.clamp(1, idx.len());
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k - 1, desc);
         idx.truncate(k);
     }
-    idx.sort_unstable_by(|&a, &b| row[b as usize].partial_cmp(&row[a as usize]).unwrap_or(std::cmp::Ordering::Equal));
-    let mx = row[idx[0] as usize];
-    let mut p: Vec<f32> = idx.iter().map(|&i| ((row[i as usize] - mx) / temp).exp()).collect();
-    let s: f32 = p.iter().sum();
-    for x in p.iter_mut() {
-        *x /= s;
-    }
+    let mx = idx.iter().map(|&i| row[i as usize]).fold(f32::NEG_INFINITY, f32::max);
+    let w = |i: u32| (((row[i as usize] - mx) / temp).exp()) as f64;
     if top_p < 1.0 {
-        let mut acc = 0.0;
-        let mut cut = p.len();
-        for (i, &x) in p.iter().enumerate() {
-            acc += x;
-            if acc >= top_p {
-                cut = i + 1;
+        let target = top_p as f64 * idx.iter().map(|&i| w(i)).sum::<f64>();
+        let mut head = NUCLEUS_HEAD.min(idx.len());
+        loop {
+            if head < idx.len() {
+                idx.select_nth_unstable_by(head - 1, desc);
+            }
+            idx[..head].sort_unstable_by(desc);
+            let mut acc = 0.0f64;
+            if let Some(c) = idx[..head].iter().position(|&i| {
+                acc += w(i);
+                acc >= target
+            }) {
+                idx.truncate(c + 1);
                 break;
             }
+            if head == idx.len() {
+                break; // rounding left the running sum just short of the target: keep everything
+            }
+            head = idx.len();
         }
-        p.truncate(cut);
-        idx.truncate(cut);
-        let s: f32 = p.iter().sum();
-        for x in p.iter_mut() {
-            *x /= s;
-        }
+    } else if idx.len() <= NUCLEUS_HEAD {
+        idx.sort_unstable_by(desc);
     }
-    (idx.into_iter().map(|i| i as i32).collect(), p)
+    let z: f64 = idx.iter().map(|&i| w(i)).sum();
+    let p: Vec<f32> = idx.iter().map(|&i| (w(i) / z) as f32).collect();
+    Some((idx.iter().map(|&i| i as i32).collect(), p))
+}
+
+/// How many of the `n_accept` cache positions written in a step to keep when the stream stopped
+/// after emitting `n_out` tokens of that step (anchor + emitted draft tokens; the trailing bonus
+/// token is never in the cache). Unemitted tokens would only cost a needless rollback next turn.
+fn kept_after_stop(n_accept: usize, n_out: usize) -> usize {
+    1 + n_out.min(n_accept - 1)
 }
 
 fn sample_from(ids: &[i32], p: &[f32], rng: &mut impl Rng) -> i32 {
@@ -672,7 +716,19 @@ impl MuseEngine {
             model.tap_layers = d.cfg.taps.clone();
         }
         let vocab = model.cfg.vocab;
-        Ok(Self { model, drafter, cublas, cache, ws, dc, dws, cached: Vec::new(), draft_block, host_logits: vec![0.0; 16 * vocab] })
+        Ok(Self {
+            model,
+            drafter,
+            cublas,
+            cache,
+            ws,
+            dc,
+            dws,
+            cached: Vec::new(),
+            draft_block,
+            host_logits: vec![0.0; vocab],
+            sample_idx: Vec::with_capacity(vocab),
+        })
     }
 
     pub fn max_ctx(&self) -> usize {
@@ -691,10 +747,14 @@ impl MuseEngine {
             return Ok((k, verified[k]));
         }
         let v = self.model.cfg.vocab;
-        self.ws.logits.copy_to_host_slice(&mut self.host_logits[..t * v])?;
         let mut rng = rand::thread_rng();
         for i in 0..t {
-            let (ids, mut p) = row_dist(&self.host_logits[i * v..(i + 1) * v], temp, top_k, top_p);
+            // copy only the rows we get to (most steps reject early), ~0.8 MB each
+            let row_bytes = unsafe { std::slice::from_raw_parts_mut(self.host_logits.as_mut_ptr() as *mut u8, v * 4) };
+            self.ws.logits.copy_to_host_offset(i * v * 4, row_bytes)?;
+            let Some((ids, mut p)) = row_dist(&self.host_logits, temp, top_k, top_p, &mut self.sample_idx) else {
+                bail!("logits row {} has no finite value (numerical blow-up)", i);
+            };
             if i + 1 < t {
                 let d = draft[i + 1];
                 let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
@@ -721,7 +781,9 @@ impl MuseEngine {
     }
 
     /// Prefill `ids[start..]` (positions `start..`), keeping drafter context for the last window.
-    fn prefill(&mut self, ids: &[i32], start: usize) -> Result<()> {
+    /// Returns `false` if the client went away between chunks; `cache.seq_len` (and the drafter's
+    /// `ctx_len`) then mark the valid prefix `ids[..seq_len]`.
+    fn prefill(&mut self, ids: &[i32], start: usize, tx: &UnboundedSender<EngineEv>) -> Result<bool> {
         let n = ids.len();
         self.cache.seq_len = start;
         if let Some(ref mut dc) = self.dc {
@@ -729,6 +791,9 @@ impl MuseEngine {
         }
         let mut off = start;
         while off < n {
+            if tx.is_closed() {
+                return Ok(false);
+            }
             let end = (off + self.ws.max_t).min(n);
             self.model.forward(&self.cublas, &mut self.cache, &mut self.ws, &ids[off..end], if end == n { 1 } else { 0 })?;
             if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.dc, &self.dws) {
@@ -740,16 +805,31 @@ impl MuseEngine {
             }
             off = end;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn run_job(&mut self, job: EngineJob) {
-        if let Err(e) = self.run_job_inner(&job) {
-            error!("muse job failed: {:?}", e);
-            self.cached.clear();
-            self.cache.seq_len = 0;
-            let _ = job.tx.send(EngineEv::Err(e.to_string()));
+        // A panic must not kill the engine thread: that would turn every later request into a 503.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_job_inner(&job)));
+        let msg = match res {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => {
+                error!("muse job failed: {:?}", e);
+                e.to_string()
+            }
+            Err(p) => {
+                let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+                let m = m.unwrap_or_else(|| "unknown panic".to_string());
+                error!("muse engine panicked (state reset, engine keeps serving): {}", m);
+                format!("internal error: {}", m)
+            }
+        };
+        self.cached.clear();
+        self.cache.reset();
+        if let Some(ref mut dc) = self.dc {
+            dc.ctx_len = 0;
         }
+        let _ = job.tx.send(EngineEv::Err(msg));
     }
 
     fn run_job_inner(&mut self, job: &EngineJob) -> Result<()> {
@@ -761,15 +841,30 @@ impl MuseEngine {
         if n + 1 >= self.max_ctx() {
             bail!("prompt ({} tokens) exceeds the context window ({} tokens)", n, self.max_ctx());
         }
+        if job.tx.is_closed() {
+            info!("muse request dropped before prefill: client already gone");
+            return Ok(());
+        }
         let t_start = Instant::now();
-        // prefix reuse: sliding-window ring caches tolerate rolling back up to 64 positions
+        // Prefix reuse. The SWA rings hold `window + MUSE_RING_SLACK` slots, so a rollback is exact
+        // only while every position written since (rejected draft slots included, see
+        // `MuseCache::hwm`) lies within the slack. The drafter ring has no slack: after a rollback
+        // to a prompt shorter than its old context it sees a few stale slots until decode passes
+        // them again. That only lowers acceptance (the target verifies every token).
         let mut lcp = self.cached.iter().zip(prompt.iter()).take_while(|(a, b)| a == b).count();
         if lcp >= n {
             lcp = n - 1;
         }
-        let reuse = if lcp > 0 && self.cached.len().saturating_sub(lcp) <= 64 { lcp } else { 0 };
+        let reuse = if lcp > 0 && self.cache.can_roll_back_to(lcp) { lcp } else { 0 };
+        if reuse == 0 {
+            self.cache.reset(); // a full rewrite from position 0 leaves no stale slot behind
+        }
         self.cached.truncate(reuse);
-        self.prefill(prompt, reuse)?;
+        if !self.prefill(prompt, reuse, &job.tx)? {
+            self.cached = prompt[..self.cache.seq_len].to_vec();
+            info!("muse request cancelled during prefill at {}/{} tokens (prefix kept for reuse)", self.cache.seq_len, n);
+            return Ok(());
+        }
         self.cached = prompt.clone();
         let (k0, mut anchor) = {
             // first token from the last prompt row
@@ -813,18 +908,31 @@ impl MuseEngine {
             acc_total += n_accept;
             let mut emit: Vec<i32> = draft[1..n_accept].to_vec();
             emit.push(next);
+            let (mut n_out, mut stopped) = (0usize, false);
             for tkn in emit {
                 if produced >= job.max_new {
+                    stopped = true;
                     break;
                 }
                 produced += 1;
+                n_out += 1;
                 if job.tx.send(EngineEv::Tok(tkn)).is_err() {
                     info!("muse request cancelled by client after {} tokens", produced);
                     return Ok(());
                 }
                 if eos.contains(&tkn) {
                     finish = "stop";
+                    stopped = true;
                     break;
+                }
+            }
+            if stopped {
+                // drop accepted-but-unemitted tokens (after EOS / max_tokens) from the reusable prefix
+                let keep = kept_after_stop(n_accept, n_out);
+                self.cache.seq_len = anchor_pos + keep;
+                self.cached.truncate(self.cache.seq_len);
+                if let Some(ref mut dc) = self.dc {
+                    dc.ctx_len = dc.ctx_len.min(self.cache.seq_len);
                 }
             }
             anchor = next;
@@ -867,7 +975,8 @@ pub fn spawn_engine(mut engine: MuseEngine) -> std::sync::mpsc::Sender<EngineJob
 // ---------------------------------------------------------------------------------------------
 
 pub struct MuseAppState {
-    pub job_tx: std::sync::Mutex<std::sync::mpsc::Sender<EngineJob>>,
+    /// `std::sync::mpsc::Sender` is `Sync` (Rust >= 1.72): no lock needed.
+    pub job_tx: std::sync::mpsc::Sender<EngineJob>,
     pub tokenizer: Arc<MuseTokenizer>,
     pub model_name: String,
     pub max_ctx: usize,
@@ -947,7 +1056,7 @@ async fn handle_health() -> impl IntoResponse {
 fn submit(st: &MuseAppState, prompt: Vec<i32>, max_new: usize, s: (f32, f32, usize)) -> Result<tokio::sync::mpsc::UnboundedReceiver<EngineEv>, Response> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let job = EngineJob { prompt, max_new, temperature: s.0, top_p: s.1, top_k: s.2, tx };
-    if st.job_tx.lock().unwrap().send(job).is_err() {
+    if st.job_tx.send(job).is_err() {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "engine stopped").into_response());
     }
     Ok(rx)
@@ -1090,7 +1199,8 @@ fn async_stream_chat(
             match ev {
                 EngineEv::Tok(t) => {
                     parser.push(&tok, t, &mut deltas);
-                    if !emit(&mut deltas, &otx) {
+                    // also check when nothing was sent (headers, buffered tool calls)
+                    if !emit(&mut deltas, &otx) || otx.is_closed() {
                         return; // client disconnected; dropping rx stops the engine
                     }
                 }
@@ -1124,7 +1234,10 @@ fn async_stream_chat(
 async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json<CompletionReq>) -> Response {
     let prompt = match &req.prompt {
         Value::String(s) => st.tokenizer.encode_with_special(s),
-        Value::Array(a) if a.iter().all(|x| x.is_i64()) => a.iter().map(|x| x.as_i64().unwrap() as i32).collect(),
+        Value::Array(a) => match a.iter().map(|x| x.as_i64().and_then(|v| i32::try_from(v).ok())).collect::<Option<Vec<i32>>>() {
+            Some(ids) => ids,
+            None => return bad_request("prompt must be a string or an array of in-range token ids"),
+        },
         _ => return bad_request("prompt must be a string or an array of token ids"),
     };
     if prompt.is_empty() || prompt.len() + 1 >= st.max_ctx {
@@ -1148,6 +1261,16 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
     let tok = st.tokenizer.clone();
     if req.stream {
         let (otx, orx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
+        let text_chunk = {
+            let (id, model_id) = (id.clone(), model_id.clone());
+            move |s: &str, finish: Option<&str>| {
+                Event::default().data(
+                    json!({"id": id, "object": "text_completion", "created": created, "model": model_id,
+                           "choices": [{"index": 0, "text": s, "finish_reason": finish}]})
+                    .to_string(),
+                )
+            }
+        };
         tokio::spawn(async move {
             let mut buf: Vec<u8> = Vec::new();
             while let Some(ev) = rx.recv().await {
@@ -1157,24 +1280,16 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
                             buf.extend_from_slice(tok.decode_token_bytes(t));
                         }
                         let s = utf8_prefix(&mut buf);
-                        if !s.is_empty()
-                            && otx
-                                .send(Ok(Event::default().data(
-                                    json!({"id": id, "object": "text_completion", "created": created, "model": model_id,
-                                           "choices": [{"index": 0, "text": s, "finish_reason": null}]})
-                                    .to_string(),
-                                )))
-                                .is_err()
-                        {
+                        if (!s.is_empty() && otx.send(Ok(text_chunk(&s, None))).is_err()) || otx.is_closed() {
                             return;
                         }
                     }
                     EngineEv::Done { finish, .. } => {
-                        let _ = otx.send(Ok(Event::default().data(
-                            json!({"id": id, "object": "text_completion", "created": created, "model": model_id,
-                                   "choices": [{"index": 0, "text": "", "finish_reason": finish}]})
-                            .to_string(),
-                        )));
+                        let rest = utf8_flush(&mut buf); // max_tokens may stop mid-codepoint
+                        if !rest.is_empty() {
+                            let _ = otx.send(Ok(text_chunk(&rest, None)));
+                        }
+                        let _ = otx.send(Ok(text_chunk("", Some(finish))));
                         break;
                     }
                     EngineEv::Err(e) => {
@@ -1222,12 +1337,120 @@ mod tests {
 
     #[test]
     fn row_dist_topk_topp() {
+        let mut idx = Vec::new();
         let row = vec![0.0f32, 5.0, 4.0, -1.0, 3.0];
-        let (ids, p) = row_dist(&row, 1.0, 3, 1.0);
+        let (ids, p) = row_dist(&row, 1.0, 3, 1.0, &mut idx).unwrap();
         assert_eq!(ids, vec![1, 2, 4]);
         assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
-        let (ids, _) = row_dist(&row, 1.0, 5, 0.5);
+        let (ids, _) = row_dist(&row, 1.0, 5, 0.5, &mut idx).unwrap();
         assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn row_dist_non_finite() {
+        let mut idx = Vec::new();
+        let row = vec![f32::NAN, 2.0, f32::INFINITY, 1.0, f32::NEG_INFINITY, f32::NAN];
+        let (ids, p) = row_dist(&row, 0.7, 64, 0.9, &mut idx).unwrap();
+        assert_eq!(ids[0], 1);
+        assert!(ids.iter().all(|&i| i == 1 || i == 3));
+        assert!(p.iter().all(|x| x.is_finite()) && (p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        assert!(row_dist(&[f32::NAN, f32::INFINITY], 1.0, 64, 1.0, &mut idx).is_none());
+    }
+
+    #[test]
+    fn row_dist_large_vocab_matches_full_sort() {
+        // pseudo-random logits over a big vocab, top_k disabled: nucleus via the sorted head (steep)
+        // and via the full-sort fallback (flat) must equal a reference full sort
+        let mut idx = Vec::new();
+        for (scale, top_p) in [(8.0f32, 0.9f32), (0.01, 0.95), (3.0, 0.5)] {
+            let mut x = 12345u64;
+            let row: Vec<f32> = (0..50_000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % 100_000) as f32 / 100_000.0 * scale
+                })
+                .collect();
+            let (ids, p) = row_dist(&row, 1.0, usize::MAX, top_p, &mut idx).unwrap();
+            let mut all: Vec<usize> = (0..row.len()).collect();
+            all.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+            let mx = row[all[0]];
+            let w: Vec<f64> = all.iter().map(|&i| ((row[i] - mx).exp()) as f64).collect();
+            let z: f64 = w.iter().sum();
+            let mut acc = 0.0;
+            let cut = w.iter().position(|&v| {
+                acc += v;
+                acc >= top_p as f64 * z
+            }).unwrap() + 1;
+            // ties have no defined order and the f64 sums differ in order: compare values, cut +-1
+            assert!(ids.len().abs_diff(cut) <= 1, "scale {}: {} vs {}", scale, ids.len(), cut);
+            assert!(ids.iter().zip(&all).all(|(&a, &b)| row[a as usize] == row[b]));
+            assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        }
+        // no top-k / top-p: every finite id is a candidate
+        let row = vec![1.0f32; 5000];
+        let (ids, _) = row_dist(&row, 1.0, usize::MAX, 1.0, &mut idx).unwrap();
+        assert_eq!(ids.len(), 5000);
+    }
+
+    #[test]
+    fn utf8_prefix_keeps_incomplete_and_recovers_after_invalid() {
+        // "é" = C3 A9; incomplete tail is kept for the next token
+        let mut b = vec![b'a', 0xC3];
+        assert_eq!(utf8_prefix(&mut b), "a");
+        assert_eq!(b, vec![0xC3]);
+        b.push(0xA9);
+        assert_eq!(utf8_prefix(&mut b), "é");
+        assert!(b.is_empty());
+        // invalid byte followed by a valid but incomplete sequence: only the invalid byte is replaced
+        let mut b = vec![b'x', 0xFF, 0xE2, 0x82];
+        assert_eq!(utf8_prefix(&mut b), "x\u{FFFD}");
+        assert_eq!(b, vec![0xE2, 0x82]);
+        b.push(0xAC);
+        assert_eq!(utf8_prefix(&mut b), "€");
+        // flush at end of generation surfaces the dangling bytes instead of dropping them
+        let mut b = vec![b'o', b'k', 0xE2, 0x82];
+        assert_eq!(utf8_prefix(&mut b), "ok");
+        assert_eq!(utf8_flush(&mut b), "\u{FFFD}");
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn parser_flushes_incomplete_utf8_at_message_end() {
+        let mut p = OutputParser::new(Vec::new());
+        p.state = PState::Body;
+        p.recipient = "user".into();
+        p.body_bytes = vec![b'h', b'i', 0xC3];
+        let mut out = Vec::new();
+        p.finish(&mut out);
+        let text: String = out.iter().map(|d| match d { Delta::Content(s) => s.clone(), _ => String::new() }).collect();
+        assert_eq!(text, "hi\u{FFFD}");
+    }
+
+    #[test]
+    fn stop_truncation_keeps_anchor_and_emitted_drafts() {
+        // n_accept = anchor + 3 accepted drafts; bonus token is never cached
+        assert_eq!(kept_after_stop(4, 1), 2); // EOS was the first accepted draft
+        assert_eq!(kept_after_stop(4, 3), 4); // all drafts emitted, stopped on / before the bonus
+        assert_eq!(kept_after_stop(4, 4), 4); // bonus emitted too
+        assert_eq!(kept_after_stop(1, 1), 1); // nothing accepted: only the anchor
+        assert_eq!(kept_after_stop(4, 0), 1); // max_tokens hit before this step emitted anything
+    }
+
+    #[test]
+    fn ring_rollback_counts_rejected_draft_writes() {
+        use crate::arch::muse::{MuseCache, MUSE_RING_SLACK};
+        let mut c = MuseCache { k: vec![], v: vec![], cap: vec![], seq_len: 3000, max_ctx: 8192, hwm: 3000 };
+        assert!(c.can_roll_back_to(3000 - MUSE_RING_SLACK));
+        assert!(!c.can_roll_back_to(3000 - MUSE_RING_SLACK - 1));
+        // a 16-token verify with only the anchor accepted wrote 15 slots past seq_len
+        c.seq_len = 3001;
+        c.hwm = 3016;
+        assert!(!c.can_roll_back_to(3001 - 60)); // old check (cached.len() - lcp <= 64) allowed this
+        assert!(c.can_roll_back_to(3016 - MUSE_RING_SLACK));
+        c.reset();
+        assert_eq!((c.seq_len, c.hwm), (0, 0));
     }
 
     #[test]
