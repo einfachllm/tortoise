@@ -1926,7 +1926,14 @@ async fn handle_models(State(st): State<Arc<MuseAppState>>) -> impl IntoResponse
 }
 
 async fn handle_health() -> impl IntoResponse {
-    Json(json!({"status": "ok"}))
+    if let Some(code) = crate::cuda::fatal_gpu_error_code() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "unhealthy", "reason": format!("fatal_cuda_error({})", code)})),
+        )
+            .into_response();
+    }
+    Json(json!({"status": "ok"})).into_response()
 }
 
 async fn handle_telemetry(State(st): State<Arc<MuseAppState>>) -> impl IntoResponse {

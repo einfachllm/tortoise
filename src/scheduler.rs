@@ -1,6 +1,7 @@
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -146,6 +147,13 @@ const MAX_PREFILL_SEQS: usize = 8;
 const MAX_PREFILL_BATCH_TOKENS: usize = 16384;
 const MAX_TURN_PREFIXES: usize = 24;
 const MAX_TURN_PREFIX_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap (auto-scaled down when host RAM is tight)
+const DEFAULT_MAX_QUEUED_JOBS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitError {
+    QueueFull,
+    Closed,
+}
 
 fn read_mem_available_bytes() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -276,6 +284,69 @@ fn insert_turn_prefix(
 pub struct BatchSchedulerHandle {
     pub job_tx: mpsc::UnboundedSender<InferenceJob>,
     pub store: Arc<StdMutex<ResponseStore>>,
+    pub max_context: usize,
+    queued: Arc<AtomicUsize>,
+    max_queued: usize,
+}
+
+impl BatchSchedulerHandle {
+    pub fn is_healthy(&self) -> bool {
+        !crate::cuda::is_gpu_dead() && !self.job_tx.is_closed()
+    }
+
+    pub fn submit(&self, job: InferenceJob) -> Result<(), SubmitError> {
+        if !self.is_healthy() {
+            return Err(SubmitError::Closed);
+        }
+        let mut cur = self.queued.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max_queued {
+                return Err(SubmitError::QueueFull);
+            }
+            match self.queued.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        if self.job_tx.send(job).is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return Err(SubmitError::Closed);
+        }
+        Ok(())
+    }
+}
+
+fn check_fatal_gpu_and_exit(
+    active: &mut Vec<ActiveJob>,
+    prefilling: &mut Vec<PrefillJob>,
+    pending: &mut VecDeque<InferenceJob>,
+) {
+    let _ = crate::cuda::check_last_error();
+    if !crate::cuda::is_gpu_dead() {
+        return;
+    }
+    let code = crate::cuda::fatal_gpu_error_code().unwrap_or(-1);
+    error!(
+        "FATAL unrecoverable CUDA error (code={}); failing in-flight jobs, marking /health 503, and exiting so supervisor can restart",
+        code
+    );
+    let msg = format!("fatal GPU error (CUDA code {}); server restarting", code);
+    for a in active.drain(..) {
+        let _ = a.token_tx.send(JobEvent::Error(msg.clone()));
+    }
+    for p in prefilling.drain(..) {
+        let _ = p.job.token_tx.send(JobEvent::Error(msg.clone()));
+    }
+    for j in pending.drain(..) {
+        let _ = j.token_tx.send(JobEvent::Error(msg.clone()));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    std::process::exit(1);
 }
 
 pub fn spawn_scheduler(
@@ -325,8 +396,13 @@ pub fn spawn_scheduler(
     };
     // Decode time earns prefill credit at this rate (share 0.5 -> 1 ms decode buys 1 ms prefill).
     let credit_rate = if prefill_share >= 1.0 { f64::INFINITY } else { prefill_share / (1.0 - prefill_share) };
-    let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses)));
-    let store_bg = store.clone();
+    let max_queued: usize = std::env::var("TORTOISE_MAX_QUEUE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_QUEUED_JOBS)
+        .max(1);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let queued_bg = queued.clone();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<InferenceJob>();
 
     let mut workspace = model.new_workspace(prefill_batch_tokens, max_context)?;
@@ -372,6 +448,8 @@ pub fn spawn_scheduler(
         }
         None => MAX_TURN_PREFIX_BYTES,
     };
+    let store = Arc::new(StdMutex::new(ResponseStore::new(max_stored_responses, max_turn_prefix_bytes)));
+    let store_bg = store.clone();
     if full_slots < max_slots {
         info!(
             "Qwen4 Continuous Batching Scheduler ready: {} resident GPU slots ({}x{} + {}x{} tiered KV, prefix_cache_cap={:.1} GiB, chunked+batched prefill: batch_tokens={}, busy_tokens={}, share={:.2})",
@@ -388,7 +466,11 @@ pub fn spawn_scheduler(
     std::thread::Builder::new()
         .name("qwen4-gpu-scheduler".to_string())
         .spawn(move || {
-            let _ = crate::cuda::init_device(0);
+            if let Err(e) = crate::cuda::init_device(0) {
+                error!("FATAL: qwen4-gpu-scheduler cuda::init_device(0) failed: {:?}", e);
+                crate::cuda::mark_gpu_dead(-1);
+                return;
+            }
             let mut pending: VecDeque<InferenceJob> = VecDeque::new();
             let mut active: Vec<ActiveJob> = Vec::new();
             let mut prefilling: Vec<PrefillJob> = Vec::new();
@@ -481,6 +563,7 @@ pub fn spawn_scheduler(
                         break;
                     }
                     let mut job = pending.pop_front().unwrap();
+                    queued_bg.fetch_sub(1, Ordering::AcqRel);
                     if job.prompt_logprobs_tx.is_none() && job.token_tx.is_closed() {
                         info!("job_cancelled_queued resp={}", job.resp_id);
                         continue;
@@ -885,7 +968,7 @@ pub fn spawn_scheduler(
                             p.compute_ms += step_ms * (end - off) as f64 / step_tokens.max(1) as f64;
                             if prefix_cache_enabled && p.want_sys_snap && end == p.job.system_prefix_len {
                                 if p.job.cache_salt.is_some() {
-                                    evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, slot.cache.seq_len(), max_turn_prefix_bytes);
+                                    evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, slot.cache.seq_len(), max_turn_prefix_bytes.saturating_sub(store_bg.lock().unwrap().total_bytes()));
                                 }
                                 if let Ok(snap) = slot.cache.snapshot() {
                                     let df_snap = if p.use_dflash {
@@ -935,7 +1018,7 @@ pub fn spawn_scheduler(
                                 && job.delta_tokens.len() > job.system_prefix_len + 128
                                 && prefix_matched < job.delta_tokens.len()
                             {
-                                evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, slot.cache.seq_len(), max_turn_prefix_bytes);
+                                evict_turn_prefix_before_snapshot(&mut turn_prefix_cache, slot.cache.seq_len(), max_turn_prefix_bytes.saturating_sub(store_bg.lock().unwrap().total_bytes()));
                                 if let Ok(snap) = slot.cache.snapshot() {
                                     let df_snap = if use_dflash {
                                         slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok())
@@ -1823,6 +1906,9 @@ pub fn spawn_scheduler(
                     active = still_active;
                 }
 
+                // Check for sticky/fatal CUDA errors after each scheduler step.
+                check_fatal_gpu_and_exit(&mut active, &mut prefilling, &mut pending);
+
                 // Decode time earns prefill credit (only matters while jobs are prefilling).
                 if !prefilling.is_empty() {
                     if credit_rate.is_infinite() {
@@ -1836,7 +1922,13 @@ pub fn spawn_scheduler(
             }
         })?;
 
-    Ok(BatchSchedulerHandle { job_tx, store })
+    Ok(BatchSchedulerHandle {
+        job_tx,
+        store,
+        max_context,
+        queued,
+        max_queued,
+    })
 }
 
 fn finish_slot(

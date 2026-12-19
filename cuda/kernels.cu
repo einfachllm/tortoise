@@ -153,6 +153,45 @@ int cuda_sync(void) {
     return (int)cudaStreamSynchronize(g_stream);
 }
 
+int cuda_check_last_error(int sync_if_not_capturing) {
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+    if (sync_if_not_capturing && g_stream) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(g_stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            err = cudaStreamSynchronize(g_stream);
+            if (err != cudaSuccess) {
+                return (int)err;
+            }
+        }
+    }
+    return 0;
+}
+
+int cuda_is_fatal_error(int err_code) {
+    switch ((cudaError_t)err_code) {
+        case cudaErrorIllegalAddress:
+        case cudaErrorIllegalInstruction:
+        case cudaErrorMisalignedAddress:
+        case cudaErrorLaunchFailure:
+        case cudaErrorAssert:
+        case cudaErrorHardwareStackError:
+        case cudaErrorECCUncorrectable:
+        case cudaErrorDeviceUninitialized:
+        case cudaErrorDevicesUnavailable:
+        case cudaErrorUnknown:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+const char* cuda_error_string(int err_code) {
+    return cudaGetErrorString((cudaError_t)err_code);
+}
+
 int cuda_graph_begin_capture(void) {
     return (int)cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal);
 }

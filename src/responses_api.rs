@@ -34,34 +34,104 @@ pub struct ResponseStore {
     map: FxHashMap<String, StoredResponse>,
     order: VecDeque<String>,
     max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
 }
 
 impl ResponseStore {
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             map: FxHashMap::default(),
             order: VecDeque::new(),
             max_entries: max_entries.max(4),
+            max_bytes,
+            total_bytes: 0,
         }
+    }
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
     pub fn get(&self, id: &str) -> Option<&StoredResponse> {
         self.map.get(id)
     }
     pub fn insert(&mut self, id: String, entry: StoredResponse) {
-        if !self.map.contains_key(&id) {
-            self.order.push_back(id.clone());
+        let new_bytes = entry.snapshot.len_bytes();
+        if let Some(prev) = self.map.insert(id.clone(), entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.snapshot.len_bytes());
+        } else {
+            self.order.push_back(id);
         }
-        self.map.insert(id, entry);
-        while self.map.len() > self.max_entries {
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+        while self.map.len() > self.max_entries
+            || (self.max_bytes > 0 && self.total_bytes > self.max_bytes && self.map.len() > 1)
+        {
             if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+                if let Some(removed) = self.map.remove(&old) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.snapshot.len_bytes());
+                }
             } else {
                 break;
             }
         }
     }
     pub fn delete(&mut self, id: &str) -> bool {
-        self.map.remove(id).is_some()
+        if let Some(removed) = self.map.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.snapshot.len_bytes());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub(crate) fn check_prompt_context(
+    prompt_tokens: usize,
+    max_context: usize,
+    allow_equal: bool,
+) -> Result<(), (StatusCode, Value)> {
+    let over = if allow_equal {
+        prompt_tokens > max_context
+    } else {
+        prompt_tokens >= max_context
+    };
+    if over {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": {
+                    "message": format!(
+                        "This model's maximum context length is {} tokens. However, your messages resulted in {} tokens.",
+                        max_context, prompt_tokens
+                    ),
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded"
+                }
+            }),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn submit_error_response(err: crate::scheduler::SubmitError) -> (StatusCode, Value) {
+    match err {
+        crate::scheduler::SubmitError::QueueFull => (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({
+                "error": {
+                    "message": "server busy: request queue is full",
+                    "type": "rate_limit_error"
+                }
+            }),
+        ),
+        crate::scheduler::SubmitError::Closed => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "error": {
+                    "message": "inference engine is unavailable",
+                    "type": "server_error"
+                }
+            }),
+        ),
     }
 }
 
@@ -565,7 +635,31 @@ async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(json!({ "status": "ok", "model": state.model_name, "api": "responses" }))
+    if let Some(code) = crate::cuda::fatal_gpu_error_code() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "unhealthy",
+                "reason": format!("fatal_cuda_error({})", code),
+                "model": state.model_name,
+                "api": "responses"
+            })),
+        )
+            .into_response();
+    }
+    if !state.scheduler.is_healthy() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "unhealthy",
+                "reason": "scheduler_stopped",
+                "model": state.model_name,
+                "api": "responses"
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({ "status": "ok", "model": state.model_name, "api": "responses" })).into_response()
 }
 
 async fn get_response(State(state): State<Arc<AppState>>, AxumPath(response_id): AxumPath<String>) -> Response {
@@ -587,10 +681,59 @@ async fn delete_response(State(state): State<Arc<AppState>>, AxumPath(response_i
 
 async fn create_response(State(state): State<Arc<AppState>>, Json(req): Json<CreateResponseRequest>) -> Response {
     if req.stream {
+        let prepared = match prepare_delta_tokens(&state, &req) {
+            Ok(p) => p,
+            Err((s, b)) => return (s, Json(b)).into_response(),
+        };
+        let total_prompt = prepared.1.saturating_add(prepared.0.len());
+        if let Err((s, b)) = check_prompt_context(total_prompt, state.scheduler.max_context, false) {
+            return (s, Json(b)).into_response();
+        }
+        let resp_id = gen_id("resp");
+        let max_new = req.max_output_tokens.unwrap_or_else(crate::gen_defaults::max_tokens);
+        let (temp, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
+        let (tok_tx, tok_rx) = mpsc::unbounded_channel();
+        let (fin_tx, fin_rx) = oneshot::channel();
+        let delta_len = prepared.0.len();
+        if let Err(e) = state.scheduler.submit(InferenceJob {
+            resp_id: resp_id.clone(),
+            previous_response_id: req.previous_response_id.clone(),
+            delta_tokens: prepared.0,
+            system_prefix_len: prepared.3,
+            max_output_tokens: max_new,
+            temperature: temp,
+            top_p,
+            presence_penalty: 0.0,
+            store: req.store,
+            ignore_eos: false,
+            cache_prompt: true,
+            cache_salt: None,
+            prompt_logprobs_tx: None,
+            token_tx: tok_tx,
+            finalize_tx: Some(fin_tx),
+        }) {
+            let (s, b) = submit_error_response(e);
+            return (s, Json(b)).into_response();
+        }
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
         let st = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_streaming(st, req, tx.clone()).await {
+            if let Err(e) = run_streaming(
+                st,
+                req,
+                resp_id,
+                delta_len,
+                prepared.1,
+                prepared.2,
+                prepared.3,
+                prepared.4,
+                temp,
+                tok_rx,
+                fin_rx,
+                tx.clone(),
+            )
+            .await
+            {
                 error!("Streaming error: {:?}", e);
                 let _ = tx.send(Ok(Event::default().event("error").data(json!({"type": "error", "error": {"message": e.to_string()}}).to_string()))).await;
             }
@@ -607,6 +750,7 @@ async fn create_response(State(state): State<Arc<AppState>>, Json(req): Json<Cre
 async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> Result<ResponseObject, (StatusCode, Value)> {
     let (delta_tokens, cached_tokens, mut call_map, system_prefix_len, thinking_open) = prepare_delta_tokens(&state, &req)?;
     let delta_len = delta_tokens.len();
+    check_prompt_context(cached_tokens.saturating_add(delta_len), state.scheduler.max_context, false)?;
     let max_new = req.max_output_tokens.unwrap_or_else(crate::gen_defaults::max_tokens);
     let resp_id = gen_id("resp");
     let created_at = unix_now();
@@ -614,7 +758,7 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
     let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
     let (fin_tx, fin_rx) = oneshot::channel();
-    state.scheduler.job_tx.send(InferenceJob {
+    state.scheduler.submit(InferenceJob {
         resp_id: resp_id.clone(),
         previous_response_id: req.previous_response_id.clone(),
         delta_tokens,
@@ -630,7 +774,7 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         prompt_logprobs_tx: None,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),
-    }).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, json!({"error": {"message": "scheduler closed"}})))?;
+    }).map_err(submit_error_response)?;
 
     let mut parser = Qwen4OutputParser::new(thinking_open, req.tools.as_deref());
     let mut output_items = Vec::new();
@@ -727,20 +871,23 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
     Ok(response)
 }
 
-async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mpsc::Sender<Result<Event, Infallible>>) -> anyhow::Result<()> {
-    let (delta_tokens, cached_tokens, mut call_map, system_prefix_len, thinking_open) = match prepare_delta_tokens(&state, &req) {
-        Ok(v) => v,
-        Err((_, body)) => {
-            let _ = tx.send(Ok(Event::default().event("error").data(body.to_string()))).await;
-            return Ok(());
-        }
-    };
-    let delta_len = delta_tokens.len();
-    let max_new = req.max_output_tokens.unwrap_or_else(crate::gen_defaults::max_tokens);
-    let resp_id = gen_id("resp");
+#[allow(clippy::too_many_arguments)]
+async fn run_streaming(
+    state: Arc<AppState>,
+    req: CreateResponseRequest,
+    resp_id: String,
+    delta_len: usize,
+    cached_tokens: usize,
+    mut call_map: FxHashMap<String, String>,
+    system_prefix_len: usize,
+    thinking_open: bool,
+    temp: f32,
+    mut tok_rx: mpsc::UnboundedReceiver<JobEvent>,
+    fin_rx: oneshot::Receiver<crate::scheduler::FinalizeHandle>,
+    tx: mpsc::Sender<Result<Event, Infallible>>,
+) -> anyhow::Result<()> {
     let created_at = unix_now();
     let mut seq = 0usize;
-    let (temp, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
     let last_input_summary = match &req.input {
         ResponseInput::Text(s) => format!("text({})={:?}", s.len(), preview_one_line(s, 180)),
         ResponseInput::Items(items) => {
@@ -773,26 +920,6 @@ async fn run_streaming(state: Arc<AppState>, req: CreateResponseRequest, tx: mps
     });
     send_sse(&tx, &mut seq, "response.created", json!({"response": init}));
     send_sse(&tx, &mut seq, "response.in_progress", json!({"response": init}));
-
-    let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
-    let (fin_tx, fin_rx) = oneshot::channel();
-    state.scheduler.job_tx.send(InferenceJob {
-        resp_id: resp_id.clone(),
-        previous_response_id: req.previous_response_id.clone(),
-        delta_tokens,
-        system_prefix_len,
-        max_output_tokens: max_new,
-        temperature: temp,
-        top_p,
-        presence_penalty: 0.0,
-        store: req.store,
-        ignore_eos: false,
-        cache_prompt: true,
-        cache_salt: None,
-        prompt_logprobs_tx: None,
-        token_tx: tok_tx,
-        finalize_tx: Some(fin_tx),
-    })?;
 
     let mut parser = Qwen4OutputParser::new(thinking_open, req.tools.as_deref());
     let mut output_items: Vec<Value> = Vec::new();

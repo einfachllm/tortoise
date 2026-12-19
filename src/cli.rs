@@ -52,6 +52,9 @@ pub enum CliCommand {
 pub struct RunArgs {
     /// Model name (`qwen4`, `flash-next`, `nemochonk`, `muse`, `decision`) or path to a local model folder
     pub model: Option<String>,
+    /// Optional Bearer API key required on all endpoints except `/health` (or set `TORTOISE_API_KEY`)
+    #[arg(long)]
+    pub api_key: Option<String>,
     /// Bind address (default: saved preference or 0.0.0.0)
     #[arg(long)]
     pub host: Option<String>,
@@ -1629,6 +1632,7 @@ pub fn build_serve_args_for_dir(
         top_k: p.top_k,
         reasoning_effort: p.reasoning_effort.clone(),
         draft_block: p.draft_block,
+        api_key: env_opt("TORTOISE_API_KEY"),
         prefix_cache: p.prefix_cache,
     })
 }

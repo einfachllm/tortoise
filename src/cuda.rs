@@ -1,7 +1,13 @@
 use anyhow::{bail, Result};
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::OnceLock;
 
 use crate::safetensors::{Fp8Weight, LinearWeight, Nvfp4Weight};
+
+static FATAL_GPU_ERROR: AtomicBool = AtomicBool::new(false);
+static FATAL_GPU_CODE: AtomicI32 = AtomicI32::new(0);
+static CUDA_CHECK_SYNC: OnceLock<bool> = OnceLock::new();
 
 extern "C" {
     fn cuda_init_device(device_id: i32) -> i32;
@@ -13,6 +19,9 @@ extern "C" {
     fn cuda_memcpy_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn cuda_memset_zero(dst: *mut c_void, bytes: usize) -> i32;
     fn cuda_sync() -> i32;
+    fn cuda_check_last_error(sync_if_not_capturing: i32) -> i32;
+    fn cuda_is_fatal_error(err_code: i32) -> i32;
+    fn cuda_error_string(err_code: i32) -> *const c_char;
 
     fn cuda_graph_begin_capture() -> i32;
     fn cuda_graph_end_capture() -> *mut c_void;
@@ -743,10 +752,73 @@ extern "C" {
     );
 }
 
+fn cuda_err_name(code: i32) -> String {
+    let ptr = unsafe { cuda_error_string(code) };
+    if ptr.is_null() {
+        return format!("code {}", code);
+    }
+    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    format!("{} ({})", code, s)
+}
+
+/// Record a CUDA error code; if it is an unrecoverable/sticky device fault,
+/// permanently mark the GPU engine unhealthy so `/health` returns 503 and the
+/// scheduler exits for supervisor restart.
+pub fn record_cuda_error(code: i32) -> bool {
+    if code == 0 {
+        return false;
+    }
+    if unsafe { cuda_is_fatal_error(code) } != 0 {
+        FATAL_GPU_CODE.store(code, Ordering::SeqCst);
+        FATAL_GPU_ERROR.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// Explicitly mark the GPU engine dead (e.g., if the scheduler thread fails CUDA init).
+pub fn mark_gpu_dead(code: i32) {
+    FATAL_GPU_CODE.store(code, Ordering::SeqCst);
+    FATAL_GPU_ERROR.store(true, Ordering::SeqCst);
+}
+
+/// True if an unrecoverable CUDA fault has occurred on this process.
+pub fn is_gpu_dead() -> bool {
+    FATAL_GPU_ERROR.load(Ordering::Acquire)
+}
+
+/// Returns the fatal CUDA error code if the GPU is marked dead.
+pub fn fatal_gpu_error_code() -> Option<i32> {
+    if is_gpu_dead() {
+        Some(FATAL_GPU_CODE.load(Ordering::Acquire))
+    } else {
+        None
+    }
+}
+
+/// Check `cudaGetLastError()` on the engine stream. In debug builds or when
+/// `TORTOISE_CUDA_CHECK=1` is set, also synchronizes the stream (unless a CUDA
+/// Graph capture is currently in progress).
+pub fn check_last_error() -> Result<()> {
+    let sync = *CUDA_CHECK_SYNC.get_or_init(|| {
+        cfg!(debug_assertions)
+            || std::env::var("TORTOISE_CUDA_CHECK")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+    });
+    let err = unsafe { cuda_check_last_error(if sync { 1 } else { 0 }) };
+    if err != 0 {
+        record_cuda_error(err);
+        bail!("CUDA kernel/stream error: {}", cuda_err_name(err));
+    }
+    Ok(())
+}
+
 pub fn init_device(device_id: i32) -> Result<()> {
     let err = unsafe { cuda_init_device(device_id) };
     if err != 0 {
-        bail!("cuda_init_device({}) failed: {}", device_id, err);
+        record_cuda_error(err);
+        bail!("cuda_init_device({}) failed: {}", device_id, cuda_err_name(err));
     }
     Ok(())
 }
@@ -754,7 +826,8 @@ pub fn init_device(device_id: i32) -> Result<()> {
 pub fn sync() -> Result<()> {
     let err = unsafe { cuda_sync() };
     if err != 0 {
-        bail!("cudaStreamSynchronize failed: {}", err);
+        record_cuda_error(err);
+        bail!("cudaStreamSynchronize failed: {}", cuda_err_name(err));
     }
     Ok(())
 }
@@ -801,7 +874,10 @@ impl CudaGraphExec {
     }
     pub fn launch(&self) -> Result<()> {
         let err = unsafe { cuda_graph_launch(self.ptr) };
-        if err != 0 { bail!("cudaGraphLaunch failed: {}", err); }
+        if err != 0 {
+            record_cuda_error(err);
+            bail!("cudaGraphLaunch failed: {}", cuda_err_name(err));
+        }
         Ok(())
     }
 }
@@ -868,19 +944,28 @@ impl DeviceBuf {
     pub fn copy_from_host(&self, data: &[u8]) -> Result<()> {
         assert!(data.len() <= self.bytes);
         let err = unsafe { cuda_memcpy_h2d(self.ptr, data.as_ptr() as *const c_void, data.len()) };
-        if err != 0 { bail!("cudaMemcpy H2D failed: {}", err); }
+        if err != 0 {
+            record_cuda_error(err);
+            bail!("cudaMemcpy H2D failed: {}", cuda_err_name(err));
+        }
         Ok(())
     }
     pub fn copy_from_host_async(&self, data: &[u8]) -> Result<()> {
         assert!(data.len() <= self.bytes);
         let err = unsafe { cuda_memcpy_h2d_async(self.ptr, data.as_ptr() as *const c_void, data.len()) };
-        if err != 0 { bail!("cudaMemcpyAsync H2D failed: {}", err); }
+        if err != 0 {
+            record_cuda_error(err);
+            bail!("cudaMemcpyAsync H2D failed: {}", cuda_err_name(err));
+        }
         Ok(())
     }
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<()> {
         assert!(dst.len() <= self.bytes);
         let err = unsafe { cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len()) };
-        if err != 0 { bail!("cudaMemcpy D2H failed: {}", err); }
+        if err != 0 {
+            record_cuda_error(err);
+            bail!("cudaMemcpy D2H failed: {}", cuda_err_name(err));
+        }
         Ok(())
     }
     /// Copy `dst.len()` bytes starting at byte `offset` of this buffer to the host.
@@ -888,7 +973,10 @@ impl DeviceBuf {
         assert!(offset + dst.len() <= self.bytes);
         let src = unsafe { (self.ptr as *const u8).add(offset) as *const c_void };
         let err = unsafe { cuda_memcpy_d2h(dst.as_mut_ptr() as *mut c_void, src, dst.len()) };
-        if err != 0 { bail!("cudaMemcpy D2H offset failed: {}", err); }
+        if err != 0 {
+            record_cuda_error(err);
+            bail!("cudaMemcpy D2H offset failed: {}", cuda_err_name(err));
+        }
         Ok(())
     }
     pub fn copy_to_host_slice<T: Copy>(&self, dst: &mut [T]) -> Result<()> {

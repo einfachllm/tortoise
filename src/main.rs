@@ -147,9 +147,67 @@ pub struct ServeArgs {
     /// Muse: DFlash2 draft block size 2..=16 (default: the drafter's block, or MUSE_DRAFT_BLOCK).
     #[arg(long)]
     pub draft_block: Option<usize>,
+    /// Optional Bearer API key required on all endpoints except `/health` (or set `TORTOISE_API_KEY`).
+    #[arg(long)]
+    pub api_key: Option<String>,
     /// Prefix caching resolved by the launcher (flag > env > profile); overrides TORTOISE_PREFIX_CACHE.
     #[arg(skip)]
     pub prefix_cache: Option<bool>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn apply_api_key_auth(router: axum::Router, api_key: Option<String>) -> axum::Router {
+    let key = api_key
+        .or_else(|| std::env::var("TORTOISE_API_KEY").ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    let key = match key {
+        Some(k) => std::sync::Arc::new(k),
+        None => return router,
+    };
+    info!("API key authentication enabled (Authorization: Bearer <key>; /health remains open)");
+    router.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let expected = key.clone();
+            async move {
+                if req.uri().path() == "/health" {
+                    return next.run(req).await;
+                }
+                let authorized = req
+                    .headers()
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+                    .map(|tok| constant_time_eq(tok.trim().as_bytes(), expected.as_bytes()))
+                    .unwrap_or(false);
+                if authorized {
+                    next.run(req).await
+                } else {
+                    use axum::response::IntoResponse;
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({
+                            "error": {
+                                "message": "Invalid or missing API key",
+                                "type": "authentication_error"
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        },
+    ))
 }
 
 #[tokio::main]
@@ -184,8 +242,12 @@ async fn main() -> Result<()> {
                 cli::set_config_path(path);
             }
             let no_tui = run_args.no_tui;
+            let api_key = run_args.api_key.clone();
             if let Some(mut args) = cli::resolve_guided_or_run(Some(run_args))? {
                 args.no_tui = no_tui;
+                if api_key.is_some() {
+                    args.api_key = api_key;
+                }
                 run_server(args, true).await
             } else {
                 Ok(())
@@ -193,8 +255,12 @@ async fn main() -> Result<()> {
         }
         Some(cli::CliCommand::Run(run_args)) => {
             let no_tui = run_args.no_tui;
+            let api_key = run_args.api_key.clone();
             if let Some(mut args) = cli::resolve_guided_or_run(Some(run_args))? {
                 args.no_tui = no_tui;
+                if api_key.is_some() {
+                    args.api_key = api_key;
+                }
                 run_server(args, true).await
             } else {
                 Ok(())
@@ -245,7 +311,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             tokenizer,
             model_name.clone(),
         ));
-        let app = crate::decision_api::build_decision_router(state);
+        let app = apply_api_key_auth(crate::decision_api::build_decision_router(state), args.api_key.clone());
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(
@@ -349,7 +415,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             responses: std::sync::Mutex::new(crate::muse_api::MuseResponseStore::new(128)),
         });
         telemetry::spawn_headless_stats_logger(telemetry);
-        let app = crate::muse_api::build_router(state);
+        let app = apply_api_key_auth(crate::muse_api::build_router(state), args.api_key.clone());
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(
@@ -429,7 +495,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             telemetry: telemetry.clone(),
         });
         telemetry::spawn_headless_stats_logger(telemetry);
-        let app = crate::nemochonk_api::build_nemo_router(state);
+        let app = apply_api_key_auth(crate::nemochonk_api::build_nemo_router(state), args.api_key.clone());
         let addr = format!("{}:{}", args.host, args.port);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(
@@ -597,7 +663,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         is_flash_next,
         telemetry: telemetry.clone(),
     });
-    let app = build_router(state);
+    let app = apply_api_key_auth(build_router(state), args.api_key.clone());
 
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;

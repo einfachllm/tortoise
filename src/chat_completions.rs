@@ -344,10 +344,51 @@ pub async fn create_chat_completion(
 ) -> Response {
     let cache_prompt = resolve_cache_prompt(&req, &headers);
     if req.stream {
+        let (delta_tokens, system_prefix_len, thinking_open) = prepare_chat_tokens(&state, &req);
+        let prompt_tokens = delta_tokens.len();
+        if let Err((s, b)) = crate::responses_api::check_prompt_context(
+            prompt_tokens,
+            state.scheduler.max_context,
+            false,
+        ) {
+            return (s, Json(b)).into_response();
+        }
+        let max_new = req
+            .max_completion_tokens
+            .or(req.max_tokens)
+            .unwrap_or_else(crate::gen_defaults::max_tokens);
+        let id = gen_id("chatcmpl");
+        let ignore_eos = req.ignore_eos.unwrap_or(false);
+        let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
+        let presence_penalty = req
+            .presence_penalty
+            .unwrap_or_else(|| default_presence_penalty(temperature))
+            .clamp(-2.0, 2.0);
+        let (tok_tx, tok_rx) = mpsc::unbounded_channel();
+        if let Err(e) = state.scheduler.submit(InferenceJob {
+            resp_id: id.clone(),
+            previous_response_id: None,
+            delta_tokens,
+            system_prefix_len,
+            max_output_tokens: max_new,
+            temperature,
+            top_p,
+            presence_penalty,
+            store: false,
+            ignore_eos,
+            cache_prompt,
+            cache_salt: None,
+            prompt_logprobs_tx: None,
+            token_tx: tok_tx,
+            finalize_tx: None,
+        }) {
+            let (s, b) = crate::responses_api::submit_error_response(e);
+            return (s, Json(b)).into_response();
+        }
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
         let st = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_chat_streaming(st, req, cache_prompt, tx.clone()).await {
+            if let Err(e) = run_chat_streaming(st, req, id, prompt_tokens, thinking_open, tok_rx, tx.clone()).await {
                 error!("Chat streaming error: {:?}", e);
                 let _ = tx
                     .send(Ok(Event::default().data(
@@ -374,6 +415,7 @@ async fn run_chat_non_streaming(
 ) -> Result<Value, (StatusCode, Value)> {
     let (delta_tokens, system_prefix_len, thinking_open) = prepare_chat_tokens(&state, &req);
     let prompt_tokens = delta_tokens.len();
+    crate::responses_api::check_prompt_context(prompt_tokens, state.scheduler.max_context, false)?;
     let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or_else(crate::gen_defaults::max_tokens);
     let id = gen_id("chatcmpl");
     let created = unix_now();
@@ -387,8 +429,7 @@ async fn run_chat_non_streaming(
     let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
     state
         .scheduler
-        .job_tx
-        .send(InferenceJob {
+        .submit(InferenceJob {
             resp_id: id.clone(),
             previous_response_id: None,
             delta_tokens,
@@ -405,12 +446,7 @@ async fn run_chat_non_streaming(
             token_tx: tok_tx,
             finalize_tx: None,
         })
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": {"message": "scheduler closed"}}),
-            )
-        })?;
+        .map_err(crate::responses_api::submit_error_response)?;
 
     let mut parser = Qwen4OutputParser::new(thinking_open, req.tools.as_deref());
     let mut tool_calls: Vec<Value> = Vec::new();
@@ -530,13 +566,12 @@ async fn send_chunk(tx: &mpsc::Sender<Result<Event, Infallible>>, payload: Value
 async fn run_chat_streaming(
     state: Arc<AppState>,
     req: ChatCompletionRequest,
-    cache_prompt: bool,
+    id: String,
+    prompt_tokens: usize,
+    thinking_open: bool,
+    mut tok_rx: mpsc::UnboundedReceiver<JobEvent>,
     tx: mpsc::Sender<Result<Event, Infallible>>,
 ) -> anyhow::Result<()> {
-    let (delta_tokens, system_prefix_len, thinking_open) = prepare_chat_tokens(&state, &req);
-    let prompt_tokens = delta_tokens.len();
-    let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or_else(crate::gen_defaults::max_tokens);
-    let id = gen_id("chatcmpl");
     let created = unix_now();
     let model = req.model.clone();
     let include_usage = req
@@ -544,35 +579,6 @@ async fn run_chat_streaming(
         .as_ref()
         .map(|o| o.include_usage)
         .unwrap_or(false);
-    let ignore_eos = req.ignore_eos.unwrap_or(false);
-
-    let (temperature, top_p) = crate::gen_defaults::sanitize_sampling(req.temperature, req.top_p);
-    let presence_penalty = req
-        .presence_penalty
-        .unwrap_or_else(|| default_presence_penalty(temperature))
-        .clamp(-2.0, 2.0);
-    let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
-    state
-        .scheduler
-        .job_tx
-        .send(InferenceJob {
-            resp_id: id.clone(),
-            previous_response_id: None,
-            delta_tokens,
-            system_prefix_len,
-            max_output_tokens: max_new,
-            temperature,
-            top_p,
-            presence_penalty,
-            store: false,
-            ignore_eos,
-            cache_prompt,
-            cache_salt: None,
-            prompt_logprobs_tx: None,
-            token_tx: tok_tx,
-            finalize_tx: None,
-        })
-        .map_err(|_| anyhow::anyhow!("scheduler closed"))?;
 
     let mut parser = Qwen4OutputParser::new(thinking_open, req.tools.as_deref());
     let mut completion_tokens = 0usize;
@@ -860,35 +866,34 @@ pub async fn create_completion(
 
     // Teacher-forced prompt logprobs path (echo=true && logprobs.is_some())
     if req.echo.unwrap_or(false) && req.logprobs.is_some() {
+        if let Err((s, b)) = crate::responses_api::check_prompt_context(
+            prompt_tokens,
+            state.scheduler.max_context,
+            true,
+        ) {
+            return (s, Json(b)).into_response();
+        }
         let (lp_tx, lp_rx) = tokio::sync::oneshot::channel();
         let (tok_tx, _tok_rx) = mpsc::unbounded_channel();
-        if state
-            .scheduler
-            .job_tx
-            .send(InferenceJob {
-                resp_id: id.clone(),
-                previous_response_id: None,
-                delta_tokens,
-                system_prefix_len: 0,
-                max_output_tokens: 1,
-                temperature: 0.0,
-                top_p: 1.0,
-                presence_penalty: 0.0,
-                store: false,
-                ignore_eos: true,
-                cache_prompt: false,
-                cache_salt: None,
-                prompt_logprobs_tx: Some(lp_tx),
-                token_tx: tok_tx,
-                finalize_tx: None,
-            })
-            .is_err()
-        {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": {"message": "scheduler closed"}})),
-            )
-                .into_response();
+        if let Err(e) = state.scheduler.submit(InferenceJob {
+            resp_id: id.clone(),
+            previous_response_id: None,
+            delta_tokens,
+            system_prefix_len: 0,
+            max_output_tokens: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            presence_penalty: 0.0,
+            store: false,
+            ignore_eos: true,
+            cache_prompt: false,
+            cache_salt: None,
+            prompt_logprobs_tx: Some(lp_tx),
+            token_tx: tok_tx,
+            finalize_tx: None,
+        }) {
+            let (s, b) = crate::responses_api::submit_error_response(e);
+            return (s, Json(b)).into_response();
         }
         return match lp_rx.await {
             Ok(Ok(token_logprobs)) => Json(json!({
@@ -945,37 +950,39 @@ pub async fn create_completion(
         .clamp(-2.0, 2.0);
     let include_usage = req.stream_options.as_ref().map(|o| o.include_usage).unwrap_or(false);
 
+    if let Err((s, b)) = crate::responses_api::check_prompt_context(
+        prompt_tokens,
+        state.scheduler.max_context,
+        false,
+    ) {
+        return (s, Json(b)).into_response();
+    }
+
     if req.stream {
+        let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
+        if let Err(e) = state.scheduler.submit(InferenceJob {
+            resp_id: id.clone(),
+            previous_response_id: None,
+            delta_tokens,
+            system_prefix_len,
+            max_output_tokens: max_new,
+            temperature,
+            top_p,
+            presence_penalty,
+            store: false,
+            ignore_eos,
+            cache_prompt,
+            cache_salt,
+            prompt_logprobs_tx: None,
+            token_tx: tok_tx,
+            finalize_tx: None,
+        }) {
+            let (s, b) = crate::responses_api::submit_error_response(e);
+            return (s, Json(b)).into_response();
+        }
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
         let state_clone = state.clone();
         tokio::spawn(async move {
-            let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
-            if state_clone
-                .scheduler
-                .job_tx
-                .send(InferenceJob {
-                    resp_id: id.clone(),
-                    previous_response_id: None,
-                    delta_tokens,
-                    system_prefix_len,
-                    max_output_tokens: max_new,
-                    temperature,
-                    top_p,
-                    presence_penalty,
-                    store: false,
-                    ignore_eos,
-                    cache_prompt,
-                    cache_salt,
-                    prompt_logprobs_tx: None,
-                    token_tx: tok_tx,
-                    finalize_tx: None,
-                })
-                .is_err()
-            {
-                let _ = send_chunk(&tx, json!({"error": {"message": "scheduler closed"}})).await;
-                let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
-                return;
-            }
             let mut completion_tokens = 0usize;
             let mut hit_eos = false;
             let mut prefix_cached_tokens = 0usize;
@@ -1088,33 +1095,25 @@ pub async fn create_completion(
     }
 
     let (tok_tx, mut tok_rx) = mpsc::unbounded_channel();
-    if state
-        .scheduler
-        .job_tx
-        .send(InferenceJob {
-            resp_id: id.clone(),
-            previous_response_id: None,
-            delta_tokens,
-            system_prefix_len,
-            max_output_tokens: max_new,
-            temperature,
-            top_p,
-            presence_penalty,
-            store: false,
-            ignore_eos,
-            cache_prompt,
-            cache_salt,
-            prompt_logprobs_tx: None,
-            token_tx: tok_tx,
-            finalize_tx: None,
-        })
-        .is_err()
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": {"message": "scheduler closed"}})),
-        )
-            .into_response();
+    if let Err(e) = state.scheduler.submit(InferenceJob {
+        resp_id: id.clone(),
+        previous_response_id: None,
+        delta_tokens,
+        system_prefix_len,
+        max_output_tokens: max_new,
+        temperature,
+        top_p,
+        presence_penalty,
+        store: false,
+        ignore_eos,
+        cache_prompt,
+        cache_salt,
+        prompt_logprobs_tx: None,
+        token_tx: tok_tx,
+        finalize_tx: None,
+    }) {
+        let (s, b) = crate::responses_api::submit_error_response(e);
+        return (s, Json(b)).into_response();
     }
 
     let mut out_ids: Vec<i32> = Vec::new();

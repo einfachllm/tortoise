@@ -2348,10 +2348,22 @@ async fn handle_tokenize(
     )
 }
 
+async fn handle_health(State(st): State<Arc<NemoAppState>>) -> impl IntoResponse {
+    if let Some(code) = crate::cuda::fatal_gpu_error_code() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "unhealthy", "reason": format!("fatal_cuda_error({})", code)})),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({"status": "ok", "model": st.model_name})).into_response()
+}
+
 pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
     Router::new()
         .route("/v1/models", get(handle_models))
         .route("/v1/telemetry", get(handle_telemetry))
+        .route("/health", get(handle_health))
         .route("/v1/chat/completions", post(handle_chat))
         .route("/v1/completions", post(handle_completions))
         .route("/tokenize", post(handle_tokenize))

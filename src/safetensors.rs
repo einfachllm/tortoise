@@ -174,6 +174,22 @@ pub fn swizzled_scale_bytes(rows: usize, k_blks: usize) -> usize {
     r_tiles * k_tiles * 512
 }
 
+/// Element size in bytes for standard SafeTensors dtypes.
+fn dtype_elem_bytes(dtype: &str) -> Option<usize> {
+    match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => Some(1),
+        "U16" | "I16" | "F16" | "BF16" => Some(2),
+        "U32" | "I32" | "F32" => Some(4),
+        "U64" | "I64" | "F64" => Some(8),
+        _ => None,
+    }
+}
+
+#[inline]
+fn dim_to_i32(dim: usize, name: &str) -> Result<i32> {
+    i32::try_from(dim).with_context(|| format!("Tensor {} dimension {} exceeds i32::MAX", name, dim))
+}
+
 impl ShardedSafeTensors {
     pub fn open(model_dir: &Path) -> Result<Self> {
         let model_idx = model_dir.join("model.safetensors.index.json");
@@ -235,16 +251,80 @@ impl ShardedSafeTensors {
             if mmap.len() < 8 {
                 bail!("Shard {:?} too small", path);
             }
-            let header_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-            let data_start = 8 + header_len;
-            let header_val: serde_json::Value = serde_json::from_slice(&mmap[8..data_start])?;
+            let header_len_u64 = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
+            let header_len = usize::try_from(header_len_u64)
+                .with_context(|| format!("Shard {:?} header_len {} overflows usize", path, header_len_u64))?;
+            let data_start = 8usize
+                .checked_add(header_len)
+                .with_context(|| format!("Shard {:?} header_len {} overflows data_start", path, header_len))?;
+            if data_start > mmap.len() {
+                bail!(
+                    "Shard {:?} is truncated: header requires {} bytes, file is {} bytes",
+                    path,
+                    data_start,
+                    mmap.len()
+                );
+            }
+            let header_val: serde_json::Value = serde_json::from_slice(&mmap[8..data_start])
+                .with_context(|| format!("Failed to parse SafeTensors header JSON in {:?}", path))?;
             let mut tensors = FxHashMap::default();
             if let Some(obj) = header_val.as_object() {
                 for (k, v) in obj {
                     if k == "__metadata__" {
                         continue;
                     }
-                    let meta: TensorMeta = serde_json::from_value(v.clone())?;
+                    let meta: TensorMeta = serde_json::from_value(v.clone())
+                        .with_context(|| format!("Invalid tensor metadata for {} in {:?}", k, path))?;
+                    let [off0, off1] = meta.data_offsets;
+                    if off0 > off1 {
+                        bail!(
+                            "Tensor {} in {:?} has inverted data_offsets [{}, {}]",
+                            k,
+                            path,
+                            off0,
+                            off1
+                        );
+                    }
+                    let start = data_start.checked_add(off0).with_context(|| {
+                        format!("Tensor {} in {:?} start offset overflows usize", k, path)
+                    })?;
+                    let end = data_start.checked_add(off1).with_context(|| {
+                        format!("Tensor {} in {:?} end offset overflows usize", k, path)
+                    })?;
+                    if end > mmap.len() {
+                        bail!(
+                            "Shard {:?} is truncated: tensor {} ends at byte {} (start={}), file is {} bytes",
+                            path,
+                            k,
+                            end,
+                            start,
+                            mmap.len()
+                        );
+                    }
+                    let actual_bytes = off1 - off0;
+                    if let Some(elem_bytes) = dtype_elem_bytes(&meta.dtype) {
+                        let mut elem_count: usize = 1;
+                        for &d in &meta.shape {
+                            elem_count = elem_count.checked_mul(d).with_context(|| {
+                                format!("Tensor {} in {:?} shape {:?} overflows element count", k, path, meta.shape)
+                            })?;
+                        }
+                        let expected_bytes = elem_count.checked_mul(elem_bytes).with_context(|| {
+                            format!("Tensor {} in {:?} byte size overflows usize", k, path)
+                        })?;
+                        if actual_bytes != expected_bytes {
+                            bail!(
+                                "Tensor {} in {:?} byte length mismatch: offsets give {} bytes, but shape {:?} x {} ({}B) = {} bytes",
+                                k,
+                                path,
+                                actual_bytes,
+                                meta.shape,
+                                meta.dtype,
+                                elem_bytes,
+                                expected_bytes
+                            );
+                        }
+                    }
                     tensors.insert(k.clone(), meta);
                 }
             }
@@ -259,7 +339,12 @@ impl ShardedSafeTensors {
         let mut tensor_to_shard = FxHashMap::default();
         if let Some(wm) = index_weight_map {
             for (k, sf) in wm {
-                let sid = shard_name_to_id[&sf];
+                let &sid = shard_name_to_id
+                    .get(&sf)
+                    .with_context(|| format!("Index references unknown shard {} for tensor {}", sf, k))?;
+                if !shards[sid].tensors.contains_key(&k) {
+                    bail!("Index maps tensor {} to shard {}, but shard header does not contain it", k, sf);
+                }
                 tensor_to_shard.insert(k, sid);
             }
         } else {
@@ -390,8 +475,8 @@ impl ShardedSafeTensors {
                 name
             );
         }
-        let n = meta.shape[0] as i32;
-        let k = meta.shape[1] as i32;
+        let n = dim_to_i32(meta.shape[0], name)?;
+        let k = dim_to_i32(meta.shape[1], name)?;
         let tmp_bf16 = DeviceBuf::from_bytes(bytes)?;
         let data = DeviceBuf::alloc((n as usize) * (k as usize))?;
         let scale = DeviceBuf::alloc((n as usize) * 4)?;
@@ -436,8 +521,8 @@ impl ShardedSafeTensors {
                 name
             );
         }
-        let n = meta.shape[0] as i32;
-        let k = meta.shape[1] as i32;
+        let n = dim_to_i32(meta.shape[0], name)?;
+        let k = dim_to_i32(meta.shape[1], name)?;
         let tmp_bf16 = DeviceBuf::from_bytes(bytes)?;
         let data = DeviceBuf::alloc((n as usize) * (k as usize / 2))?;
         let scale_fp8 = DeviceBuf::alloc((n as usize) * (k as usize / 16))?;
@@ -505,8 +590,11 @@ impl ShardedSafeTensors {
         match meta.dtype.as_str() {
             "U8" => {
                 // ModelOpt NVFP4: weight is [N, K/2] U8, weight_scale is [N, K/16] F8_E4M3, weight_scale_2 is F32 scalar
-                let n = meta.shape[0] as i32;
-                let k = (meta.shape[1] * 2) as i32;
+                let n = dim_to_i32(meta.shape[0], &w_name)?;
+                let k = dim_to_i32(
+                    meta.shape[1].checked_mul(2).with_context(|| format!("NVFP4 K overflow for {}", w_name))?,
+                    &w_name,
+                )?;
                 let data = DeviceBuf::from_bytes(bytes)?;
                 let (sc_bytes, sc_meta) = self.get_bytes(&format!("{}.weight_scale", prefix))?;
                 if sc_meta.dtype != "F8_E4M3" {
@@ -522,7 +610,10 @@ impl ShardedSafeTensors {
                         k / 16,
                     );
                 }
-                let s2 = self.read_f32_scalar(&format!("{}.weight_scale_2", prefix)).unwrap_or(1.0);
+                let s2_name = format!("{}.weight_scale_2", prefix);
+                let s2 = self
+                    .read_f32_scalar(&s2_name)
+                    .with_context(|| format!("Missing required NVFP4 global scale tensor {}", s2_name))?;
                 let row_scales = vec![s2; n as usize];
                 let row_scale = DeviceBuf::from_slice(&row_scales)?;
                 crate::cuda::sync()?;
@@ -537,8 +628,8 @@ impl ShardedSafeTensors {
             }
             "F8_E4M3" => {
                 // ModelOpt FP8: weight is [N, K] F8_E4M3, weight_scale is F32 scalar (or [N] per-row)
-                let n = meta.shape[0] as i32;
-                let k = meta.shape[1] as i32;
+                let n = dim_to_i32(meta.shape[0], &w_name)?;
+                let k = dim_to_i32(meta.shape[1], &w_name)?;
                 let data = DeviceBuf::from_bytes(bytes)?;
                 let sc_name = format!("{}.weight_scale", prefix);
                 let scale = if let Ok((sc_bytes, sc_meta)) = self.get_bytes(&sc_name) {
@@ -724,4 +815,72 @@ pub struct Mxfp4Weight {
     pub scale_ue8m0: DeviceBuf,
     pub n: i32,
     pub k: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tortoise_st_test_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_safetensors(dir: &Path, header_json: &str, payload: &[u8]) {
+        let mut f = File::create(dir.join("model.safetensors")).unwrap();
+        let hdr = header_json.as_bytes();
+        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(hdr).unwrap();
+        f.write_all(payload).unwrap();
+    }
+
+    #[test]
+    fn open_valid_safetensors_succeeds() {
+        let dir = make_temp_dir("valid");
+        let hdr = r#"{"w":{"dtype":"BF16","shape":[2,4],"data_offsets":[0,16]}}"#;
+        write_safetensors(&dir, hdr, &[0u8; 16]);
+        let st = ShardedSafeTensors::open(&dir).expect("valid safetensors should open");
+        let (bytes, meta) = st.get_bytes("w").unwrap();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(meta.shape, vec![2, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rejects_truncated_tensor_data() {
+        let dir = make_temp_dir("trunc");
+        let hdr = r#"{"w":{"dtype":"BF16","shape":[2,4],"data_offsets":[0,16]}}"#;
+        write_safetensors(&dir, hdr, &[0u8; 8]);
+        let err = ShardedSafeTensors::open(&dir).err().expect("truncated file must fail");
+        assert!(err.to_string().contains("truncated"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rejects_size_mismatch_vs_shape() {
+        let dir = make_temp_dir("mismatch");
+        let hdr = r#"{"w":{"dtype":"F32","shape":[2,4],"data_offsets":[0,16]}}"#;
+        write_safetensors(&dir, hdr, &[0u8; 16]);
+        let err = ShardedSafeTensors::open(&dir).err().expect("shape/offset mismatch must fail");
+        assert!(err.to_string().contains("byte length mismatch"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rejects_overflowing_header_len() {
+        let dir = make_temp_dir("overflow");
+        let mut f = File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&u64::MAX.to_le_bytes()).unwrap();
+        f.write_all(&[0u8; 16]).unwrap();
+        let err = ShardedSafeTensors::open(&dir).err().expect("overflowing header_len must fail");
+        assert!(err.to_string().contains("overflow"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

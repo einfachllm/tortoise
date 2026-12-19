@@ -43,12 +43,12 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 
 | Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` | `Mistral 5 / NemoChonk-Nano-95B` | `Muse-Glimmer-1.5-30B` |
 | :--- | :--- | :--- | :--- | :--- |
-| **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **43.5** code · **39.8** prose · **68.7** JSON tok/s | **80.4** code · **31.6** prose · **121.1** JSON tok/s |
-| **Multi-agent** | **176.6** C4 · **225.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **79.7** C4 · **101.9** C8 tok/s | **79.2** C4 · **87.9** C8 · **143.0** C16 tok/s |
-| **Prefill (cold)** | **~6,150 tok/s** *(0.05 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **1,973–2,108 tok/s** *(0.46 s TTFT)* | **1,830–2,110 tok/s** *(0.33 s TTFT)* |
+| **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **40.1** code · **40.4** prose · **59.5** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
+| **Multi-agent** | **176.6** C4 · **231.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **74.0** C4 · **77.5** C8 tok/s *(6 slots)* | **83.4** C4 · **99.0** C8 · **143.0** C16 tok/s |
+| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **1,761–1,843 tok/s** *(≤64K; 0.01 s cached replay)* | **1,830–2,110 tok/s** *(0.31 s TTFT)* |
 | **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M × 4 slots** *(default)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~110 GiB w/ 4×1M)* | **~35 GiB** base *(~49 GiB w/ 8×131K)* |
-| **Quality** | **71.4** SMB · `20/20` Fidelity · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | HF-reference match: `100%` argmax · `0.0002` KL |
+| **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | `11/12` RigMark checks · `0.997` NLL · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
 
 > **Decision Model (`tortoise decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
@@ -90,7 +90,7 @@ Add an **OpenAI-compatible** provider in your editor or app (Claude Code, Kilo C
 | Setting | Value |
 | :--- | :--- |
 | **Base URL** | `http://localhost:8089/v1` *(or the LAN URL shown on the Ready card)* |
-| **API Key** | `tortoise` *(any value works — not checked)* |
+| **API Key** | `tortoise` *(any value works unless `--api-key` / `TORTOISE_API_KEY` is set)* |
 | **Model** | `qwen4-35b-a3b-nvfp4`, `qwen3.8-flash-next-nvfp4`, or `muse-glimmer-1.5-30b` *(auto-reported by `/v1/models`)* |
 
 Quick check in another terminal:
@@ -214,7 +214,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Df
 TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise qwen4 --host 127.0.0.1 --port 8089
 ```
 
-`tortoise-start` and environment variables remain fully supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`. They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
+`tortoise-start` and environment variables remain fully supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_API_KEY` (optional Bearer auth for all routes except `/health`, or `--api-key`), `TORTOISE_MAX_QUEUE` (max queued Qwen4 requests before `429`, default `64`), `TORTOISE_CUDA_CHECK=1` (sync-on-check CUDA debug mode), `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`. They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
 
 </details>
 
