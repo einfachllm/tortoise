@@ -15,12 +15,22 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_fp4.h>
+#include <mma.h>
 #include <stdint.h>
 #include <math.h>
 #include <float.h>
 #include <stdio.h>
 
 extern "C" cudaStream_t tortoise_get_stream();
+extern "C" cudaStream_t tortoise_get_moe_stream(int idx);
+extern "C" void tortoise_moe_streams_fork();
+extern "C" void tortoise_moe_streams_join();
+extern "C" int cublaslt_gemm_mxfp8_nt_stream(
+    int m, int n, int k,
+    const uint8_t* a_fp8, const uint8_t* a_scale_swz,
+    const uint8_t* w_fp8, const uint8_t* w_scale_swz,
+    void* c_out, int out_f32, int stream_idx
+);
 
 // ----------------------------------------------------------------------------
 // Device Helpers: UE8M0 scale decode & hardware E2M1 FP4x2 unpack
@@ -118,6 +128,7 @@ __global__ void nemo_wide_read_rmsnorm_kernel(
     const __nv_bfloat16* __restrict__ read_logit, // [S]
     const __nv_bfloat16* __restrict__ norm_w,     // [D]
     __nv_bfloat16* __restrict__ out,              // [T, D]
+    __nv_bfloat16* __restrict__ streams_copy,     // optional [T, S, D] copy for shortcut MoE
     int T, int S, int D, float eps
 ) {
     int row = blockIdx.x;
@@ -131,13 +142,16 @@ __global__ void nemo_wide_read_rmsnorm_kernel(
     __syncthreads();
 
     const __nv_bfloat16* row_streams = streams + (int64_t)row * S * D;
+    __nv_bfloat16* row_copy = streams_copy ? (streams_copy + (int64_t)row * S * D) : nullptr;
     float sum_sq = 0.0f;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float mix = 0.0f;
         #pragma unroll
         for (int s = 0; s < 3; ++s) {
             if (s < S) {
-                mix = fmaf(s_read[s], __bfloat162float(row_streams[(int64_t)s * D + d]), mix);
+                __nv_bfloat16 sv = row_streams[(int64_t)s * D + d];
+                if (row_copy) row_copy[(int64_t)s * D + d] = sv;
+                mix = fmaf(s_read[s], __bfloat162float(sv), mix);
             }
         }
         float mix_bf16 = __bfloat162float(__float2bfloat16(mix));
@@ -1111,6 +1125,132 @@ __global__ void nemo_scatter_add_weighted_f32_kernel(
     }
 }
 
+// Fused gather + BF16 -> MXFP8 (E4M3 + swizzled 128x4 UE8M0) for prefill MoE w1 input
+__global__ void nemo_gather_to_mxfp8_swizzle_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16, // [T, K]
+    const int32_t* __restrict__ sorted_ts,      // [cnt]
+    uint8_t* __restrict__ dst_fp8,              // [cnt, K]
+    uint8_t* __restrict__ dst_sc_swz,           // swizzled 128x4 UE8M0
+    int cnt, int K, int topk
+) {
+    int row = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int num_blks = K >> 5;
+    int blk = blockIdx.x * 4 + wid;
+    if (row >= cnt || blk >= num_blks) return;
+
+    int src_row = sorted_ts[row] / topk;
+    int k_off = (blk << 5) + lane;
+    float v = __bfloat162float(src_bf16[(size_t)src_row * K + k_off]);
+    float mx = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFF, mx, off));
+    }
+    float req = mx * (1.0f / 448.0f);
+    uint8_t sc_u8 = 0;
+    float inv = 0.0f;
+    if (req > 0.0f) {
+        uint32_t bits = __float_as_uint(req);
+        uint32_t exp_bits = (bits >> 23) & 0xFFu;
+        uint32_t mant = bits & 0x7FFFFFu;
+        int biased = (int)exp_bits + (mant != 0u ? 1 : 0);
+        if (biased < 1) biased = 1;
+        if (biased > 254) biased = 254;
+        sc_u8 = (uint8_t)biased;
+        inv = __uint_as_float((uint32_t)(254 - biased) << 23);
+    }
+    __nv_fp8_e4m3 q(v * inv);
+    dst_fp8[(size_t)row * K + k_off] = q.__x;
+    if (lane == 0) {
+        int num_k_tiles = (num_blks + 3) >> 2;
+        dst_sc_swz[nemo_swizzle_ue8m0_idx(row, blk, num_k_tiles)] = sc_u8;
+    }
+}
+
+// Fused clamped_relu2 + BF16 -> MXFP8 (E4M3 + swizzled 128x4 UE8M0) between w1 and w2
+__global__ void nemo_clamped_relu2_to_mxfp8_swizzle_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16, // [cnt, K]
+    uint8_t* __restrict__ dst_fp8,              // [cnt, K]
+    uint8_t* __restrict__ dst_sc_swz,           // swizzled 128x4 UE8M0
+    int cnt, int K, float clamp_scale, float inv_clamp_scale
+) {
+    int row = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int num_blks = K >> 5;
+    int blk = blockIdx.x * 4 + wid;
+    if (row >= cnt || blk >= num_blks) return;
+
+    size_t idx = (size_t)row * K + (size_t)blk * 32 + lane;
+    float v = nemo_clamped_relu2(__bfloat162float(src_bf16[idx]), clamp_scale, inv_clamp_scale);
+    float mx = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFF, mx, off));
+    }
+    float req = mx * (1.0f / 448.0f);
+    uint8_t sc_u8 = 0;
+    float inv = 0.0f;
+    if (req > 0.0f) {
+        uint32_t bits = __float_as_uint(req);
+        uint32_t exp_bits = (bits >> 23) & 0xFFu;
+        uint32_t mant = bits & 0x7FFFFFu;
+        int biased = (int)exp_bits + (mant != 0u ? 1 : 0);
+        if (biased < 1) biased = 1;
+        if (biased > 254) biased = 254;
+        sc_u8 = (uint8_t)biased;
+        inv = __uint_as_float((uint32_t)(254 - biased) << 23);
+    }
+    __nv_fp8_e4m3 q(v * inv);
+    dst_fp8[idx] = q.__x;
+    if (lane == 0) {
+        int num_k_tiles = (num_blks + 3) >> 2;
+        dst_sc_swz[nemo_swizzle_ue8m0_idx(row, blk, num_k_tiles)] = sc_u8;
+    }
+}
+
+// Zero-atomic scatter of expert outputs y_buf[cnt, D] -> y_all[sorted_ts[row], D]
+__global__ void nemo_scatter_rows_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const int32_t* __restrict__ sorted_ts,
+    __nv_bfloat16* __restrict__ dst_all,
+    int cnt, int D
+) {
+    int row = blockIdx.x;
+    if (row >= cnt) return;
+    int ts = sorted_ts[row];
+    const uint4* s4 = reinterpret_cast<const uint4*>(src + (int64_t)row * D);
+    uint4* d4 = reinterpret_cast<uint4*>(dst_all + (int64_t)ts * D);
+    int d_vec = D >> 3;
+    for (int i = threadIdx.x; i < d_vec; i += blockDim.x) {
+        d4[i] = s4[i];
+    }
+}
+
+// Coalesced zero-atomic reduction: y_all[T, TOPK, D] * topk_weights[T, TOPK] -> out[T, D]
+__global__ void nemo_moe_reduce_slots_bf16_kernel(
+    const __nv_bfloat16* __restrict__ y_all,   // [T, TOPK, D]
+    const float* __restrict__ topk_weights,    // [T, TOPK]
+    __nv_bfloat16* __restrict__ out_bf16,      // [T, D]
+    int T, int TOPK, int D
+) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    const float* w_row = topk_weights + (int64_t)t * TOPK;
+    __nv_bfloat16* dst = out_bf16 + (int64_t)t * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < TOPK; ++s) {
+            float rw = w_row[s];
+            float yv = __bfloat162float(y_all[((int64_t)t * TOPK + s) * D + d]);
+            acc = fmaf(rw, yv, acc);
+        }
+        dst[d] = __float2bfloat16(acc);
+    }
+}
+
 // ============================================================================
 // 5. NORMALIZED_SIGMOID + Score-Space Bias Top-K Router (512 -> 10)
 // ============================================================================
@@ -1287,6 +1427,367 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_recurrent_smem_d128v64_kernel
     }
 }
 
+// ============================================================================
+// 6b. Chunkwise WY / UT Tensor-Core Parallel Rank-3 Householder GDP Prefill
+// ============================================================================
+// Flattens C_TOK=16 tokens x NH=3 Householder substeps -> C=48 substeps per chunk.
+// Stage 1 (prep):  100% parallel across (H=24, N_CHUNKS) — builds L2-normed Q/K,
+//                  K_dec, T_UT = (I + A)^{-1}, W = T_UT*(beta*exp(G)*K), U = T_UT*(beta*V).
+// Stage 2 (scan):  48 CTAs (H=24, 2) using wmma BF16->FP32 Tensor Cores across
+//                  ONLY N_CHUNKS steps (48x fewer sequential steps than scalar!).
+// Stage 3 (intra): 100% parallel across (H=24, N_CHUNKS) — combines O_inter + intra-chunk attn.
+
+__global__ void __launch_bounds__(128, 2) nemo_gdp_wy_prep_kernel(
+    const __nv_bfloat16* __restrict__ q,       // [T_sub, H, 128]
+    const __nv_bfloat16* __restrict__ k,       // [T_sub, H, 3, 128]
+    const __nv_bfloat16* __restrict__ v,       // [T_sub, H, 3, 64]
+    const float* __restrict__ g,               // [T_sub, H]
+    const float* __restrict__ beta,            // [T_sub, H, 3]
+    __nv_bfloat16* __restrict__ W_buf,         // [N_CHUNKS, H, 48, 128]
+    __nv_bfloat16* __restrict__ K_dec_buf,     // [N_CHUNKS, H, 48, 128]
+    __nv_bfloat16* __restrict__ K_norm_buf,    // [N_CHUNKS, H, 48, 128]
+    __nv_bfloat16* __restrict__ U_buf,         // [N_CHUNKS, H, 48, 64]
+    __nv_bfloat16* __restrict__ Q_norm_buf,    // [N_CHUNKS, H, 16, 128]
+    float* __restrict__ G_cum_buf,             // [N_CHUNKS, H, 48]
+    int H, int N_CHUNKS
+) {
+    int h = blockIdx.x;
+    int c = blockIdx.y;
+    if (h >= H || c >= N_CHUNKS) return;
+
+    int tid = threadIdx.x; // 0..127
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int t0 = c * 16;
+    int64_t ch_idx = (int64_t)c * H + h;
+
+    __shared__ float s_K[48][128];  // 24 KiB
+    __shared__ float s_T[48][48];   // 9 KiB
+    __shared__ float s_g[48];
+    __shared__ float s_beta[48];
+    __shared__ float s_norm[4];
+
+    // 1. Cumulative log-decay G_i and beta_i
+    if (tid == 0) {
+        float acc = 0.0f;
+        for (int tau = 0; tau < 16; ++tau) {
+            acc += g[(int64_t)(t0 + tau) * H + h];
+            s_g[tau * 3 + 0] = acc;
+            s_g[tau * 3 + 1] = acc;
+            s_g[tau * 3 + 2] = acc;
+        }
+    }
+    if (tid < 48) {
+        int tau = tid / 3;
+        int hh = tid - tau * 3;
+        s_beta[tid] = beta[((int64_t)(t0 + tau) * H + h) * 3 + hh];
+    }
+    __syncthreads();
+
+    if (tid < 48) {
+        G_cum_buf[ch_idx * 48 + tid] = s_g[tid];
+    }
+    float g_end = s_g[47];
+
+    // 2. L2-normalize Q[0..15] (scaled by 1/sqrt(128)) -> Q_norm_buf
+    for (int tau = 0; tau < 16; ++tau) {
+        float qv = __bfloat162float(q[((int64_t)(t0 + tau) * H + h) * 128 + tid]);
+        float sq = warp_reduce_sum(qv * qv);
+        if (lane == 0) s_norm[wid] = sq;
+        __syncthreads();
+        float inv_q = rsqrtf((s_norm[0] + s_norm[1]) + (s_norm[2] + s_norm[3]) + 1e-6f) * 0.08838834764831845f;
+        Q_norm_buf[(ch_idx * 16 + tau) * 128 + tid] = __float2bfloat16(qv * inv_q);
+        __syncthreads();
+    }
+
+    // 3. L2-normalize K[0..47] -> s_K, K_norm_buf, and K_dec_buf
+    for (int i = 0; i < 48; ++i) {
+        int tau = i / 3;
+        int hh = i - tau * 3;
+        float kv = __bfloat162float(k[(((int64_t)(t0 + tau) * H + h) * 3 + hh) * 128 + tid]);
+        float sq = warp_reduce_sum(kv * kv);
+        if (lane == 0) s_norm[wid] = sq;
+        __syncthreads();
+        float inv_k = rsqrtf((s_norm[0] + s_norm[1]) + (s_norm[2] + s_norm[3]) + 1e-6f);
+        float kn = kv * inv_k;
+        s_K[i][tid] = kn;
+        K_norm_buf[(ch_idx * 48 + i) * 128 + tid] = __float2bfloat16(kn);
+        K_dec_buf[(ch_idx * 48 + i) * 128 + tid] = __float2bfloat16(kn * __expf(g_end - s_g[i]));
+        __syncthreads();
+    }
+
+    // 4. Build strictly lower-triangular A[i][j] = beta_i * exp(G_i - G_j) * (k_i . k_j)
+    for (int idx = tid; idx < 48 * 48; idx += 128) {
+        int i = idx / 48;
+        int j = idx - i * 48;
+        if (j < i) {
+            float dot = 0.0f;
+            #pragma unroll 4
+            for (int d = 0; d < 128; ++d) {
+                dot = fmaf(s_K[i][d], s_K[j][d], dot);
+            }
+            s_T[i][j] = s_beta[i] * __expf(s_g[i] - s_g[j]) * dot;
+        } else {
+            s_T[i][j] = (i == j) ? 1.0f : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // 5. Invert unit lower-triangular (I + A)^{-1} in-place into s_T
+    for (int i = 1; i < 48; ++i) {
+        float val = 0.0f;
+        if (tid < i) {
+            int j = tid;
+            float sum = s_T[i][j];
+            for (int m = j + 1; m < i; ++m) {
+                sum = fmaf(s_T[i][m], s_T[m][j], sum);
+            }
+            val = -sum;
+        }
+        __syncthreads();
+        if (tid < i) {
+            s_T[i][tid] = val;
+        }
+        __syncthreads();
+    }
+
+    // 6. Compute W[i][d] = sum_{m=0..i} T[i][m] * (beta_m * exp(G_m) * K[m][d])
+    //    First scale s_K[m][tid] by beta_m * exp(G_m) in-place!
+    for (int m = 0; m < 48; ++m) {
+        s_K[m][tid] *= s_beta[m] * __expf(s_g[m]);
+    }
+    __syncthreads();
+    for (int i = 0; i < 48; ++i) {
+        float acc = 0.0f;
+        for (int m = 0; m <= i; ++m) {
+            acc = fmaf(s_T[i][m], s_K[m][tid], acc);
+        }
+        W_buf[(ch_idx * 48 + i) * 128 + tid] = __float2bfloat16(acc);
+    }
+
+    // 7. Compute U[i][dv] = sum_{m=0..i} T[i][m] * (beta_m * V[m][dv])
+    if (tid < 64) {
+        float bv[48];
+        for (int m = 0; m < 48; ++m) {
+            int tau = m / 3;
+            int hh = m - tau * 3;
+            bv[m] = s_beta[m] * __bfloat162float(v[(((int64_t)(t0 + tau) * H + h) * 3 + hh) * 64 + tid]);
+        }
+        for (int i = 0; i < 48; ++i) {
+            float acc = 0.0f;
+            for (int m = 0; m <= i; ++m) {
+                acc = fmaf(s_T[i][m], bv[m], acc);
+            }
+            U_buf[(ch_idx * 48 + i) * 64 + tid] = __float2bfloat16(acc);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
+    const __nv_bfloat16* __restrict__ W_buf,      // [N_CHUNKS, H, 48, 128]
+    const __nv_bfloat16* __restrict__ K_dec_buf,  // [N_CHUNKS, H, 48, 128]
+    const __nv_bfloat16* __restrict__ U_buf,      // [N_CHUNKS, H, 48, 64]
+    const __nv_bfloat16* __restrict__ Q_norm_buf, // [N_CHUNKS, H, 16, 128]
+    const float* __restrict__ G_cum_buf,          // [N_CHUNKS, H, 48]
+    float* __restrict__ state,                    // [H, 128, 64] FP32 in-place
+    __nv_bfloat16* __restrict__ V_hat_buf,        // [N_CHUNKS, H, 48, 64]
+    float* __restrict__ O_inter_buf,              // [N_CHUNKS, H, 16, 64]
+    int H, int N_CHUNKS
+) {
+    using namespace nvcuda;
+    int h = blockIdx.x;
+    int dv_half = blockIdx.y; // 0 or 1 (32 columns each)
+    if (h >= H) return;
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5; // 0..3
+    int dv_off = dv_half * 32;
+
+    __shared__ float s_S_f32[128][32];       // 16 KiB
+    __shared__ __nv_bfloat16 s_S_bf16[128][32]; // 8 KiB
+    __shared__ float s_tmp[48][32];          // 6 KiB
+    __shared__ __nv_bfloat16 s_Vhat[48][32]; // 3 KiB
+
+    // Load initial FP32 state S[h, :, dv_off..dv_off+32] into SMEM
+    float* S_base = state + (int64_t)h * (128 * 64) + dv_off;
+    for (int idx = tid; idx < 128 * 32; idx += 128) {
+        int r = idx >> 5;
+        int col = idx & 31;
+        s_S_f32[r][col] = S_base[r * 64 + col];
+    }
+    __syncthreads();
+
+    for (int c = 0; c < N_CHUNKS; ++c) {
+        int64_t ch_idx = (int64_t)c * H + h;
+        const __nv_bfloat16* W_c = W_buf + ch_idx * (48 * 128);
+        const __nv_bfloat16* Kd_c = K_dec_buf + ch_idx * (48 * 128);
+        const __nv_bfloat16* U_c = U_buf + ch_idx * (48 * 64) + dv_off;
+        const __nv_bfloat16* Q_c = Q_norm_buf + ch_idx * (16 * 128);
+        const float* G_c = G_cum_buf + ch_idx * 48;
+        __nv_bfloat16* Vh_c = V_hat_buf + ch_idx * (48 * 64) + dv_off;
+        float* Oi_c = O_inter_buf + ch_idx * (16 * 64) + dv_off;
+
+        // 1. Cast FP32 state -> BF16 for Tensor Core GEMMs
+        for (int idx = tid; idx < 128 * 32; idx += 128) {
+            int r = idx >> 5;
+            int col = idx & 31;
+            s_S_bf16[r][col] = __float2bfloat16(s_S_f32[r][col]);
+        }
+        __syncthreads();
+
+        // 2. W_c[48, 128] * s_S_bf16[128, 32] -> s_tmp[48, 32] (6 tiles of 16x16 across 4 warps)
+        for (int tile = wid; tile < 6; tile += 4) {
+            int mt = tile >> 1; // 0..2
+            int nt = tile & 1;  // 0..1
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+            wmma::fill_fragment(c_frag, 0.0f);
+            for (int kt = 0; kt < 8; ++kt) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b_frag;
+                wmma::load_matrix_sync(a_frag, W_c + (mt * 16) * 128 + kt * 16, 128);
+                wmma::load_matrix_sync(b_frag, &s_S_bf16[kt * 16][nt * 16], 32);
+                wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+            }
+            wmma::store_matrix_sync(&s_tmp[mt * 16][nt * 16], c_frag, 32, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        // V_hat = U - W * S
+        for (int idx = tid; idx < 48 * 32; idx += 128) {
+            int r = idx >> 5;
+            int col = idx & 31;
+            float vh = __bfloat162float(U_c[r * 64 + col]) - s_tmp[r][col];
+            __nv_bfloat16 vhb = __float2bfloat16(vh);
+            s_Vhat[r][col] = vhb;
+            Vh_c[r * 64 + col] = vhb;
+        }
+        __syncthreads();
+
+        // 3. O_inter[16, 32] = exp(G_{3*tau+2}) * (Q_c[16, 128] * s_S_bf16[128, 32]) (2 tiles)
+        if (wid < 2) {
+            int nt = wid;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+            wmma::fill_fragment(c_frag, 0.0f);
+            for (int kt = 0; kt < 8; ++kt) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b_frag;
+                wmma::load_matrix_sync(a_frag, Q_c + kt * 16, 128);
+                wmma::load_matrix_sync(b_frag, &s_S_bf16[kt * 16][nt * 16], 32);
+                wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+            }
+            wmma::store_matrix_sync(&s_tmp[0][nt * 16], c_frag, 32, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < 16 * 32; idx += 128) {
+            int tau = idx >> 5;
+            int col = idx & 31;
+            Oi_c[tau * 64 + col] = s_tmp[tau][col] * __expf(G_c[tau * 3 + 2]);
+        }
+
+        // 4. Decay FP32 state by exp(G_47) and accumulate Kd_c^T[128, 48] * s_Vhat[48, 32] (16 tiles)
+        float dec_end = __expf(G_c[47]);
+        for (int idx = tid; idx < 128 * 32; idx += 128) {
+            int r = idx >> 5;
+            int col = idx & 31;
+            s_S_f32[r][col] *= dec_end;
+        }
+        __syncthreads();
+
+        for (int tile = wid; tile < 16; tile += 4) {
+            int mt = tile >> 1; // 0..7 (128 / 16)
+            int nt = tile & 1;  // 0..1 (32 / 16)
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
+            wmma::load_matrix_sync(c_frag, &s_S_f32[mt * 16][nt * 16], 32, wmma::mem_row_major);
+            for (int kt = 0; kt < 3; ++kt) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::col_major> a_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b_frag;
+                wmma::load_matrix_sync(a_frag, Kd_c + (kt * 16) * 128 + mt * 16, 128);
+                wmma::load_matrix_sync(b_frag, &s_Vhat[kt * 16][nt * 16], 32);
+                wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+            }
+            wmma::store_matrix_sync(&s_S_f32[mt * 16][nt * 16], c_frag, 32, wmma::mem_row_major);
+        }
+        __syncthreads();
+    }
+
+    // Store final FP32 state back to global memory
+    for (int idx = tid; idx < 128 * 32; idx += 128) {
+        int r = idx >> 5;
+        int col = idx & 31;
+        S_base[r * 64 + col] = s_S_f32[r][col];
+    }
+}
+
+__global__ void __launch_bounds__(128, 2) nemo_gdp_wy_intra_out_kernel(
+    const __nv_bfloat16* __restrict__ Q_norm_buf, // [N_CHUNKS, H, 16, 128]
+    const __nv_bfloat16* __restrict__ K_norm_buf, // [N_CHUNKS, H, 48, 128]
+    const __nv_bfloat16* __restrict__ V_hat_buf,  // [N_CHUNKS, H, 48, 64]
+    const float* __restrict__ O_inter_buf,        // [N_CHUNKS, H, 16, 64]
+    const float* __restrict__ G_cum_buf,          // [N_CHUNKS, H, 48]
+    __nv_bfloat16* __restrict__ out,              // [T_sub, H, 64]
+    int H, int N_CHUNKS
+) {
+    int h = blockIdx.x;
+    int c = blockIdx.y;
+    if (h >= H || c >= N_CHUNKS) return;
+
+    int tid = threadIdx.x;
+    int t0 = c * 16;
+    int64_t ch_idx = (int64_t)c * H + h;
+
+    const __nv_bfloat16* Q_c = Q_norm_buf + ch_idx * (16 * 128);
+    const __nv_bfloat16* K_c = K_norm_buf + ch_idx * (48 * 128);
+    const __nv_bfloat16* Vh_c = V_hat_buf + ch_idx * (48 * 64);
+    const float* Oi_c = O_inter_buf + ch_idx * (16 * 64);
+    const float* G_c = G_cum_buf + ch_idx * 48;
+
+    __shared__ float s_P[16][48]; // 3 KiB
+    __shared__ float s_g[48];
+    if (tid < 48) s_g[tid] = G_c[tid];
+    __syncthreads();
+
+    // 1. Causal intra-chunk scores P[tau][j] = exp(G_{3*tau+2} - G_j) * (Q[tau] . K[j]) for j <= 3*tau+2
+    for (int idx = tid; idx < 16 * 48; idx += 128) {
+        int tau = idx / 48;
+        int j = idx - tau * 48;
+        if (j <= tau * 3 + 2) {
+            const uint4* q4 = reinterpret_cast<const uint4*>(Q_c + tau * 128);
+            const uint4* k4 = reinterpret_cast<const uint4*>(K_c + j * 128);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                uint4 qv = q4[u];
+                uint4 kv = k4[u];
+                const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+                #pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    float2 fq = __bfloat1622float2(qb[w]);
+                    float2 fk = __bfloat1622float2(kb[w]);
+                    dot = fmaf(fq.x, fk.x, fmaf(fq.y, fk.y, dot));
+                }
+            }
+            s_P[tau][j] = dot * __expf(s_g[tau * 3 + 2] - s_g[j]);
+        } else {
+            s_P[tau][j] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // 2. O[tau][dv] = O_inter[tau][dv] + sum_{j=0..3*tau+2} P[tau][j] * V_hat[j][dv]
+    for (int idx = tid; idx < 16 * 64; idx += 128) {
+        int tau = idx >> 6;
+        int dv = idx & 63;
+        float acc = Oi_c[tau * 64 + dv];
+        int j_max = tau * 3 + 2;
+        for (int j = 0; j <= j_max; ++j) {
+            acc = fmaf(s_P[tau][j], __bfloat162float(Vh_c[j * 64 + dv]), acc);
+        }
+        out[((int64_t)(t0 + tau) * H + h) * 64 + dv] = __float2bfloat16(acc);
+    }
+}
+
 // Grid: (H=24), Block: (DV=64). Each thread owns 1 column dv of S[h, :, dv] in registers/GMEM.
 __global__ void nemo_gdp_recurrent_kernel(
     const __nv_bfloat16* __restrict__ q,    // [T, H, DK]
@@ -1429,6 +1930,117 @@ __global__ void nemo_causal_conv1d_silu_kernel(
     conv_state[c * 3 + 0] = __float2bfloat16(s0);
     conv_state[c * 3 + 1] = __float2bfloat16(s1);
     conv_state[c * 3 + 2] = __float2bfloat16(s2);
+}
+
+// Compute GDP log_decay g[T, H] and beta[T, H*NH] from fused [T, H + H*NH] BF16 logits.
+__global__ void nemo_gdp_decay_beta_fused_kernel(
+    const __nv_bfloat16* __restrict__ db_logits, // [T, H + H*NH]
+    const __nv_bfloat16* __restrict__ a_log,     // [H]
+    const __nv_bfloat16* __restrict__ dt_bias,   // [H]
+    float* __restrict__ g_out,                   // [T, H]
+    float* __restrict__ beta_out,                // [T, H*NH]
+    int T, int H, int NH
+) {
+    int stride = H + H * NH;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_g = T * H;
+    if (idx < total_g) {
+        int t = idx / H;
+        int h = idx - t * H;
+        float x = __bfloat162float(db_logits[(int64_t)t * stride + h]) + __bfloat162float(dt_bias[h]);
+        float sp = (x <= 20.0f) ? log1pf(__expf(x)) : x;
+        g_out[idx] = -__expf(__bfloat162float(a_log[h])) * sp;
+    }
+    int total_b = T * H * NH;
+    if (idx < total_b) {
+        int b_dim = H * NH;
+        int t = idx / b_dim;
+        int bi = idx - t * b_dim;
+        beta_out[idx] = nemo_sigmoidf(__bfloat162float(db_logits[(int64_t)t * stride + H + bi]));
+    }
+}
+
+// Massively parallel 2D fused split_qkvz + width-4 causal conv1d + SiLU for prefill (no hist):
+// Reads directly from gdp_qkvz[T, q_dim+k_dim+v_dim+z_dim], writes q, k, v, z, and updates conv_states!
+__global__ void nemo_split_qkvz_conv1d_prefill_kernel(
+    const __nv_bfloat16* __restrict__ qkvz,  // [T, tot]
+    __nv_bfloat16* __restrict__ q_out,       // [T, q_dim]
+    __nv_bfloat16* __restrict__ k_out,       // [T, k_dim]
+    __nv_bfloat16* __restrict__ v_out,       // [T, v_dim]
+    __nv_bfloat16* __restrict__ z_out,       // [T, z_dim]
+    __nv_bfloat16* __restrict__ conv_q,      // [q_dim, 3]
+    __nv_bfloat16* __restrict__ conv_k,      // [k_dim, 3]
+    __nv_bfloat16* __restrict__ conv_v,      // [v_dim, 3]
+    const __nv_bfloat16* __restrict__ w_q,   // [q_dim, 4]
+    const __nv_bfloat16* __restrict__ w_k,   // [k_dim, 4]
+    const __nv_bfloat16* __restrict__ w_v,   // [v_dim, 4]
+    int T, int q_dim, int k_dim, int v_dim, int z_dim
+) {
+    int tot = q_dim + k_dim + v_dim + z_dim;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y;
+    if (c >= tot || t >= T) return;
+
+    if (c >= q_dim + k_dim + v_dim) {
+        int zc = c - (q_dim + k_dim + v_dim);
+        z_out[(int64_t)t * z_dim + zc] = qkvz[(int64_t)t * tot + c];
+        return;
+    }
+
+    const __nv_bfloat16* st;
+    const __nv_bfloat16* w;
+    __nv_bfloat16* dst;
+    int lc, dim;
+    if (c < q_dim) {
+        lc = c; dim = q_dim; st = conv_q; w = w_q; dst = q_out;
+    } else if (c < q_dim + k_dim) {
+        lc = c - q_dim; dim = k_dim; st = conv_k; w = w_k; dst = k_out;
+    } else {
+        lc = c - q_dim - k_dim; dim = v_dim; st = conv_v; w = w_v; dst = v_out;
+    }
+
+    auto get_x = [&](int tt) -> float {
+        if (tt >= 0) {
+            return __bfloat162float(qkvz[(int64_t)tt * tot + c]);
+        } else {
+            return __bfloat162float(st[lc * 3 + (tt + 3)]);
+        }
+    };
+    float x0 = get_x(t - 3);
+    float x1 = get_x(t - 2);
+    float x2 = get_x(t - 1);
+    float x3 = get_x(t);
+    float acc = x0 * __bfloat162float(w[lc * 4 + 0])
+              + x1 * __bfloat162float(w[lc * 4 + 1])
+              + x2 * __bfloat162float(w[lc * 4 + 2])
+              + x3 * __bfloat162float(w[lc * 4 + 3]);
+    dst[(int64_t)t * dim + lc] = __float2bfloat16(acc * nemo_sigmoidf(acc));
+}
+
+__global__ void nemo_update_conv_states_from_qkvz_kernel(
+    const __nv_bfloat16* __restrict__ qkvz, // [T, tot]
+    __nv_bfloat16* __restrict__ conv_q,     // [q_dim, 3]
+    __nv_bfloat16* __restrict__ conv_k,     // [k_dim, 3]
+    __nv_bfloat16* __restrict__ conv_v,     // [v_dim, 3]
+    int T, int q_dim, int k_dim, int v_dim, int z_dim
+) {
+    int qkv = q_dim + k_dim + v_dim;
+    int tot = qkv + z_dim;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= qkv) return;
+
+    __nv_bfloat16* st;
+    int lc;
+    if (c < q_dim) { lc = c; st = conv_q; }
+    else if (c < q_dim + k_dim) { lc = c - q_dim; st = conv_k; }
+    else { lc = c - q_dim - k_dim; st = conv_v; }
+
+    __nv_bfloat16 s0 = (T >= 3) ? qkvz[(int64_t)(T - 3) * tot + c] : st[lc * 3 + T];
+    __nv_bfloat16 s1 = (T >= 2) ? qkvz[(int64_t)(T - 2) * tot + c] : st[lc * 3 + T + 1];
+    __nv_bfloat16 s2 = (T >= 1) ? qkvz[(int64_t)(T - 1) * tot + c] : st[lc * 3 + 2];
+    st[lc * 3 + 0] = s0;
+    st[lc * 3 + 1] = s1;
+    st[lc * 3 + 2] = s2;
 }
 
 // Compute GDP log_decay g[T, H] = -exp(a_log[h]) * softplus(decay[t, h] + dt_bias[h])
@@ -1701,6 +2313,125 @@ __global__ void __launch_bounds__(512, 2) nemo_dsa_mqa_attn_fp8_shared_kernel(
         ob[i] = __floats2bfloat162_rn(o_reg[2 * i] * inv_l, o_reg[2 * i + 1] * inv_l);
     }
     uint4* out4 = reinterpret_cast<uint4*>(out + ((int64_t)t * 16 + h) * 256);
+    out4[lane] = ov;
+}
+
+// 16-warp shared-KV FP8 E4M3FN MQA Attention for B concurrent slots x step_t tokens (HQ=16, D=256):
+// Grid: (step_t, B), Block: (512 = 16 warps). 16x less KV DRAM/L2 traffic than 1-warp-per-head!
+__global__ void __launch_bounds__(512, 2) nemo_dsa_mqa_attn_batched_fp8_shared_kernel(
+    const __nv_bfloat16* __restrict__ q,                 // [B, step_t, 16, 256]
+    const uint8_t* const* __restrict__ k_ptrs,           // [B] -> [max_ctx, 256] FP8
+    const uint8_t* const* __restrict__ v_ptrs,           // [B] -> [max_ctx, 256] FP8
+    const float* const* __restrict__ k_scale_ptrs,       // [B] -> [max_ctx]
+    const float* const* __restrict__ v_scale_ptrs,       // [B] -> [max_ctx]
+    const int32_t* __restrict__ seq_starts,              // [B]
+    const int32_t* __restrict__ topk_indices,            // optional [B * step_t, topk]
+    const int32_t* __restrict__ use_topk_flags,          // [B]
+    __nv_bfloat16* __restrict__ out,                     // [B, step_t, 16, 256]
+    int B, int step_t, int topk, float scale
+) {
+    int t = blockIdx.x;
+    int b = blockIdx.y;
+    if (t >= step_t || b >= B) return;
+    int h = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    int q_pos = seq_starts[b] + t;
+    int kv_len = q_pos + 1;
+    int use_topk = (topk_indices != nullptr && use_topk_flags != nullptr && use_topk_flags[b] != 0 && kv_len > topk);
+    int n_keys = use_topk ? topk : kv_len;
+
+    const uint8_t* k_cache = k_ptrs[b];
+    const uint8_t* v_cache = v_ptrs[b];
+    const float* k_scales = k_scale_ptrs[b];
+    const float* v_scales = v_scale_ptrs[b];
+    int flat_t = b * step_t + t;
+    const int32_t* idx_row = use_topk ? (topk_indices + (int64_t)flat_t * topk) : nullptr;
+
+    const uint4* q4 = reinterpret_cast<const uint4*>(q + ((int64_t)flat_t * 16 + h) * 256);
+    uint4 qv = q4[lane];
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float q_reg[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(qb[i]);
+        q_reg[2 * i]     = f.x;
+        q_reg[2 * i + 1] = f.y;
+    }
+
+    __shared__ uint2 s_k[16][32]; // 4 KiB
+    __shared__ uint2 s_v[16][32]; // 4 KiB
+    __shared__ float s_ks[16];
+    __shared__ float s_vs[16];
+    __shared__ int s_valid[16];
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_reg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int j0 = 0; j0 < n_keys; j0 += 16) {
+        int j = j0 + h;
+        int pos = -1;
+        if (j < n_keys) {
+            int p = idx_row ? idx_row[j] : j;
+            if (p >= 0 && p <= q_pos) pos = p;
+        }
+        if (lane == 0) {
+            s_valid[h] = (pos >= 0) ? 1 : 0;
+            if (pos >= 0) {
+                s_ks[h] = __ldg(&k_scales[pos]) * scale;
+                s_vs[h] = __ldg(&v_scales[pos]);
+            }
+        }
+        if (pos >= 0) {
+            const uint2* k2 = reinterpret_cast<const uint2*>(k_cache + (int64_t)pos * 256);
+            const uint2* v2 = reinterpret_cast<const uint2*>(v_cache + (int64_t)pos * 256);
+            s_k[h][lane] = __ldg(&k2[lane]);
+            s_v[h][lane] = __ldg(&v2[lane]);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            if (!s_valid[u]) continue;
+            uint2 kv = s_k[u][lane];
+            const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 kf = nemo_fp8x2_to_float2(kp[i]);
+                dot = fmaf(q_reg[2 * i],     kf.x, dot);
+                dot = fmaf(q_reg[2 * i + 1], kf.y, dot);
+            }
+            float score = warp_reduce_sum(dot) * s_ks[u];
+
+            float m_new = fmaxf(m_i, score);
+            float alpha = __expf(m_i - m_new);
+            float p = __expf(score - m_new);
+            float p_v = p * s_vs[u];
+
+            uint2 vv = s_v[u][lane];
+            const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 vf = nemo_fp8x2_to_float2(vp[i]);
+                o_reg[2 * i]     = fmaf(p_v, vf.x, o_reg[2 * i] * alpha);
+                o_reg[2 * i + 1] = fmaf(p_v, vf.y, o_reg[2 * i + 1] * alpha);
+            }
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+        }
+        __syncthreads();
+    }
+
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    uint4 ov;
+    __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        ob[i] = __floats2bfloat162_rn(o_reg[2 * i] * inv_l, o_reg[2 * i + 1] * inv_l);
+    }
+    uint4* out4 = reinterpret_cast<uint4*>(out + ((int64_t)flat_t * 16 + h) * 256);
     out4[lane] = ov;
 }
 
@@ -2564,7 +3295,50 @@ void launch_nemo_wide_read_rmsnorm(
 ) {
     nemo_wide_read_rmsnorm_kernel<<<T, 256, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)streams, (const __nv_bfloat16*)read_logit,
-        (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out, T, S, D, eps);
+        (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out, nullptr, T, S, D, eps);
+}
+
+void launch_nemo_wide_read_rmsnorm_copy(
+    const void* streams, const void* read_logit, const void* norm_w, void* out, void* streams_copy,
+    int T, int S, int D, float eps
+) {
+    nemo_wide_read_rmsnorm_kernel<<<T, 256, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)streams, (const __nv_bfloat16*)read_logit,
+        (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out, (__nv_bfloat16*)streams_copy, T, S, D, eps);
+}
+
+void launch_nemo_gdp_decay_beta_fused(
+    const void* db_logits, const void* a_log, const void* dt_bias,
+    float* g_out, float* beta_out, int T, int H, int NH
+) {
+    int total = T * H * NH;
+    nemo_gdp_decay_beta_fused_kernel<<<(total + 255) / 256, 256, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)db_logits, (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias,
+        g_out, beta_out, T, H, NH);
+}
+
+void launch_nemo_split_qkvz_conv1d_prefill(
+    const void* qkvz, void* q_out, void* k_out, void* v_out, void* z_out,
+    void* conv_q, void* conv_k, void* conv_v,
+    const void* w_q, const void* w_k, const void* w_v,
+    int T, int q_dim, int k_dim, int v_dim, int z_dim
+) {
+    cudaStream_t st = tortoise_get_stream();
+    int tot = q_dim + k_dim + v_dim + z_dim;
+    dim3 grid((tot + 255) / 256, T);
+    nemo_split_qkvz_conv1d_prefill_kernel<<<grid, 256, 0, st>>>(
+        (const __nv_bfloat16*)qkvz,
+        (__nv_bfloat16*)q_out, (__nv_bfloat16*)k_out, (__nv_bfloat16*)v_out, (__nv_bfloat16*)z_out,
+        (__nv_bfloat16*)conv_q, (__nv_bfloat16*)conv_k, (__nv_bfloat16*)conv_v,
+        (const __nv_bfloat16*)w_q, (const __nv_bfloat16*)w_k, (const __nv_bfloat16*)w_v,
+        T, q_dim, k_dim, v_dim, z_dim
+    );
+    int qkv = q_dim + k_dim + v_dim;
+    nemo_update_conv_states_from_qkvz_kernel<<<(qkv + 255) / 256, 256, 0, st>>>(
+        (const __nv_bfloat16*)qkvz,
+        (__nv_bfloat16*)conv_q, (__nv_bfloat16*)conv_k, (__nv_bfloat16*)conv_v,
+        T, q_dim, k_dim, v_dim, z_dim
+    );
 }
 
 void launch_nemo_wide_write(
@@ -2704,6 +3478,171 @@ void launch_nemo_scatter_add_weighted_f32(
     if (cnt <= 0) return;
     nemo_scatter_add_weighted_f32_kernel<<<cnt, 256, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)src_bf16, sorted_ts, topk_weights, dst_f32, cnt, D, topk);
+}
+
+void launch_nemo_scatter_rows_bf16(
+    const void* src_bf16, const int32_t* sorted_ts, void* dst_all_bf16, int cnt, int D
+) {
+    if (cnt <= 0) return;
+    nemo_scatter_rows_bf16_kernel<<<cnt, 128, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)src_bf16, sorted_ts, (__nv_bfloat16*)dst_all_bf16, cnt, D);
+}
+
+void launch_nemo_moe_reduce_slots_bf16(
+    const void* y_all_bf16, const float* topk_weights, void* out_bf16, int T, int TOPK, int D
+) {
+    if (T <= 0) return;
+    nemo_moe_reduce_slots_bf16_kernel<<<T, 256, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)y_all_bf16, topk_weights, (__nv_bfloat16*)out_bf16, T, TOPK, D);
+}
+
+// 4-stream overlapped MXFP4->MXFP8 prefill MoE with fused gather-quant, fused relu2-quant,
+// and zero-atomic scatter into y_all_bf16[T*TOPK, LAT].
+// Writes any small-cnt (<32) or fallback expert IDs into fallback_exps_host and returns their count.
+int launch_nemo_mxfp4_moe_prefill_multi(
+    const void* x_latent,         // [T, LAT=768] BF16
+    const int32_t* sorted_ts,     // [T*TOPK]
+    const int32_t* counts_host,   // [E]
+    const int32_t* offsets_host,  // [E+1]
+    const uint8_t* w1_fp4_all,    // [E, E_HID, LAT/2]
+    const uint8_t* w1_sc_all,     // [E, E_HID, LAT/32]
+    const uint8_t* w2_fp4_all,    // [E, LAT, E_HID/2]
+    const uint8_t* w2_sc_all,     // [E, LAT, E_HID/32]
+    void* scratch_base,           // >= 160 MiB: [0..64MB) y_all_bf16, [64..160MB) 4x24MB streams
+    int E, int TOPK, int E_HID, int LAT, float clamp_scale,
+    int32_t* fallback_exps_host
+) {
+    uint8_t* base = (uint8_t*)scratch_base;
+    __nv_bfloat16* y_all = (__nv_bfloat16*)base;
+    const size_t w1_stride_data = (size_t)E_HID * (size_t)(LAT >> 1);
+    const size_t w1_stride_sc   = (size_t)E_HID * (size_t)(LAT >> 5);
+    const size_t w2_stride_data = (size_t)LAT   * (size_t)(E_HID >> 1);
+    const size_t w2_stride_sc   = (size_t)LAT   * (size_t)(E_HID >> 5);
+    const float inv_clamp = 1.0f / clamp_scale;
+
+    int active_exps[512];
+    int n_active = 0;
+    int n_fallback = 0;
+    for (int e = 0; e < E; ++e) {
+        int c = counts_host[e];
+        if (c <= 0) continue;
+        if (c >= 32) {
+            active_exps[n_active++] = e;
+        } else {
+            fallback_exps_host[n_fallback++] = e;
+        }
+    }
+
+    if (n_active == 0) return n_fallback;
+
+    // Longest-Job-First (simple insertion sort on <= 512 ints, < 2 us) to balance 4 streams
+    for (int i = 1; i < n_active; ++i) {
+        int key = active_exps[i];
+        int kc = counts_host[key];
+        int j = i - 1;
+        while (j >= 0 && counts_host[active_exps[j]] < kc) {
+            active_exps[j + 1] = active_exps[j];
+            --j;
+        }
+        active_exps[j + 1] = key;
+    }
+
+    tortoise_moe_streams_fork();
+
+    const int k1_blks = LAT >> 5;
+    const int k1_tiles = (k1_blks + 3) >> 2;
+    const int w1_tot_blks = E_HID * k1_blks;
+    const int k2_blks = E_HID >> 5;
+    const int k2_tiles = (k2_blks + 3) >> 2;
+    const int w2_tot_blks = LAT * k2_blks;
+    constexpr int TILE_M = 1024;
+
+    for (int a = 0; a < n_active; ++a) {
+        int exp_id = active_exps[a];
+        int cnt = counts_host[exp_id];
+        int off = offsets_host[exp_id];
+        int s = a & 3;
+        cudaStream_t st = tortoise_get_moe_stream(s);
+
+        // 24 MiB slice per stream starting at 64 MiB
+        uint8_t* sb      = base + (size_t)(64 + s * 24) * 1024 * 1024;
+        uint8_t* w_fp8   = sb;
+        uint8_t* w_sc    = sb + (size_t)3 * 1024 * 1024 + (size_t)512 * 1024; // +3.5 MiB? keep aligned:
+        // Layout:
+        // [0..3.0MB]: w_fp8 (3.0MB)
+        // [3.0..3.5MB]: w_sc (0.5MB)
+        // [3.5..11.5MB]: h_buf (8.0MB = 1024 * 4096 * 2)
+        // [11.5..15.5MB]: act_fp8 (4.0MB = 1024 * 4096)
+        // [15.5..16.5MB]: act_sc (1.0MB)
+        // [16.5..18.0MB]: y_buf (1.5MB = 1024 * 768 * 2)
+        w_sc = sb + (size_t)3 * 1024 * 1024;
+        __nv_bfloat16* h_buf = (__nv_bfloat16*)(sb + (size_t)3584 * 1024);
+        uint8_t* act_fp8 = sb + (size_t)11776 * 1024;
+        uint8_t* act_sc  = sb + (size_t)15872 * 1024;
+        __nv_bfloat16* y_buf = (__nv_bfloat16*)(sb + (size_t)16896 * 1024);
+
+        bool exp_failed = false;
+        // Convert w1 once per expert
+        nemo_mxfp4_to_mxfp8_swizzle_kernel<<<(w1_tot_blks + 255) / 256, 256, 0, st>>>(
+            w1_fp4_all + (size_t)exp_id * w1_stride_data,
+            w1_sc_all  + (size_t)exp_id * w1_stride_sc,
+            w_fp8, w_sc, E_HID, k1_blks, k1_tiles
+        );
+
+        for (int t0 = 0; t0 < cnt; t0 += TILE_M) {
+            int m = cnt - t0;
+            if (m > TILE_M) m = TILE_M;
+            const int32_t* ts_ptr = sorted_ts + off + t0;
+
+            size_t sc1_bytes = (size_t)((m + 127) >> 7) * k1_tiles * 512;
+            if ((m & 127) != 0) cudaMemsetAsync(act_sc, 0, sc1_bytes, st);
+            dim3 g_q1((k1_blks + 3) >> 2, m);
+            nemo_gather_to_mxfp8_swizzle_kernel<<<g_q1, 128, 0, st>>>(
+                (const __nv_bfloat16*)x_latent, ts_ptr, act_fp8, act_sc, m, LAT, TOPK
+            );
+
+            if (cublaslt_gemm_mxfp8_nt_stream(m, E_HID, LAT, act_fp8, act_sc, w_fp8, w_sc, h_buf, 0, s) != 0) {
+                exp_failed = true;
+                break;
+            }
+
+            size_t sc2_bytes = (size_t)((m + 127) >> 7) * k2_tiles * 512;
+            if ((m & 127) != 0) cudaMemsetAsync(act_sc, 0, sc2_bytes, st);
+            dim3 g_q2((k2_blks + 3) >> 2, m);
+            nemo_clamped_relu2_to_mxfp8_swizzle_kernel<<<g_q2, 128, 0, st>>>(
+                h_buf, act_fp8, act_sc, m, E_HID, clamp_scale, inv_clamp
+            );
+
+            // Convert w2 (reuses w_fp8 / w_sc after w1 GEMM)
+            nemo_mxfp4_to_mxfp8_swizzle_kernel<<<(w2_tot_blks + 255) / 256, 256, 0, st>>>(
+                w2_fp4_all + (size_t)exp_id * w2_stride_data,
+                w2_sc_all  + (size_t)exp_id * w2_stride_sc,
+                w_fp8, w_sc, LAT, k2_blks, k2_tiles
+            );
+
+            if (cublaslt_gemm_mxfp8_nt_stream(m, LAT, E_HID, act_fp8, act_sc, w_fp8, w_sc, y_buf, 0, s) != 0) {
+                exp_failed = true;
+                break;
+            }
+
+            nemo_scatter_rows_bf16_kernel<<<m, 128, 0, st>>>(y_buf, ts_ptr, y_all, m, LAT);
+
+            // If there is another tile for this super-hot expert, reload w1
+            if (t0 + TILE_M < cnt) {
+                nemo_mxfp4_to_mxfp8_swizzle_kernel<<<(w1_tot_blks + 255) / 256, 256, 0, st>>>(
+                    w1_fp4_all + (size_t)exp_id * w1_stride_data,
+                    w1_sc_all  + (size_t)exp_id * w1_stride_sc,
+                    w_fp8, w_sc, E_HID, k1_blks, k1_tiles
+                );
+            }
+        }
+        if (exp_failed) {
+            fallback_exps_host[n_fallback++] = exp_id;
+        }
+    }
+
+    tortoise_moe_streams_join();
+    return n_fallback;
 }
 
 void launch_nemo_f32_to_bf16(const float* src, void* dst_bf16, int n) {
@@ -2951,11 +3890,103 @@ void launch_nemo_dsa_mqa_attn_batched_fp8(
     const int32_t* seq_starts, const int32_t* topk_indices, const int32_t* use_topk_flags,
     void* out, int B, int step_t, int HQ, int D, int topk, float scale
 ) {
+    if (HQ == 16 && D == 256) {
+        dim3 grid(step_t, B);
+        nemo_dsa_mqa_attn_batched_fp8_shared_kernel<<<grid, 512, 0, tortoise_get_stream()>>>(
+            (const __nv_bfloat16*)q, k_ptrs, v_ptrs, k_scale_ptrs, v_scale_ptrs,
+            seq_starts, topk_indices, use_topk_flags, (__nv_bfloat16*)out, B, step_t, topk, scale);
+        NEMO_DEBUG_CHECK_LAUNCH("nemo_dsa_mqa_attn_batched_fp8_shared_kernel");
+        return;
+    }
     dim3 grid(HQ, step_t, B);
     nemo_dsa_mqa_attn_batched_fp8_kernel<<<grid, 32, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)q, k_ptrs, v_ptrs, k_scale_ptrs, v_scale_ptrs,
         seq_starts, topk_indices, use_topk_flags, (__nv_bfloat16*)out, B, step_t, HQ, D, topk, scale);
     NEMO_DEBUG_CHECK_LAUNCH("nemo_dsa_mqa_attn_batched_fp8_kernel");
+}
+
+void launch_nemo_gdp_prefill_wy(
+    const void* q, const void* k, const void* v,
+    const float* g, const float* beta,
+    float* state, void* out, void* scratch_base,
+    int T, int H
+) {
+    cudaStream_t st = tortoise_get_stream();
+    // Sub-batch into tiles of up to 1024 tokens (64 chunks of 16 tokens = ~88 MiB scratch)
+    constexpr int MAX_SUB_T = 1024;
+    const int full_t = (T / 16) * 16;
+    uint8_t* base = (uint8_t*)scratch_base;
+
+    for (int t_off = 0; t_off < full_t; t_off += MAX_SUB_T) {
+        int sub_t = full_t - t_off;
+        if (sub_t > MAX_SUB_T) sub_t = MAX_SUB_T;
+        int n_chunks = sub_t / 16;
+        size_t nh_c = (size_t)n_chunks * (size_t)H;
+
+        size_t sz_w     = nh_c * 48 * 128 * 2;
+        size_t sz_kdec  = nh_c * 48 * 128 * 2;
+        size_t sz_knorm = nh_c * 48 * 128 * 2;
+        size_t sz_u     = nh_c * 48 * 64 * 2;
+        size_t sz_vhat  = nh_c * 48 * 64 * 2;
+        size_t sz_qnorm = nh_c * 16 * 128 * 2;
+        size_t sz_gcum  = nh_c * 48 * 4;
+
+        size_t off = 0;
+        auto alloc_off = [&](size_t sz) -> uint8_t* {
+            uint8_t* p = base + off;
+            off += (sz + 255) & ~(size_t)255;
+            return p;
+        };
+        __nv_bfloat16* W_buf      = (__nv_bfloat16*)alloc_off(sz_w);
+        __nv_bfloat16* K_dec_buf  = (__nv_bfloat16*)alloc_off(sz_kdec);
+        __nv_bfloat16* K_norm_buf = (__nv_bfloat16*)alloc_off(sz_knorm);
+        __nv_bfloat16* U_buf      = (__nv_bfloat16*)alloc_off(sz_u);
+        __nv_bfloat16* V_hat_buf  = (__nv_bfloat16*)alloc_off(sz_vhat);
+        __nv_bfloat16* Q_norm_buf = (__nv_bfloat16*)alloc_off(sz_qnorm);
+        float* G_cum_buf          = (float*)alloc_off(sz_gcum);
+        float* O_inter_buf        = (float*)alloc_off(nh_c * 16 * 64 * 4);
+
+        const __nv_bfloat16* q_sub = (const __nv_bfloat16*)q + (int64_t)t_off * H * 128;
+        const __nv_bfloat16* k_sub = (const __nv_bfloat16*)k + (int64_t)t_off * H * 3 * 128;
+        const __nv_bfloat16* v_sub = (const __nv_bfloat16*)v + (int64_t)t_off * H * 3 * 64;
+        const float* g_sub         = g + (int64_t)t_off * H;
+        const float* beta_sub      = beta + (int64_t)t_off * H * 3;
+        __nv_bfloat16* out_sub     = (__nv_bfloat16*)out + (int64_t)t_off * H * 64;
+
+        dim3 g_ch(H, n_chunks);
+        nemo_gdp_wy_prep_kernel<<<g_ch, 128, 0, st>>>(
+            q_sub, k_sub, v_sub, g_sub, beta_sub,
+            W_buf, K_dec_buf, K_norm_buf, U_buf, Q_norm_buf, G_cum_buf, H, n_chunks
+        );
+        NEMO_DEBUG_CHECK_LAUNCH("nemo_gdp_wy_prep_kernel");
+
+        dim3 g_scan(H, 2);
+        nemo_gdp_wy_state_scan_wmma_kernel<<<g_scan, 128, 0, st>>>(
+            W_buf, K_dec_buf, U_buf, Q_norm_buf, G_cum_buf,
+            state, V_hat_buf, O_inter_buf, H, n_chunks
+        );
+        NEMO_DEBUG_CHECK_LAUNCH("nemo_gdp_wy_state_scan_wmma_kernel");
+
+        nemo_gdp_wy_intra_out_kernel<<<g_ch, 128, 0, st>>>(
+            Q_norm_buf, K_norm_buf, V_hat_buf, O_inter_buf, G_cum_buf, out_sub, H, n_chunks
+        );
+        NEMO_DEBUG_CHECK_LAUNCH("nemo_gdp_wy_intra_out_kernel");
+    }
+
+    int rem = T - full_t;
+    if (rem > 0) {
+        const __nv_bfloat16* q_rem = (const __nv_bfloat16*)q + (int64_t)full_t * H * 128;
+        const __nv_bfloat16* k_rem = (const __nv_bfloat16*)k + (int64_t)full_t * H * 3 * 128;
+        const __nv_bfloat16* v_rem = (const __nv_bfloat16*)v + (int64_t)full_t * H * 3 * 64;
+        const float* g_rem         = g + (int64_t)full_t * H;
+        const float* beta_rem      = beta + (int64_t)full_t * H * 3;
+        __nv_bfloat16* out_rem     = (__nv_bfloat16*)out + (int64_t)full_t * H * 64;
+        dim3 g_rem_grid(H, 2);
+        nemo_gdp_recurrent_smem_d128v64_kernel<<<g_rem_grid, 128, 0, st>>>(
+            q_rem, k_rem, v_rem, g_rem, beta_rem, state, nullptr, out_rem, rem, H, 3
+        );
+        NEMO_DEBUG_CHECK_LAUNCH("nemo_gdp_recurrent_smem_d128v64_kernel (wy_tail)");
+    }
 }
 
 } // extern "C"

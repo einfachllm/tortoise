@@ -1204,6 +1204,7 @@ static cudaStream_t g_moe_streams[MOE_NUM_STREAMS] = {};
 static cudaEvent_t g_moe_fork_evt = nullptr;
 static cudaEvent_t g_moe_join_evts[MOE_NUM_STREAMS] = {};
 static cublasLtMatmulDesc_t g_moe_fp4_descs[MOE_NUM_STREAMS] = {};
+static cublasLtMatmulDesc_t g_moe_mxfp8_descs[MOE_NUM_STREAMS] = {};
 static bool g_moe_streams_inited = false;
 
 static void ensure_moe_streams_init() {
@@ -1212,6 +1213,7 @@ static void ensure_moe_streams_init() {
         cudaEventCreateWithFlags(&g_moe_fork_evt, cudaEventDisableTiming);
         cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
         cublasLtMatmulMatrixScale_t smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        cublasLtMatmulMatrixScale_t mx_smode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
         for (int s = 0; s < MOE_NUM_STREAMS; ++s) {
             cudaStreamCreateWithFlags(&g_moe_streams[s], cudaStreamNonBlocking);
             cudaEventCreateWithFlags(&g_moe_join_evts[s], cudaEventDisableTiming);
@@ -1220,8 +1222,33 @@ static void ensure_moe_streams_init() {
             cublasLtMatmulDescSetAttribute(g_moe_fp4_descs[s], CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
             cublasLtMatmulDescSetAttribute(g_moe_fp4_descs[s], CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode));
             cublasLtMatmulDescSetAttribute(g_moe_fp4_descs[s], CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode));
+            cublasLtMatmulDescCreate(&g_moe_mxfp8_descs[s], CUBLAS_COMPUTE_32F, CUDA_R_32F);
+            cublasLtMatmulDescSetAttribute(g_moe_mxfp8_descs[s], CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            cublasLtMatmulDescSetAttribute(g_moe_mxfp8_descs[s], CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            cublasLtMatmulDescSetAttribute(g_moe_mxfp8_descs[s], CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mx_smode, sizeof(mx_smode));
+            cublasLtMatmulDescSetAttribute(g_moe_mxfp8_descs[s], CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mx_smode, sizeof(mx_smode));
         }
         g_moe_streams_inited = true;
+    }
+}
+
+extern "C" cudaStream_t tortoise_get_moe_stream(int idx) {
+    ensure_moe_streams_init();
+    return g_moe_streams[idx & (MOE_NUM_STREAMS - 1)];
+}
+
+extern "C" void tortoise_moe_streams_fork() {
+    ensure_moe_streams_init();
+    cudaEventRecord(g_moe_fork_evt, g_stream);
+    for (int s = 0; s < MOE_NUM_STREAMS; ++s) {
+        cudaStreamWaitEvent(g_moe_streams[s], g_moe_fork_evt, 0);
+    }
+}
+
+extern "C" void tortoise_moe_streams_join() {
+    for (int s = 0; s < MOE_NUM_STREAMS; ++s) {
+        cudaEventRecord(g_moe_join_evts[s], g_moe_streams[s]);
+        cudaStreamWaitEvent(g_stream, g_moe_join_evts[s], 0);
     }
 }
 
@@ -1498,6 +1525,61 @@ int cublaslt_gemm_mxfp8_nt(
         w_fp8, plan.aDesc, a_fp8, plan.bDesc, &beta,
         c_out, plan.cDesc, c_out, plan.cDesc,
         &plan.algo, g_lt_ws, G_LT_WS_BYTES, g_stream
+    );
+}
+
+static std::unordered_map<uint64_t, Fp4Plan> g_mxfp8_moe_plan_cache;
+
+extern "C" int cublaslt_gemm_mxfp8_nt_stream(
+    int m, int n, int k,
+    const uint8_t* a_fp8, const uint8_t* a_scale_swz,
+    const uint8_t* w_fp8, const uint8_t* w_scale_swz,
+    void* c_out, int out_f32, int stream_idx
+) {
+    ensure_moe_streams_init();
+    int s = stream_idx & (MOE_NUM_STREAMS - 1);
+    uint64_t key = ((uint64_t)(out_f32 ? 1 : 0) << 60) | ((uint64_t)m << 40) | ((uint64_t)n << 20) | (uint64_t)k;
+    auto it = g_mxfp8_moe_plan_cache.find(key);
+    Fp4Plan plan;
+    if (it != g_mxfp8_moe_plan_cache.end()) {
+        plan = it->second;
+    } else {
+        cudaDataType c_type = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        cublasLtMatrixLayoutCreate(&plan.aDesc, CUDA_R_8F_E4M3, k, n, k);
+        cublasLtMatrixLayoutCreate(&plan.bDesc, CUDA_R_8F_E4M3, k, m, k);
+        cublasLtMatrixLayoutCreate(&plan.cDesc, c_type, n, m, n);
+        cublasLtMatmulPreference_t pref;
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws_size = MOE_STREAM_WS_BYTES;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_size, sizeof(ws_size));
+        cublasLtMatmulDescSetAttribute(g_moe_mxfp8_descs[s], CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale_swz, sizeof(w_scale_swz));
+        cublasLtMatmulDescSetAttribute(g_moe_mxfp8_descs[s], CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scale_swz, sizeof(a_scale_swz));
+        cublasLtMatmulHeuristicResult_t heur;
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            g_lt, g_moe_mxfp8_descs[s], plan.aDesc, plan.bDesc, plan.cDesc, plan.cDesc, pref, 1, &heur, &returned
+        );
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+            cublasLtMatrixLayoutDestroy(plan.aDesc);
+            cublasLtMatrixLayoutDestroy(plan.bDesc);
+            cublasLtMatrixLayoutDestroy(plan.cDesc);
+            return (hs != CUBLAS_STATUS_SUCCESS) ? (int)hs : -1;
+        }
+        plan.use_outer_scale = false;
+        plan.algo = heur.algo;
+        g_mxfp8_moe_plan_cache[key] = plan;
+    }
+    cublasLtMatmulDesc_t desc = g_moe_mxfp8_descs[s];
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale_swz, sizeof(w_scale_swz));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &a_scale_swz, sizeof(a_scale_swz));
+    void* ws_ptr = (uint8_t*)g_lt_ws + (size_t)s * MOE_STREAM_WS_BYTES;
+    float alpha = 1.0f, beta = 0.0f;
+    return (int)cublasLtMatmul(
+        g_lt, desc, &alpha,
+        w_fp8, plan.aDesc, a_fp8, plan.bDesc, &beta,
+        c_out, plan.cDesc, c_out, plan.cDesc,
+        &plan.algo, ws_ptr, MOE_STREAM_WS_BYTES, g_moe_streams[s]
     );
 }
 

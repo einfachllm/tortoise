@@ -19,8 +19,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::arch::nemochonk::{NemoCacheSnapshot, NemoChonkModel, NemoSessionCache, NemoWorkspace};
+use crate::arch::nemochonk::{
+    NemoCacheSnapshot, NemoChonkModel, NemoSessionCache, NemoWorkspace, NEMO_MAX_VERIFY_T,
+};
 use crate::cuda::{self, CublasHandle, DeviceBuf};
+use crate::suffix::SuffixAutomaton;
 use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 use crate::tekken::{
     TekkenTokenizer, TekkenTurn, TEKKEN_ARGS_ID, TEKKEN_BOS_ID, TEKKEN_CALL_ID, TEKKEN_EOS_ID,
@@ -76,6 +79,7 @@ struct RunningReq {
     top_p: f32,
     gen_count: usize,
     next_tok: i32,
+    sam: SuffixAutomaton,
     tx: tokio::sync::mpsc::UnboundedSender<NemoEvent>,
     req_t0: Instant,
     dec_t0: Instant,
@@ -707,8 +711,13 @@ fn run_scheduler_loop(
     }
     let d_bytes = model.config().dim * 2;
     let use_mtp_cfg = model.weights.mtp.is_some() && mtp_k > 0;
+    let use_suffix = std::env::var("NEMO_NO_SUFFIX").map(|v| v != "1").unwrap_or(true);
     let env_mtp_k = mtp_k.clamp(1, 3);
-    tracing::info!("NemoChonk speculative decoding: {}", nemo_mtp_label(if use_mtp_cfg { mtp_k } else { 0 }));
+    tracing::info!(
+        "NemoChonk speculative decoding: {}{}",
+        nemo_mtp_label(if use_mtp_cfg { mtp_k } else { 0 }),
+        if use_suffix { " + CPU Suffix Automaton" } else { "" }
+    );
 
     publish_scheduler_telemetry(&telemetry, &slots, 0, "idle");
 
@@ -775,6 +784,7 @@ fn run_scheduler_loop(
                     top_p: 1.0,
                     gen_count: 0,
                     next_tok: 0,
+                    sam: SuffixAutomaton::new(16),
                     tx: job.tx,
                     req_t0: now,
                     dec_t0: now,
@@ -914,6 +924,13 @@ fn run_scheduler_loop(
                     }
                 }
                 let fed_tokens = job.prompt_ids.clone();
+                let mut sam = SuffixAutomaton::new(65_536);
+                if use_suffix {
+                    sam.extend_slice(&job.prompt_ids);
+                    if ft != TEKKEN_EOS_ID {
+                        sam.push(ft);
+                    }
+                }
                 slot.req = Some(RunningReq {
                     id: job.id,
                     api: job.api,
@@ -930,6 +947,7 @@ fn run_scheduler_loop(
                     top_p: job.top_p,
                     gen_count,
                     next_tok,
+                    sam,
                     tx: job.tx,
                     req_t0: now,
                     dec_t0: Instant::now(),
@@ -957,6 +975,7 @@ fn run_scheduler_loop(
                 top_p: job.top_p,
                 gen_count: 0,
                 next_tok: 0,
+                sam: SuffixAutomaton::new(65_536),
                 tx: job.tx,
                 req_t0: now,
                 dec_t0: now,
@@ -1135,6 +1154,12 @@ fn run_scheduler_loop(
                     match first_res {
                         Ok((greedy_tok, tok)) => {
                             r.fed_tokens = r.prompt_ids.clone();
+                            if use_suffix {
+                                r.sam.extend_slice(&r.prompt_ids);
+                                if tok != TEKKEN_EOS_ID {
+                                    r.sam.push(tok);
+                                }
+                            }
                             // Cache full prompt prefix (with last_hidden + first_tok for instant exact replay)
                             let other_decoding = n_decoding_during_prefill > 0;
                             let contended_huge_prompt = other_decoding && total > MAX_CONTENDED_TURN_SNAP_TOKENS;
@@ -1266,10 +1291,70 @@ fn run_scheduler_loop(
             .map(|&i| slots[i].req.as_ref().unwrap().next_tok)
             .collect();
 
-        if can_mtp {
-            let k = max_k_for_b;
-            let step_t = 1 + k;
+        // Zero-GPU-cost CPU Suffix Automaton front-end drafter (code/JSON/tool/multi-turn edits):
+        // proposes up to 7 exact continuation tokens in <0.05 ms and falls back to native MTP-2.
+        let suffix_drafts: Option<Vec<Vec<i32>>> = if use_suffix
+            && active_idxs.iter().all(|&i| {
+                let s = &slots[i];
+                let r = s.req.as_ref().unwrap();
+                r.temperature <= MTP_MAX_TEMP
+                    && s.cache.seq_len + 3 < s.cache.max_ctx
+                    && r.gen_count + 2 <= r.max_new
+            }) {
+            let max_step_for_b = (32 / b_cnt).min(if b_cnt == 1 { 7 } else { NEMO_MAX_VERIFY_T });
+            let max_k_cap = max_step_for_b.saturating_sub(1);
+            if max_k_cap >= 2 {
+                let min_match = 5;
+                let mut per_slot: Vec<Vec<i32>> = Vec::with_capacity(b_cnt);
+                let mut all_ok = true;
+                let mut common_k = max_k_cap;
+                for &si in &active_idxs {
+                    let s = &slots[si];
+                    let r = s.req.as_ref().unwrap();
+                    let slot_cap = max_k_cap
+                        .min(s.cache.max_ctx.saturating_sub(s.cache.seq_len + 2))
+                        .min(r.max_new.saturating_sub(r.gen_count));
+                    if slot_cap < 2 {
+                        all_ok = false;
+                        break;
+                    }
+                    if let Some((_mlen, d)) = r.sam.draft(min_match, slot_cap) {
+                        let worth_it = if b_cnt == 1 {
+                            d.len() >= 3 || (!use_mtp_cfg && !d.is_empty())
+                        } else {
+                            d.len() >= 3
+                        };
+                        if worth_it {
+                            common_k = common_k.min(d.len());
+                            per_slot.push(d);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok && common_k >= 1 {
+                    for d in &mut per_slot {
+                        d.truncate(common_k);
+                    }
+                    Some(per_slot)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
+        let spec_round: Option<(Vec<Vec<i32>>, bool)> = if let Some(sd) = suffix_drafts {
+            Some((sd, false))
+        } else if can_mtp {
+            let k = max_k_for_b;
             // Load each active slot's last_hidden into ws.mtp_h[0..B]
             for (b, &si) in active_idxs.iter().enumerate() {
                 unsafe {
@@ -1288,8 +1373,8 @@ fn run_scheduler_loop(
                 model.draft_mtp_batched(&cublas, &mut cache_refs, &ws, &start_toks, k)
             };
 
-            let drafts = match drafts_res {
-                Ok(d) => d,
+            match drafts_res {
+                Ok(d) => Some((d, true)),
                 Err(e) => {
                     for &si in &active_idxs {
                         if let Some(r) = slots[si].req.take() {
@@ -1298,7 +1383,14 @@ fn run_scheduler_loop(
                     }
                     continue;
                 }
-            };
+            }
+        } else {
+            None
+        };
+
+        if let Some((drafts, used_mtp)) = spec_round {
+            let k = drafts[0].len();
+            let step_t = 1 + k;
 
             let saved_seqs: Vec<usize> = active_idxs.iter().map(|&si| slots[si].cache.seq_len).collect();
             let mut flat_tokens = Vec::with_capacity(b_cnt * step_t);
@@ -1350,12 +1442,29 @@ fn run_scheduler_loop(
                 total_emitted += 1 + accepted;
                 total_drafted += k;
 
+                // Keep MTP KV synchronized when suffix drafting bypassed draft_mtp_batched
+                if used_mtp {
+                    slots[si].cache.mtp_seq_len += 1 + accepted;
+                } else if use_mtp_cfg && slots[si].cache.mtp_seq_len + 1 == saved_seqs[b] {
+                    let mut committed = Vec::with_capacity(1 + accepted);
+                    committed.push(start_toks[b]);
+                    committed.extend_from_slice(&d_slice[..accepted]);
+                    let slot = &mut slots[si];
+                    let _ = model.prefill_mtp_kv_from_verify_hiddens(
+                        &cublas,
+                        &mut slot.cache,
+                        &ws,
+                        &slot.last_hidden,
+                        b * step_t,
+                        &committed,
+                    );
+                }
+
                 // Update slot last_hidden & zero-rollback GDP state
                 unsafe {
                     let src = ws.verify_hidden.as_u8_ptr().add((b * step_t + accepted) * d_bytes) as *const std::ffi::c_void;
                     let _ = slots[si].last_hidden.copy_from_raw_device(src, d_bytes);
                 }
-                slots[si].cache.mtp_seq_len += 1 + accepted;
                 if accepted < k {
                     let _ = slots[si].cache.restore_gdp_from_hist(accepted, saved_seqs[b] + 1 + accepted);
                 }
@@ -1374,6 +1483,9 @@ fn run_scheduler_loop(
                             finish_reason = Some("stop");
                             break;
                         }
+                        if use_suffix {
+                            r.sam.push(tok);
+                        }
                         r.gen_count += 1;
                         if r.tx.send(NemoEvent::Token(tok)).is_err() {
                             finish_reason = Some("stop");
@@ -1389,6 +1501,9 @@ fn run_scheduler_loop(
                         if bonus_tok == TEKKEN_EOS_ID {
                             finish_reason = Some("stop");
                         } else {
+                            if use_suffix {
+                                r.sam.push(bonus_tok);
+                            }
                             r.gen_count += 1;
                             if r.tx.send(NemoEvent::Token(bonus_tok)).is_err() {
                                 finish_reason = Some("stop");
@@ -1471,6 +1586,9 @@ fn run_scheduler_loop(
                     if tok == TEKKEN_EOS_ID {
                         finish_reason = Some("stop");
                     } else {
+                        if use_suffix {
+                            r.sam.push(tok);
+                        }
                         r.gen_count += 1;
                         if r.tx.send(NemoEvent::Token(tok)).is_err() {
                             finish_reason = Some("stop");

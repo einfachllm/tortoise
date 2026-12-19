@@ -615,6 +615,20 @@ extern "C" {
         streams: *const c_void, read_logit: *const c_void, norm_w: *const c_void, out: *mut c_void,
         t: i32, s: i32, d: i32, eps: f32,
     );
+    pub fn launch_nemo_wide_read_rmsnorm_copy(
+        streams: *const c_void, read_logit: *const c_void, norm_w: *const c_void, out: *mut c_void,
+        streams_copy: *mut c_void, t: i32, s: i32, d: i32, eps: f32,
+    );
+    pub fn launch_nemo_gdp_decay_beta_fused(
+        db_logits: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
+        g_out: *mut f32, beta_out: *mut f32, t: i32, h: i32, nh: i32,
+    );
+    pub fn launch_nemo_split_qkvz_conv1d_prefill(
+        qkvz: *const c_void, q_out: *mut c_void, k_out: *mut c_void, v_out: *mut c_void, z_out: *mut c_void,
+        conv_q: *mut c_void, conv_k: *mut c_void, conv_v: *mut c_void,
+        w_q: *const c_void, w_k: *const c_void, w_v: *const c_void,
+        t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
+    );
     pub fn launch_nemo_wide_write(
         streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
         write_logit: *const c_void, retention_logit: *const c_void,
@@ -662,6 +676,29 @@ extern "C" {
         src_bf16: *const c_void, sorted_ts: *const i32, topk_weights: *const f32,
         dst_f32: *mut f32, cnt: i32, d: i32, topk: i32,
     );
+    pub fn launch_nemo_scatter_rows_bf16(
+        src_bf16: *const c_void, sorted_ts: *const i32, dst_all_bf16: *mut c_void, cnt: i32, d: i32,
+    );
+    pub fn launch_nemo_moe_reduce_slots_bf16(
+        y_all_bf16: *const c_void, topk_weights: *const f32, out_bf16: *mut c_void, t: i32, topk: i32, d: i32,
+    );
+    pub fn launch_nemo_mxfp4_moe_prefill_multi(
+        x_latent: *const c_void,
+        sorted_ts: *const i32,
+        counts_host: *const i32,
+        offsets_host: *const i32,
+        w1_fp4_all: *const u8,
+        w1_sc_all: *const u8,
+        w2_fp4_all: *const u8,
+        w2_sc_all: *const u8,
+        scratch_base: *mut c_void,
+        e: i32,
+        topk: i32,
+        e_hid: i32,
+        lat: i32,
+        clamp_scale: f32,
+        fallback_exps_host: *mut i32,
+    ) -> i32;
     pub fn launch_nemo_f32_to_bf16(src: *const f32, dst_bf16: *mut c_void, n: i32);
     pub fn launch_nemo_sigmoid_bias_topk(
         logits: *const f32, bias: *const f32, topk_ids: *mut i32, topk_weights: *mut f32,
@@ -671,6 +708,12 @@ extern "C" {
         q: *const c_void, k: *const c_void, v: *const c_void,
         g: *const f32, beta: *const f32, state: *mut f32, state_hist: *mut f32, out: *mut c_void,
         t: i32, h: i32, nh: i32, dk: i32, dv: i32,
+    );
+    pub fn launch_nemo_gdp_prefill_wy(
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        g: *const f32, beta: *const f32,
+        state: *mut f32, out: *mut c_void, scratch_base: *mut c_void,
+        t: i32, h: i32,
     );
     pub fn launch_nemo_dsa_mqa_attn_bf16(
         q: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
@@ -995,6 +1038,13 @@ impl DeviceBuf {
         assert!(bytes <= self.bytes);
         let err = unsafe { cuda_memcpy_d2d(self.ptr, src, bytes) };
         if err != 0 { bail!("cudaMemcpy D2D (from raw) failed: {}", err); }
+        Ok(())
+    }
+    pub fn copy_from_raw_device_offset(&self, offset: usize, src: *const c_void, bytes: usize) -> Result<()> {
+        assert!(offset + bytes <= self.bytes);
+        let dst = unsafe { (self.ptr as *mut u8).add(offset) as *mut c_void };
+        let err = unsafe { cuda_memcpy_d2d(dst, src, bytes) };
+        if err != 0 { bail!("cudaMemcpy D2D (from raw offset) failed: {}", err); }
         Ok(())
     }
     pub fn copy_from_host_offset(&self, offset: usize, data: &[u8]) -> Result<()> {
