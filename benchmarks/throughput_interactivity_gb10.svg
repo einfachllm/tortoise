@@ -2,7 +2,7 @@
 <style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif; }.title { font-size: 20px; font-weight: 700; fill: #0f172a; }.subtitle { font-size: 12.5px; fill: #475569; }.axis-label { font-size: 13px; font-weight: 600; fill: #1e293b; }.tick { font-size: 11.5px; fill: #475569; }.pt-label { font-size: 11.2px; font-weight: 700; paint-order: stroke; stroke: #fafbfc; stroke-width: 4px; stroke-linejoin: round; }.pt-sub { font-size: 10px; fill: #475569; paint-order: stroke; stroke: #fafbfc; stroke-width: 3.5px; stroke-linejoin: round; }.legend { font-size: 12px; fill: #1e293b; }.note { font-size: 10.5px; fill: #64748b; }</style>
 <rect x="0" y="0" width="980" height="580" fill="#ffffff"/>
 <rect x="82" y="86" width="852" height="416" fill="#fafbfc" stroke="#d1d5db" stroke-width="1"/>
-<text x="82" y="34" class="title">Tortoise (qwen4-engine) — Throughput–Interactivity Curve (v0.1.15)</text>
+<text x="82" y="34" class="title">Tortoise — Throughput–Interactivity Curve (v0.1.15)</text>
 <text x="82" y="54" class="subtitle">NVIDIA DGX Spark (GB10, 273 GB/s) · Qwen4-35B-A3B-NVFP4 · Dual NVFP4/FP8 + Graphed Batched DFlash2 · RigMark Code (C = 1..8)</text>
 <line x1="82.0" y1="86" x2="82.0" y2="502" stroke="#e2e8f0" stroke-width="1"/>
 <text x="82.0" y="522" text-anchor="middle" class="tick">0</text>

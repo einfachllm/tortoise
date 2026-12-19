@@ -14,7 +14,7 @@
 # With no arguments this script runs `tortoise`, which uses them; with raw flags it bypasses them.
 set -euo pipefail
 
-BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/release/qwen4-engine)}"
+BIN="${BIN:-$(command -v tortoise || command -v qwen4-engine || echo ./target/release/tortoise)}"
 
 # When called with no extra raw flags, delegate straight to `tortoise` (which handles
 # the interactive walkthrough as well as MODEL, MODEL_DIR, MODELS_DIR, HOST, PORT,

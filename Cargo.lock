@@ -667,29 +667,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qwen4-engine"
-version = "0.1.23"
-dependencies = [
- "anyhow",
- "axum",
- "base64",
- "clap",
- "fancy-regex",
- "futures",
- "half",
- "memmap2",
- "rand",
- "rustc-hash",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -964,6 +941,29 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tortoise"
+version = "0.1.23"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "clap",
+ "fancy-regex",
+ "futures",
+ "half",
+ "memmap2",
+ "rand",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

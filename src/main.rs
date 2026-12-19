@@ -64,7 +64,7 @@ impl io::Write for GatedStdout {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "qwen4-engine", about = "Dedicated Rust+CUDA inference engine for Qwen4 / Qwen3.8-Flash-Next (OpenAI Responses & Chat API)")]
+#[command(name = "tortoise", about = "Tortoise: Rust + Blackwell CUDA inference engine with an OpenAI-compatible API (Responses, Chat & Completions)")]
 pub struct ServeArgs {
     #[arg(long, default_value = "./Qwen4-35B-A3B-NVFP4")]
     pub model_dir: PathBuf,
@@ -282,7 +282,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .try_init();
 
-    info!("Starting qwen4-engine (NVIDIA GB10 sm_121 native Rust + CUDA)");
+    info!("Starting Tortoise (NVIDIA GB10 sm_121 native Rust + CUDA)");
     if let Some(pc) = args.prefix_cache {
         // already resolved by the launcher (flag > env > profile), so it wins over the env var
         crate::gen_defaults::set_prefix_cache(pc);
@@ -667,7 +667,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
 
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("qwen4-engine listening on http://{} (OpenAI Responses API: POST /v1/responses, Chat Completions: POST /v1/chat/completions)", addr);
+    info!("Tortoise listening on http://{} (OpenAI Responses API: POST /v1/responses, Chat Completions: POST /v1/chat/completions)", addr);
 
     let env_no_tui = std::env::var("TORTOISE_NO_TUI")
         .map(|v| !v.is_empty() && v != "0")

@@ -10,7 +10,7 @@ for arg in "$@"; do
         --from-source) FROM_SOURCE=1 ;;
         --help|-h)
             echo "Usage: install.sh [--from-source]"
-            echo "  Installs Tortoise (qwen4-engine) to \$TORTOISE_INSTALL_DIR (default: ~/.local/bin)"
+            echo "  Installs Tortoise to \$TORTOISE_INSTALL_DIR (default: ~/.local/bin)"
             exit 0
             ;;
     esac
@@ -65,14 +65,15 @@ try_download_release() {
         fi
         tar -xzf "$tmpdir/$asset" -C "$tmpdir"
         local bin=""
-        if [ -f "$tmpdir/qwen4-engine" ]; then
-            bin="$tmpdir/qwen4-engine"
-        elif [ -f "$tmpdir/tortoise" ]; then
+        if [ -f "$tmpdir/tortoise" ]; then
             bin="$tmpdir/tortoise"
+        elif [ -f "$tmpdir/qwen4-engine" ]; then
+            # Legacy release tarballs (<= v0.1.23) shipped the binary as qwen4-engine
+            bin="$tmpdir/qwen4-engine"
         fi
         if [ -n "$bin" ]; then
             install -m 755 "$bin" "$INSTALL_DIR/tortoise"
-            ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"
+            ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"  # legacy alias
             install_start_script "$tmpdir/start.sh"
             echo "Installed prebuilt Tortoise binary to $INSTALL_DIR/tortoise"
             return 0
@@ -99,8 +100,8 @@ build_from_source() {
 
     git clone --depth 1 "https://github.com/${REPO}.git" "$tmpdir/tortoise"
     (cd "$tmpdir/tortoise" && cargo build --release)
-    install -m 755 "$tmpdir/tortoise/target/release/qwen4-engine" "$INSTALL_DIR/tortoise"
-    ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"
+    install -m 755 "$tmpdir/tortoise/target/release/tortoise" "$INSTALL_DIR/tortoise"
+    ln -sf "$INSTALL_DIR/tortoise" "$INSTALL_DIR/qwen4-engine"  # legacy alias
     install_start_script "$tmpdir/tortoise/start.sh"
     echo "Built and installed Tortoise to $INSTALL_DIR/tortoise"
 }

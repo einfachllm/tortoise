@@ -1,4 +1,4 @@
-# Tortoise (`qwen4-engine`) — Performance Checklog
+# Tortoise — Performance Checklog
 
 Versioned benchmark history for tracking throughput, interactivity, TTFT, and prefix-caching regressions across commits and releases.
 
@@ -198,7 +198,7 @@ Raw output: [ti_curve_cached_32k_1k_256.md](ti_curve_cached_32k_1k_256.md)
 - **Model:** `Qwen4-35B-A3B-NVFP4`
 - **Engine command:**
   ```bash
-  qwen4-engine \
+  tortoise \
     --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
     --host 0.0.0.0 --port 8089 --max-context 262144 --max-slots 8
   ```
@@ -301,7 +301,7 @@ Same NVIDIA GB10 GPU, same `Qwen4-35B-A3B-NVFP4` weights (both without DFlash2 s
 - **Model:** `Qwen4-35B-A3B-NVFP4`
 - **Engine command:**
   ```bash
-  qwen4-engine \
+  tortoise \
     --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
     --host 0.0.0.0 --port 8089 --max-context 262144 --max-slots 8
   ```
@@ -395,7 +395,7 @@ Same NVIDIA GB10 GPU, same `Qwen4-35B-A3B-NVFP4` weights (both without DFlash2 s
 - **Model:** `Qwen4-35B-A3B-NVFP4`
 - **Engine command:**
   ```bash
-  ./target/release/qwen4-engine \
+  ./target/release/tortoise \
     --model-dir /home/einfachllm/models/Qwen4-35B-A3B-NVFP4 \
     --host 0.0.0.0 --port 8089 --max-context 262144 --max-slots 8
   ```
