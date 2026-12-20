@@ -29,11 +29,11 @@
 
 ## News
 
+- **`v0.1.28`** — Major `NemoChonk-Nano-95B` (prefill **+20–24%** to 2,905 tok/s, decode **+5.1%** B=1 MTP-2) and `Muse-Glimmer-1.5-30B` (prefill **+38.4%** to 2,838 tok/s, faster decode/verify) CUDA kernel speedups.
 - **`v0.1.27`** — NemoChonk configurable prefix-cache token cap (`--prefix-max-tokens`, `prefix_max_tokens` config, `TORTOISE_PREFIX_MAX_TOKENS`; default unlimited).
 - **`v0.1.26`** — `NemoChonk-Nano-95B` unique-expert grouped decode MoE (`C8 122.7 tok/s`, `C10 140.2 tok/s`); MTP-2 retained after MTP-3 re-test.
 - **`v0.1.25`** — `NemoChonk-Nano-95B` 10-slot concurrency with faster decode and short-prompt prefill, plus a multi-session example game.
 - **`v0.1.24`** — Renamed to `tortoise` (single binary, no extra launcher), `Muse-Glimmer-1.5-30B` 16-slot batching and `/v1/responses`, and hardened CUDA error handling.
-- **`v0.1.23`** — Added `NemoChonk-Nano-95B` temperature/top-p sampling, server-wide generation defaults (`--temperature`, `--top-p`, `--max-tokens`, `--mtp`), and expanded unit test coverage.
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
@@ -46,7 +46,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **Start time** | **~10–15 s** | **~67–78 s** | **~87 s** | **~24–31 s** |
 | **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **53.1** code · **61.2** prose · **62.4** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
 | **Multi-agent** | **176.6** C4 · **231.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **92.3** C4 · **122.7** C8 · **140.2** C10 tok/s *(10 tiered slots)* | **83.4** C4 · **99.0** C8 · **143.0** C16 tok/s |
-| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **2,025–2,154 tok/s** *(≤64K; 1,784 @ 128K; 0.22 s short TTFT; 0.01 s replay)* | **1,830–2,110 tok/s** *(0.31 s TTFT)* |
+| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **2,759–2,905 tok/s** *(4K–8K; 0.22 s short TTFT; 0.01 s replay)* | **2,838 tok/s** *(4K; 0.31 s TTFT)* |
 | **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~68 GiB** base *(~107 GiB w/ 4×1M + 6×256K)* | **~35 GiB** base *(~49 GiB w/ 8×131K)* |
 | **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | `11/12` RigMark checks · `0.997` NLL · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |

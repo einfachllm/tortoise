@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-20 | `v0.1.28` (NemoChonk & Muse CUDA prefill + decode speedups) | `v0.1.28` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | **NemoChonk B=1 MTP-2 `32.47 ms/step`** *(+5.1%)* · **Muse `T=1` `69.52 ms`** *(+1.1%)* | **NemoChonk B=8 plain `168.4 agg`** *(+2.1%; B=10 **177.9 agg**)* | — | — | **Prefill 4K–8K:** NemoChonk **2,759–2,905 tok/s** *(+19.7–23.5%)* · Muse **2,838 tok/s** *(+38.4%)* |
 | 2026-12-20 | `v0.1.26` (NemoChonk unique-expert grouped decode MoE) | `6f7b427` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians; B=1 path unchanged)* | **122.7 agg** *(C4 92.3, C2 71.9, C1 47.5; custom C10 **140.2**)* | — | — | — |
 | 2026-12-20 | `v0.1.25` (NemoChonk 10 tiered slots + decode/prefill speedups) | `e5eb9ac` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians)* | **115.8 agg** *(C4 91.5, C2 72.1, C1 48.0; custom C10 **131.4**)* | — | — | — |
 | 2026-12-17 | `v0.1.19` (4-bit NF4 PLE Engram default + DFlash2 `trim_thresh=0.50` + opt-in Hadamard 4-bit QSA KV) | `WIP` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **133.9 code (peak 148.0) / 84.6 prose / 198.3 struct (peak 206.0)** *(SparkModelBench **71.4**, **10/12** Quality, **20.0/20** Fidelity, `24/24` Needles, `0.92700` NLL, 15/15 gates)* | **225.7 agg** *(peak 251.3; C4 144.6, staggered C4 **28.61 s**)* | — | — | **0.02 s** *(32K cold **6,131** / replay 1.37M; 262K cold **6,109** / replay **4.49M**)* |
@@ -22,6 +23,33 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-20` — `v0.1.28` (NemoChonk & Muse prefill + decode CUDA/Rust speedups)
+
+### What Changed — `NemoChonk-Nano-95B-A7B-Preview` (13 improvements)
+- **Prefill (`NEMO_BENCH_SUITE=1`, exact greedy parity `mtp=0 == mtp=2`, 4K argmax `2599`):**
+  - `T=64`: `250.22 → 216.22 ms` (**+15.7%**)
+  - `T=128`: `462.56 → 406.83 ms` (**+13.7%**)
+  - `T=512`: `520.75 → 491.92 ms` (**+5.9%**)
+  - `T=4096`: `1,776.71 → 1,484.39 ms` (`2,305 → 2,759 tok/s`, **+19.7%**)
+  - `T=8192`: `3,481.78 → 2,820.13 ms` (`2,353 → 2,905 tok/s`, **+23.5%**)
+- **Decode (CUDA-graphed `NEMO_BENCH_SUITE=1`):**
+  - `B=1 MTP-2`: `34.14 → 32.47 ms/step` (**+5.1%**)
+  - `B=4 MTP-2`: `68.98 → 67.62 ms/step` (**+2.0%**)
+  - `B=8 MTP-2`: `111.17 → 110.09 ms/step` (**+1.0%**)
+  - `B=8 plain`: `48.50 → 47.50 ms/step` (`164.9 → 168.4 agg tok/s`, **+2.1%**)
+  - `B=10 plain`: `57.06 → 56.22 ms/step` (`175.3 → 177.9 agg tok/s`, **+1.5%**)
+- **Key kernels:** Fused DSA/MTP `w_qkv` + strided KV-write; streaming `ld.global.cs.v4.u32` FP8 GEMV/small-M GEMM; vectorized `uint4` wide-write & clamped-ReLU²; WMMA 16×16×16 Tensor-Core DSA MQA FP8 attention (dense & sparse top-2048); WMMA Tensor-Core GDP WY prefill + warp-parallel Q/K L2-norm; zero-memset MXFP8 quantize + single-D2H MoE prefill; fused `split_qkvz + conv1d_silu`; fused `wide_write + wide_read_rmsnorm` across all 72 sublayer transitions; fused FP32-to-RMSNorm inside MoE `w2`; templated register-only `gdp_decay_beta_proj_fused`; fused MTP input/residual/grouped-MoE; native rowwise FP8 TC prefill for `w_qkvz`, high-occupancy `w2_unique_k4096` (`T=24..128`), and `uint2` DSA indexer scoring.
+
+### What Changed — `Muse-Glimmer-1.5-30B-NVFP4` + DFlash2 (11 improvements)
+- **Prefill (`MUSE_BENCH=4096`, golden parity `paris` `cos=0.9999665` all top-5 exact, `long_nato` 3872 tok `cos=0.992100` top-1 exact, `MUSE_MIXED_TEST=512,4,4` 100% argmax match):**
+  - `T=4096`: `1.998 s (2,050 tok/s) → 1.443 s (2,838 tok/s)` (**+38.4%**)
+- **Decode & Verify (`MUSE_BENCH=4096`):**
+  - `T=1`: `70.31 → 69.52 ms/step` (`14.2 → 14.4 tok/s`, **+1.1%**)
+  - `T=2 / T=4 / T=8` verify: `70.95 → 70.49` / `71.42 → 70.72` / `72.32 → 71.40 ms` (**+0.7–1.3%**)
+- **Key kernels:** Native FP8 Tensor-Core prefill for `qkvg` & `o` (`dequant_nvfp4_to_fp8_rowwise` + `cublaslt_gemm_fp8_nt`) and DFlash2 prompt ingest; fused `silu_mul + NVFP4 quantize`, `norm_add_norm + NVFP4 quantize`, and `norm_add_norm + FP8 quantize`; specialized `M <= 8` NVFP4 MMA GEMM (halves SMEM 17.4→9.2 KiB); fused `lm_head` softcap epilogue; fused `qk_prep + kv_store` (`T <= 64`, 52 fewer launches/step); vectorized `uint4`/`float4` RMSNorm, `silu_mul`, and `softcap`; single-precision `__sincosf` RoPE.
 
 ---
 
