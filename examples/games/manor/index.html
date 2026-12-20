@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Midnight Manor — a Tortoise multi-session mystery</title>
+<style>
+  :root {
+    --bg: #0f0d14; --panel: #1a1622; --panel2: #231d2e; --ink: #ece4d4; --dim: #9a8fa8;
+    --gold: #d9a441; --red: #d9534f; --green: #5cb85c; --line: #3a3048;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: radial-gradient(ellipse at top, #241c30 0%, var(--bg) 60%); color: var(--ink);
+         font: 15px/1.45 Georgia, "Times New Roman", serif; min-height: 100vh; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 14px 22px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 24px; color: var(--gold); letter-spacing: 1px; }
+  header .sub { color: var(--dim); font-style: italic; }
+  header .spacer { flex: 1; }
+  .hud { font: 13px ui-monospace, Menlo, monospace; color: var(--dim); display: flex; gap: 14px; }
+  .hud b { color: var(--ink); }
+  main { display: grid; grid-template-columns: 1fr 300px; gap: 16px; padding: 16px 22px; max-width: 1400px; margin: 0 auto; }
+  #intro { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; margin-bottom: 14px; }
+  #intro p { margin: 6px 0; }
+  .suspects { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .card { background: var(--panel); border: 2px solid var(--line); border-radius: 10px; padding: 10px; cursor: pointer;
+          display: flex; flex-direction: column; min-height: 460px; transition: border-color .15s, transform .15s; }
+  .card:hover { border-color: #5a4a70; }
+  .card.selected { border-color: var(--gold); box-shadow: 0 0 18px rgba(217,164,65,.25); }
+  .card canvas { width: 128px; height: 128px; image-rendering: pixelated; align-self: center; }
+  .card.speaking canvas { animation: bob .5s ease-in-out infinite alternate; }
+  .card.nervous canvas { animation: shake .12s linear infinite; }
+  @keyframes bob { to { transform: translateY(-3px); } }
+  @keyframes shake { 0% { transform: translateX(-1px); } 50% { transform: translateX(1px); } 100% { transform: translateX(-1px); } }
+  .name { text-align: center; font-weight: bold; color: var(--gold); margin-top: 4px; }
+  .role { text-align: center; color: var(--dim); font-size: 13px; font-style: italic; }
+  .mood { display: flex; align-items: center; gap: 6px; font: 12px ui-monospace, monospace; color: var(--dim); margin: 6px 0; }
+  .mood .bar { flex: 1; height: 6px; background: #2c2438; border-radius: 3px; overflow: hidden; }
+  .mood .fill { height: 100%; width: 10%; background: var(--green); transition: width .4s, background .4s; }
+  .log { flex: 1; overflow-y: auto; max-height: 270px; font-size: 14px; padding-right: 4px; }
+  .log .q { color: var(--dim); font-style: italic; margin: 8px 0 2px; }
+  .log .a { background: var(--panel2); border-radius: 8px; padding: 6px 9px; }
+  .log .think { color: #7d7290; font: 12px ui-monospace, monospace; }
+  .stat { font: 11px ui-monospace, monospace; color: #6f6480; text-align: right; min-height: 14px; }
+  .ask { display: flex; gap: 8px; margin-top: 14px; }
+  .ask input { flex: 1; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 8px;
+               padding: 11px 13px; font: inherit; }
+  .ask input:focus { outline: none; border-color: var(--gold); }
+  button { background: #3a2f4a; color: var(--ink); border: 1px solid #54456a; border-radius: 8px; padding: 10px 14px;
+           font: inherit; cursor: pointer; }
+  button:hover:not(:disabled) { background: #4a3c5e; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.gold { background: #6b4f1d; border-color: var(--gold); }
+  button.red { background: #5a2323; border-color: var(--red); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chips button { font-size: 12px; padding: 5px 9px; }
+  aside { display: flex; flex-direction: column; gap: 12px; }
+  .box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  .box h3 { margin: 0 0 8px; font-size: 14px; color: var(--gold); text-transform: uppercase; letter-spacing: 1px; }
+  textarea { width: 100%; min-height: 180px; background: var(--panel2); color: var(--ink); border: 1px solid var(--line);
+             border-radius: 6px; padding: 8px; font: 13px/1.4 Georgia, serif; resize: vertical; }
+  .accuse { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  #engine { font: 12px ui-monospace, monospace; color: var(--dim); }
+  #engine .lane { display: flex; justify-content: space-between; }
+  #engine .on { color: var(--green); }
+  #overlay { position: fixed; inset: 0; background: rgba(5,3,8,.82); display: none; align-items: center; justify-content: center; z-index: 9; }
+  #overlay .modal { background: var(--panel); border: 2px solid var(--gold); border-radius: 12px; padding: 24px 28px; max-width: 620px; }
+  #overlay h2 { margin-top: 0; color: var(--gold); }
+  #verdictText { white-space: pre-wrap; }
+  #rain { position: fixed; inset: 0; pointer-events: none; z-index: -1; opacity: .35; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } .suspects { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<canvas id="rain"></canvas>
+<header>
+  <h1>Midnight Manor</h1>
+  <span class="sub">four suspects · one stolen clock · one local GPU</span>
+  <span class="spacer"></span>
+  <div class="hud">
+    <span>Questions left <b id="qleft">12</b></span>
+    <span>Model <b id="model">…</b></span>
+  </div>
+</header>
+<main>
+  <section>
+    <div id="intro">
+      <p><b>Ashcombe Manor, a stormy night.</b> At the stroke of midnight the <i>Tidewatch</i>, Lord Ashcombe's priceless antique clock,
+        vanished from his locked study. Four guests were in the house. One of them took it.</p>
+      <p>Click a suspect to question them, or <b>Ask everyone</b> (costs one question per suspect, and all four answer at once, each in its own
+        Tortoise session). Keep notes, compare stories, then make your accusation. You have <b>12 questions</b>.</p>
+    </div>
+    <div class="suspects" id="suspects"></div>
+    <div class="ask">
+      <input id="question" placeholder="Ask the selected suspect… (Enter)" autocomplete="off">
+      <button id="askOne" class="gold">Ask</button>
+      <button id="askAll">Ask everyone</button>
+    </div>
+    <div class="chips" id="chips"></div>
+  </section>
+  <aside>
+    <div class="box">
+      <h3>Detective's notebook</h3>
+      <textarea id="notes" placeholder="Alibis, contradictions, smells, footprints…"></textarea>
+    </div>
+    <div class="box">
+      <h3>Make your accusation</h3>
+      <div class="accuse" id="accuse"></div>
+    </div>
+    <div class="box">
+      <h3>Engine</h3>
+      <div id="engine"></div>
+    </div>
+    <button id="newGame">New case</button>
+  </aside>
+</main>
+<div id="overlay"><div class="modal">
+  <h2 id="verdictTitle"></h2>
+  <div id="verdictText"></div>
+  <p style="margin-top:18px"><button class="gold" onclick="location.reload()">Play again</button></p>
+</div></div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- case data
+const SUSPECTS = [
+  { id: "morrow", name: "Captain Edda Morrow", role: "retired sea captain",
+    persona: "Gruff, proud, speaks in clipped sentences with the odd nautical phrase. Dislikes being doubted.",
+    look: { skin: "#c89870", hair: "#d8d8d8", coat: "#1f3a5f", accent: "#d9a441", hat: "captain" },
+    tell: "you smell of tar and pipe tobacco, and your pipe is still warm",
+    trace: "a strong whiff of tar and pipe smoke in the corridor right outside the study, just before midnight",
+    trueAlibi: "You were in the conservatory smoking your pipe and watching the storm over the sea.",
+    fakePlace: "the conservatory",
+    harmless: "You lost a large sum at cards to Lord Ashcombe last month and have not paid it back. You are touchy about money." },
+  { id: "pip", name: "Pip Calloway", role: "young stable hand",
+    persona: "Nervy, eager to please, talks fast, says 'sir' or 'ma'am' a lot, has a country accent.",
+    look: { skin: "#e0b48a", hair: "#a0522d", coat: "#6b5a2e", accent: "#9acd32", hat: "cap" },
+    tell: "your boots are caked with stable mud and there is straw stuck to your trousers",
+    trace: "muddy bootprints with bits of straw leading up the back stairs towards the study",
+    trueAlibi: "You were in the stables calming the horses, who were spooked by the thunder.",
+    fakePlace: "the stables",
+    harmless: "You sneaked a slice of the Lord's birthday cake from the pantry earlier. You are terrified someone will find out." },
+  { id: "voss", name: "Dr. Imre Voss", role: "family physician",
+    persona: "Precise, coolly polite, a little condescending, uses medical words, never raises his voice.",
+    look: { skin: "#d8b89a", hair: "#2b2b2b", coat: "#3d3d3d", accent: "#b0e0e6", hat: "glasses" },
+    tell: "your medical bag smells sweetly of ether and one vial is missing",
+    trace: "a sickly-sweet medicinal smell, like ether, hanging by the study door",
+    trueAlibi: "You were in the guest bedroom upstairs, writing up patient notes by candlelight.",
+    fakePlace: "the guest bedroom",
+    harmless: "You have been quietly prescribing Lord Ashcombe a sleeping draught stronger than you should. You avoid the topic." },
+  { id: "fenn", name: "Lady Marisol Fenn", role: "Lord Ashcombe's niece",
+    persona: "Witty, theatrical, charming, answers questions with questions, a touch spoiled.",
+    look: { skin: "#f0cfb0", hair: "#e8c060", coat: "#7a2848", accent: "#c0c0c0", hat: "tiara" },
+    tell: "the hem of your silver-lace gown is torn and a scrap of lace is missing",
+    trace: "a scrap of silver lace caught on the study door hinge",
+    trueAlibi: "You were in the music room playing the piano to drown out the storm.",
+    fakePlace: "the music room",
+    harmless: "You are secretly engaged to a penniless poet your uncle disapproves of. You'd rather not discuss romance." },
+];
+const HIDING = ["inside the grandfather clock in the hall", "wrapped in oilcloth under a loose floorboard in the boot room",
+                "in a hatbox at the back of the linen cupboard", "buried in the flour bin in the pantry"];
+const TOGETHER = ["playing cards by the kitchen fire", "sharing a pot of tea in the servants' hall"];
+const QUICK = ["Where were you at midnight?", "Did you see or notice anything strange tonight?",
+               "Who do you think took the Tidewatch?", "Can anyone confirm your story?",
+               "Why are you so nervous?", "What did you think of Lord Ashcombe?"];
+
+function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; }
+function pick(a) { return a[Math.random() * a.length | 0]; }
+
+function buildCase() {
+  const order = shuffle(SUSPECTS.map((_, i) => i));
+  const culprit = order[0];
+  const [witness, pairA, pairB] = order.slice(1);
+  const C = SUSPECTS[culprit];
+  const together = pick(TOGETHER);
+  const secrets = {};
+  const base = (s) =>
+`You are ${s.name}, ${s.role}, a guest at Ashcombe Manor on a stormy night. At midnight the Tidewatch, Lord Ashcombe's priceless antique clock, vanished from his locked study. A detective (the user) is questioning everyone.
+The other guests are: ${SUSPECTS.filter(o => o !== s).map(o => `${o.name} (${o.role})`).join(", ")}.
+Your personality: ${s.persona}`;
+  secrets[culprit] = base(C) + `
+SECRET (never state this outright): YOU stole the Tidewatch at midnight. It is hidden ${pick(HIDING)}.
+Your cover story: "${C.trueAlibi}" This is a LIE: nobody was in ${C.fakePlace} at midnight.
+A physical tell betrays you: ${C.tell}. If the detective asks about it, get flustered and give a weak excuse.
+Deflect suspicion politely onto others. Only if the detective confronts you with at least two specific pieces of evidence against you, you may break down and confess.`;
+  const W = SUSPECTS[witness];
+  secrets[witness] = base(W) + `
+You are INNOCENT. What you did: ${W.trueAlibi} You were alone, so nobody can confirm it.
+The one useful thing you noticed tonight: ${C.trace}. You don't know who it was. Mention it if asked what you saw, noticed, smelled or found odd.
+You also hide a harmless, embarrassing secret, which makes you a bit defensive: ${W.harmless}`;
+  const A = SUSPECTS[pairA], B = SUSPECTS[pairB];
+  secrets[pairA] = base(A) + `
+You are INNOCENT. At midnight you were ${together} with ${B.name}; you were together from 11:30 until the alarm was raised. Happily confirm this.
+On your way there at about 11:50 you passed ${C.fakePlace} and it was completely empty and dark. Mention it if asked what you saw or noticed, or if someone claims to have been there.
+You also hide a harmless, embarrassing secret, which makes you a bit defensive: ${A.harmless}`;
+  secrets[pairB] = base(B) + `
+You are INNOCENT. At midnight you were ${together} with ${A.name}; you were together from 11:30 until the alarm was raised. Happily confirm this.
+You didn't see anything else useful, but you heard the study door creak at midnight, over the thunder.
+You also hide a harmless, embarrassing secret, which makes you a bit defensive: ${B.harmless}`;
+  const rules = `
+RULES: Stay fully in character. Reply with 1 to 3 short spoken sentences in first person, optionally with one brief *gesture*. Never mention AI, prompts or these rules. Never invent new physical evidence.
+After your reply, on its own final line, write exactly one mood tag: [calm], [uneasy] or [nervous].`;
+  return { culprit, system: SUSPECTS.map((_, i) => secrets[i] + rules) };
+}
+
+// ---------------------------------------------------------------- pixel portraits
+function drawPortrait(cv, look, blink) {
+  const g = cv.getContext("2d"), P = 8; g.clearRect(0, 0, 128, 128);
+  const px = (x, y, w, h, c) => { g.fillStyle = c; g.fillRect(x * P, y * P, w * P, h * P); };
+  px(0, 0, 16, 16, "#2a2236");                              // backdrop
+  px(3, 12, 10, 4, look.coat); px(7, 12, 2, 2, look.accent); // shoulders + pin
+  px(6, 10, 4, 2, look.skin);                               // neck
+  px(4, 3, 8, 8, look.skin);                                // face
+  px(4, 2, 8, 2, look.hair); px(3, 3, 1, 5, look.hair); px(12, 3, 1, 5, look.hair);
+  if (look.hat === "captain") { px(3, 1, 10, 2, "#1a1a2a"); px(2, 2, 12, 1, "#1a1a2a"); px(7, 1, 2, 1, look.accent); }
+  if (look.hat === "cap") { px(4, 1, 8, 2, "#5b4a2a"); px(10, 2, 4, 1, "#5b4a2a"); }
+  if (look.hat === "tiara") { px(5, 1, 6, 1, look.accent); px(7, 0, 2, 1, "#9fe3ff"); px(12, 4, 1, 5, look.hair); px(3, 4, 1, 6, look.hair); }
+  const eye = blink ? look.skin : "#1b1b1b";
+  px(5, 6, 2, 1, blink ? "#00000030" : "#fff"); px(9, 6, 2, 1, blink ? "#00000030" : "#fff");
+  px(6, 6, 1, 1, eye); px(10, 6, 1, 1, eye);
+  if (look.hat === "glasses") { g.strokeStyle = look.accent; g.lineWidth = 2; g.strokeRect(4.5 * P, 5.5 * P, 3 * P, 2 * P); g.strokeRect(8.5 * P, 5.5 * P, 3 * P, 2 * P); }
+  px(7, 8, 2, 1, "#00000025");                              // nose shadow
+  px(6, 9, 4, 1, "#8a4b4b");                                // mouth
+}
+
+// ---------------------------------------------------------------- state + UI
+const state = { game: buildCase(), selected: 0, qleft: 12, busy: new Set(), over: false,
+                hist: SUSPECTS.map(() => []), mood: SUSPECTS.map(() => 0), lanes: SUSPECTS.map(() => null) };
+const $ = (id) => document.getElementById(id);
+const cards = [];
+
+SUSPECTS.forEach((s, i) => {
+  const el = document.createElement("div");
+  el.className = "card";
+  el.innerHTML = `<canvas width="128" height="128"></canvas><div class="name">${s.name}</div><div class="role">${s.role}</div>
+    <div class="mood"><span>calm</span><div class="bar"><div class="fill"></div></div><span>nervous</span></div>
+    <div class="log"></div><div class="stat"></div>`;
+  el.onclick = () => select(i);
+  $("suspects").appendChild(el);
+  const cv = el.querySelector("canvas");
+  drawPortrait(cv, s.look, false);
+  cards.push({ el, cv, log: el.querySelector(".log"), fill: el.querySelector(".fill"), stat: el.querySelector(".stat") });
+  const b = document.createElement("button");
+  b.className = "red"; b.textContent = s.name.split(" ").slice(-1)[0];
+  b.onclick = () => accuse(i);
+  $("accuse").appendChild(b);
+});
+setInterval(() => { const i = Math.random() * 4 | 0; drawPortrait(cards[i].cv, SUSPECTS[i].look, true);
+  setTimeout(() => drawPortrait(cards[i].cv, SUSPECTS[i].look, false), 140); }, 900);
+QUICK.forEach(q => { const b = document.createElement("button"); b.textContent = q; b.onclick = () => { $("question").value = q; $("question").focus(); }; $("chips").appendChild(b); });
+
+function select(i) { state.selected = i; cards.forEach((c, j) => c.el.classList.toggle("selected", i === j));
+  $("question").placeholder = `Ask ${SUSPECTS[i].name}… (Enter)`; }
+select(0);
+
+function refreshButtons() {
+  const idle = state.busy.size === 0 && !state.over;
+  $("askOne").disabled = !idle || state.qleft < 1;
+  $("askAll").disabled = !idle || state.qleft < 4;
+  $("qleft").textContent = state.qleft;
+}
+function setMood(i, m) {
+  const lvl = { calm: 0, uneasy: 1, nervous: 2 }[m] ?? 0;
+  state.mood[i] = Math.max(0, Math.min(4, state.mood[i] + (lvl === 0 ? -1 : lvl)));
+  const f = cards[i].fill; f.style.width = (10 + state.mood[i] * 22.5) + "%";
+  f.style.background = ["#5cb85c", "#9acd32", "#e0c040", "#e08a30", "#d9534f"][state.mood[i]];
+  cards[i].el.classList.toggle("nervous", lvl === 2);
+}
+const esc = (t) => t.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const fmt = (t) => esc(t).replace(/\*([^*]+)\*/g, "<i>*$1*</i>");
+
+// ---------------------------------------------------------------- engine I/O
+async function stream(i, messages, onDelta) {
+  const t0 = performance.now(); let first = 0, n = 0, content = "", reasoning = 0, timings = null;
+  state.lanes[i] = { t0, n: 0, live: true };
+  const res = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "local", messages, stream: true, max_tokens: 400, temperature: 0.8, reasoning_effort: "low" }) });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  const rd = res.body.getReader(), dec = new TextDecoder(); let buf = "";
+  for (;;) {
+    const { value, done } = await rd.read(); if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let k;
+    while ((k = buf.indexOf("\n\n")) >= 0) {
+      const line = buf.slice(0, k).trim(); buf = buf.slice(k + 2);
+      if (!line.startsWith("data:")) continue;
+      const data = line.slice(5).trim(); if (data === "[DONE]") continue;
+      let j; try { j = JSON.parse(data); } catch { continue; }
+      if (j.timings) timings = j.timings;
+      const d = j.choices?.[0]?.delta || {};
+      if (d.reasoning_content) { reasoning += 1; n++; }
+      if (d.content) { if (!first) first = performance.now(); content += d.content; n++; }
+      state.lanes[i].n = n;
+      onDelta(content, reasoning);
+    }
+  }
+  state.lanes[i].live = false;
+  const secs = (performance.now() - t0) / 1000;
+  return { content, n, secs, ttft: first ? (first - t0) / 1000 : secs, timings };
+}
+
+function splitMood(t) {
+  const m = t.match(/\[(calm|uneasy|nervous)\]\s*$/i);
+  let body = m ? t.slice(0, m.index) : t.replace(/\s*\[[a-z]*$/i, "");
+  return { body: body.trim(), mood: m ? m[1].toLowerCase() : null };
+}
+
+async function ask(i, q) {
+  const c = cards[i];
+  const qEl = document.createElement("div"); qEl.className = "q"; qEl.textContent = "“" + q + "”";
+  const aEl = document.createElement("div"); aEl.className = "a"; aEl.innerHTML = `<span class="think">thinking…</span>`;
+  c.log.append(qEl, aEl); c.log.scrollTop = c.log.scrollHeight;
+  state.busy.add(i); c.el.classList.add("speaking"); refreshButtons();
+  state.hist[i].push({ role: "user", content: q });
+  try {
+    const r = await stream(i, [{ role: "system", content: state.game.system[i] }, ...state.hist[i]], (content, reasoning) => {
+      const { body } = splitMood(content);
+      aEl.innerHTML = body ? fmt(body) : `<span class="think">thinking… (${reasoning})</span>`;
+      c.log.scrollTop = c.log.scrollHeight;
+    });
+    const { body, mood } = splitMood(r.content);
+    aEl.innerHTML = fmt(body || "*stares at you in silence*");
+    state.hist[i].push({ role: "assistant", content: r.content });
+    if (mood) setMood(i, mood);
+    const tps = r.timings?.decode_tok_per_s ?? r.n / r.secs;
+    c.stat.textContent = `${r.n} tok · ${tps.toFixed(0)} tok/s · ${r.secs.toFixed(1)}s`;
+  } catch (e) {
+    state.hist[i].pop();
+    aEl.innerHTML = `<span style="color:var(--red)">${esc(String(e.message || e))}</span>`;
+    state.qleft++; // refund
+  } finally {
+    state.busy.delete(i); c.el.classList.remove("speaking"); refreshButtons();
+  }
+}
+
+function askSelected() {
+  const q = $("question").value.trim(); if (!q || state.qleft < 1 || state.busy.size) return;
+  state.qleft--; $("question").value = ""; ask(state.selected, q);
+}
+function askEveryone() {
+  const q = $("question").value.trim(); if (!q || state.qleft < 4 || state.busy.size) return;
+  state.qleft -= 4; $("question").value = "";
+  SUSPECTS.forEach((_, i) => ask(i, q));   // four concurrent sessions → batched on the GPU
+}
+$("askOne").onclick = askSelected;
+$("askAll").onclick = askEveryone;
+$("question").addEventListener("keydown", e => { if (e.key === "Enter") (e.shiftKey ? askEveryone : askSelected)(); });
+$("newGame").onclick = () => { if (confirm("Abandon this case and start a new one?")) location.reload(); };
+
+// engine panel: live lanes + aggregate throughput
+setInterval(() => {
+  let agg = 0, live = 0;
+  const rows = SUSPECTS.map((s, i) => {
+    const L = state.lanes[i];
+    const on = L && L.live; if (on) { live++; agg += L.n / ((performance.now() - L.t0) / 1000); }
+    return `<div class="lane"><span class="${on ? "on" : ""}">${on ? "●" : "○"} slot ${i + 1} · ${s.name.split(" ").slice(-1)[0]}</span><span>${L ? L.n + " tok" : "—"}</span></div>`;
+  });
+  $("engine").innerHTML = rows.join("") + `<div class="lane" style="margin-top:6px"><span>concurrent streams</span><b>${live}</b></div>` +
+    `<div class="lane"><span>aggregate</span><b>${live ? agg.toFixed(0) + " tok/s" : "idle"}</b></div>`;
+}, 250);
+
+fetch("/v1/models").then(r => r.json()).then(j => $("model").textContent = j.data?.[0]?.id ?? "?")
+  .catch(() => $("model").textContent = "offline");
+refreshButtons();
+
+// ---------------------------------------------------------------- accusation
+async function accuse(i) {
+  if (state.over || state.busy.size) return;
+  if (!confirm(`Accuse ${SUSPECTS[i].name}? This ends the case.`)) return;
+  state.over = true; refreshButtons();
+  const c = state.game.culprit, C = SUSPECTS[c], right = i === c;
+  $("verdictTitle").textContent = right ? "Case closed — you got them!" : `Wrong! ${SUSPECTS[i].name} was innocent.`;
+  $("verdictText").innerHTML = `<i>${C.name} is being led away…</i>`;
+  $("overlay").style.display = "flex";
+  const prompt = right
+    ? "The detective has correctly accused you of stealing the Tidewatch. Break down and confess dramatically: say why you did it and where you hid it. 2-4 sentences."
+    : `The detective has wrongly accused ${SUSPECTS[i].name}. Now that you're safe, privately and smugly reveal to the reader that you took the Tidewatch, how, and where it is hidden. 2-4 sentences.`;
+  try {
+    const r = await stream(c, [{ role: "system", content: state.game.system[c] }, ...state.hist[c], { role: "user", content: prompt }],
+      (content) => { $("verdictText").innerHTML = `<b>${C.name}:</b> ` + fmt(splitMood(content).body); });
+    $("verdictText").innerHTML = `<b>${C.name}:</b> ` + fmt(splitMood(r.content).body) +
+      `<p style="color:var(--dim)">The culprit was ${C.name}. Tell: ${C.tell.replace(/^you/, "they").replace(/your/g, "their")}.</p>`;
+  } catch (e) { $("verdictText").textContent = `The culprit was ${C.name}.`; }
+}
+
+// ---------------------------------------------------------------- ambience
+(() => { const cv = $("rain"), g = cv.getContext("2d"); let W, H; const drops = [];
+  const size = () => { W = cv.width = innerWidth; H = cv.height = innerHeight; }; size(); addEventListener("resize", size);
+  for (let i = 0; i < 140; i++) drops.push({ x: Math.random() * 2000, y: Math.random() * 1200, v: 6 + Math.random() * 6 });
+  let flash = 0;
+  (function tick() { g.clearRect(0, 0, W, H);
+    if (Math.random() < 0.002) flash = 1;
+    if (flash > 0) { g.fillStyle = `rgba(200,200,255,${flash * 0.15})`; g.fillRect(0, 0, W, H); flash -= 0.05; }
+    g.strokeStyle = "rgba(160,170,210,.5)"; g.beginPath();
+    for (const d of drops) { g.moveTo(d.x, d.y); g.lineTo(d.x - 2, d.y + 10); d.y += d.v; d.x -= 0.6; if (d.y > H) { d.y = -10; d.x = Math.random() * (W + 200); } }
+    g.stroke(); requestAnimationFrame(tick); })();
+})();
+</script>
+</body>
+</html>
