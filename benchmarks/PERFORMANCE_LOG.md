@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-20 | `v0.1.26` (NemoChonk unique-expert grouped decode MoE) | `6f7b427` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians; B=1 path unchanged)* | **122.7 agg** *(C4 92.3, C2 71.9, C1 47.5; custom C10 **140.2**)* | — | — | — |
 | 2026-12-20 | `v0.1.25` (NemoChonk 10 tiered slots + decode/prefill speedups) | `e5eb9ac` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians)* | **115.8 agg** *(C4 91.5, C2 72.1, C1 48.0; custom C10 **131.4**)* | — | — | — |
 | 2026-12-17 | `v0.1.19` (4-bit NF4 PLE Engram default + DFlash2 `trim_thresh=0.50` + opt-in Hadamard 4-bit QSA KV) | `WIP` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **133.9 code (peak 148.0) / 84.6 prose / 198.3 struct (peak 206.0)** *(SparkModelBench **71.4**, **10/12** Quality, **20.0/20** Fidelity, `24/24` Needles, `0.92700` NLL, 15/15 gates)* | **225.7 agg** *(peak 251.3; C4 144.6, staggered C4 **28.61 s**)* | — | — | **0.02 s** *(32K cold **6,131** / replay 1.37M; 262K cold **6,109** / replay **4.49M**)* |
 | 2026-12-15 | `v0.1.15` (Dual NVFP4/FP8 Dense & HC + Fused HC-Inject+RMSNorm + 16K Prefill + CUDA-Graphed Batched DFlash2) | `0a3fb6d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **125.3 code (peak 146.4) / 82.1 prose / 152.4 struct (peak 211.6)** *(SparkModelBench **69.4**, #16, **10/12** Quality, 15/15 gates)* | **222.9 agg** *(peak 234.4; C4 **187.6**, C2 122.6)* | — | — | **0.03 s** *(32K cold **5,165** / replay 1.31M; 262K **4.95M**)* |
@@ -21,6 +22,16 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-20` — `v0.1.26` (commit `6f7b427`, NemoChonk unique-expert grouped decode MoE)
+
+### What Changed
+- **GPU expert bucketing + unique-expert SIMT decode kernels (`T >= 6`):** parallel warp-scan prefix sum in `nemo_moe_bucket_experts_kernel`; w1 re-tuned to `block=128`, `launch_bounds(128,7)`; new unique w2 kernel with chunk-2 SMEM, 4 CTAs/SM and swizzled 16 KB `h` singleton fast path. Each active expert's master MXFP4 weights stream once for all routed tokens (7.5–10% byte reduction at B=8–10).
+- **Tensor-core grouped MXFP4 prototype evaluated and pruned:** `mma.sync` BF16-expanded and `kind::mxf8f6f4` (`sm_121a`) packed microkernels reached `0.581 ms` best-case vs `0.56 ms` tuned SIMT w2; M=1–2 per expert wastes 87–94% of the M=16 tile and row-major weights need a full checkpoint repack to coalesce.
+- **MTP-2 retained:** isolated B=1 512-token decode (`NEMO_NO_SUFFIX=1`) measured MTP-2 **63.6 tok/s** vs MTP-3 **50.1 tok/s**.
+- **SparkModelBench concurrency (3 rounds, `--portable`):** C1 47.55, C2 71.92, C4 92.30, **C8 122.70 tok/s** (+5.9% vs v0.1.25); custom 10-stream wall run **C10 140.2 tok/s** (+6.7%). B8 client wall `16.41→15.45 s`, B10 `19.48→18.25 s`.
 
 ---
 
