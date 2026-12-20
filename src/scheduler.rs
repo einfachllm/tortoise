@@ -55,8 +55,27 @@ fn needed_context_tokens(base_prompt_tokens: usize, max_output_tokens: usize) ->
         .saturating_add(64)
 }
 
-fn slot_max_output_tokens(requested: usize, slot_max_ctx: usize, prompt_tokens: usize) -> usize {
-    requested.min(slot_max_ctx.saturating_sub(prompt_tokens))
+fn target_context_tokens(
+    base_prompt_tokens: usize,
+    max_output_tokens: usize,
+    max_context: usize,
+) -> usize {
+    base_prompt_tokens
+        .saturating_add(max_output_tokens)
+        .saturating_add(1)
+        .min(max_context)
+}
+
+fn slot_max_output_tokens(
+    requested: usize,
+    slot_max_ctx: usize,
+    prompt_tokens: usize,
+    store: bool,
+) -> usize {
+    let room = slot_max_ctx.saturating_sub(prompt_tokens);
+    // Stored responses append the final turned token plus `<|im_end|>`; keep room for the terminator.
+    let room = if store { room.saturating_sub(1) } else { room };
+    requested.min(room)
 }
 
 fn is_eos_token(token: i32, ignore_eos: bool) -> bool {
@@ -667,6 +686,16 @@ pub fn spawn_scheduler(
                     if !slots.iter().any(|s| !s.busy && s.cache.max_ctx() >= needed_ctx) {
                         break;
                     }
+                    let target_ctx = if front.prompt_logprobs_tx.is_some() {
+                        needed_ctx
+                    } else {
+                        target_context_tokens(base_prompt_len, front.max_output_tokens, max_context)
+                    };
+                    let selection_ctx = if slots.iter().any(|s| !s.busy && s.cache.max_ctx() >= target_ctx) {
+                        target_ctx
+                    } else {
+                        needed_ctx
+                    };
                     let mut job = pending.pop_front().unwrap();
                     queued_bg.fetch_sub(1, Ordering::AcqRel);
                     if job.prompt_logprobs_tx.is_none() && job.token_tx.is_closed() {
@@ -679,7 +708,7 @@ pub fn spawn_scheduler(
                         slots
                             .iter()
                             .enumerate()
-                            .find(|(_, s)| !s.busy && s.cache.max_ctx() >= needed_ctx && s.resident_resp_id.as_deref() == Some(prev_id.as_str()))
+                            .find(|(_, s)| !s.busy && s.cache.max_ctx() >= selection_ctx && s.resident_resp_id.as_deref() == Some(prev_id.as_str()))
                             .map(|(i, _)| i)
                     } else {
                         None
@@ -689,7 +718,7 @@ pub fn spawn_scheduler(
                         slots
                             .iter()
                             .enumerate()
-                            .filter(|(_, s)| !s.busy && s.cache.max_ctx() >= needed_ctx)
+                            .filter(|(_, s)| !s.busy && s.cache.max_ctx() >= selection_ctx)
                             .min_by_key(|(_, s)| (s.cache.max_ctx(), s.last_used))
                             .map(|(i, _)| i)
                             .unwrap()
@@ -705,11 +734,13 @@ pub fn spawn_scheduler(
                             job.max_output_tokens,
                             slots[chosen_slot].cache.max_ctx(),
                             base_prompt_len,
+                            job.store,
                         );
                         if clamped == 0 {
                             let _ = job.token_tx.send(JobEvent::Error(format!(
-                                "context_length_exceeded: prompt ({} tokens) fills the context window",
-                                base_prompt_len
+                                "context_length_exceeded: prompt ({} tokens) leaves no room for output in slot context {}",
+                                base_prompt_len,
+                                slots[chosen_slot].cache.max_ctx()
                             )));
                             continue;
                         }
@@ -746,7 +777,16 @@ pub fn spawn_scheduler(
                     let mut prefix_matched = 0usize;
                     let cache_ready = if let Some(ref prev_id) = job.previous_response_id {
                         if slot.resident_resp_id.as_deref() == Some(prev_id.as_str()) {
+                            // Finalized store tokens (last token + `<|im_end|>`) are only ingested into
+                            // the target cache, so reuse the resident target cache but skip stale draft caches.
+                            use_dflash = false;
                             use_mtp = false;
+                            if let Some(ref mut dc) = slot.df_cache {
+                                dc.reset();
+                            }
+                            if let Some(ref mut mc) = slot.mtp_cache {
+                                mc.reset();
+                            }
                             Ok(())
                         } else {
                             use_dflash = false;
@@ -2255,9 +2295,14 @@ mod tests {
     fn context_reservation_includes_cached_prefix_and_slot_clamp() {
         assert_eq!(needed_context_tokens(1000, 4096), 1000 + 4096 + 64);
         assert_eq!(needed_context_tokens(1000, 100_000), 1000 + 8192 + 64);
-        assert_eq!(slot_max_output_tokens(4096, 32_768, 30_000), 2768);
-        assert_eq!(slot_max_output_tokens(4096, 32_768, 28_000), 4096);
-        assert_eq!(slot_max_output_tokens(4096, 32_768, 32_768), 0);
+        assert_eq!(target_context_tokens(1000, 50_000, 270_336), 51_001);
+        assert_eq!(target_context_tokens(1000, 500_000, 270_336), 270_336);
+        assert_eq!(slot_max_output_tokens(4096, 32_768, 30_000, true), 2767);
+        assert_eq!(slot_max_output_tokens(4096, 32_768, 28_000, true), 4096);
+        assert_eq!(slot_max_output_tokens(4096, 32_768, 30_000, false), 2768);
+        assert_eq!(slot_max_output_tokens(4096, 32_768, 32_768, true), 0);
+        assert_eq!(slot_max_output_tokens(4096, 32_768, 32_767, true), 0);
+        assert_eq!(slot_max_output_tokens(4096, 32_768, 32_767, false), 1);
     }
 
     #[test]
