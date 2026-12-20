@@ -82,6 +82,9 @@ pub struct RunArgs {
     /// Disable system-prompt & multi-turn prefix caching
     #[arg(long)]
     pub no_prefix_cache: bool,
+    /// NemoChonk: maximum number of tokens cached per prefix snapshot (0 = unlimited)
+    #[arg(long)]
+    pub prefix_max_tokens: Option<usize>,
     /// Never ask interactive questions (auto-download if missing)
     #[arg(long)]
     pub no_prompt: bool,
@@ -197,6 +200,9 @@ pub struct ConfigArgs {
     /// Save prefix caching on/off (true/false)
     #[arg(long)]
     pub prefix_cache: Option<bool>,
+    /// NemoChonk: save maximum tokens cached per prefix snapshot (0 = unlimited)
+    #[arg(long)]
+    pub prefix_max_tokens: Option<usize>,
     /// Save speculative decoding: auto (recommended), mtp, suffix (CPU suffix drafting only), or off
     #[arg(long, value_parser = ["auto", "mtp", "suffix", "off"])]
     pub speculative: Option<String>,
@@ -378,6 +384,9 @@ pub struct ModelProfile {
     pub max_slots: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix_cache: Option<bool>,
+    /// NemoChonk: max tokens per cached prefix snapshot (0/None = unlimited).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_max_tokens: Option<usize>,
     /// `auto` (recommended drafter / MTP for the model), `mtp`, or `off`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speculative: Option<String>,
@@ -408,9 +417,10 @@ pub struct ModelProfile {
 }
 
 /// Every setting key a profile can hold (the named fields of [`ModelProfile`]).
-pub const PROFILE_KEYS: [&str; 12] = [
-    "max_context", "max_slots", "prefix_cache", "speculative", "mtp_depth", "max_tokens",
-    "temperature", "top_p", "top_k", "reasoning_effort", "draft_block", "expert_cache_gb",
+pub const PROFILE_KEYS: [&str; 13] = [
+    "max_context", "max_slots", "prefix_cache", "prefix_max_tokens", "speculative", "mtp_depth",
+    "max_tokens", "temperature", "top_p", "top_k", "reasoning_effort", "draft_block",
+    "expert_cache_gb",
 ];
 
 /// Closest known name within a small edit distance, for "did you mean" hints.
@@ -462,6 +472,7 @@ impl ModelProfile {
             max_context: self.max_context.or(fallback.max_context),
             max_slots: self.max_slots.or(fallback.max_slots),
             prefix_cache: self.prefix_cache.or(fallback.prefix_cache),
+            prefix_max_tokens: self.prefix_max_tokens.or(fallback.prefix_max_tokens),
             speculative: self.speculative.clone().or_else(|| fallback.speculative.clone()),
             mtp_depth: self.mtp_depth.or(fallback.mtp_depth),
             max_tokens: self.max_tokens.or(fallback.max_tokens),
@@ -497,6 +508,7 @@ impl ModelProfile {
             max_context: num("MAX_CONTEXT"),
             max_slots: num("MAX_SLOTS"),
             prefix_cache: env("TORTOISE_PREFIX_CACHE").map(|v| v != "0" && !v.eq_ignore_ascii_case("false")),
+            prefix_max_tokens: num("TORTOISE_PREFIX_MAX_TOKENS"),
             // MTP=0 has always meant "no drafter, no MTP" with suffix drafting still on
             // (unlike `--mtp 0` / `speculative: off`, which turn all speculation off)
             speculative: mtp.map(|k| if k == 0 { "suffix" } else { "mtp" }.to_string()),
@@ -507,6 +519,12 @@ impl ModelProfile {
             expert_cache_gb: env("EXPERT_CACHE_GB").and_then(|v| v.parse::<f64>().ok()),
             ..Default::default()
         };
+        if model_id != "nemochonk" && p.prefix_max_tokens.is_some() {
+            notes.push(format!(
+                "ignoring TORTOISE_PREFIX_MAX_TOKENS for {model_id} (NemoChonk only)"
+            ));
+            p.prefix_max_tokens = None;
+        }
         if model_id == "muse" {
             match mtp {
                 Some(0) => p.speculative = Some("off".to_string()), // no drafter
@@ -539,6 +557,14 @@ impl ModelProfile {
                 if set {
                     bail!("`{name}` only applies to muse, not {model_id}");
                 }
+            }
+        }
+        if model_id != "nemochonk" && self.prefix_max_tokens.is_some() {
+            bail!("`prefix_max_tokens` only applies to nemochonk, not {model_id}");
+        }
+        if let Some(n) = self.prefix_max_tokens {
+            if n != 0 && n < 64 {
+                bail!("prefix_max_tokens must be 0 (unlimited) or at least 64 (got {n})");
             }
         }
         if let Some(c) = self.max_context {
@@ -664,6 +690,7 @@ impl Overrides {
                 max_context: ra.max_context,
                 max_slots: ra.max_slots,
                 prefix_cache: ra.no_prefix_cache.then_some(false),
+                prefix_max_tokens: ra.prefix_max_tokens,
                 speculative: ra.mtp.map(|k| if k == 0 { "off" } else { "mtp" }.to_string()),
                 mtp_depth: ra.mtp.filter(|&k| k > 0).map(|k| k.min(3)),
                 max_tokens: ra.max_tokens,
@@ -954,6 +981,11 @@ fn profile_summary(model_id: &str, p: &ModelProfile) -> String {
     }
     if let Some(pc) = p.prefix_cache {
         parts.push(if pc { "prefix cache on" } else { "prefix cache off" }.to_string());
+    }
+    if let Some(n) = p.prefix_max_tokens {
+        if n > 0 {
+            parts.push(format!("prefix max {n} tok"));
+        }
     }
     parts.push(spec_label_for(model_id, p.speculative.as_deref(), p.mtp_depth));
     if let Some(m) = p.max_tokens {
@@ -1640,6 +1672,7 @@ pub fn build_serve_args_for_dir(
         draft_block: p.draft_block,
         api_key: env_opt("TORTOISE_API_KEY"),
         prefix_cache: p.prefix_cache,
+        prefix_max_tokens: p.prefix_max_tokens,
     })
 }
 
@@ -1921,6 +1954,7 @@ fn profile_rows(p: &ModelProfile) -> Vec<(&'static str, &'static str, Option<Str
         ("max_context", "MAX_CONTEXT", s(p.max_context.map(|v| v.to_string()))),
         ("max_slots", "MAX_SLOTS", s(p.max_slots.map(|v| v.to_string()))),
         ("prefix_cache", "TORTOISE_PREFIX_CACHE", s(p.prefix_cache.map(|v| v.to_string()))),
+        ("prefix_max_tokens", "TORTOISE_PREFIX_MAX_TOKENS", s(p.prefix_max_tokens.map(|v| v.to_string()))),
         ("speculative", "MTP", p.speculative.clone()),
         ("mtp_depth", "MTP", s(p.mtp_depth.map(|v| v.to_string()))),
         ("max_tokens", "MAX_TOKENS", s(p.max_tokens.map(|v| v.to_string()))),
@@ -1978,6 +2012,7 @@ pub fn run_config_cmd(args: ConfigArgs) -> Result<()> {
         max_context: args.max_context,
         max_slots: args.max_slots,
         prefix_cache: args.prefix_cache,
+        prefix_max_tokens: args.prefix_max_tokens,
         speculative: args.speculative.clone(),
         mtp_depth: args.mtp_depth,
         max_tokens: args.max_tokens,
@@ -3170,4 +3205,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn prefix_max_tokens_validation_and_profile_roundtrip() {
+        let p = ModelProfile { prefix_max_tokens: Some(12_000), ..Default::default() };
+        assert!(p.validate("nemochonk").is_ok());
+        assert!(p.validate("muse").is_err());
+        assert!(ModelProfile { prefix_max_tokens: Some(0), ..Default::default() }.validate("nemochonk").is_ok());
+        assert!(ModelProfile { prefix_max_tokens: Some(32), ..Default::default() }.validate("nemochonk").is_err());
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains("\"prefix_max_tokens\":12000"));
+        let back: ModelProfile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.prefix_max_tokens, Some(12_000));
+    }
+
 }

@@ -153,6 +153,9 @@ pub struct ServeArgs {
     /// Prefix caching resolved by the launcher (flag > env > profile); overrides TORTOISE_PREFIX_CACHE.
     #[arg(skip)]
     pub prefix_cache: Option<bool>,
+    /// NemoChonk: maximum tokens cached per prefix snapshot (0 = unlimited; default: unlimited).
+    #[arg(long)]
+    pub prefix_max_tokens: Option<usize>,
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -287,6 +290,11 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         // already resolved by the launcher (flag > env > profile), so it wins over the env var
         crate::gen_defaults::set_prefix_cache(pc);
     }
+    let prefix_max_tokens = args.prefix_max_tokens.or_else(|| {
+        std::env::var("TORTOISE_PREFIX_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    });
     crate::gen_defaults::init(args.temperature, args.top_p, args.default_max_tokens);
     info!(
         "Generation defaults: temperature={:.2}, top_p={:.2}, max_tokens={}",
@@ -483,6 +491,11 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             num_slots,
             max_ctx,
         );
+        if let Some(n) = prefix_max_tokens {
+            if n != 0 && n < 64 {
+                anyhow::bail!("prefix_max_tokens must be 0 (unlimited) or at least 64 (got {n})");
+            }
+        }
         let job_tx = crate::nemochonk_api::spawn_nemo_scheduler(
             model,
             cublas,
@@ -490,6 +503,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             ws,
             num_slots,
             nemo_mtp_k,
+            prefix_max_tokens,
             telemetry.clone(),
         )?;
         let state = Arc::new(crate::nemochonk_api::NemoAppState {

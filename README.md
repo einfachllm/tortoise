@@ -149,7 +149,7 @@ curl http://localhost:8089/v1/decisions \
 | `tortoise` | Guided launcher (press **Enter** on returning runs to start your last model) |
 | `tortoise qwen4` | Start `Qwen4-35B-A3B` with its saved settings (downloads first if missing; one-off flags: `--max-context`, `--max-slots`, `--mtp`, `--max-tokens`, `--temperature`, `--top-p`, `--no-prefix-cache`) |
 | `tortoise flash-next` | Start `Qwen3.8-Flash-Next` |
-| `tortoise nemochonk` | Start `NemoChonk-Nano-95B` (Mistral 5 Preview, MXFP4 + Hybrid Suffix/MTP-2, **10 tiered slots: 4×1M + 6×256K** default, up to 12) |
+| `tortoise nemochonk` | Start `NemoChonk-Nano-95B` (Mistral 5 Preview, MXFP4 + Hybrid Suffix/MTP-2, **10 tiered slots: 4×1M + 6×256K** default, up to 12; `--prefix-max-tokens 12000` caps cached prefix snapshots) |
 | `tortoise muse` | Start Meta `Muse-Glimmer-1.5-30B` (dense NVFP4 with reasoning + DFlash2 block-16 drafter, **131K × 8 slots** default, up to **16 slots**; also `--reasoning-effort`, `--top-k`, `--draft-block`) |
 | `tortoise decision` | Start `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (`/v1/systemone` & `/v1/decisions`) |
 | `tortoise models` | List supported models, sizes, and local download status |
@@ -170,7 +170,7 @@ Each model keeps its own settings under `"models"`. Only what you change is save
 ```json
 "models": {
   "muse":      { "temperature": 1.0, "reasoning_effort": "high" },
-  "nemochonk": { "max_context": 524288 }
+  "nemochonk": { "max_context": 524288, "prefix_max_tokens": 12000 }
 }
 ```
 
@@ -215,7 +215,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Df
 TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise qwen4 --host 127.0.0.1 --port 8089
 ```
 
-Environment variables are also supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_API_KEY` (optional Bearer auth for all routes except `/health`, or `--api-key`), `TORTOISE_MAX_QUEUE` (max queued Qwen4 requests before `429`, default `64`), `TORTOISE_CUDA_CHECK=1` (sync-on-check CUDA debug mode), `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`, `MUSE_MIXED_CHUNK` (prompt chunk processed together with the other sessions' decoding, default `1024`; `0` = off). They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
+Environment variables are also supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_PREFIX_MAX_TOKENS` (NemoChonk: max tokens per cached prefix snapshot, `0` = unlimited; min `64`), `TORTOISE_API_KEY` (optional Bearer auth for all routes except `/health`, or `--api-key`), `TORTOISE_MAX_QUEUE` (max queued Qwen4 requests before `429`, default `64`), `TORTOISE_CUDA_CHECK=1` (sync-on-check CUDA debug mode), `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`, `MUSE_MIXED_CHUNK` (prompt chunk processed together with the other sessions' decoding, default `1024`; `0` = off). They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
 
 </details>
 
