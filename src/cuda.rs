@@ -667,6 +667,13 @@ extern "C" {
         accum_f32_scratch: *mut f32,
         t: i32, topk: i32, n: i32,
     );
+    pub fn launch_nemo_mxfp4_moe_w2_unique_k4096(
+        h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        expert_counts: *const i32, expert_offsets: *const i32, sorted_ts: *const i32,
+        w2_fp4: *const u8, w2_scale: *const u8, out_latent: *mut c_void,
+        accum_f32_scratch: *mut f32,
+        t: i32, topk: i32, n: i32,
+    );
     pub fn launch_nemo_mxfp4_moe_batched_prefill(
         x_latent: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
         w1_fp4: *const u8, w1_scale: *const u8,

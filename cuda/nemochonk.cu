@@ -74,6 +74,31 @@ __device__ __forceinline__ float nemo_dot_mxfp4_block32(
 }
 
 // Fast MXFP4 dot product against FP32 shared-memory vector x32 (32 floats = 8 float4)
+__device__ __forceinline__ float nemo_dot_mxfp4_block32_swz(
+    const uint4 w16, const uint4* __restrict__ block4, int b, uint8_t e8m0
+) {
+    float sc = decode_ue8m0(e8m0);
+    if (sc == 0.0f) return 0.0f;
+    const uint32_t wwords[4] = { w16.x, w16.y, w16.z, w16.w };
+    int s = (b >> 1) & 3;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t ww = wwords[g];
+        int sg = (g + s) & 3;
+        uint4 xv = block4[sg];
+        const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = nemo_fp4x2_to_float2((uint8_t)(ww >> (j * 8)));
+            float2 xf = __bfloat1622float2(xb[j]);
+            sum = fmaf(xf.x, wf.x, sum);
+            sum = fmaf(xf.y, wf.y, sum);
+        }
+    }
+    return sum * sc;
+}
+
 __device__ __forceinline__ float nemo_dot_mxfp4_block32_f32(
     const uint4 w16,
     const float* __restrict__ x32,
@@ -778,7 +803,7 @@ __global__ void nemo_mxfp4_moe_w2_accum_kernel(
 // 4a2. Grouped MXFP4 MoE (prefill 24..128 tokens): expert-bucket grouped decode
 // kernels so each active expert's w1/w2 weights stream once for all its tokens.
 // ============================================================================
-__global__ void __launch_bounds__(256, 2) nemo_mxfp4_moe_w1_relu2_grouped_k768_kernel(
+__global__ void __launch_bounds__(128, 7) nemo_mxfp4_moe_w1_relu2_grouped_k768_kernel(
     const __nv_bfloat16* __restrict__ x_latent,
     const int32_t* __restrict__ topk_ids,
     const int32_t* __restrict__ expert_counts,
@@ -803,7 +828,7 @@ __global__ void __launch_bounds__(256, 2) nemo_mxfp4_moe_w1_relu2_grouped_k768_k
     int tid = threadIdx.x;
     int sub_id = tid >> 3;
     int slane = tid & 7;
-    int n = blockIdx.x * 32 + sub_id;
+    int n = blockIdx.x * 16 + sub_id;
 
     __shared__ __align__(16) __nv_bfloat16 s_x[4][768];
     __shared__ int32_t s_ts[4];
@@ -823,17 +848,15 @@ __global__ void __launch_bounds__(256, 2) nemo_mxfp4_moe_w1_relu2_grouped_k768_k
         if (n < N) {
             const uint4* w_row4 = reinterpret_cast<const uint4*>(w1_fp4 + ((int64_t)e * N + n) * 384);
             const uint8_t* s_row = w1_scale + ((int64_t)e * N + n) * 24;
-            uint4 w16[3]; uint8_t sc[3];
-            #pragma unroll
-            for (int i = 0; i < 3; ++i) { int b = slane + i * 8; w16[i] = __ldg(&w_row4[b]); sc[i] = __ldg(&s_row[b]); }
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             #pragma unroll
             for (int i = 0; i < 3; ++i) {
                 int b = slane + i * 8; int off = b << 5;
-                a0 += nemo_dot_mxfp4_block32(w16[i], s_x[0] + off, sc[i]);
-                if (m_cur > 1) a1 += nemo_dot_mxfp4_block32(w16[i], s_x[1] + off, sc[i]);
-                if (m_cur > 2) a2 += nemo_dot_mxfp4_block32(w16[i], s_x[2] + off, sc[i]);
-                if (m_cur > 3) a3 += nemo_dot_mxfp4_block32(w16[i], s_x[3] + off, sc[i]);
+                uint4 w = __ldg(&w_row4[b]); uint8_t sc = __ldg(&s_row[b]);
+                a0 += nemo_dot_mxfp4_block32(w, s_x[0] + off, sc);
+                if (m_cur > 1) a1 += nemo_dot_mxfp4_block32(w, s_x[1] + off, sc);
+                if (m_cur > 2) a2 += nemo_dot_mxfp4_block32(w, s_x[2] + off, sc);
+                if (m_cur > 3) a3 += nemo_dot_mxfp4_block32(w, s_x[3] + off, sc);
             }
             a0 += __shfl_xor_sync(0xffffffffu, a0, 4); a0 += __shfl_xor_sync(0xffffffffu, a0, 2); a0 += __shfl_xor_sync(0xffffffffu, a0, 1);
             if (m_cur > 1) { a1 += __shfl_xor_sync(0xffffffffu, a1, 4); a1 += __shfl_xor_sync(0xffffffffu, a1, 2); a1 += __shfl_xor_sync(0xffffffffu, a1, 1); }
@@ -849,7 +872,6 @@ __global__ void __launch_bounds__(256, 2) nemo_mxfp4_moe_w1_relu2_grouped_k768_k
         if (base + 4 < cnt) __syncthreads();
     }
 }
-
 __global__ void __launch_bounds__(512, 1) nemo_mxfp4_moe_w2_grouped_k4096_kernel(
     const __nv_bfloat16* __restrict__ h_mid,
     const int32_t* __restrict__ topk_ids,
@@ -922,6 +944,101 @@ __global__ void __launch_bounds__(512, 1) nemo_mxfp4_moe_w2_grouped_k4096_kernel
     }
 }
 
+// Unique-expert w2 decode kernel (chunk 2 tokens, swizzled 16 KB SMEM for cnt==1):
+// 8 output rows/CTA, 4 CTAs/SM (32 warps), reads each active expert's w2 once.
+__global__ void __launch_bounds__(256, 4) nemo_mxfp4_moe_w2_unique_k4096_kernel(
+    const __nv_bfloat16* __restrict__ h_mid,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ expert_counts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ sorted_ts,
+    const uint8_t* __restrict__ w2_fp4,
+    const uint8_t* __restrict__ w2_scale,
+    float* __restrict__ accum_f32,
+    int T, int TOPK, int N
+) {
+    int sort_idx = blockIdx.y;
+    int total_slots = T * TOPK;
+    if (sort_idx >= total_slots) return;
+    int ts0 = sorted_ts[sort_idx];
+    int e = topk_ids[ts0];
+    if (e < 0) return;
+    int start = expert_offsets[e];
+    if (sort_idx != start) return;
+    int cnt = expert_counts[e];
+    if (cnt <= 0) return;
+
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int n = blockIdx.x * 8 + wid;
+    __shared__ __align__(16) __nv_bfloat16 s_h[2][4096];
+    __shared__ float s_rw[2];
+
+    if (cnt == 1) {
+        const uint4* h4 = reinterpret_cast<const uint4*>(h_mid + (int64_t)ts0 * 4096);
+        uint4* sh4 = reinterpret_cast<uint4*>(s_h[0]);
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            int idx = tid + g * 256;
+            int b = idx >> 2;
+            int c = idx & 3;
+            int sw = (c + (b >> 1)) & 3;
+            sh4[(b << 2) + sw] = __ldg(&h4[idx]);
+        }
+        __syncthreads();
+        if (n >= N) return;
+        const uint4* w_row4 = reinterpret_cast<const uint4*>(w2_fp4 + ((int64_t)e * N + n) * 2048);
+        const uint8_t* s_row = w2_scale + ((int64_t)e * N + n) * 128;
+        uint4 w16[4]; uint8_t sc[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { int b = lane + i * 32; w16[i] = __ldg(&w_row4[b]); sc[i] = __ldg(&s_row[b]); }
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int b = lane + i * 32;
+            acc += nemo_dot_mxfp4_block32_swz(w16[i], sh4 + (b << 2), b, sc[i]);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) atomicAdd(&accum_f32[(int64_t)(ts0 / TOPK) * N + n], topk_weights[ts0] * acc);
+    } else {
+        for (int base = 0; base < cnt; base += 2) {
+            int m_cur = cnt - base;
+            if (m_cur > 2) m_cur = 2;
+            if (tid < m_cur) s_rw[tid] = topk_weights[sorted_ts[start + base + tid]];
+            __syncthreads();
+            for (int m = 0; m < m_cur; ++m) {
+                int ts = sorted_ts[start + base + m];
+                const uint4* src = reinterpret_cast<const uint4*>(h_mid + (int64_t)ts * 4096);
+                uint4* dst = reinterpret_cast<uint4*>(s_h[m]);
+                dst[tid] = __ldg(&src[tid]);
+                dst[tid + 256] = __ldg(&src[tid + 256]);
+            }
+            __syncthreads();
+            if (n < N) {
+                const uint4* w_row4 = reinterpret_cast<const uint4*>(w2_fp4 + ((int64_t)e * N + n) * 2048);
+                const uint8_t* s_row = w2_scale + ((int64_t)e * N + n) * 128;
+                float a0 = 0.0f, a1 = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int b = lane + i * 32; int off = b << 5;
+                    uint4 w = __ldg(&w_row4[b]); uint8_t sc = __ldg(&s_row[b]);
+                    a0 += nemo_dot_mxfp4_block32(w, s_h[0] + off, sc);
+                    if (m_cur > 1) a1 += nemo_dot_mxfp4_block32(w, s_h[1] + off, sc);
+                }
+                a0 = warp_reduce_sum(a0);
+                if (lane == 0) atomicAdd(&accum_f32[(int64_t)(sorted_ts[start + base] / TOPK) * N + n], s_rw[0] * a0);
+                if (m_cur > 1) {
+                    a1 = warp_reduce_sum(a1);
+                    if (lane == 0) atomicAdd(&accum_f32[(int64_t)(sorted_ts[start + base + 1] / TOPK) * N + n], s_rw[1] * a1);
+                }
+            }
+            if (base + 2 < cnt) __syncthreads();
+        }
+    }
+}
+
 // ============================================================================
 // 4b. Batched Prefill MXFP4 MoE (T >= 8): GPU Expert Bucketing + M_tile=8 GEMM
 // ============================================================================
@@ -948,22 +1065,37 @@ __global__ void nemo_moe_bucket_experts_kernel(
     }
     __syncthreads();
 
-    // Exclusive prefix sum over E <= 512 (1 thread takes < 1 us on GPU)
-    if (tid == 0) {
-        int sum = 0;
-        for (int e = 0; e < E; ++e) {
-            s_off[e] = sum;
-            s_cursor[e] = sum;
-            sum += s_cnt[e];
+    // Block-wide exclusive prefix sum over E <= 512.
+    __shared__ int32_t s_warp[16];
+    int lane = tid & 31, wid = tid >> 5;
+    int val = (tid < E) ? s_cnt[tid] : 0;
+    int scan = val;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int n = __shfl_up_sync(0xffffffffu, scan, off);
+        if (lane >= off) scan += n;
+    }
+    if (lane == 31) s_warp[wid] = scan;
+    __syncthreads();
+    if (wid == 0) {
+        int wv = (lane < 16) ? s_warp[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            int n = __shfl_up_sync(0xffffffffu, wv, off);
+            if (lane >= off) wv += n;
         }
-        expert_offsets[E] = sum;
+        if (lane < 16) s_warp[lane] = wv;
     }
     __syncthreads();
-
+    int exclusive = scan - val + ((wid > 0) ? s_warp[wid - 1] : 0);
     if (tid < E) {
-        expert_counts[tid] = s_cnt[tid];
-        expert_offsets[tid] = s_off[tid];
+        s_off[tid] = exclusive;
+        s_cursor[tid] = exclusive;
+        expert_counts[tid] = val;
+        expert_offsets[tid] = exclusive;
     }
+    if (tid == 0) expert_offsets[E] = s_warp[15];
+    __syncthreads();
 
     for (int i = tid; i < M_tot; i += blockDim.x) {
         int e = topk_ids[i];
@@ -3628,8 +3760,8 @@ void launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
     const uint8_t* w1_fp4, const uint8_t* w1_scale, void* h_mid,
     int T, int TOPK, int N, float clamp_scale
 ) {
-    dim3 grid((N + 31) / 32, T * TOPK);
-    nemo_mxfp4_moe_w1_relu2_grouped_k768_kernel<<<grid, 256, 0, tortoise_get_stream()>>>(
+    dim3 grid((N + 15) / 16, T * TOPK);
+    nemo_mxfp4_moe_w1_relu2_grouped_k768_kernel<<<grid, 128, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)x_latent, topk_ids, expert_counts, expert_offsets, sorted_ts,
         w1_fp4, w1_scale, (__nv_bfloat16*)h_mid, T, TOPK, N, clamp_scale, 1.0f / clamp_scale);
 }
@@ -3644,6 +3776,24 @@ void launch_nemo_mxfp4_moe_w2_grouped_k4096(
     cudaMemsetAsync(accum_f32_scratch, 0, (size_t)T * N * sizeof(float), st);
     dim3 grid((N + 15) / 16, T * TOPK);
     nemo_mxfp4_moe_w2_grouped_k4096_kernel<<<grid, 512, 0, st>>>(
+        (const __nv_bfloat16*)h_mid, topk_ids, topk_weights,
+        expert_counts, expert_offsets, sorted_ts,
+        w2_fp4, w2_scale, accum_f32_scratch, T, TOPK, N);
+    int tot = T * N;
+    nemo_f32_to_bf16_kernel<<<(tot + 255) / 256, 256, 0, st>>>(
+        accum_f32_scratch, (__nv_bfloat16*)out_latent, tot);
+}
+
+void launch_nemo_mxfp4_moe_w2_unique_k4096(
+    const void* h_mid, const int32_t* topk_ids, const float* topk_weights,
+    const int32_t* expert_counts, const int32_t* expert_offsets, const int32_t* sorted_ts,
+    const uint8_t* w2_fp4, const uint8_t* w2_scale, void* out_latent,
+    float* accum_f32_scratch, int T, int TOPK, int N
+) {
+    cudaStream_t st = tortoise_get_stream();
+    cudaMemsetAsync(accum_f32_scratch, 0, (size_t)T * N * sizeof(float), st);
+    dim3 grid((N + 7) / 8, T * TOPK);
+    nemo_mxfp4_moe_w2_unique_k4096_kernel<<<grid, 256, 0, st>>>(
         (const __nv_bfloat16*)h_mid, topk_ids, topk_weights,
         expert_counts, expert_offsets, sorted_ts,
         w2_fp4, w2_scale, accum_f32_scratch, T, TOPK, N);

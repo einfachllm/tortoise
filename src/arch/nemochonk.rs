@@ -25,6 +25,7 @@ use crate::cuda::{
     launch_nemo_moe_reduce_slots_bf16, launch_nemo_mxfp4_moe_prefill_multi,
     launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w1_relu2_grouped_k768,
     launch_nemo_mxfp4_moe_w2_accum, launch_nemo_mxfp4_moe_w2_grouped_k4096,
+    launch_nemo_mxfp4_moe_w2_unique_k4096,
     launch_nemo_mxfp4_to_mxfp8_swizzle, launch_nemo_restore_gdp_hist, launch_nemo_rmsnorm_gated,
     launch_nemo_scatter_add_weighted_f32, launch_nemo_scatter_rows_bf16,
     launch_nemo_sigmoid_bias_topk, launch_nemo_split_qkvz_bf16,
@@ -488,6 +489,16 @@ pub const NEMO_MAX_SLOTS: usize = 12;
 
 /// Chunk limit for direct grouped MXFP4 prefill MoE (no host sync, master weights read once).
 pub const NEMO_MOE_DIRECT_PREFILL_MAX_T: usize = 128;
+
+fn nemo_moe_group_min_t() -> usize {
+    static GROUP_MIN_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GROUP_MIN_T.get_or_init(|| {
+        std::env::var("NEMO_MOE_GROUP_MIN_T")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(6)
+    })
+}
 
 
 /// Per-session recurrent (GDP) + KV (DSA) + Indexer K + MTP-3 KV state for NemoChonk-Nano-95B.
@@ -2096,19 +2107,55 @@ impl NemoChonkModel {
                                 ti, e, topk, cfg.moe.routed_scale,
                             );
                         }
+                        let grouped_moe = t_tot >= nemo_moe_group_min_t()
+                            && e == 512
+                            && lat == 768
+                            && e_hid == 4096;
+                        if grouped_moe {
+                            unsafe {
+                                launch_nemo_moe_bucket_experts(
+                                    ws.topk_ids.as_i32_ptr(),
+                                    ws.moe_expert_counts.as_mut_i32_ptr(),
+                                    ws.moe_expert_offsets.as_mut_i32_ptr(),
+                                    ws.moe_sorted_ts.as_mut_i32_ptr(),
+                                    t_tot as i32 * topk,
+                                    e,
+                                );
+                            }
+                        }
                         cublas.linear_weight_nt(ti, &m.routed_down_proj, ws.normed_shortcut.as_ptr(), ws.moe_latent_in.as_mut_ptr(), false, &ws.dequant_scratch)?;
                         unsafe {
-                            launch_nemo_mxfp4_moe_w1_relu2(
-                                ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
-                                m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
-                                ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, lat, clamp_scale,
-                            );
-                            launch_nemo_mxfp4_moe_w2_accum(
-                                ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
-                                m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
-                                ws.moe_latent_out.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
-                                ti, topk, lat, e_hid,
-                            );
+                            if grouped_moe {
+                                launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
+                                    ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
+                                    ws.moe_expert_counts.as_i32_ptr(),
+                                    ws.moe_expert_offsets.as_i32_ptr(),
+                                    ws.moe_sorted_ts.as_i32_ptr(),
+                                    m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
+                                    ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, clamp_scale,
+                                );
+                                launch_nemo_mxfp4_moe_w2_unique_k4096(
+                                    ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
+                                    ws.moe_expert_counts.as_i32_ptr(),
+                                    ws.moe_expert_offsets.as_i32_ptr(),
+                                    ws.moe_sorted_ts.as_i32_ptr(),
+                                    m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                                    ws.moe_latent_out.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
+                                    ti, topk, lat,
+                                );
+                            } else {
+                                launch_nemo_mxfp4_moe_w1_relu2(
+                                    ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
+                                    m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
+                                    ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, lat, clamp_scale,
+                                );
+                                launch_nemo_mxfp4_moe_w2_accum(
+                                    ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
+                                    m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                                    ws.moe_latent_out.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
+                                    ti, topk, lat, e_hid,
+                                );
+                            }
                             launch_rmsnorm_plain_bf16(
                                 ws.moe_latent_out.as_ptr(), m.routed_norm.as_ptr(),
                                 ws.moe_latent_norm.as_mut_ptr(), ti, lat, eps,

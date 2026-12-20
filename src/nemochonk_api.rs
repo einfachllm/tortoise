@@ -1349,8 +1349,9 @@ fn run_scheduler_loop(
 
         let b_cnt = active_idxs.len();
         // Optimal MoE-aware MTP scaling for 512-expert MXFP4 on GB10:
-        // At B=1, dense/GDP weights dominate -> MTP-3 wins (+50%);
-        // at B>=3, 10*B MXFP4 experts already saturate DRAM -> disable MTP to avoid 3x wasted draft MoE reads!
+        // B=1 re-tested MTP-2 vs MTP-3 with the current kernels: MTP-2 ~63.6 tok/s
+        // (512-token decode, no SAM) vs MTP-3 ~50.1 tok/s, so keep MTP-2 as the
+        // default; at B>=3, 10*B MXFP4 experts already saturate DRAM and MTP is off.
         let max_k_for_b = match b_cnt {
             1 => env_mtp_k,
             2 => env_mtp_k.min(1),
