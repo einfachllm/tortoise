@@ -37,6 +37,8 @@ pub enum ScaleDiskLoc {
     Csf {
         fixed: DiskSlice,
         exceptions: DiskSlice,
+        rows: usize,
+        cols: usize,
     },
 }
 
@@ -324,9 +326,12 @@ impl<S: ExpertSlotSink> SsdExpertCache<S> {
         if dst.len() != slice.len {
             bail!(
                 "DiskSlice length mismatch: expected {} bytes, got {}",
-                dst.len(),
-                slice.len
+                slice.len,
+                dst.len()
             );
+        }
+        if slice.len == 0 {
+            return Ok(0);
         }
         let file = shard_files
             .get(slice.shard_id)
@@ -344,15 +349,21 @@ impl<S: ExpertSlotSink> SsdExpertCache<S> {
     ) -> Result<usize> {
         match loc {
             ScaleDiskLoc::LinearFp8(slice) => Self::read_slice(shard_files, slice, dst),
-            ScaleDiskLoc::Csf { fixed, exceptions } => {
-                // Read both CSF blobs so SSD bandwidth accounting is exact; full CSF-to-FP8
-                // expansion will decode `fixed` + `exceptions` into `dst`.
-                let total = fixed.len + exceptions.len;
+            ScaleDiskLoc::Csf { fixed, exceptions, rows, cols } => {
+                let total = fixed
+                    .len
+                    .checked_add(exceptions.len)
+                    .context("CSF stream size overflow")?;
                 csf_scratch.resize(total, 0);
                 Self::read_slice(shard_files, fixed, &mut csf_scratch[..fixed.len])?;
                 Self::read_slice(shard_files, exceptions, &mut csf_scratch[fixed.len..])?;
-                let copy_len = dst.len().min(fixed.len);
-                dst[..copy_len].copy_from_slice(&csf_scratch[..copy_len]);
+                decode_csf_scales(
+                    &csf_scratch[..fixed.len],
+                    &csf_scratch[fixed.len..],
+                    rows,
+                    cols,
+                    dst,
+                )?;
                 Ok(total)
             }
         }
@@ -478,6 +489,86 @@ impl ExpertSlotSink for GpuExpertPoolSink {
     }
 }
 
+/// Losslessly decode a ModelOpt NVFP4 CSF block-scale pair into row-major E4M3 bytes.
+///
+/// `fixed` is a sequence of 16-row slabs: 16 base bytes followed by each row's packed 4-bit
+/// codes (low nibble first). `exceptions` is a sorted, strictly increasing list of little-endian
+/// u32 words whose low 24 bits are flat `row * cols + col` positions and whose high byte replaces
+/// the decoded scale at that position.
+pub(crate) fn decode_csf_scales(
+    fixed: &[u8],
+    exceptions: &[u8],
+    rows: usize,
+    cols: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    if rows == 0 || rows % 16 != 0 || cols == 0 || cols % 2 != 0 {
+        bail!("invalid CSF geometry: rows={} cols={} (need rows%16==0, cols%2==0)", rows, cols);
+    }
+    let n_scales = rows.checked_mul(cols).context("CSF scale count overflow")?;
+    if dst.len() != n_scales {
+        bail!("CSF destination length mismatch: expected {} bytes, got {}", n_scales, dst.len());
+    }
+    let slab_bytes = 16usize
+        .checked_add(cols.checked_mul(8).context("CSF slab size overflow")?)
+        .context("CSF slab size overflow")?;
+    let expected_fixed = (rows / 16)
+        .checked_mul(slab_bytes)
+        .context("CSF fixed size overflow")?;
+    if fixed.len() != expected_fixed {
+        bail!(
+            "CSF fixed stream length mismatch: expected {} bytes for {}x{}, got {}",
+            expected_fixed,
+            rows,
+            cols,
+            fixed.len()
+        );
+    }
+    if exceptions.len() % 4 != 0 {
+        bail!("CSF exceptions stream length {} is not a multiple of 4", exceptions.len());
+    }
+
+    let codes_per_row = cols / 2;
+    for (slab_i, slab) in fixed.chunks_exact(slab_bytes).enumerate() {
+        let bases = &slab[..16];
+        for r in 0..16 {
+            let row = slab_i * 16 + r;
+            let base = bases[r];
+            if base > 240 {
+                bail!("CSF row base {} exceeds 240 at row {}", base, row);
+            }
+            let codes = &slab[16 + r * codes_per_row..16 + (r + 1) * codes_per_row];
+            let out = &mut dst[row * cols..(row + 1) * cols];
+            for c in 0..cols {
+                let byte = codes[c / 2];
+                let code = if c % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                out[c] = base + code;
+            }
+        }
+    }
+
+    let mut prev_pos: Option<usize> = None;
+    for entry in exceptions.chunks_exact(4) {
+        let word = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let pos = (word & 0x00ff_ffff) as usize;
+        if pos >= n_scales {
+            bail!("CSF exception position {} out of range ({} scales)", pos, n_scales);
+        }
+        if let Some(prev) = prev_pos {
+            if pos <= prev {
+                bail!(
+                    "CSF exception positions must be strictly increasing ({} after {})",
+                    pos,
+                    prev
+                );
+            }
+        }
+        prev_pos = Some(pos);
+        dst[pos] = (word >> 24) as u8;
+    }
+    Ok(())
+}
+
 /// Build the SSD disk index for all routed experts across all layers from SafeTensors metadata
 /// (reads only header offsets and 12-byte `weight_scale_2` scalars; zero expert weight GPU upload).
 pub fn index_experts_from_safetensors(
@@ -491,7 +582,7 @@ pub fn index_experts_from_safetensors(
             .with_context(|| format!("Missing expert tensor in safetensors index: {}", name))?;
         Ok(DiskSlice { shard_id, offset, len })
     };
-    let resolve_scale = |prefix: &str| -> Result<ScaleDiskLoc> {
+    let resolve_scale = |prefix: &str, rows: usize, cols: usize| -> Result<ScaleDiskLoc> {
         let linear_name = format!("{}.weight_scale", prefix);
         if let Some((shard_id, offset, len)) = st.try_get_disk_slice(&linear_name) {
             return Ok(ScaleDiskLoc::LinearFp8(DiskSlice { shard_id, offset, len }));
@@ -500,9 +591,13 @@ pub fn index_experts_from_safetensors(
         let exc_name = format!("{}.weight_scale.nvfp4_csf_exceptions", prefix);
         let fixed = resolve_slice(&fixed_name)?;
         let exceptions = resolve_slice(&exc_name)?;
-        Ok(ScaleDiskLoc::Csf { fixed, exceptions })
+        Ok(ScaleDiskLoc::Csf { fixed, exceptions, rows, cols })
     };
 
+    let gate_rows = cfg.moe_inter;
+    let gate_cols = cfg.hidden_size / 16;
+    let down_rows = cfg.hidden_size;
+    let down_cols = cfg.moe_inter / 16;
     for l in 0..cfg.num_layers {
         for e in 0..cfg.num_experts {
             let ep = format!("model.language_model.layers.{}.mlp.experts.{}", l, e);
@@ -513,11 +608,11 @@ pub fn index_experts_from_safetensors(
                 layer: l,
                 expert_id: e,
                 gate_w: resolve_slice(&format!("{}.weight", gp))?,
-                gate_s: resolve_scale(&gp)?,
+                gate_s: resolve_scale(&gp, gate_rows, gate_cols)?,
                 up_w: resolve_slice(&format!("{}.weight", up))?,
-                up_s: resolve_scale(&up)?,
+                up_s: resolve_scale(&up, gate_rows, gate_cols)?,
                 down_w: resolve_slice(&format!("{}.weight", dp))?,
-                down_s: resolve_scale(&dp)?,
+                down_s: resolve_scale(&dp, down_rows, down_cols)?,
                 s2_gate: st.read_f32_scalar(&format!("{}.weight_scale_2", gp))?,
                 s2_up: st.read_f32_scalar(&format!("{}.weight_scale_2", up))?,
                 s2_down: st.read_f32_scalar(&format!("{}.weight_scale_2", dp))?,
@@ -643,6 +738,42 @@ mod tests {
         assert!(err.is_err());
 
         let _ = std::fs::remove_file(shard_path);
+    }
+
+    #[test]
+    fn test_decode_csf_scales_hand_example_and_validation() {
+        // One 16-row slab, 4 columns: bases 10..25, per-row codes 0,1,2,3, exception at row 3 col 2.
+        let rows = 16usize;
+        let cols = 4usize;
+        let slab_bytes = 16 + 8 * cols;
+        let mut fixed = vec![0u8; slab_bytes];
+        for r in 0..16 {
+            fixed[r] = 10 + r as u8;
+            fixed[16 + r * 2] = 0 | (1 << 4);
+            fixed[16 + r * 2 + 1] = 2 | (3 << 4);
+        }
+        let pos = 3 * cols + 2;
+        let mut exceptions = Vec::new();
+        exceptions.extend_from_slice(&((pos as u32) | (99u32 << 24)).to_le_bytes());
+        let mut out = vec![0u8; rows * cols];
+        decode_csf_scales(&fixed, &exceptions, rows, cols, &mut out).unwrap();
+        assert_eq!(&out[0..4], &[10, 11, 12, 13]);
+        assert_eq!(&out[5 * cols..6 * cols], &[15, 16, 17, 18]);
+        assert_eq!(&out[3 * cols..4 * cols], &[13, 14, 99, 16]);
+
+        let mut dst = vec![0u8; rows * cols];
+        assert!(decode_csf_scales(&fixed[..slab_bytes - 1], &exceptions, rows, cols, &mut dst).is_err());
+        let mut bad = fixed.clone();
+        bad[0] = 241;
+        assert!(decode_csf_scales(&bad, &exceptions, rows, cols, &mut dst).is_err());
+        let oob = (((rows * cols) as u32) | (1u32 << 24)).to_le_bytes();
+        assert!(decode_csf_scales(&fixed, &oob, rows, cols, &mut dst).is_err());
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&(1u32 | (7u32 << 24)).to_le_bytes());
+        dup.extend_from_slice(&(1u32 | (8u32 << 24)).to_le_bytes());
+        assert!(decode_csf_scales(&fixed, &dup, rows, cols, &mut dst).is_err());
+        assert!(decode_csf_scales(&fixed, &exceptions[..3], rows, cols, &mut dst).is_err());
+        assert!(decode_csf_scales(&fixed, &exceptions, rows, cols, &mut vec![0u8; 63]).is_err());
     }
 
     #[test]

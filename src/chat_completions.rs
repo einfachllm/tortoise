@@ -842,6 +842,20 @@ pub struct CompletionRequest {
     pub cache_salt: Option<String>,
 }
 
+fn validate_prompt_token_ids(tokens: &[i32]) -> Result<(), String> {
+    if let Some(&bad) = tokens
+        .iter()
+        .find(|&&id| id < 0 || id as usize >= crate::arch::VOCAB_SIZE)
+    {
+        return Err(format!(
+            "prompt token ID {} is out of range (valid: 0..{})",
+            bad,
+            crate::arch::VOCAB_SIZE
+        ));
+    }
+    Ok(())
+}
+
 pub async fn create_completion(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CompletionRequest>,
@@ -849,7 +863,16 @@ pub async fn create_completion(
     let model = req.model.clone().unwrap_or_else(|| "Qwen/Qwen4-35B-A3B-NVFP4".to_string());
     let delta_tokens: Vec<i32> = match &req.prompt {
         CompletionPrompt::Text(s) => state.tokenizer.encode_segment(s, true),
-        CompletionPrompt::Tokens(ids) => ids.clone(),
+        CompletionPrompt::Tokens(ids) => {
+            if let Err(message) = validate_prompt_token_ids(ids) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"message": message, "type": "invalid_request_error"}})),
+                )
+                    .into_response();
+            }
+            ids.clone()
+        }
         CompletionPrompt::TextList(v) => v.first().map(|s| state.tokenizer.encode_segment(s, true)).unwrap_or_default(),
     };
     if delta_tokens.is_empty() {
@@ -1245,6 +1268,16 @@ mod tests {
             crate::gen_defaults::DEFAULT_TOP_P,
             crate::gen_defaults::DEFAULT_MAX_TOKENS,
         );
+    }
+
+    #[test]
+    fn completion_token_ids_are_range_checked() {
+        assert!(validate_prompt_token_ids(&[0, 1, 100]).is_ok());
+        assert!(validate_prompt_token_ids(&[crate::arch::VOCAB_SIZE as i32 - 1]).is_ok());
+        assert!(validate_prompt_token_ids(&[-1]).is_err());
+        assert!(validate_prompt_token_ids(&[100, crate::arch::VOCAB_SIZE as i32]).is_err());
+        let err = validate_prompt_token_ids(&[crate::arch::VOCAB_SIZE as i32]).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
     }
 
     #[test]
