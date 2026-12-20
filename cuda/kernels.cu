@@ -978,6 +978,9 @@ __global__ void moe_scatter_add_f32_scaled_kernel(
     dst4[1] = d1;
 }
 
+
+
+
 extern "C" {
 
 void launch_swizzle_fp8_scales(const uint8_t* src_linear, uint8_t* dst_swizzled, int rows, int k_blks) {
@@ -1762,6 +1765,14 @@ extern "C" void launch_bf16_gemm_small_m_nt(const void* x_bf16, const void* w_bf
         case 6: DISPATCH_BF16_SM(6); break;
         case 7: DISPATCH_BF16_SM(7); break;
         case 8: DISPATCH_BF16_SM(8); break;
+        case 9: DISPATCH_BF16_SM(9); break;
+        case 10: DISPATCH_BF16_SM(10); break;
+        case 11: DISPATCH_BF16_SM(11); break;
+        case 12: DISPATCH_BF16_SM(12); break;
+        case 13: DISPATCH_BF16_SM(13); break;
+        case 14: DISPATCH_BF16_SM(14); break;
+        case 15: DISPATCH_BF16_SM(15); break;
+        case 16: DISPATCH_BF16_SM(16); break;
         default: launch_bf16_gemv_nt(x_bf16, w_bf16, y, N, K, out_f32); break;
     }
 #undef DISPATCH_BF16_SM
@@ -6963,6 +6974,146 @@ __global__ void topk20_stage2_kernel(int32_t* __restrict__ out_ids, float* __res
 // C Launchers
 // ============================================================================
 
+// Register-tiled Q2 screen for K=3072, M=1..16: each warp processes ROWS weight
+// rows per iteration, reusing x conversions across rows (bit-exact dot order,
+// same per-block row partition as the M=4 kernel). Dynamic SMEM M*6144 B.
+template<int M_VAL, int ROWS>
+__global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_rt_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M_VAL, 3072]
+    const uint8_t* __restrict__ W_q2,         // [N, 768]
+    const __nv_bfloat16* __restrict__ W_sc,   // [N, 48]
+    float* __restrict__ y,                    // [M_VAL, N]
+    int32_t* __restrict__ cand_ids,           // [M_VAL, 1024]
+    int N
+) {
+    constexpr int NUM_BLOCKS = 512;
+    constexpr int WARPS = 8;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    extern __shared__ __align__(16) unsigned char smem_q2rt[];
+    __nv_bfloat162* s_x = reinterpret_cast<__nv_bfloat162*>(smem_q2rt);
+    __shared__ float s_bv0[WARPS][M_VAL];
+    __shared__ float s_bv1[WARPS][M_VAL];
+    __shared__ int32_t s_bi0[WARPS][M_VAL];
+    __shared__ int32_t s_bi1[WARPS][M_VAL];
+
+    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(x);
+    constexpr int TOTAL_PAIRS = M_VAL * 1536;
+    for (int idx = threadIdx.x; idx < TOTAL_PAIRS; idx += blockDim.x) {
+        int m = idx / 1536;
+        int rem = idx - m * 1536;
+        int g = rem >> 5;
+        int j = rem & 31;
+        s_x[((m * 32 + j) * 48) + g] = x2[idx];
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int m = 0; m < M_VAL; ++m) {
+            s_bv0[wid][m] = -1e30f; s_bv1[wid][m] = -1e30f;
+            s_bi0[wid][m] = 0;      s_bi1[wid][m] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int base = blockIdx.x * WARPS + wid;
+    const int stride = NUM_BLOCKS * WARPS; // 4096
+    for (int k0 = 0; ; k0 += ROWS) {
+        if (base + (int64_t)stride * k0 >= N) break;
+        float acc[ROWS][M_VAL];
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+            #pragma unroll
+            for (int m = 0; m < M_VAL; ++m) acc[r][m] = 0.0f;
+
+        #pragma unroll 1
+        for (int w = 0; w < 6; ++w) {
+            int u_idx = w * 32 + lane;
+            int g = u_idx >> 2;
+            int jj_base = (u_idx & 3) << 3;
+            uint32_t bits[ROWS];
+            float sc[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                int row = base + (int64_t)stride * (k0 + r);
+                if (row < N) {
+                    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(W_q2 + (size_t)row * 768);
+                    const __nv_bfloat16* sc_row = W_sc + (size_t)row * 48;
+                    bits[r] = __ldg(&w_u32[u_idx]);
+                    sc[r] = __bfloat162float(__ldg(&sc_row[g]));
+                } else {
+                    bits[r] = 0u;
+                    sc[r] = 0.0f;
+                }
+            }
+            float dot[ROWS][M_VAL];
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                #pragma unroll
+                for (int m = 0; m < M_VAL; ++m) dot[r][m] = 0.0f;
+            #pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                float2 wf[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    wf[r] = unpack_q2_pair_f32(bits[r]);
+                    bits[r] >>= 4;
+                }
+                int jj = jj_base + j;
+                #pragma unroll
+                for (int m = 0; m < M_VAL; ++m) {
+                    float2 xf = __bfloat1622float2(s_x[((m * 32 + jj) * 48) + g]);
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        dot[r][m] = fmaf(wf[r].x, xf.x, fmaf(wf[r].y, xf.y, dot[r][m]));
+                    }
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+                #pragma unroll
+                for (int m = 0; m < M_VAL; ++m) acc[r][m] = fmaf(dot[r][m], sc[r], acc[r][m]);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            int row = base + (int64_t)stride * (k0 + r);
+            if (row >= N) continue;
+            #pragma unroll
+            for (int m = 0; m < M_VAL; ++m) {
+                float val = warp_reduce_sum(acc[r][m]);
+                if (lane == 0) {
+                    y[(size_t)m * N + row] = val - 1000.0f;
+                    float bv0 = s_bv0[wid][m];
+                    if (val > bv0) {
+                        s_bv1[wid][m] = bv0; s_bi1[wid][m] = s_bi0[wid][m];
+                        s_bv0[wid][m] = val; s_bi0[wid][m] = row;
+                    } else if (val > s_bv1[wid][m]) {
+                        s_bv1[wid][m] = val; s_bi1[wid][m] = row;
+                    }
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (threadIdx.x < M_VAL) {
+        int m = threadIdx.x;
+        float bv0 = -1e30f, bv1 = -1e30f;
+        int32_t bi0 = 0, bi1 = 0;
+        for (int w = 0; w < WARPS; ++w) {
+            float v0 = s_bv0[w][m]; int32_t i0 = s_bi0[w][m];
+            if (v0 > bv0) { bv1 = bv0; bi1 = bi0; bv0 = v0; bi0 = i0; }
+            else if (v0 > bv1) { bv1 = v0; bi1 = i0; }
+            float v1 = s_bv1[w][m]; int32_t i1 = s_bi1[w][m];
+            if (v1 > bv0) { bv1 = bv0; bi1 = bi0; bv0 = v1; bi0 = i1; }
+            else if (v1 > bv1) { bv1 = v1; bi1 = i1; }
+        }
+        cand_ids[(size_t)m * 1024 + blockIdx.x * 2 + 0] = bi0;
+        cand_ids[(size_t)m * 1024 + blockIdx.x * 2 + 1] = bi1;
+    }
+}
+
+
 extern "C" {
 
 void launch_quantize_bf16_to_fp8_rowwise(const void* src_bf16, uint8_t* dst_fp8, float* dst_scale, int N, int K) {
@@ -7100,6 +7251,68 @@ void launch_q2_bf16_lmhead_rescore_k3072(
     }
 #undef DISPATCH_Q2_LM3072
 }
+
+
+// Wide-M Q2/BF16 LM-head screen (K=3072) for batched decode M=5..16:
+// streams the 2-bit head ONCE for up to 16 tokens with 16 warps/CTA + preloaded
+// row words, then rescores the top-1024 candidates + control tokens in exact BF16.
+
+#define LAUNCH_Q2_RT(M_VAL, ROWS) do { \
+    constexpr int _smem = (M_VAL) * 32 * 48 * (int)sizeof(__nv_bfloat162); \
+    static bool _configured = false; \
+    if (!_configured) { \
+        cudaFuncSetAttribute(q2_lmhead_screen_k3072_rt_kernel<M_VAL, ROWS>, \
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, _smem); \
+        _configured = true; \
+    } \
+    q2_lmhead_screen_k3072_rt_kernel<M_VAL, ROWS><<<512, 256, _smem, g_stream>>>( \
+        x, W_q2, sc, y_f32, cand_ids_scratch, N); \
+} while (0)
+
+extern "C" void launch_q2_bf16_lmhead_rescore_k3072_rt(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, float* y_f32, int M, int N
+) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
+    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
+    switch (M) {
+        case 1: LAUNCH_Q2_RT(1, 2); break;
+        case 2: LAUNCH_Q2_RT(2, 4); break;
+        case 3: LAUNCH_Q2_RT(3, 4); break;
+        case 4: LAUNCH_Q2_RT(4, 4); break;
+        case 5: LAUNCH_Q2_RT(5, 4); break;
+        case 6: LAUNCH_Q2_RT(6, 4); break;
+        case 7: LAUNCH_Q2_RT(7, 4); break;
+        case 8: LAUNCH_Q2_RT(8, 4); break;
+        case 9: LAUNCH_Q2_RT(9, 4); break;
+        case 10: LAUNCH_Q2_RT(10, 4); break;
+        case 11: LAUNCH_Q2_RT(11, 4); break;
+        case 12: LAUNCH_Q2_RT(12, 2); break;
+        case 13: LAUNCH_Q2_RT(13, 2); break;
+        case 14: LAUNCH_Q2_RT(14, 2); break;
+        case 15: LAUNCH_Q2_RT(15, 2); break;
+        case 16: LAUNCH_Q2_RT(16, 2); break;
+        default: break;
+    }
+    for (int off = 0; off < M; off += 4) {
+        int chunk = (M - off < 4) ? (M - off) : 4;
+        const __nv_bfloat16* xp = x + (size_t)off * 3072;
+        float* yp = y_f32 + (size_t)off * N;
+        int32_t* cp = cand_ids_scratch + (size_t)off * 1024;
+#define DISPATCH_Q2_RT_RESCORE(MV) \
+        bf16_lmhead_rescore_k2048_kernel<MV, 3072, 0><<<(1064 + 7) / 8, 256, 0, g_stream>>>(xp, wb, cp, yp, N)
+        switch (chunk) {
+            case 1: DISPATCH_Q2_RT_RESCORE(1); break;
+            case 2: DISPATCH_Q2_RT_RESCORE(2); break;
+            case 3: DISPATCH_Q2_RT_RESCORE(3); break;
+            case 4: DISPATCH_Q2_RT_RESCORE(4); break;
+            default: break;
+        }
+#undef DISPATCH_Q2_RT_RESCORE
+    }
+}
+#undef LAUNCH_Q2_RT
 
 void launch_quantize_bf16_to_nvfp4_group16(const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_fp8, float* dst_row_scale, int N, int K) {
     quantize_bf16_to_nvfp4_group16_kernel<<<N, 256, 0, g_stream>>>(

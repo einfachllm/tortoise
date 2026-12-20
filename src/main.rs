@@ -471,7 +471,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             return crate::nemochonk_api::run_nemo_selftest(&mut inner, &tokenizer, nemo_mtp_k);
         }
         let model_name = "nemochonk-nano-95b-a7b-preview".to_string();
-        let num_slots = args.max_slots.clamp(1, 8);
+        let num_slots = args.max_slots.clamp(1, crate::arch::nemochonk::NEMO_MAX_SLOTS);
         let max_ctx = inner.cache.max_ctx;
         let crate::nemochonk_api::NemoServerInner { model, cublas, cache: slot0_cache, ws } = inner;
         let telemetry = Telemetry::new(

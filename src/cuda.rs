@@ -74,6 +74,10 @@ extern "C" {
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
     );
+    pub fn launch_q2_bf16_lmhead_rescore_k3072_rt(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
+    );
     pub fn launch_quantize_bf16_to_nvfp4_group16(
         src_bf16: *const c_void, dst_fp4: *mut u8, dst_scale_fp8: *mut u8, dst_row_scale: *mut f32, n: i32, k: i32,
     );
@@ -650,6 +654,19 @@ extern "C" {
         accum_f32_scratch: *mut f32,
         t: i32, topk: i32, n: i32, k: i32,
     );
+    pub fn launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
+        x_latent: *const c_void, topk_ids: *const i32,
+        expert_counts: *const i32, expert_offsets: *const i32, sorted_ts: *const i32,
+        w1_fp4: *const u8, w1_scale: *const u8, h_mid: *mut c_void,
+        t: i32, topk: i32, n: i32, clamp_scale: f32,
+    );
+    pub fn launch_nemo_mxfp4_moe_w2_grouped_k4096(
+        h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        expert_counts: *const i32, expert_offsets: *const i32, sorted_ts: *const i32,
+        w2_fp4: *const u8, w2_scale: *const u8, out_latent: *mut c_void,
+        accum_f32_scratch: *mut f32,
+        t: i32, topk: i32, n: i32,
+    );
     pub fn launch_nemo_mxfp4_moe_batched_prefill(
         x_latent: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
         w1_fp4: *const u8, w1_scale: *const u8,
@@ -1102,7 +1119,7 @@ impl CublasHandle {
             }
             return Ok(());
         }
-        if (2..=8).contains(&m) && (k & 7) == 0 && n <= 512 {
+        if (2..=16).contains(&m) && (k & 7) == 0 && n <= 512 {
             unsafe {
                 launch_bf16_gemm_small_m_nt(a, b, c, m, n, k, if out_f32 { 1 } else { 0 });
             }
@@ -1139,6 +1156,21 @@ impl CublasHandle {
                 // Q2 screen + BF16 rescore is optimal for M=1..16 (single pass over 127 MB Q2 weights).
                 // For M>16 (batched DFlash2 verify at T=24..48), a single cuBLAS BF16 Tensor-Core GEMM
                 // beats chunked Q2 and FP8 (which needs a separate scale_outer_f32 pass on 248K vocab).
+                if out_f32 && *k == 3072 && (1..=16).contains(&m) {
+                    unsafe {
+                        launch_q2_bf16_lmhead_rescore_k3072_rt(
+                            a,
+                            q2_data.as_u8_ptr(),
+                            q2_scale.as_ptr(),
+                            bf16_data.as_ptr(),
+                            scratch_bf16.as_mut_i32_ptr(),
+                            c as *mut f32,
+                            m,
+                            *n,
+                        );
+                    }
+                    return Ok(());
+                }
                 if out_f32 && (*k == 2048 || *k == 2560 || *k == 3072) && (1..=16).contains(&m) {
                     let max_chunk = if *k == 3072 { 4 } else { 8 };
                     let mut off = 0i32;

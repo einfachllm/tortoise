@@ -23,7 +23,8 @@ use crate::cuda::{
     launch_nemo_kv_write_batched_bf16, launch_nemo_kv_write_batched_fp8, launch_nemo_kv_write_bf16,
     launch_nemo_kv_write_fp8, launch_nemo_layernorm_affine, launch_nemo_moe_bucket_experts,
     launch_nemo_moe_reduce_slots_bf16, launch_nemo_mxfp4_moe_prefill_multi,
-    launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w2_accum,
+    launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w1_relu2_grouped_k768,
+    launch_nemo_mxfp4_moe_w2_accum, launch_nemo_mxfp4_moe_w2_grouped_k4096,
     launch_nemo_mxfp4_to_mxfp8_swizzle, launch_nemo_restore_gdp_hist, launch_nemo_rmsnorm_gated,
     launch_nemo_scatter_add_weighted_f32, launch_nemo_scatter_rows_bf16,
     launch_nemo_sigmoid_bias_topk, launch_nemo_split_qkvz_bf16,
@@ -481,6 +482,14 @@ impl NemoChonkWeights {
 /// Maximum tokens per speculative verify step (`1` anchor + up to `7` drafts).
 pub const NEMO_MAX_VERIFY_T: usize = 8;
 
+/// Maximum concurrent resident session slots for NemoChonk-Nano-95B (tiered KV slots;
+/// `4 x 1M` primary + up to `8 x 256K` secondary fits the 128 GB Spark budget).
+pub const NEMO_MAX_SLOTS: usize = 12;
+
+/// Chunk limit for direct grouped MXFP4 prefill MoE (no host sync, master weights read once).
+pub const NEMO_MOE_DIRECT_PREFILL_MAX_T: usize = 128;
+
+
 /// Per-session recurrent (GDP) + KV (DSA) + Indexer K + MTP-3 KV state for NemoChonk-Nano-95B.
 pub struct NemoSessionCache {
     pub gdp_ssm: Vec<DeviceBuf>,    // 32 x [24, 128, 64] F32
@@ -835,7 +844,7 @@ pub struct NemoWorkspace {
     pub argmax_out: DeviceBuf,       // [32] i32
     pub sample_ids: DeviceBuf,       // [32, 20] i32 (sampling)
     pub sample_vals: DeviceBuf,      // [32, 20] f32 (sampling)
-    // Continuous-batching pointer tables (non-overlapping per-layer slices for up to 8 slots)
+    // Continuous-batching pointer tables (non-overlapping per-layer slices for up to NEMO_MAX_SLOTS)
     pub batch_ptrs: DeviceBuf,       // 32KB device pointer table
     pub batch_seq_starts: DeviceBuf, // [8] i32
     pub batch_use_topk: DeviceBuf,   // [8] i32
@@ -898,7 +907,7 @@ impl NemoWorkspace {
             topk_weights: DeviceBuf::alloc(max_t * topk * 4)?,
             moe_latent_in: DeviceBuf::alloc(max_t * lat * 2)?,
             moe_latent_norm: DeviceBuf::alloc(max_t * lat * 2)?,
-            moe_mid: DeviceBuf::alloc(32.min(max_t) * topk * e_hid * 2)?,
+            moe_mid: DeviceBuf::alloc(NEMO_MOE_DIRECT_PREFILL_MAX_T.min(max_t) * topk * e_hid * 2)?,
             moe_latent_out: DeviceBuf::alloc(max_t * lat * 2)?,
             moe_expert_counts: DeviceBuf::alloc(e * 4)?,
             moe_expert_offsets: DeviceBuf::alloc((e + 1) * 4)?,
@@ -1411,6 +1420,39 @@ impl NemoChonkModel {
                     // Latent down-projection [T, 3072] -> [T, 768] -> MXFP4 routed experts -> RMSNorm -> up-projection
                     cublas.linear_weight_nt(ti, &m.routed_down_proj, ws.normed_shortcut.as_ptr(), ws.moe_latent_in.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     if t >= 24 && lat == 768 {
+                        let direct_grouped = t <= NEMO_MOE_DIRECT_PREFILL_MAX_T && e == 512 && e_hid == 4096;
+                        if direct_grouped {
+                            // Direct GPU-only grouped MXFP4 prefill MoE: reads each active
+                            // expert's master w1/w2 once for all routed tokens (no BF16
+                            // dequant scratch, no per-layer host sync on counts/offsets).
+                            unsafe {
+                                launch_nemo_moe_bucket_experts(
+                                    ws.topk_ids.as_i32_ptr(),
+                                    ws.moe_expert_counts.as_mut_i32_ptr(),
+                                    ws.moe_expert_offsets.as_mut_i32_ptr(),
+                                    ws.moe_sorted_ts.as_mut_i32_ptr(),
+                                    ti * topk,
+                                    e,
+                                );
+                                launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
+                                    ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
+                                    ws.moe_expert_counts.as_i32_ptr(),
+                                    ws.moe_expert_offsets.as_i32_ptr(),
+                                    ws.moe_sorted_ts.as_i32_ptr(),
+                                    m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
+                                    ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, clamp_scale,
+                                );
+                                launch_nemo_mxfp4_moe_w2_grouped_k4096(
+                                    ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
+                                    ws.moe_expert_counts.as_i32_ptr(),
+                                    ws.moe_expert_offsets.as_i32_ptr(),
+                                    ws.moe_sorted_ts.as_i32_ptr(),
+                                    m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                                    ws.moe_latent_out.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
+                                    ti, topk, lat,
+                                );
+                            }
+                        } else {
                         // L2-resident cuBLAS BF16 Tensor Core prefill MoE:
                         // Each active expert's 6.0 MiB w1/w2 dequants into GB10's 24 MiB L2 cache
                         // and runs cuBLAS Tensor Cores (100+ TFLOPS) instead of scalar FP32 FMAs!
@@ -1605,6 +1647,7 @@ impl NemoChonkModel {
                                 launch_nemo_f32_to_bf16(accum_f32, ws.moe_latent_out.as_mut_ptr(), ti * lat);
                             }
                         }
+                        }
                     } else {
                         unsafe {
                             launch_nemo_mxfp4_moe_w1_relu2(
@@ -1695,8 +1738,9 @@ impl NemoChonkModel {
         Ok(())
     }
 
-    /// True continuous-batching forward pass across `B` active slots (`1 <= B <= 8`),
-    /// each contributing `step_t` tokens (`1 <= step_t <= NEMO_MAX_VERIFY_T`, `B * step_t <= 32`).
+    /// True continuous-batching forward pass across `B` active slots
+    /// (`1 <= B <= NEMO_MAX_SLOTS`), each contributing `step_t` tokens
+    /// (`1 <= step_t <= NEMO_MAX_VERIFY_T`, `B * step_t <= 32`).
     /// Reads all 72 sublayers' weights ONCE for all `B` sessions together, writes
     /// per-position hidden states into `ws.verify_hidden[0..B*step_t]`, and returns
     /// greedy argmax token IDs `[B * step_t]`.
@@ -1712,7 +1756,7 @@ impl NemoChonkModel {
         let b_cnt = caches.len();
         let t_tot = b_cnt * step_t;
         if b_cnt == 0
-            || b_cnt > 8
+            || b_cnt > NEMO_MAX_SLOTS
             || step_t == 0
             || step_t > NEMO_MAX_VERIFY_T
             || t_tot > 32
@@ -2159,7 +2203,7 @@ impl NemoChonkModel {
         Ok(out_ids)
     }
 
-    /// Batched MTP-k drafting across `B` active slots (`1 <= B <= 8`):
+    /// Batched MTP-k drafting across `B` active slots (`1 <= B <= NEMO_MAX_SLOTS`):
     /// runs `mtp_layers.0` once per draft step across all `B` slots simultaneously (`k` calls instead of `B*k`)!
     /// Expects `ws.mtp_h[0..B]` to be pre-loaded with each slot's `last_hidden`.
     pub fn draft_mtp_batched(

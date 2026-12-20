@@ -20,7 +20,8 @@ use std::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::arch::nemochonk::{
-    NemoCacheSnapshot, NemoChonkModel, NemoSessionCache, NemoWorkspace, NEMO_MAX_VERIFY_T,
+    NemoCacheSnapshot, NemoChonkModel, NemoSessionCache, NemoWorkspace, NEMO_MAX_SLOTS,
+    NEMO_MAX_VERIFY_T,
 };
 use crate::cuda::{self, CublasHandle, DeviceBuf};
 use crate::suffix::SuffixAutomaton;
@@ -492,7 +493,7 @@ pub fn nemo_mtp_label(mtp_k: usize) -> String {
 }
 
 /// Default secondary slot context length when NemoChonk runs with > 4 tiered slots on 128 GB Spark
-/// (`4 x 1M` primary slots + up to `4 x 256K` secondary slots = 8 concurrent slots in ~103 GiB).
+/// (`4 x 1M` primary slots + `6 x 256K` secondary slots = 10 concurrent slots by default, ~107 GiB).
 const NEMO_SECONDARY_SLOT_CTX: usize = 262_144;
 
 /// Compute the per-slot `max_ctx` for slot `id` (`0..num_slots`).
@@ -542,7 +543,7 @@ pub(crate) fn pick_best_free_slot(
 }
 
 /// Spawn the dedicated GPU continuous-batching scheduler for NemoChonk-Nano-95B.
-/// Runs up to `num_slots` (1..=8) concurrent sessions in true batched forward passes + batched MTP-2!
+/// Runs up to `num_slots` (1..=NEMO_MAX_SLOTS) concurrent sessions in true batched forward passes + batched MTP-2!
 pub fn spawn_nemo_scheduler(
     model: NemoChonkModel,
     cublas: CublasHandle,
@@ -552,7 +553,7 @@ pub fn spawn_nemo_scheduler(
     mtp_k: usize,
     telemetry: Arc<Telemetry>,
 ) -> Result<std::sync::mpsc::Sender<NemoJob>> {
-    let num_slots = num_slots.clamp(1, 8);
+    let num_slots = num_slots.clamp(1, NEMO_MAX_SLOTS);
     let max_ctx = slot0_cache.max_ctx;
     let kv_fp8 = slot0_cache.kv_fp8;
     let dim_bytes = model.config().dim * 2;

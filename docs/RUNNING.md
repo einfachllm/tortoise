@@ -52,6 +52,7 @@ The guided `tortoise` setup has a **Generation** step showing the recommended sp
 | :--- | ---: | ---: | :--- |
 | `Qwen4-35B-A3B-NVFP4` | **270,336** (~264K) | 1,048,576 (1M) | Default caps at ~264K; pass `--kv-dtype q4` for `~5.5 GiB`/slot at 1M context |
 | `Qwen3.8-Flash-Next-NVFP4` | **270,336** (264K) | 262,144 (256K) | Tiered `4×270K + 4×32K` by default (`--kv-dtype fp8`), or full `8×270K` with `--kv-dtype q4` |
+| `NemoChonk-Nano-95B-A7B-Preview` | **1,048,576** (1M) | 1,048,576 (1M) | 10 tiered slots by default (`4×1M + 6×256K`, up to 12 via `--max-slots 12`); FP8 DSA KV (`--kv-dtype fp8` default, `bf16` opt-in) |
 
 Override with `MAX_CONTEXT`:
 
@@ -68,6 +69,7 @@ Larger context = larger KV cache = more memory. On Flash-Next, raising context m
 | :--- | ---: | ---: | ---: |
 | `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB (+9.8 GB NF4 PLE cache) | **~38–42 GiB** *(default NF4 PLE + FP8 KV)* | ~79+ GiB free |
 | `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~108–110 GiB** *(tiered `4×270K + 4×32K` FP8 KV)* | ~11–13 GiB free *(or ~18–23 GiB with `--kv-dtype q4`)* |
+| `NemoChonk-Nano-95B-A7B-Preview` | ~64 GB | **~107 GiB** *(10 tiered slots: `4×1M + 6×256K` FP8 KV)* | ~21 GiB free *(~17 GiB at 12 slots)* |
 
 Defaults use `--ple-dtype auto` (`nf4` on `Qwen4-35B-A3B` — 4-bit NF4 PLE Engram cache built once in ~18 s, `-9.24 GiB` RAM — and `fp8` on `Qwen3.8-Flash-Next` for peak quality & decode speed; pass `--ple-dtype nf4` on Flash-Next for `-23.25 GiB` RAM) and `--kv-dtype fp8` (full quality & decode speed). Pass `--kv-dtype q4` (or `KV_DTYPE=q4`) to halve QSA KV VRAM for 1M context or full `8×270K` on Flash-Next. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
 

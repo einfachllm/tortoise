@@ -191,7 +191,7 @@ pub struct ConfigArgs {
     /// Save the model's context window (tokens)
     #[arg(long)]
     pub max_context: Option<usize>,
-    /// Save the model's concurrent slots (1..=8)
+    /// Save the model's concurrent slots (1..=16 for Muse, 1..=12 for NemoChonk, 1..=8 for other models)
     #[arg(long)]
     pub max_slots: Option<usize>,
     /// Save prefix caching on/off (true/false)
@@ -280,7 +280,7 @@ pub const MODEL_CATALOG: &[ModelSpec] = &[
     ModelSpec {
         id: "nemochonk",
         display_name: "NemoChonk-Nano-95B",
-        tagline: "Mistral 5 95B-A7B MXFP4 hybrid (8 tiered slots: 4×1M + 4×256K, MTP-2)",
+        tagline: "Mistral 5 95B-A7B MXFP4 hybrid (10 tiered slots: 4×1M + 6×256K, MTP-2)",
         folder_name: "NemoChonk-Nano-95B-A7B-Preview",
         hf_repo: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
         draft_folder_name: "",
@@ -547,7 +547,13 @@ impl ModelProfile {
             }
         }
         if let Some(s) = self.max_slots {
-            let max_allowed = if is_muse { crate::arch::muse::MUSE_MAX_BATCH } else { 8 };
+            let max_allowed = if is_muse {
+                crate::arch::muse::MUSE_MAX_BATCH
+            } else if model_id == "nemochonk" {
+                crate::arch::nemochonk::NEMO_MAX_SLOTS
+            } else {
+                8
+            };
             if !(1..=max_allowed).contains(&s) {
                 bail!("max_slots must be 1..={max_allowed} (got {s})");
             }
@@ -619,7 +625,7 @@ pub fn builtin_profile(model_id: &str) -> ModelProfile {
         },
         "nemochonk" => ModelProfile {
             max_context: Some(1_048_576),
-            max_slots: Some(8),
+            max_slots: Some(10),
             prefix_cache: Some(true),
             mtp_depth: Some(2),
             ..chat
@@ -2386,7 +2392,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
                 ("1M (max)", "1,048,576 tokens", Some(1_048_576)),
             ],
             "nemochonk" => &[
-                ("1M (default)", "1,048,576 tokens · 4 slots", None),
+                ("1M (default)", "1,048,576 tokens · 10 tiered slots", None),
                 ("262K (less RAM)", "262,144 tokens", Some(262_144)),
                 ("131K (compact)", "131,072 tokens", Some(131_072)),
             ],
@@ -2418,9 +2424,15 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             _ => cur_ctx,
         });
 
-        // Step 3: Concurrent slots (1..=16 for Muse, 1..=8 for other models)
+        // Step 3: Concurrent slots (1..=16 for Muse, 1..=12 for NemoChonk, 1..=8 for other models)
         {
-            let max_s = if chosen_spec.id == "muse" { crate::arch::muse::MUSE_MAX_BATCH } else { 8 };
+            let max_s = if chosen_spec.id == "muse" {
+                crate::arch::muse::MUSE_MAX_BATCH
+            } else if chosen_spec.id == "nemochonk" {
+                crate::arch::nemochonk::NEMO_MAX_SLOTS
+            } else {
+                8
+            };
             let cur_slots = profile.max_slots.or(builtin.max_slots).unwrap_or(8);
             let def_slots_label = cur_slots.to_string();
             println!();
@@ -3138,7 +3150,7 @@ mod tests {
 
         let s_def = build(&model_dir, &root, &empty, &Overrides::default()).unwrap();
         assert_eq!(s_def.max_context, 1_048_576);
-        assert_eq!(s_def.max_slots, 8);
+        assert_eq!(s_def.max_slots, 10);
         assert_eq!(s_def.mtp, Some(2));
         assert!(s_def.draft_dir.is_none());
 
