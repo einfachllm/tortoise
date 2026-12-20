@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-20 | `v0.1.25` (NemoChonk 10 tiered slots + decode/prefill speedups) | `e5eb9ac` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians)* | **115.8 agg** *(C4 91.5, C2 72.1, C1 48.0; custom C10 **131.4**)* | — | — | — |
 | 2026-12-17 | `v0.1.19` (4-bit NF4 PLE Engram default + DFlash2 `trim_thresh=0.50` + opt-in Hadamard 4-bit QSA KV) | `WIP` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **133.9 code (peak 148.0) / 84.6 prose / 198.3 struct (peak 206.0)** *(SparkModelBench **71.4**, **10/12** Quality, **20.0/20** Fidelity, `24/24` Needles, `0.92700` NLL, 15/15 gates)* | **225.7 agg** *(peak 251.3; C4 144.6, staggered C4 **28.61 s**)* | — | — | **0.02 s** *(32K cold **6,131** / replay 1.37M; 262K cold **6,109** / replay **4.49M**)* |
 | 2026-12-15 | `v0.1.15` (Dual NVFP4/FP8 Dense & HC + Fused HC-Inject+RMSNorm + 16K Prefill + CUDA-Graphed Batched DFlash2) | `0a3fb6d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **125.3 code (peak 146.4) / 82.1 prose / 152.4 struct (peak 211.6)** *(SparkModelBench **69.4**, #16, **10/12** Quality, 15/15 gates)* | **222.9 agg** *(peak 234.4; C4 **187.6**, C2 122.6)* | — | — | **0.03 s** *(32K cold **5,165** / replay 1.31M; 262K **4.95M**)* |
 | 2026-12-15 | `v0.1.14` (`encoding_qwen4.py` Tool-JSON Parity + `v0.1.13` Kernels) | `eaa3688` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **122.1 code / 77.2 prose / 185.0 struct** *(SparkModelBench **67.4**, 9/12 Quality)* | **211.5 agg** *(C4 159.1, C8 211.5)* | — | — | **0.03 s** *(32K replay 1.17M; 262K 4.67M)* |
@@ -20,6 +21,17 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-20` — `v0.1.25` (commit `e5eb9ac`, NemoChonk 10 tiered slots + decode/prefill speedups)
+
+### What Changed
+- **10 tiered slots by default (`4×1M + 6×256K`, up to 12):** raises NemoChonk continuous batching from 8 to 10 concurrent sessions (~107 GiB on 128 GB Spark).
+- **Decode:** higher-occupancy MXFP4 MoE GEMVs (`w1` 20→24 warps/SM, `w2` 16→32 warps/SM, ~232–234 GB/s), parallel block-wide sigmoid top-k router, vectorized wide residual read/write, and register-tiled Q2/BF16 LM-head screen (`M=1..16`) plus BF16 small-M GEMM to `M=16`.
+- **Short-prompt prefill:** direct grouped MXFP4 prefill MoE for 24–128 token prompts (no per-layer host sync; master weights read once per active expert), reducing 48-token TTFT from ~403 ms to ~218 ms.
+- **SparkModelBench (GB10 `sm_121`, `--portable`):** concurrency **C1 47.96 / C2 72.09 / C4 91.52 / C8 115.81 tok/s**; decode **53.1 code / 61.2 prose / 62.4 structured tok/s**; custom 10-stream wall run **C10 aggregate 131.4 tok/s**.
+- **Artifacts:** `examples/games/` Midnight Manor multi-session demo; README/RUNNING updated for 10-slot defaults.
 
 ---
 

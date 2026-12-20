@@ -29,11 +29,11 @@
 
 ## News
 
+- **`v0.1.25`** — `NemoChonk-Nano-95B` 10-slot concurrency with faster decode and short-prompt prefill, plus a multi-session example game.
 - **`v0.1.24`** — Renamed to `tortoise` (single binary, no extra launcher), `Muse-Glimmer-1.5-30B` 16-slot batching and `/v1/responses`, and hardened CUDA error handling.
 - **`v0.1.23`** — Added `NemoChonk-Nano-95B` temperature/top-p sampling, server-wide generation defaults (`--temperature`, `--top-p`, `--max-tokens`, `--mtp`), and expanded unit test coverage.
 - **`v0.1.22`** — Faster `NemoChonk-Nano-95B` prefill (`+47.5%`) and decode (`+13%` prose) with default MTP-2 and Blackwell MXFP8 prefill kernels.
 - **`v0.1.21`** — `NemoChonk-Nano-95B` 1M × 4 continuous batching and native OpenAI tool-calling.
-- **`v0.1.20`** — Added `NemoChonk-Nano-95B` (Mistral 5 Preview) and `NVIDIA-Nemotron-3.5-Decision-8B` (`/v1/systemone`, `/v1/decisions`).
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
