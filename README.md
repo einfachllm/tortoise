@@ -25,7 +25,7 @@
 
 ---
 
-**Tortoise** is a fast, private Rust + Blackwell CUDA inference engine for local AI coding assistants and multi-agent workflows. Built for **NVIDIA Blackwell GPUs** (tested on **DGX Spark / GB10 `sm_121`**, with prebuilt **Linux `x86_64` `sm_120`** binaries; **Linux & WSL2 only**, no native Windows binary), it serves NVFP4 and MXFP4 chat/coding models (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, **Mistral 5 / `NemoChonk-Nano-95B`**, and Meta **`Muse-Glimmer-1.5-30B`**) with built-in speculative decoding over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), as well as **NVIDIA Nemotron 3.5 Decision 8B** over `/v1/systemone` and `/v1/decisions`.
+**Tortoise** is a fast Rust + Blackwell CUDA inference engine for local AI coding assistants and multi-agent workflows. Built for **NVIDIA Blackwell GPUs** (tested on **DGX Spark / GB10 `sm_121`**, with prebuilt **Linux `x86_64` `sm_120`** binaries; **Linux & WSL2 only**, no native Windows binary), it serves NVFP4 and MXFP4 models with built-in speculative decoding over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`), as well as **NVIDIA Nemotron 3.5 Decision 8B** over `/v1/systemone` and `/v1/decisions`.
 
 ## News
 
