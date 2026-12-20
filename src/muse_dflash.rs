@@ -11,7 +11,10 @@ use std::ffi::c_void;
 use std::path::Path;
 use tracing::info;
 
-use crate::arch::muse::{launch_muse_embed_nvfp4, launch_muse_silu_mul, load_nvfp4_concat, MuseLinear, MuseModel};
+use crate::arch::muse::{
+    launch_muse_dequant_nvfp4_to_fp8_rowwise, launch_muse_embed_nvfp4, launch_muse_silu_mul,
+    load_nvfp4_concat, MuseLinear, MuseModel,
+};
 use crate::cuda::*;
 use crate::safetensors::ShardedSafeTensors;
 
@@ -256,6 +259,31 @@ impl MuseDrafter {
                 off += ch;
             }
             return Ok(());
+        }
+        // Native Blackwell FP8 Tensor Cores for DFlash2 prompt ingest (m > 16): half the dequant bytes + 2x compute!
+        let w = &l.w;
+        if (w.k & 15) == 0 && (w.n & 15) == 0 {
+            let w_fp8_bytes = ((w.n as usize) * (w.k as usize) + 255) & !255;
+            let w_sc_bytes = ((w.n as usize) * 4 + 255) & !255;
+            let a_fp8_bytes = (m * (w.k as usize) + 255) & !255;
+            let a_sc_bytes = (m * 4 + 255) & !255;
+            if w_fp8_bytes + w_sc_bytes + a_fp8_bytes + a_sc_bytes <= ws.wdeq.len_bytes() {
+                let base = ws.wdeq.as_mut_u8_ptr();
+                let w_fp8 = base;
+                let w_sc = unsafe { base.add(w_fp8_bytes) as *mut f32 };
+                let a_fp8 = unsafe { base.add(w_fp8_bytes + w_sc_bytes) };
+                let a_sc = unsafe { base.add(w_fp8_bytes + w_sc_bytes + a_fp8_bytes) as *mut f32 };
+                unsafe {
+                    launch_muse_dequant_nvfp4_to_fp8_rowwise(
+                        w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                        w_fp8, w_sc, w.n, w.k,
+                    );
+                    launch_quantize_bf16_to_fp8_rowwise(a, a_fp8, a_sc, m as i32, w.k);
+                    if cublaslt_gemm_fp8_nt(m as i32, w.n, w.k, a_fp8, a_sc, w_fp8, w_sc, c, 0) == 0 {
+                        return Ok(());
+                    }
+                }
+            }
         }
         unsafe {
             launch_dequant_nvfp4_group16_to_bf16(

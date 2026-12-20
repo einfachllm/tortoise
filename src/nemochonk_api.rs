@@ -2639,6 +2639,142 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
 
 /// Quick smoke-test: loads NemoChonk, runs greedy 32-token generation, checks finite logits.
 pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp_k: usize) -> Result<()> {
+    if std::env::var("NEMO_BENCH_SUITE").as_deref() == Ok("1") {
+        use crate::arch::nemochonk::NemoSessionCache;
+        let sample = tok.encode_ordinary("The quick brown fox jumps over the lazy dog in Paris. ");
+        let make_ids = |n: usize| -> Vec<i32> {
+            let mut ids = Vec::with_capacity(n);
+            ids.push(TEKKEN_BOS_ID);
+            while ids.len() < n {
+                ids.extend_from_slice(&sample);
+            }
+            ids.truncate(n);
+            ids
+        };
+        // Warmup
+        let w_ids = make_ids(16);
+        inner.cache.reset()?;
+        inner.model.forward_chunk(&inner.cublas, &mut inner.cache, &inner.ws, &w_ids, true)?;
+        cuda::sync()?;
+
+        // 1. Prefill benchmarks
+        let mut pf_4096_tok = 0i32;
+        for &(n_tok, reps) in &[(64usize, 3usize), (128, 3), (512, 2), (4096, 1), (8192, 1)] {
+            let ids = make_ids(n_tok);
+            let mut times = Vec::with_capacity(reps);
+            for _ in 0..reps {
+                inner.cache.reset()?;
+                cuda::sync()?;
+                let t0 = Instant::now();
+                let chunk_sz = inner.ws.max_t;
+                let mut off = 0usize;
+                while off < n_tok {
+                    let end = (off + chunk_sz).min(n_tok);
+                    inner.model.forward_chunk(&inner.cublas, &mut inner.cache, &inner.ws, &ids[off..end], end == n_tok)?;
+                    off = end;
+                }
+                cuda::sync()?;
+                times.push(t0.elapsed().as_secs_f64());
+                if n_tok == 4096 {
+                    pf_4096_tok = inner.model.argmax_last(&inner.ws)?;
+                }
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let dt = times[times.len() / 2];
+            println!(
+                "BENCH_PREFILL T={:5} | {:8.2} ms | {:8.1} tok/s",
+                n_tok,
+                dt * 1000.0,
+                n_tok as f64 / dt
+            );
+        }
+        println!("CHECK_PREFILL_4096_ARGMAX={}", pf_4096_tok);
+
+        // 2. Batched CUDA-graphed decode benchmarks (production path!)
+        let cfg = &inner.model.weights.config;
+        let kv_fp8 = inner.cache.kv_fp8;
+        let mut slots: Vec<NemoSessionCache> = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let mut c = NemoSessionCache::alloc(cfg, 4096, kv_fp8)?;
+            // Seed each slot with 64 tokens so KV/GDP states are realistic
+            let seed = make_ids(64);
+            inner.model.forward_chunk(&inner.cublas, &mut c, &inner.ws, &seed, false)?;
+            slots.push(c);
+        }
+        cuda::sync()?;
+
+        // Plain batched decode: B=1, B=8, B=10 (step_t=1)
+        for &(b, steps) in &[(1usize, 40usize), (8, 30), (10, 30)] {
+            for s in slots.iter_mut().take(b) { s.seq_len = 64; }
+            let toks = vec![1000i32; b];
+            for _ in 0..4 {
+                let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                let _ = inner.model.forward_batched_slots(&inner.cublas, &mut refs, &inner.ws, 1, &toks, false)?;
+            }
+            cuda::sync()?;
+            let t0 = Instant::now();
+            for _ in 0..steps {
+                let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                let _ = inner.model.forward_batched_slots(&inner.cublas, &mut refs, &inner.ws, 1, &toks, false)?;
+            }
+            cuda::sync()?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+            println!(
+                "BENCH_DECODE_PLAIN B={:2} | {:6.2} ms/step | {:6.1} agg tok/s",
+                b, ms, (b as f64) * 1000.0 / ms
+            );
+        }
+
+        // MTP-2 batched decode: B=1, B=4, B=8 (draft k=2 + verify step_t=3)
+        if inner.model.weights.mtp.is_some() {
+            for &(b, steps) in &[(1usize, 30usize), (4, 25), (8, 20)] {
+                for s in slots.iter_mut().take(b) { s.seq_len = 64; s.mtp_seq_len = 64; }
+                let start_toks = vec![1000i32; b];
+                let flat_toks = vec![1000i32; b * 3];
+                for _ in 0..4 {
+                    let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                    let _ = inner.model.draft_mtp_batched(&inner.cublas, &mut refs, &inner.ws, &start_toks, 2)?;
+                    let _ = inner.model.forward_batched_slots(&inner.cublas, &mut refs, &inner.ws, 3, &flat_toks, true)?;
+                }
+                cuda::sync()?;
+                let mut draft_s = 0.0f64;
+                let mut verify_s = 0.0f64;
+                for _ in 0..steps {
+                    let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                    let td = Instant::now();
+                    let _ = inner.model.draft_mtp_batched(&inner.cublas, &mut refs, &inner.ws, &start_toks, 2)?;
+                    cuda::sync()?;
+                    draft_s += td.elapsed().as_secs_f64();
+                    let tv = Instant::now();
+                    let _ = inner.model.forward_batched_slots(&inner.cublas, &mut refs, &inner.ws, 3, &flat_toks, true)?;
+                    cuda::sync()?;
+                    verify_s += tv.elapsed().as_secs_f64();
+                }
+                let d_ms = draft_s * 1000.0 / steps as f64;
+                let v_ms = verify_s * 1000.0 / steps as f64;
+                println!(
+                    "BENCH_DECODE_MTP2  B={:2} | draft={:5.2}ms verify={:6.2}ms total={:6.2}ms/step",
+                    b, d_ms, v_ms, d_ms + v_ms
+                );
+            }
+        }
+        drop(slots);
+
+        // 3. Exact greedy parity check: mtp=0 vs mtp=2
+        let prompt = "The capital of France is";
+        let mut ids = vec![TEKKEN_BOS_ID];
+        ids.extend(tok.encode_ordinary(prompt));
+        let (gen0, _, _, _) = generate_greedy(inner, &ids, 32, 0)?;
+        let (gen2, _, _, avg_acc) = generate_greedy(inner, &ids, 32, mtp_k)?;
+        let match_ok = gen0 == gen2;
+        println!("CHECK_GREEDY_MTP0_IDS={:?}", gen0);
+        println!("CHECK_GREEDY_MTP2_MATCH={} mtp_avg={:.2}", match_ok, avg_acc);
+        println!("CHECK_GREEDY_TEXT={}", tok.decode(&gen0, false));
+        if !match_ok {
+            anyhow::bail!("Greedy parity mismatch between mtp=0 and mtp={}: {:?} vs {:?}", mtp_k, gen0, gen2);
+        }
+        return Ok(());
+    }
     if let Ok(n_str) = std::env::var("NEMO_BENCH_PREFILL") {
         if let Ok(n_tok) = n_str.parse::<usize>() {
             if n_tok > 0 {

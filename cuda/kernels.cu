@@ -1839,7 +1839,7 @@ __global__ void dequant_fp8_to_bf16_rowwise_kernel(
 }
 
 template<int WARPS_PER_BLOCK>
-__global__ void fp8_gemv_nt_kernel(
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32, 4) fp8_gemv_nt_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ W_fp8,
     const float* __restrict__ W_scale,
@@ -1857,9 +1857,9 @@ __global__ void fp8_gemv_nt_kernel(
 
     float acc = 0.0f;
     for (int c = lane; c < k_chunks; c += 32) {
-        uint4 wv = w_vec[c];
-        uint4 xv0 = x_vec[c * 2 + 0];
-        uint4 xv1 = x_vec[c * 2 + 1];
+        uint4 wv = ldcs_u4(&w_vec[c]);
+        uint4 xv0 = __ldg(&x_vec[c * 2 + 0]);
+        uint4 xv1 = __ldg(&x_vec[c * 2 + 1]);
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv);
         const uint2* x2_0 = reinterpret_cast<const uint2*>(&xv0);
         const uint2* x2_1 = reinterpret_cast<const uint2*>(&xv1);
@@ -1881,7 +1881,7 @@ __global__ void fp8_gemv_nt_kernel(
         unpack_bf16_u2(x2_1[1], xf0, xf1, xf2, xf3);
         acc = fmaf(wf0, xf0, fmaf(wf1, xf1, fmaf(wf2, xf2, fmaf(wf3, xf3, acc))));
     }
-    acc = warp_reduce_sum(acc) * W_scale[row];
+    acc = warp_reduce_sum(acc) * __ldg(&W_scale[row]);
     if (lane == 0) {
         if (out_f32) {
             ((float*)y)[row] = acc;
@@ -1893,7 +1893,7 @@ __global__ void fp8_gemv_nt_kernel(
 
 // Fused small-M (2..=8) FP8 E4M3FN row-wise GEMM: reads W_fp8 ONCE for all M tokens (zero BF16 DRAM dequant!)
 template<int WARPS_PER_BLOCK, int M_VAL>
-__global__ void fp8_gemm_small_m_nt_kernel(
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32, 2) fp8_gemm_small_m_nt_kernel(
     const __nv_bfloat16* __restrict__ x,
     const uint8_t* __restrict__ W_fp8,
     const float* __restrict__ W_scale,
@@ -1913,7 +1913,7 @@ __global__ void fp8_gemm_small_m_nt_kernel(
     for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
     for (int c = lane; c < k_chunks; c += 32) {
-        uint4 wv = w_vec[c];
+        uint4 wv = ldcs_u4(&w_vec[c]);
         const uint32_t* w32 = reinterpret_cast<const uint32_t*>(&wv);
         float wf[16];
         unpack_fp8_u32(w32[0], wf[0], wf[1], wf[2], wf[3]);
@@ -1924,8 +1924,8 @@ __global__ void fp8_gemm_small_m_nt_kernel(
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) {
             const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * K);
-            uint4 xv0 = x_vec[c * 2 + 0];
-            uint4 xv1 = x_vec[c * 2 + 1];
+            uint4 xv0 = __ldg(&x_vec[c * 2 + 0]);
+            uint4 xv1 = __ldg(&x_vec[c * 2 + 1]);
             const uint2* x2_0 = reinterpret_cast<const uint2*>(&xv0);
             const uint2* x2_1 = reinterpret_cast<const uint2*>(&xv1);
             float xf0, xf1, xf2, xf3;

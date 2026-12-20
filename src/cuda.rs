@@ -633,6 +633,25 @@ extern "C" {
         w_q: *const c_void, w_k: *const c_void, w_v: *const c_void,
         t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
     );
+    pub fn launch_nemo_wide_write_read_rmsnorm(
+        streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
+        write_logit: *const c_void, retention_logit: *const c_void,
+        read_logit: *const c_void, norm_w: *const c_void,
+        out: *mut c_void, streams_copy: *mut c_void,
+        t: i32, s: i32, d: i32, max_forget: f32, eps: f32,
+    );
+    pub fn launch_nemo_gdp_decay_beta_proj_fused(
+        x: *const c_void, w: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
+        g_out: *mut f32, beta_out: *mut f32, t: i32, h: i32, nh: i32, k: i32,
+    );
+    pub fn launch_nemo_mtp_norm_concat_bf16(
+        emb: *const c_void, h: *const c_void, norm_e: *const c_void, norm_h: *const c_void,
+        cat_out: *mut c_void, t: i32, d: i32, eps: f32,
+    );
+    pub fn launch_nemo_add_rmsnorm_bf16(
+        a: *const c_void, b: *const c_void, c_opt: *const c_void, norm_w: *const c_void,
+        sum_out: *mut c_void, norm_out: *mut c_void, t: i32, d: i32, eps: f32,
+    );
     pub fn launch_nemo_wide_write(
         streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
         write_logit: *const c_void, retention_logit: *const c_void,
@@ -653,6 +672,7 @@ extern "C" {
         w2_fp4: *const u8, w2_scale: *const u8, out_latent: *mut c_void,
         accum_f32_scratch: *mut f32,
         t: i32, topk: i32, n: i32, k: i32,
+        norm_w: *const c_void, eps: f32,
     );
     pub fn launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
         x_latent: *const c_void, topk_ids: *const i32,
@@ -666,6 +686,7 @@ extern "C" {
         w2_fp4: *const u8, w2_scale: *const u8, out_latent: *mut c_void,
         accum_f32_scratch: *mut f32,
         t: i32, topk: i32, n: i32,
+        norm_w: *const c_void, eps: f32,
     );
     pub fn launch_nemo_mxfp4_moe_w2_unique_k4096(
         h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
@@ -673,6 +694,7 @@ extern "C" {
         w2_fp4: *const u8, w2_scale: *const u8, out_latent: *mut c_void,
         accum_f32_scratch: *mut f32,
         t: i32, topk: i32, n: i32,
+        norm_w: *const c_void, eps: f32,
     );
     pub fn launch_nemo_mxfp4_moe_batched_prefill(
         x_latent: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
@@ -742,7 +764,7 @@ extern "C" {
     pub fn launch_nemo_dsa_mqa_attn_bf16(
         q: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
         topk_indices: *const i32, out: *mut c_void,
-        t: i32, hq: i32, d: i32, seq_start: i32, topk: i32, scale: f32,
+        t: i32, hq: i32, d: i32, seq_start: i32, topk: i32, scale: f32, q_stride: i32,
     );
     pub fn launch_nemo_causal_conv1d_silu(x: *mut c_void, conv_state: *mut c_void, conv_hist: *mut c_void, w: *const c_void, t: i32, c: i32);
     pub fn launch_nemo_gdp_decay_beta(
@@ -777,6 +799,13 @@ extern "C" {
         t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
     );
     pub fn launch_nemo_concat_2x_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, t: i32, d: i32);
+    pub fn launch_nemo_split_qkvz_conv1d_silu_batched(
+        qkvz: *const c_void, q: *mut c_void, k: *mut c_void, v: *mut c_void, z: *mut c_void,
+        cq_ptrs: *const *mut c_void, ck_ptrs: *const *mut c_void, cv_ptrs: *const *mut c_void,
+        hq_ptrs: *const *mut c_void, hk_ptrs: *const *mut c_void, hv_ptrs: *const *mut c_void,
+        w_q: *const c_void, w_k: *const c_void, w_v: *const c_void,
+        b: i32, step_t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
+    );
     pub fn launch_nemo_causal_conv1d_silu_batched(
         x: *mut c_void, state_ptrs: *const *mut c_void, hist_ptrs: *const *mut c_void, w: *const c_void,
         b: i32, step_t: i32, c: i32,
@@ -795,7 +824,7 @@ extern "C" {
     pub fn launch_nemo_dsa_mqa_attn_batched_bf16(
         q: *const c_void, k_ptrs: *const *const c_void, v_ptrs: *const *const c_void,
         seq_starts: *const i32, topk_indices: *const i32, use_topk_flags: *const i32,
-        out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32,
+        out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32, q_stride: i32,
     );
     pub fn launch_nemo_kv_write_fp8(
         src: *const c_void, cache: *mut u8, scales: *mut f32,
@@ -805,17 +834,35 @@ extern "C" {
         src: *const c_void, cache_ptrs: *const *mut u8, scale_ptrs: *const *mut f32,
         seq_starts: *const i32, b: i32, step_t: i32, d: i32,
     );
+    pub fn launch_nemo_kv_write_from_qkv_fp8(
+        qkv: *const c_void, k_cache: *mut u8, v_cache: *mut u8,
+        k_scales: *mut f32, v_scales: *mut f32,
+        t: i32, q_dim: i32, d: i32, seq_start: i32,
+    );
+    pub fn launch_nemo_kv_write_from_qkv_batched_fp8(
+        qkv: *const c_void, k_ptrs: *const *mut u8, v_ptrs: *const *mut u8,
+        k_scale_ptrs: *const *mut f32, v_scale_ptrs: *const *mut f32,
+        seq_starts: *const i32, b: i32, step_t: i32, q_dim: i32, d: i32,
+    );
+    pub fn launch_nemo_kv_write_from_qkv_bf16(
+        qkv: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
+        t: i32, q_dim: i32, d: i32, seq_start: i32,
+    );
+    pub fn launch_nemo_kv_write_from_qkv_batched_bf16(
+        qkv: *const c_void, k_ptrs: *const *mut c_void, v_ptrs: *const *mut c_void,
+        seq_starts: *const i32, b: i32, step_t: i32, q_dim: i32, d: i32,
+    );
     pub fn launch_nemo_dsa_mqa_attn_fp8(
         q: *const c_void, k_cache: *const u8, v_cache: *const u8,
         k_scales: *const f32, v_scales: *const f32,
         topk_indices: *const i32, out: *mut c_void,
-        t: i32, hq: i32, d: i32, seq_start: i32, topk: i32, scale: f32,
+        t: i32, hq: i32, d: i32, seq_start: i32, topk: i32, scale: f32, q_stride: i32,
     );
     pub fn launch_nemo_dsa_mqa_attn_batched_fp8(
         q: *const c_void, k_ptrs: *const *const u8, v_ptrs: *const *const u8,
         k_scale_ptrs: *const *const f32, v_scale_ptrs: *const *const f32,
         seq_starts: *const i32, topk_indices: *const i32, use_topk_flags: *const i32,
-        out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32,
+        out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32, q_stride: i32,
     );
 }
 
@@ -1287,9 +1334,13 @@ impl CublasHandle {
                 }
             }
         }
-        // Native Blackwell sm_121 cuBLASLt FP8 Tensor Cores when 4*M < 3*K (or when BF16 dequant won't fit in scratch)
+        // Native Blackwell sm_121 cuBLASLt FP8 Tensor Cores when 4*M < 3*K, or when MXFP8 is absent (e.g. w_qkvz),
+        // or when BF16 dequant won't fit in scratch.
+        static USE_ROWWISE_FP8_NOMX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fp8_nomx = *USE_ROWWISE_FP8_NOMX.get_or_init(|| std::env::var("NEMO_FP8_PREFILL").as_deref() != Ok("0"));
         if m >= 8
             && ((m as usize) * 4 < (w.k as usize) * 3
+                || (fp8_nomx && w.mx_data.is_none())
                 || (w.n as usize) * (w.k as usize) * 2 > scratch_bf16.len_bytes())
             && (w.k & 15) == 0
             && (w.n & 15) == 0

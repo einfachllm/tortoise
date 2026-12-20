@@ -16,8 +16,10 @@ use std::path::Path;
 use tracing::info;
 
 use crate::cuda::{
-    launch_argmax_batched_f32, launch_copy_block_in_tap_bf16, launch_dequant_nvfp4_group16_to_bf16,
-    launch_nvfp4_gemm_small_m_nt, launch_swizzle_fp8_scales, CublasHandle, DeviceBuf,
+    cublaslt_gemm_fp8_nt, cublaslt_gemm_nvfp4_nt, launch_argmax_batched_f32,
+    launch_copy_block_in_tap_bf16, launch_dequant_nvfp4_group16_to_bf16,
+    launch_nvfp4_gemm_small_m_nt, launch_quantize_bf16_to_fp8_rowwise, launch_scale_rows_bf16,
+    launch_swizzle_fp8_scales, CublasHandle, DeviceBuf,
 };
 use crate::safetensors::{swizzled_scale_bytes, Nvfp4Weight, ShardedSafeTensors};
 
@@ -31,8 +33,17 @@ extern "C" {
         resid: *mut c_void, y: *const c_void, w1: *const f32, eps1: f32,
         w2: *const f32, eps2: f32, h_out: *mut c_void, t: i32, h: i32,
     );
+    fn launch_muse_norm_add_norm_nvfp4(
+        resid: *mut c_void, y: *const c_void, w1: *const f32, eps1: f32,
+        w2: *const f32, eps2: f32, dst_fp4: *mut u8, dst_scale_swz: *mut u8, t: i32, h: i32,
+    );
+    fn launch_muse_norm_add_norm_fp8(
+        resid: *mut c_void, y: *const c_void, w1: *const f32, eps1: f32,
+        w2: *const f32, eps2: f32, dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, h: i32,
+    );
     fn launch_muse_qk_prep(
         qkvg: *const c_void, ld: i32, q_out: *mut c_void, k_new: *mut c_void, v_new: *mut c_void,
+        k_cache: *mut c_void, v_cache: *mut c_void, cap: i32,
         t: i32, nq: i32, nkv: i32, p0: i32, d_p0: *const i32, inv_freq: *const f32, q_scale: f32, eps: f32,
     );
     pub fn launch_muse_kv_store(
@@ -46,14 +57,24 @@ extern "C" {
         out: *mut c_void, gate: *const c_void, gate_ld: i32,
     );
     pub fn launch_muse_silu_mul(gu: *const c_void, out: *mut c_void, t: i32, i: i32);
+    fn launch_muse_silu_mul_nvfp4(gu: *const c_void, dst_fp4: *mut u8, dst_scale_swz: *mut u8, t: i32, i: i32);
+    pub fn launch_muse_dequant_nvfp4_to_fp8_rowwise(
+        w_fp4: *const u8, w_scale: *const u8, w_row_scale: *const f32,
+        dst_fp8: *mut u8, dst_row_scale: *mut f32, n: i32, k: i32,
+    );
     pub fn launch_muse_softcap(x: *mut f32, n: i64, mult: f32, cap: f32);
     fn launch_muse_repack_mma(w: *const u8, s: *const u8, wm: *mut u8, sm: *mut u8, n: i32, k: i32);
     fn launch_muse_nvfp4_mma_gemm(
         a: *const c_void, m: i32, lda: i32, wm: *const u8, sm: *const u8, row_scale: *const f32,
         c: *mut c_void, ldc: i32, n: i32, k: i32, out_f32: i32,
     );
+    fn launch_muse_nvfp4_mma_gemm_softcap(
+        a: *const c_void, m: i32, lda: i32, wm: *const u8, sm: *const u8, row_scale: *const f32,
+        c: *mut c_void, ldc: i32, n: i32, k: i32, sc_mult: f32, sc_cap: f32,
+    );
     fn launch_muse_qk_prep_batched(
         qkvg: *const c_void, ld: i32, q_out: *mut c_void, k_new: *mut c_void, v_new: *mut c_void,
+        k_ptrs: *const *mut c_void, v_ptrs: *const *mut c_void, cap: i32,
         b: i32, nq: i32, nkv: i32, d_pos: *const i32, inv_freq: *const f32, q_scale: f32, eps: f32,
     );
     fn launch_muse_kv_store_batched(
@@ -492,12 +513,142 @@ impl MuseModel {
         if a4 {
             return cublas.linear_nvfp4_nt(m as i32, w, a, c, false, &ws.scratch);
         }
+        // Native Blackwell FP8 Tensor Cores for attention projections (qkvg / o) at M > 16:
+        // Dequants NVFP4 -> rowwise FP8 (half the bytes of BF16!) and runs 170+ TFLOPS cublaslt_gemm_fp8_nt!
+        static USE_ATTN_FP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_attn_fp8 = *USE_ATTN_FP8.get_or_init(|| std::env::var("MUSE_ATTN_BF16").as_deref() != Ok("1"));
+        if use_attn_fp8 && (w.k & 15) == 0 && (w.n & 15) == 0 {
+            let w_fp8_bytes = ((w.n as usize) * (w.k as usize) + 255) & !255;
+            let w_sc_bytes = ((w.n as usize) * 4 + 255) & !255;
+            let a_fp8_bytes = (m * (w.k as usize) + 255) & !255;
+            let a_sc_bytes = (m * 4 + 255) & !255;
+            if w_fp8_bytes + w_sc_bytes <= ws.wdeq.len_bytes()
+                && a_fp8_bytes + a_sc_bytes <= ws.scratch.len_bytes()
+            {
+                let w_base = ws.wdeq.as_mut_u8_ptr();
+                let w_fp8 = w_base;
+                let w_sc = unsafe { w_base.add(w_fp8_bytes) as *mut f32 };
+                let a_base = ws.scratch.as_mut_u8_ptr();
+                let a_fp8 = a_base;
+                let a_sc = unsafe { a_base.add(a_fp8_bytes) as *mut f32 };
+                unsafe {
+                    launch_muse_dequant_nvfp4_to_fp8_rowwise(
+                        w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                        w_fp8, w_sc, w.n, w.k,
+                    );
+                    launch_quantize_bf16_to_fp8_rowwise(a, a_fp8, a_sc, m as i32, w.k);
+                    if cublaslt_gemm_fp8_nt(m as i32, w.n, w.k, a_fp8, a_sc, w_fp8, w_sc, c, 0) == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         unsafe {
             launch_dequant_nvfp4_group16_to_bf16(
                 w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(), ws.wdeq.as_mut_ptr(), w.n, w.k,
             );
         }
         cublas.linear_bf16_nt(m as i32, w.n, w.k, a, ws.wdeq.as_ptr(), c, false)
+    }
+
+    /// Run FP8 TC linear when activation `a_fp8`/`a_sc` is ALREADY quantized in `ws.scratch` (fused from previous norm_add_norm_fp8).
+    fn linear_prequant_fp8(&self, ws: &MuseWorkspace, m: usize, lin: &MuseLinear, c: *mut c_void) -> bool {
+        let w = &lin.w;
+        let w_fp8_bytes = ((w.n as usize) * (w.k as usize) + 255) & !255;
+        let w_sc_bytes = ((w.n as usize) * 4 + 255) & !255;
+        let a_fp8_bytes = (m * (w.k as usize) + 255) & !255;
+        let a_sc_bytes = (m * 4 + 255) & !255;
+        if w_fp8_bytes + w_sc_bytes > ws.wdeq.len_bytes()
+            || a_fp8_bytes + a_sc_bytes > ws.scratch.len_bytes()
+        {
+            return false;
+        }
+        let w_base = ws.wdeq.as_mut_u8_ptr();
+        let w_fp8 = w_base;
+        let w_sc = unsafe { w_base.add(w_fp8_bytes) as *mut f32 };
+        let a_base = ws.scratch.as_u8_ptr();
+        let a_fp8 = a_base;
+        let a_sc = unsafe { a_base.add(a_fp8_bytes) as *const f32 };
+        unsafe {
+            launch_muse_dequant_nvfp4_to_fp8_rowwise(
+                w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                w_fp8, w_sc, w.n, w.k,
+            );
+            cublaslt_gemm_fp8_nt(m as i32, w.n, w.k, a_fp8, a_sc, w_fp8, w_sc, c, 0) == 0
+        }
+    }
+
+    /// Fused post-attn norm + residual add + pre-FF norm + NVFP4 quant + gate_up for M > 16 (zero ws.h DRAM traffic!).
+    fn norm_add_norm_and_gate_up(&self, cublas: &CublasHandle, ws: &MuseWorkspace, m: usize, layer: &MuseLayer) -> Result<()> {
+        let c = &self.cfg;
+        let h = c.hidden;
+        if m > 16 && (h & 63) == 0 && h <= 8192 && (layer.gate_up.w.n & 15) == 0 {
+            let act_fp4_bytes = (m * (h / 2) + 255) & !255;
+            let act_sc_bytes = ((m + 127) / 128) * ((h / 16 + 3) / 4) * 512;
+            if act_fp4_bytes + act_sc_bytes <= ws.scratch.len_bytes() {
+                let base = ws.scratch.as_mut_u8_ptr();
+                let act_fp4 = base;
+                let act_sc = unsafe { base.add(act_fp4_bytes) };
+                unsafe {
+                    launch_muse_norm_add_norm_nvfp4(
+                        ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_attn.as_f32_ptr(), c.post_eps,
+                        layer.w_pre_ff.as_f32_ptr(), c.rms_eps, act_fp4, act_sc, m as i32, h as i32,
+                    );
+                    if cublaslt_gemm_nvfp4_nt(
+                        m as i32, layer.gate_up.w.n, layer.gate_up.w.k,
+                        act_fp4, act_sc,
+                        layer.gate_up.w.data.as_u8_ptr(), layer.gate_up.w.scale_fp8_swz.as_u8_ptr(),
+                        ws.gu.as_mut_ptr(),
+                    ) == 0 {
+                        launch_scale_rows_bf16(
+                            ws.gu.as_mut_ptr(), layer.gate_up.w.row_scale.as_f32_ptr(), std::ptr::null(),
+                            m as i32, layer.gate_up.w.n,
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        unsafe {
+            launch_muse_norm_add_norm(
+                ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_attn.as_f32_ptr(), c.post_eps,
+                layer.w_pre_ff.as_f32_ptr(), c.rms_eps, ws.h.as_mut_ptr(), m as i32, h as i32,
+            );
+        }
+        self.linear(cublas, ws, m, &layer.gate_up, ws.h.as_ptr(), ws.gu.as_mut_ptr(), true)
+    }
+
+    /// Fused SwiGLU + NVFP4 activation quantization + down-projection for M > 16 (zero ws.act DRAM traffic!).
+    fn silu_mul_and_down(&self, cublas: &CublasHandle, ws: &MuseWorkspace, m: usize, down: &MuseLinear) -> Result<()> {
+        let i = self.cfg.inter;
+        if m > 16 && (i & 63) == 0 && (down.w.n & 15) == 0 {
+            let act_fp4_bytes = (m * (i / 2) + 255) & !255;
+            let act_sc_bytes = ((m + 127) / 128) * ((i / 16 + 3) / 4) * 512;
+            if act_fp4_bytes + act_sc_bytes <= ws.scratch.len_bytes() {
+                let base = ws.scratch.as_mut_u8_ptr();
+                let act_fp4 = base;
+                let act_sc = unsafe { base.add(act_fp4_bytes) };
+                unsafe {
+                    launch_muse_silu_mul_nvfp4(ws.gu.as_ptr(), act_fp4, act_sc, m as i32, i as i32);
+                    if cublaslt_gemm_nvfp4_nt(
+                        m as i32, down.w.n, down.w.k,
+                        act_fp4, act_sc,
+                        down.w.data.as_u8_ptr(), down.w.scale_fp8_swz.as_u8_ptr(),
+                        ws.o.as_mut_ptr(),
+                    ) == 0 {
+                        launch_scale_rows_bf16(
+                            ws.o.as_mut_ptr(), down.w.row_scale.as_f32_ptr(), std::ptr::null(),
+                            m as i32, down.w.n,
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        unsafe {
+            launch_muse_silu_mul(ws.gu.as_ptr(), ws.act.as_mut_ptr(), m as i32, i as i32);
+        }
+        self.linear(cublas, ws, m, down, ws.act.as_ptr(), ws.o.as_mut_ptr(), true)
     }
 
     /// Split-K factor for attention: depends only on T so decode/verify steps can be CUDA-graphed
@@ -639,6 +790,7 @@ impl MuseModel {
                 let vp_mut = (ws.b_v_ptrs.as_ptr() as *const *mut c_void).add(l * b);
                 launch_muse_qk_prep_batched(
                     ws.qkvg.as_ptr(), c.qkvg_dim() as i32, ws.q.as_mut_ptr(), ws.k_new.as_mut_ptr(), ws.v_new.as_mut_ptr(),
+                    kp_mut, vp_mut, cap,
                     bi, c.nq as i32, c.nkv as i32, ws.b_pos.as_i32_ptr(),
                     if c.rope_theta[l] > 0.0 { self.inv_freq.as_f32_ptr() } else { std::ptr::null() },
                     c.qk_scale, c.rms_eps,
@@ -649,10 +801,6 @@ impl MuseModel {
                     ws.k_new.as_ptr(), ws.v_new.as_ptr(), bi, ws.b_pos.as_i32_ptr(), window as i32, c.nq as i32, c.nkv as i32,
                     scale, n_split as i32, ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
                     ws.attn.as_mut_ptr(), gate, c.qkvg_dim() as i32,
-                );
-                launch_muse_kv_store_batched(
-                    ws.k_new.as_ptr(), ws.v_new.as_ptr(), kp_mut, vp_mut,
-                    bi, c.kv_dim() as i32, ws.b_pos.as_i32_ptr(), cap,
                 );
             }
             self.linear(cublas, ws, b, &layer.o, ws.attn.as_ptr(), ws.o.as_mut_ptr(), false)?;
@@ -872,8 +1020,12 @@ impl MuseModel {
                 let attn = ws.attn.as_mut_ptr() as *mut u8;
 
                 // Segment 1: prompt chunk (contiguous positions p0.. in `pf_cache`).
+                let fuse_pf_kv = t_p <= MUSE_RING_SLACK;
                 launch_muse_qk_prep(
                     qkvg as *const c_void, c.qkvg_dim() as i32, q as *mut c_void, k_new as *mut c_void, v_new as *mut c_void,
+                    if fuse_pf_kv { pf_cache.k[l].as_mut_ptr() } else { std::ptr::null_mut() },
+                    if fuse_pf_kv { pf_cache.v[l].as_mut_ptr() } else { std::ptr::null_mut() },
+                    pf_cache.cap[l] as i32,
                     t_p as i32, c.nq as i32, c.nkv as i32, p0 as i32, std::ptr::null(), inv_freq, c.qk_scale, c.rms_eps,
                 );
                 launch_muse_attn(
@@ -883,12 +1035,14 @@ impl MuseModel {
                     ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
                     attn as *mut c_void, qkvg.add(gate_col) as *const c_void, c.qkvg_dim() as i32,
                 );
-                launch_muse_kv_store(
-                    k_new as *const c_void, v_new as *const c_void, pf_cache.k[l].as_mut_ptr(), pf_cache.v[l].as_mut_ptr(),
-                    t_p as i32, c.kv_dim() as i32, p0 as i32, std::ptr::null(), pf_cache.cap[l] as i32,
-                );
+                if !fuse_pf_kv {
+                    launch_muse_kv_store(
+                        k_new as *const c_void, v_new as *const c_void, pf_cache.k[l].as_mut_ptr(), pf_cache.v[l].as_mut_ptr(),
+                        t_p as i32, c.kv_dim() as i32, p0 as i32, std::ptr::null(), pf_cache.cap[l] as i32,
+                    );
+                }
 
-                // Segment 2: B x blk verify rows (per-row positions / cache pointers).
+                // Segment 2: B x blk verify rows (per-row positions / cache pointers, blk <= MUSE_RING_SLACK).
                 let cap = cap_per_layer[l] as i32;
                 let skp = (ws.bv_slot_k_ptrs.as_ptr() as *const *const c_void).add(l * b);
                 let svp = (ws.bv_slot_v_ptrs.as_ptr() as *const *const c_void).add(l * b);
@@ -897,6 +1051,7 @@ impl MuseModel {
                 launch_muse_qk_prep_batched(
                     qkvg.add(off_qkvg) as *const c_void, c.qkvg_dim() as i32,
                     q.add(off_q) as *mut c_void, k_new.add(off_kv) as *mut c_void, v_new.add(off_kv) as *mut c_void,
+                    fkp_mut, fvp_mut, cap,
                     total_t as i32, c.nq as i32, c.nkv as i32, ws.b_pos.as_i32_ptr(), inv_freq, c.qk_scale, c.rms_eps,
                 );
                 launch_muse_attn_batched_blk(
@@ -907,23 +1062,10 @@ impl MuseModel {
                     ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
                     attn.add(off_q) as *mut c_void, qkvg.add(off_qkvg + gate_col) as *const c_void, c.qkvg_dim() as i32,
                 );
-                launch_muse_kv_store_batched(
-                    k_new.add(off_kv) as *const c_void, v_new.add(off_kv) as *const c_void, fkp_mut, fvp_mut,
-                    total_t as i32, c.kv_dim() as i32, ws.b_pos.as_i32_ptr(), cap,
-                );
             }
             self.linear(cublas, ws, t, &layer.o, ws.attn.as_ptr(), ws.o.as_mut_ptr(), false)?;
-            unsafe {
-                launch_muse_norm_add_norm(
-                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_attn.as_f32_ptr(), c.post_eps,
-                    layer.w_pre_ff.as_f32_ptr(), c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
-                );
-            }
-            self.linear(cublas, ws, t, &layer.gate_up, ws.h.as_ptr(), ws.gu.as_mut_ptr(), true)?;
-            unsafe {
-                launch_muse_silu_mul(ws.gu.as_ptr(), ws.act.as_mut_ptr(), ti, c.inter as i32);
-            }
-            self.linear(cublas, ws, t, &layer.down, ws.act.as_ptr(), ws.o.as_mut_ptr(), true)?;
+            self.norm_add_norm_and_gate_up(cublas, ws, t, layer)?;
+            self.silu_mul_and_down(cublas, ws, t, &layer.down)?;
             let next_w = if l + 1 < c.n_layers { self.layers[l + 1].w_in.as_f32_ptr() } else { self.w_final.as_f32_ptr() };
             unsafe {
                 launch_muse_norm_add_norm(
@@ -976,6 +1118,7 @@ impl MuseModel {
                 let fvp_mut = (ws.b_v_ptrs.as_ptr() as *const *mut c_void).add(l * total_t);
                 launch_muse_qk_prep_batched(
                     ws.qkvg.as_ptr(), c.qkvg_dim() as i32, ws.q.as_mut_ptr(), ws.k_new.as_mut_ptr(), ws.v_new.as_mut_ptr(),
+                    fkp_mut, fvp_mut, cap,
                     ti, c.nq as i32, c.nkv as i32, ws.b_pos.as_i32_ptr(),
                     if c.rope_theta[l] > 0.0 { self.inv_freq.as_f32_ptr() } else { std::ptr::null() },
                     c.qk_scale, c.rms_eps,
@@ -987,10 +1130,6 @@ impl MuseModel {
                     window as i32, c.nq as i32, c.nkv as i32, scale, n_split as i32,
                     ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
                     ws.attn.as_mut_ptr(), gate, c.qkvg_dim() as i32,
-                );
-                launch_muse_kv_store_batched(
-                    ws.k_new.as_ptr(), ws.v_new.as_ptr(), fkp_mut, fvp_mut,
-                    ti, c.kv_dim() as i32, ws.b_pos.as_i32_ptr(), cap,
                 );
             }
             self.linear(cublas, ws, total_t, &layer.o, ws.attn.as_ptr(), ws.o.as_mut_ptr(), false)?;
@@ -1085,13 +1224,44 @@ impl MuseModel {
             launch_muse_rmsnorm(ws.x.as_ptr(), self.layers[0].w_in.as_f32_ptr(), ws.h.as_mut_ptr(), ti, hi, c.rms_eps);
         }
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let profile = d_p0.is_null() && std::env::var_os("MUSE_PROFILE").is_some();
+        let (mut t_qkvg, mut t_attn, mut t_o, t_norm1, mut t_gu, t_act, mut t_dn, mut t_norm2) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mark = |on: bool| -> Option<std::time::Instant> {
+            if on { let _ = crate::cuda::sync(); Some(std::time::Instant::now()) } else { None }
+        };
+        let add_ms = |acc: &mut f64, s: Option<std::time::Instant>| {
+            if let Some(t0) = s { let _ = crate::cuda::sync(); *acc += t0.elapsed().as_secs_f64() * 1e3; }
+        };
+        let fuse_fp8_qkvg = t > 16
+            && (c.hidden & 7) == 0
+            && (c.hidden >> 3) <= 1024
+            && std::env::var("MUSE_ATTN_BF16").as_deref() != Ok("1");
+        let a_fp8_bytes = (t * c.hidden + 255) & !255;
+        let a_sc_bytes = (t * 4 + 255) & !255;
+        let can_fuse_fp8_qkvg = fuse_fp8_qkvg && (a_fp8_bytes + a_sc_bytes <= ws.scratch.len_bytes());
+        let mut h_prequant_fp8 = false;
         for (l, layer) in self.layers.iter().enumerate() {
-            self.linear(cublas, ws, t, &layer.qkvg, ws.h.as_ptr(), ws.qkvg.as_mut_ptr(), false)?;
+            let s0 = mark(profile);
+            if h_prequant_fp8 {
+                if !self.linear_prequant_fp8(ws, t, &layer.qkvg, ws.qkvg.as_mut_ptr()) {
+                    self.linear(cublas, ws, t, &layer.qkvg, ws.h.as_ptr(), ws.qkvg.as_mut_ptr(), false)?;
+                }
+                h_prequant_fp8 = false;
+            } else {
+                self.linear(cublas, ws, t, &layer.qkvg, ws.h.as_ptr(), ws.qkvg.as_mut_ptr(), false)?;
+            }
+            add_ms(&mut t_qkvg, s0);
+            let s1 = mark(profile);
             let window = if c.sliding[l] { c.window } else { 0 };
             let n_split = self.attn_splits(t);
+            let fuse_kv = t <= MUSE_RING_SLACK;
             unsafe {
                 launch_muse_qk_prep(
                     ws.qkvg.as_ptr(), c.qkvg_dim() as i32, ws.q.as_mut_ptr(), ws.k_new.as_mut_ptr(), ws.v_new.as_mut_ptr(),
+                    if fuse_kv { cache.k[l].as_mut_ptr() } else { std::ptr::null_mut() },
+                    if fuse_kv { cache.v[l].as_mut_ptr() } else { std::ptr::null_mut() },
+                    cache.cap[l] as i32,
                     ti, c.nq as i32, c.nkv as i32, p0 as i32, d_p0,
                     if c.rope_theta[l] > 0.0 { self.inv_freq.as_f32_ptr() } else { std::ptr::null() },
                     c.qk_scale, c.rms_eps,
@@ -1103,38 +1273,63 @@ impl MuseModel {
                     scale, n_split as i32, ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
                     ws.attn.as_mut_ptr(), gate, c.qkvg_dim() as i32,
                 );
-                launch_muse_kv_store(
-                    ws.k_new.as_ptr(), ws.v_new.as_ptr(), cache.k[l].as_mut_ptr(), cache.v[l].as_mut_ptr(),
-                    ti, c.kv_dim() as i32, p0 as i32, d_p0, cache.cap[l] as i32,
-                );
+                if !fuse_kv {
+                    launch_muse_kv_store(
+                        ws.k_new.as_ptr(), ws.v_new.as_ptr(), cache.k[l].as_mut_ptr(), cache.v[l].as_mut_ptr(),
+                        ti, c.kv_dim() as i32, p0 as i32, d_p0, cache.cap[l] as i32,
+                    );
+                }
             }
+            add_ms(&mut t_attn, s1);
+            let s2 = mark(profile);
             self.linear(cublas, ws, t, &layer.o, ws.attn.as_ptr(), ws.o.as_mut_ptr(), false)?;
-            unsafe {
-                launch_muse_norm_add_norm(
-                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_attn.as_f32_ptr(), c.post_eps,
-                    layer.w_pre_ff.as_f32_ptr(), c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
-                );
-            }
-            self.linear(cublas, ws, t, &layer.gate_up, ws.h.as_ptr(), ws.gu.as_mut_ptr(), true)?;
-            unsafe {
-                launch_muse_silu_mul(ws.gu.as_ptr(), ws.act.as_mut_ptr(), ti, c.inter as i32);
-            }
-            self.linear(cublas, ws, t, &layer.down, ws.act.as_ptr(), ws.o.as_mut_ptr(), true)?;
+            add_ms(&mut t_o, s2);
+            let s3 = mark(profile);
+            self.norm_add_norm_and_gate_up(cublas, ws, t, layer)?;
+            add_ms(&mut t_gu, s3);
+            let s5 = mark(profile);
+            self.silu_mul_and_down(cublas, ws, t, &layer.down)?;
+            add_ms(&mut t_dn, s5);
+            let s7 = mark(profile);
             let next_w = if l + 1 < c.n_layers { self.layers[l + 1].w_in.as_f32_ptr() } else { self.w_final.as_f32_ptr() };
-            unsafe {
-                launch_muse_norm_add_norm(
-                    ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_ff.as_f32_ptr(), c.post_eps,
-                    next_w, c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
-                );
+            if can_fuse_fp8_qkvg && l + 1 < c.n_layers {
+                let a_base = ws.scratch.as_mut_u8_ptr();
+                let a_fp8 = a_base;
+                let a_sc = unsafe { a_base.add(a_fp8_bytes) as *mut f32 };
+                unsafe {
+                    launch_muse_norm_add_norm_fp8(
+                        ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_ff.as_f32_ptr(), c.post_eps,
+                        next_w, c.rms_eps, a_fp8, a_sc, ti, hi,
+                    );
+                }
+                h_prequant_fp8 = true;
+            } else {
+                unsafe {
+                    launch_muse_norm_add_norm(
+                        ws.x.as_mut_ptr(), ws.o.as_ptr(), layer.w_post_ff.as_f32_ptr(), c.post_eps,
+                        next_w, c.rms_eps, ws.h.as_mut_ptr(), ti, hi,
+                    );
+                }
             }
+            add_ms(&mut t_norm2, s7);
             if let Some(tap_idx) = self.tap_layers.iter().position(|&x| x == l) {
                 unsafe {
                     launch_copy_block_in_tap_bf16(ws.x.as_ptr(), ws.taps.as_mut_ptr(), ti, hi, tap_idx as i32, n_taps as i32);
                 }
             }
         }
+        let s_lm = mark(profile);
         if logit_rows > 0 {
             self.compute_logits(cublas, ws, t, logit_rows)?;
+        }
+        let mut t_lm = 0.0f64;
+        add_ms(&mut t_lm, s_lm);
+        if profile {
+            let tot = t_qkvg + t_attn + t_o + t_norm1 + t_gu + t_act + t_dn + t_norm2 + t_lm;
+            eprintln!(
+                "[MUSE_PROFILE T={}] total={:.2}ms | qkvg={:.2} attn={:.2} o={:.2} norm1={:.2} gu={:.2} act={:.2} dn={:.2} norm2={:.2} lm={:.2}",
+                t, tot, t_qkvg, t_attn, t_o, t_norm1, t_gu, t_act, t_dn, t_norm2, t_lm
+            );
         }
         Ok(())
     }
@@ -1150,11 +1345,16 @@ impl MuseModel {
             let chunk = (rows - off).min(16);
             let a = unsafe { (ws.h.as_ptr() as *const u8).add((first + off) * c.hidden * 2) as *const c_void };
             let out = unsafe { (ws.logits.as_mut_ptr() as *mut f32).add(off * c.vocab) as *mut c_void };
-            self.lm_head.gemm_small(chunk, a, out, c.vocab, true);
+            unsafe {
+                launch_muse_nvfp4_mma_gemm_softcap(
+                    a, chunk as i32, self.lm_head.w.k,
+                    self.lm_head.wm.as_u8_ptr(), self.lm_head.sm.as_u8_ptr(),
+                    self.lm_head.w.row_scale.as_f32_ptr(),
+                    out, c.vocab as i32, self.lm_head.w.n, self.lm_head.w.k,
+                    c.out_mult, c.softcap,
+                );
+            }
             off += chunk;
-        }
-        unsafe {
-            launch_muse_softcap(ws.logits.as_mut_f32_ptr(), (rows * c.vocab) as i64, c.out_mult, c.softcap);
         }
         Ok(())
     }
