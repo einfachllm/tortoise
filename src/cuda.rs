@@ -120,6 +120,11 @@ extern "C" {
         w_fp8: *const u8, w_scale: *const f32,
         c_out: *mut c_void, out_f32: i32,
     ) -> i32;
+    pub fn cublaslt_gemm_fp8_nt_noscale(
+        m: i32, n: i32, k: i32,
+        a_fp8: *const u8, w_fp8: *const u8,
+        c_out: *mut c_void, out_f32: i32,
+    ) -> i32;
     pub fn launch_quantize_bf16_to_mxfp8_swizzle(
         src_bf16: *const c_void, dst_fp8: *mut u8, dst_sc_swz: *mut u8, rows: i32, k: i32,
     );
@@ -633,6 +638,13 @@ extern "C" {
         w_q: *const c_void, w_k: *const c_void, w_v: *const c_void,
         t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
     );
+    pub fn launch_nemo_split_qkvz_conv1d_prefill_scaled(
+        qkvz: *const c_void, row_scale: *const f32, col_scale: *const f32, row_scale_stride: i32,
+        q_out: *mut c_void, k_out: *mut c_void, v_out: *mut c_void, z_out: *mut c_void,
+        conv_q: *mut c_void, conv_k: *mut c_void, conv_v: *mut c_void,
+        w_q: *const c_void, w_k: *const c_void, w_v: *const c_void,
+        t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
+    );
     pub fn launch_nemo_wide_write_read_rmsnorm(
         streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
         write_logit: *const c_void, retention_logit: *const c_void,
@@ -744,7 +756,50 @@ extern "C" {
         lat: i32,
         clamp_scale: f32,
         fallback_exps_host: *mut i32,
+        w2_is_col: i32,
     ) -> i32;
+    pub fn launch_nemo_mxfp4_moe_prefill_mxf8f4(
+        x_latent: *const c_void,
+        sorted_ts: *const i32,
+        topk_weights: *const f32,
+        counts: *const i32,
+        offsets: *const i32,
+        w1_fp4_all: *const u8,
+        w1_sc_all: *const u8,
+        w2_fp4_all: *const u8,
+        w2_sc_all: *const u8,
+        norm_w: *const c_void,
+        out_latent_norm: *mut c_void,
+        scratch_base: *mut c_void,
+        t: i32,
+        e: i32,
+        topk: i32,
+        clamp_scale: f32,
+        eps: f32,
+        w2_is_col: i32,
+    );
+    pub fn launch_nemo_transpose_mxfp4_experts_inplace(
+        data_all: *mut u8, scale_all: *mut u8, e: i32, n: i32, k: i32,
+    ) -> i32;
+    pub fn launch_nemo_mxfp4_col_to_mxfp8_swizzle(
+        w_col_fp4: *const u8, w_col_scale: *const u8, dst_fp8: *mut u8, dst_sc_swz: *mut u8, n: i32, k: i32,
+    );
+    pub fn launch_nemo_dequant_mxfp4_col_to_bf16(
+        w_col_fp4: *const u8, w_col_scale: *const u8, dst_bf16: *mut c_void, n: i32, k: i32,
+    );
+    pub fn launch_nemo_mxfp4_moe_w2_col_sparse_k4096(
+        h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        w2_col_fp4: *const u8, w2_col_scale: *const u8, out_latent: *mut c_void,
+        accum_f32_scratch: *mut f32, t: i32, topk: i32, n: i32,
+        norm_w: *const c_void, eps: f32,
+    );
+    pub fn launch_nemo_mxfp4_moe_w2_col_unique_sparse_k4096(
+        h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        expert_counts: *const i32, expert_offsets: *const i32, sorted_ts: *const i32,
+        w2_col_fp4: *const u8, w2_col_scale: *const u8, out_latent: *mut c_void,
+        accum_f32_scratch: *mut f32, t: i32, topk: i32, n: i32,
+        norm_w: *const c_void, eps: f32,
+    );
     pub fn launch_nemo_f32_to_bf16(src: *const f32, dst_bf16: *mut c_void, n: i32);
     pub fn launch_nemo_sigmoid_bias_topk(
         logits: *const f32, bias: *const f32, topk_ids: *mut i32, topk_weights: *mut f32,
@@ -793,6 +848,15 @@ extern "C" {
     );
     pub fn launch_nemo_dsa_topk_select(
         scores: *const f32, topk_out: *mut i32, t: i32, seq_start: i32, seq_len_stride: i32, k: i32,
+    );
+    pub fn launch_nemo_dsa_indexer_scores_batched(
+        q: *const c_void, w: *const c_void, k_ptrs: *const *const c_void,
+        seq_starts: *const i32, use_topk: *const i32, scores: *mut f32,
+        b: i32, step_t: i32, h: i32, d: i32, scores_stride: i32, w_scale: f32,
+    );
+    pub fn launch_nemo_dsa_topk_select_batched(
+        scores: *const f32, seq_starts: *const i32, use_topk: *const i32,
+        topk_out: *mut i32, b: i32, step_t: i32, scores_stride: i32, k: i32,
     );
     pub fn launch_nemo_split_qkvz_bf16(
         qkvz: *const c_void, q: *mut c_void, k: *mut c_void, v: *mut c_void, z: *mut c_void,
@@ -1207,21 +1271,27 @@ impl CublasHandle {
             }
             LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
             LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
-                // Q2 screen + BF16 rescore is optimal for M=1..16 (single pass over 127 MB Q2 weights).
-                // For M>16 (batched DFlash2 verify at T=24..48), a single cuBLAS BF16 Tensor-Core GEMM
-                // beats chunked Q2 and FP8 (which needs a separate scale_outer_f32 pass on 248K vocab).
-                if out_f32 && *k == 3072 && (1..=16).contains(&m) {
-                    unsafe {
-                        launch_q2_bf16_lmhead_rescore_k3072_rt(
-                            a,
-                            q2_data.as_u8_ptr(),
-                            q2_scale.as_ptr(),
-                            bf16_data.as_ptr(),
-                            scratch_bf16.as_mut_i32_ptr(),
-                            c as *mut f32,
-                            m,
-                            *n,
-                        );
+                // Q2 screen + BF16 rescore streams the 2-bit head (~200 MB vs 1.6 GB BF16)
+                // in chunks of up to 8 rows (2 CTAs/SM, avoids 73-98 KiB SMEM cliff at M=12..16).
+                if out_f32 && *k == 3072 && (1..=32).contains(&m) {
+                    let mut off = 0i32;
+                    while off < m {
+                        let chunk = (m - off).min(8);
+                        let a_ptr = unsafe { (a as *const u8).add((off as usize) * 3072 * 2) as *const c_void };
+                        let c_ptr = unsafe { (c as *mut f32).add((off as usize) * (*n as usize)) };
+                        unsafe {
+                            launch_q2_bf16_lmhead_rescore_k3072_rt(
+                                a_ptr,
+                                q2_data.as_u8_ptr(),
+                                q2_scale.as_ptr(),
+                                bf16_data.as_ptr(),
+                                scratch_bf16.as_mut_i32_ptr(),
+                                c_ptr,
+                                chunk,
+                                *n,
+                            );
+                        }
+                        off += chunk;
                     }
                     return Ok(());
                 }
@@ -1304,10 +1374,11 @@ impl CublasHandle {
             }
             return Ok(());
         }
-        // Native Blackwell sm_121 MXFP8 (VEC32_UE8M0) Tensor Cores for wide prefill M >= 32 (172+ TFLOPS, fused block scaling!)
+        // Native Blackwell sm_121 MXFP8 (VEC32_UE8M0) Tensor Cores for wide prefill M >= 32
+        // Skip when N >= 8192 or K >= 8192 where rowwise FP8 TC is 1.25x-2.0x faster on GB10!
         static USE_MXFP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let use_mxfp8 = *USE_MXFP8.get_or_init(|| std::env::var("TORTOISE_MXFP8_PREFILL").as_deref() != Ok("0"));
-        if use_mxfp8 && m >= 32 && !out_f32 && (w.k & 31) == 0 && (w.n & 15) == 0 {
+        if use_mxfp8 && m >= 32 && !out_f32 && w.n < 8192 && w.k < 8192 && (w.k & 31) == 0 && (w.n & 15) == 0 {
             if let (Some(ref mx_w), Some(ref mx_s)) = (&w.mx_data, &w.mx_scale) {
                 let act_fp8_bytes = ((m as usize) * (w.k as usize) + 255) & !255;
                 let num_k_tiles = ((w.k as usize / 32) + 3) / 4;
@@ -1338,9 +1409,9 @@ impl CublasHandle {
         // or when BF16 dequant won't fit in scratch.
         static USE_ROWWISE_FP8_NOMX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fp8_nomx = *USE_ROWWISE_FP8_NOMX.get_or_init(|| std::env::var("NEMO_FP8_PREFILL").as_deref() != Ok("0"));
-        if m >= 8
+        if m > 8
             && ((m as usize) * 4 < (w.k as usize) * 3
-                || (fp8_nomx && w.mx_data.is_none())
+                || (fp8_nomx && (w.mx_data.is_none() || w.n >= 8192 || w.k >= 8192))
                 || (w.n as usize) * (w.k as usize) * 2 > scratch_bf16.len_bytes())
             && (w.k & 15) == 0
             && (w.n & 15) == 0
@@ -1397,6 +1468,71 @@ impl CublasHandle {
             launch_dequant_fp8_to_bf16_rowwise(w.data.as_u8_ptr(), w.scale.as_f32_ptr(), scratch_bf16.as_mut_ptr(), w.n, w.k);
         }
         self.linear_bf16_nt(m, w.n, w.k, a, scratch_bf16.as_ptr(), c, out_f32)
+    }
+
+    /// FP8/NVFP4 GEMM without outer-scale epilogue when possible: returns
+    /// `Some((row_scale, col_scale, row_scale_stride))` (stride=1 for per-row FP8, 0 for scalar NVFP4 `act_s2`)
+    /// so the consumer kernel can fuse the scaling, eliminating a full-tensor DRAM read+write pass.
+    pub fn linear_weight_nt_maybe_noscale(
+        &self, m: i32, w: &LinearWeight,
+        a: *const c_void, c: *mut c_void, scratch_bf16: &DeviceBuf,
+    ) -> Result<Option<(*const f32, *const f32, i32)>> {
+        match w {
+            LinearWeight::Fp8(fp8) | LinearWeight::Dual { fp8, .. } => {
+                if m >= 16 && (fp8.k & 15) == 0 && (fp8.n & 15) == 0 {
+                    let act_fp8_bytes = ((m as usize) * (fp8.k as usize) + 255) & !255;
+                    let act_sc_bytes = ((m as usize) * 4 + 255) & !255;
+                    if act_fp8_bytes + act_sc_bytes <= scratch_bf16.len_bytes() {
+                        let base = scratch_bf16.as_mut_u8_ptr();
+                        let act_fp8 = base;
+                        let act_sc = unsafe { base.add(act_fp8_bytes) as *mut f32 };
+                        unsafe {
+                            launch_quantize_bf16_to_fp8_rowwise(a, act_fp8, act_sc, m, fp8.k);
+                        }
+                        let err = unsafe {
+                            cublaslt_gemm_fp8_nt_noscale(
+                                m, fp8.n, fp8.k,
+                                act_fp8, fp8.data.as_u8_ptr(),
+                                c, 0,
+                            )
+                        };
+                        if err == 0 {
+                            return Ok(Some((act_sc as *const f32, fp8.scale.as_f32_ptr(), 1)));
+                        }
+                    }
+                }
+            }
+            LinearWeight::Nvfp4(nv) => {
+                if m >= 16 && (nv.k & 63) == 0 && (nv.n & 15) == 0 {
+                    let act_fp4_bytes = ((m as usize) * (nv.k as usize / 2) + 255) & !255;
+                    let act_sc_bytes = ((m as usize + 127) / 128) * ((nv.k as usize / 16 + 3) / 4) * 512;
+                    let act_sc_aligned = (act_sc_bytes + 255) & !255;
+                    if act_fp4_bytes + act_sc_aligned + 16 <= scratch_bf16.len_bytes() {
+                        let base = scratch_bf16.as_mut_u8_ptr();
+                        let act_fp4 = base;
+                        let act_sc = unsafe { base.add(act_fp4_bytes) };
+                        let act_s2 = unsafe { base.add(act_fp4_bytes + act_sc_aligned) as *mut f32 };
+                        unsafe {
+                            launch_quantize_bf16_act_to_nvfp4_swizzled(a, act_fp4, act_sc, act_s2, m, nv.k);
+                        }
+                        let err = unsafe {
+                            cublaslt_gemm_nvfp4_nt(
+                                m, nv.n, nv.k,
+                                act_fp4, act_sc,
+                                nv.data.as_u8_ptr(), nv.scale_fp8_swz.as_u8_ptr(),
+                                c,
+                            )
+                        };
+                        if err == 0 {
+                            return Ok(Some((act_s2 as *const f32, nv.row_scale.as_f32_ptr(), 0)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.linear_weight_nt(m, w, a, c, false, scratch_bf16)?;
+        Ok(None)
     }
 
     pub fn linear_nvfp4_nt(

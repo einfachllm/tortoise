@@ -468,7 +468,12 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             max_ctx
         );
         let cache = crate::arch::nemochonk::NemoSessionCache::alloc(&cfg, max_ctx, kv_fp8)?;
-        let ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, 4096)?;
+        let max_prefill_t = std::env::var("NEMO_MAX_PREFILL_T")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8192)
+            .clamp(4096, 8192);
+        let ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, max_prefill_t)?;
         let mut inner = crate::nemochonk_api::NemoServerInner {
             model,
             cublas,

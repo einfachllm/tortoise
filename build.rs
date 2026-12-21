@@ -22,6 +22,14 @@ fn main() {
         _ => "sm_121",
     };
     let cuda_arch = env::var("TORTOISE_CUDA_ARCH").unwrap_or_else(|_| default_arch.to_string());
+    // Enable Blackwell architecture-specific MMA instructions (e.g. mxf8f6f4 block_scale) on sm_120/sm_121
+    let gencode_arch = if cuda_arch == "sm_120" || cuda_arch == "sm_121" {
+        format!("{}a", cuda_arch)
+    } else {
+        cuda_arch.clone()
+    };
+    let compute_arch = gencode_arch.replacen("sm_", "compute_", 1);
+    let gencode_flag = format!("arch={},code={}", compute_arch, gencode_arch);
     let arch_flag = format!("-arch={}", cuda_arch);
 
     // Compile custom Blackwell CUDA kernels (sm_121 on GB10/aarch64, sm_120 on x86_64)
@@ -44,7 +52,8 @@ fn main() {
     let status = Command::new(&nvcc)
         .args([
             "-O3",
-            &arch_flag,
+            "-gencode",
+            &gencode_flag,
             "--use_fast_math",
             "-Xcompiler",
             "-fPIC,-O3",

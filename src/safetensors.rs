@@ -106,6 +106,55 @@ pub enum LinearWeight {
     Dual { fp8: Fp8Weight, nvfp4: Nvfp4Weight },
 }
 
+impl LinearWeight {
+    /// Concatenate multiple row-major weights `[N_i, K]` along rows into a single `[sum(N_i), K]` weight.
+    pub fn concat_rows(parts: &[&LinearWeight]) -> Result<Self> {
+        if parts.is_empty() {
+            bail!("LinearWeight::concat_rows: empty slice");
+        }
+        match parts[0] {
+            LinearWeight::Fp8(_) => {
+                let mut fp8s = Vec::with_capacity(parts.len());
+                for p in parts {
+                    match p {
+                        LinearWeight::Fp8(w) => fp8s.push(w),
+                        _ => bail!("LinearWeight::concat_rows: mixed dtypes"),
+                    }
+                }
+                Ok(LinearWeight::Fp8(Fp8Weight::concat_rows(&fp8s)?))
+            }
+            LinearWeight::Nvfp4(_) => {
+                let mut nv4s = Vec::with_capacity(parts.len());
+                for p in parts {
+                    match p {
+                        LinearWeight::Nvfp4(w) => nv4s.push(w),
+                        _ => bail!("LinearWeight::concat_rows: mixed dtypes"),
+                    }
+                }
+                Ok(LinearWeight::Nvfp4(Nvfp4Weight::concat_rows(&nv4s)?))
+            }
+            LinearWeight::Dual { .. } => {
+                let mut fp8s = Vec::with_capacity(parts.len());
+                let mut nv4s = Vec::with_capacity(parts.len());
+                for p in parts {
+                    match p {
+                        LinearWeight::Dual { fp8, nvfp4 } => {
+                            fp8s.push(fp8);
+                            nv4s.push(nvfp4);
+                        }
+                        _ => bail!("LinearWeight::concat_rows: mixed dtypes"),
+                    }
+                }
+                Ok(LinearWeight::Dual {
+                    fp8: Fp8Weight::concat_rows(&fp8s)?,
+                    nvfp4: Nvfp4Weight::concat_rows(&nv4s)?,
+                })
+            }
+            _ => bail!("LinearWeight::concat_rows: unsupported dtype"),
+        }
+    }
+}
+
 /// Per-row FP8 E4M3FN quantized dense weight on GPU (`[N, K]` u8 + `[N]` f32 scale),
 /// plus optional Blackwell MXFP8 (`1x32` UE8M0 swizzled) copy for 172+ TFLOPS prefill.
 pub struct Fp8Weight {
@@ -165,6 +214,56 @@ pub struct Nvfp4Weight {
     pub row_scale: DeviceBuf,
     pub n: i32,
     pub k: i32,
+}
+
+impl Nvfp4Weight {
+    /// Concatenate multiple row-major NVFP4 weights `[N_i, K]` along rows (all `N_i % 128 == 0` so swizzled scales concat directly!).
+    pub fn concat_rows(parts: &[&Nvfp4Weight]) -> Result<Self> {
+        if parts.is_empty() {
+            bail!("Nvfp4Weight::concat_rows: empty slice");
+        }
+        let k = parts[0].k;
+        let k_half = (k as usize) / 2;
+        let k_blks = (k as usize) / 16;
+        let mut total_n = 0i32;
+        let mut total_swz = 0usize;
+        for p in parts {
+            if p.k != k {
+                bail!("Nvfp4Weight::concat_rows: K mismatch ({} vs {})", p.k, k);
+            }
+            if (p.n & 127) != 0 {
+                bail!("Nvfp4Weight::concat_rows: N={} must be a multiple of 128", p.n);
+            }
+            total_n += p.n;
+            total_swz += p.scale_fp8_swz.len_bytes();
+        }
+        let data = DeviceBuf::alloc((total_n as usize) * k_half)?;
+        let scale_fp8 = DeviceBuf::alloc((total_n as usize) * k_blks)?;
+        let scale_fp8_swz = DeviceBuf::alloc(total_swz)?;
+        let row_scale = DeviceBuf::alloc((total_n as usize) * 4)?;
+        let mut row_off = 0usize;
+        let mut swz_off = 0usize;
+        for p in parts {
+            let n_rows = p.n as usize;
+            let swz_bytes = p.scale_fp8_swz.len_bytes();
+            unsafe {
+                p.data.copy_to_raw_device(data.as_mut_u8_ptr().add(row_off * k_half) as *mut std::ffi::c_void, n_rows * k_half)?;
+                p.scale_fp8.copy_to_raw_device(scale_fp8.as_mut_u8_ptr().add(row_off * k_blks) as *mut std::ffi::c_void, n_rows * k_blks)?;
+                p.scale_fp8_swz.copy_to_raw_device(scale_fp8_swz.as_mut_u8_ptr().add(swz_off) as *mut std::ffi::c_void, swz_bytes)?;
+                p.row_scale.copy_to_raw_device(row_scale.as_mut_u8_ptr().add(row_off * 4) as *mut std::ffi::c_void, n_rows * 4)?;
+            }
+            row_off += n_rows;
+            swz_off += swz_bytes;
+        }
+        Ok(Self {
+            data,
+            scale_fp8,
+            scale_fp8_swz,
+            row_scale,
+            n: total_n,
+            k,
+        })
+    }
 }
 
 #[inline]

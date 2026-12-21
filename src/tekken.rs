@@ -397,8 +397,14 @@ impl TekkenTokenizer {
             }
         }
 
-        if add_generation_prompt && reasoning_effort.is_some() {
-            ids.push(TEKKEN_THINK_START_ID);
+        if add_generation_prompt {
+            if reasoning_effort.is_some() {
+                ids.push(TEKKEN_THINK_START_ID);
+            } else {
+                // Close empty thinking block so NemoChonk immediately emits visible content
+                ids.push(TEKKEN_THINK_START_ID);
+                ids.push(TEKKEN_THINK_END_ID);
+            }
         }
         Ok(ids)
     }
@@ -454,8 +460,14 @@ impl TekkenTokenizer {
             }
         }
 
-        if add_generation_prompt && reasoning_effort.is_some() {
-            ids.push(TEKKEN_THINK_START_ID);
+        if add_generation_prompt {
+            if reasoning_effort.is_some() {
+                ids.push(TEKKEN_THINK_START_ID);
+            } else {
+                // Close empty thinking block so NemoChonk immediately emits visible content
+                ids.push(TEKKEN_THINK_START_ID);
+                ids.push(TEKKEN_THINK_END_ID);
+            }
         }
         Ok(ids)
     }

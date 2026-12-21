@@ -60,6 +60,7 @@ pub struct NemoJob {
     max_new: usize,
     temperature: f32,
     top_p: f32,
+    ignore_eos: bool,
     eval_prompt_logprobs: bool,
     tx: tokio::sync::mpsc::UnboundedSender<NemoEvent>,
 }
@@ -79,6 +80,7 @@ struct RunningReq {
     max_new: usize,
     temperature: f32,
     top_p: f32,
+    ignore_eos: bool,
     gen_count: usize,
     next_tok: i32,
     sam: SuffixAutomaton,
@@ -367,6 +369,10 @@ struct ChatReq {
     max_completion_tokens: Option<usize>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(default)]
+    ignore_eos: bool,
     #[serde(default)]
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
@@ -911,6 +917,7 @@ fn run_scheduler_loop(
                     max_new: 0,
                     temperature: 0.0,
                     top_p: 1.0,
+                    ignore_eos: false,
                     gen_count: 0,
                     next_tok: 0,
                     sam: SuffixAutomaton::new(16),
@@ -1043,7 +1050,7 @@ fn run_scheduler_loop(
                 let mut finish_reason: Option<&'static str> = None;
                 let mut gen_count = 0usize;
                 let mut next_tok = 0i32;
-                if ft == TEKKEN_EOS_ID {
+                if !job.ignore_eos && ft == TEKKEN_EOS_ID {
                     finish_reason = Some("stop");
                 } else {
                     gen_count = 1;
@@ -1078,6 +1085,7 @@ fn run_scheduler_loop(
                     max_new,
                     temperature: job.temperature,
                     top_p: job.top_p,
+                    ignore_eos: job.ignore_eos,
                     gen_count,
                     next_tok,
                     sam,
@@ -1107,6 +1115,7 @@ fn run_scheduler_loop(
                 max_new,
                 temperature: job.temperature,
                 top_p: job.top_p,
+                ignore_eos: job.ignore_eos,
                 gen_count: 0,
                 next_tok: 0,
                 sam: SuffixAutomaton::new(65_536),
@@ -1118,11 +1127,305 @@ fn run_scheduler_loop(
         }
 
         // 3. Advance prefill by 1 chunk for any prefilling slot(s)
+        // Fast path: when >= 2 normal prefill slots are ready and fit together within `ws.max_t`,
+        // pack them into ONE `forward_chunks_batched` call so all dense + 512-expert MoE weights
+        // are read ONCE across all concurrent prefilling requests (2-3x faster C4/C8 TTFT!).
         let mut did_prefill = false;
         let n_decoding_during_prefill = slots
             .iter()
             .filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false))
             .count();
+
+        // Drop disconnected prefill slots up front
+        for slot in slots.iter_mut() {
+            if slot.req.as_ref().map(|r| !r.prefill_done && r.tx.is_closed()).unwrap_or(false) {
+                slot.req.take();
+            }
+        }
+
+        struct PackedPrefillItem {
+            si: usize,
+            tok_off: usize,
+            off: usize,
+            total: usize,
+            end: usize,
+            is_last: bool,
+            save_now: bool,
+            save_sys_now: bool,
+            save_turn_cap_now: bool,
+            req_id: String,
+            cached: usize,
+        }
+        let mut packed: Vec<PackedPrefillItem> = Vec::new();
+        let mut packed_tokens = 0usize;
+        // When other slots are already decoding, cap prefill chunk to 3072 tokens (~0.75 s)
+        // so active streams get an interleaved decode step well below the 2.0 s visible-gap target.
+        let prefill_budget = if n_decoding_during_prefill > 0 {
+            ws.max_t.min(3072)
+        } else {
+            ws.max_t
+        };
+        for (si, slot) in slots.iter().enumerate() {
+            let Some(r) = slot.req.as_ref() else { continue };
+            if r.prefill_done || r.logprobs_out.is_some() {
+                continue;
+            }
+            let rem_budget = prefill_budget.saturating_sub(packed_tokens);
+            if rem_budget == 0 {
+                break;
+            }
+            let total = r.prompt_ids.len();
+            let off = r.prefill_off;
+            // Don't fragment a large prompt across extra chunks just to pad an already-large chunk
+            // (preserves low per-stream TTFT on staggered 16K C4 while packing all concurrent short prompts!).
+            if packed_tokens >= 4096 && total.saturating_sub(off) > rem_budget {
+                continue;
+            }
+            let mut end = (off + rem_budget).min(total);
+            if r.need_save_prefix {
+                if let Some(sp) = r.sys_end_pos {
+                    if off < sp && end > sp {
+                        end = sp;
+                    }
+                }
+            }
+            if let Some(tp) = r.turn_cap_pos {
+                if off < tp && end > tp {
+                    end = tp;
+                }
+            }
+            if end <= off {
+                continue;
+            }
+            let save_sys_now = r.need_save_prefix && Some(end) == r.sys_end_pos;
+            let save_turn_cap_now = r.turn_cap_pos == Some(end);
+            let save_now = save_sys_now || save_turn_cap_now;
+            packed.push(PackedPrefillItem {
+                si,
+                tok_off: packed_tokens,
+                off,
+                total,
+                end,
+                is_last: end == total,
+                save_now,
+                save_sys_now,
+                save_turn_cap_now,
+                req_id: r.id.clone(),
+                cached: r.cached_tokens,
+            });
+            packed_tokens += end - off;
+        }
+
+        if packed.len() >= 2 {
+            did_prefill = true;
+            let ct0 = Instant::now();
+            let batch_res = {
+                let mut cache_refs: Vec<&mut NemoSessionCache> = Vec::with_capacity(packed.len());
+                let mut slices: Vec<&[i32]> = Vec::with_capacity(packed.len());
+                let mut is_lasts: Vec<bool> = Vec::with_capacity(packed.len());
+                for item in &packed {
+                    let c_ptr = &mut slots[item.si].cache as *mut NemoSessionCache;
+                    cache_refs.push(unsafe { &mut *c_ptr });
+                    let r_ptr = slots[item.si].req.as_ref().unwrap() as *const RunningReq;
+                    slices.push(unsafe { &(&(*r_ptr).prompt_ids)[item.off..item.end] });
+                    is_lasts.push(item.is_last);
+                }
+                model.forward_chunks_batched(&cublas, &mut cache_refs, &ws, &slices, &is_lasts)
+            };
+            match batch_res {
+                Err(e) => {
+                    for item in &packed {
+                        if let Some(r) = slots[item.si].req.take() {
+                            let _ = r.tx.send(NemoEvent::Error(e.to_string()));
+                        }
+                    }
+                }
+                Ok(batch_out) => {
+                    // If any finished slot uses temperature > GREEDY_TEMP, sample all logit rows in one call
+                    let mut n_logit_rows = 0usize;
+                    let mut any_sampled = false;
+                    let mut temps = Vec::new();
+                    let mut top_ps = Vec::new();
+                    for (idx, item) in packed.iter().enumerate() {
+                        if batch_out[idx].is_some() {
+                            let r = slots[item.si].req.as_ref().unwrap();
+                            temps.push(r.temperature);
+                            top_ps.push(r.top_p);
+                            if r.temperature > GREEDY_TEMP {
+                                any_sampled = true;
+                            }
+                            n_logit_rows += 1;
+                        }
+                    }
+                    let sampled_toks = if any_sampled && n_logit_rows > 0 {
+                        model.sample_logits_rows(&ws, n_logit_rows, &temps, &top_ps).ok()
+                    } else {
+                        None
+                    };
+
+                    for (idx, item) in packed.iter().enumerate() {
+                        let slot = &mut slots[item.si];
+                        let mtp_end = if item.save_now {
+                            item.end.saturating_sub(1)
+                        } else {
+                            item.end.min(item.total.saturating_sub(1))
+                        };
+                        if mtp_end > item.off {
+                            let r = slot.req.as_ref().unwrap();
+                            let _ = model.prefill_mtp_kv_from_streams_at(
+                                &cublas,
+                                &mut slot.cache,
+                                &ws,
+                                item.tok_off,
+                                &r.prompt_ids[item.off + 1..mtp_end + 1],
+                            );
+                        }
+                        if item.save_now {
+                            let _ = model.extract_chunk_last_hidden_at(
+                                &ws,
+                                item.tok_off + (item.end - item.off) - 1,
+                                &slot.last_hidden,
+                            );
+                            if prepare_prefix_budget(
+                                &mut sys_prefix_cache,
+                                &mut turn_prefix_cache,
+                                item.end,
+                                max_turn_prefix_bytes,
+                                slot.cache.kv_fp8,
+                            ) {
+                                let mut lh_host = vec![0u8; d_bytes];
+                                if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                                    if let Ok(snap) = slot.cache.snapshot() {
+                                        let r = slot.req.as_ref().unwrap();
+                                        tick += 1;
+                                        let tokens = r.prompt_ids[..item.end].to_vec();
+                                        if item.save_sys_now {
+                                            insert_system_prefix(
+                                                &mut sys_prefix_cache,
+                                                &mut turn_prefix_cache,
+                                                tokens,
+                                                snap,
+                                                Some(lh_host),
+                                                tick,
+                                                max_turn_prefix_bytes,
+                                            );
+                                        } else {
+                                            insert_turn_prefix(
+                                                &sys_prefix_cache,
+                                                &mut turn_prefix_cache,
+                                                tokens,
+                                                snap,
+                                                Some(lh_host),
+                                                None,
+                                                tick,
+                                                max_turn_prefix_bytes,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if item.end < item.total {
+                                let next_tok = slot.req.as_ref().unwrap().prompt_ids[item.end];
+                                let _ = model.prefill_mtp_kv_one(
+                                    &cublas,
+                                    &mut slot.cache,
+                                    &ws,
+                                    &slot.last_hidden,
+                                    next_tok,
+                                );
+                            }
+                        }
+
+                        let mut finish_reason: Option<&'static str> = None;
+                        if let Some(r) = slot.req.as_mut() {
+                            r.prefill_off = item.end;
+                            if item.save_sys_now {
+                                r.need_save_prefix = false;
+                            }
+                            if item.save_turn_cap_now {
+                                r.turn_cap_pos = None;
+                            }
+                            if let Some((greedy_tok, out_idx)) = batch_out[idx] {
+                                unsafe {
+                                    let src = ws.verify_hidden.as_u8_ptr().add(out_idx * d_bytes) as *const std::ffi::c_void;
+                                    let _ = slot.last_hidden.copy_from_raw_device(src, d_bytes);
+                                }
+                                let tok = if r.temperature > GREEDY_TEMP {
+                                    sampled_toks.as_ref().map(|v| v[out_idx]).unwrap_or(greedy_tok)
+                                } else {
+                                    greedy_tok
+                                };
+                                r.fed_tokens = r.prompt_ids.clone();
+                                if use_suffix {
+                                    r.sam.extend_slice(&r.prompt_ids);
+                                    if tok != TEKKEN_EOS_ID {
+                                        r.sam.push(tok);
+                                    }
+                                }
+                                let other_decoding = n_decoding_during_prefill > 0;
+                                let contended_huge_prompt = other_decoding && item.total > MAX_CONTENDED_TURN_SNAP_TOKENS;
+                                if prefix_cache_enabled
+                                    && prefix_max_tokens.map(|cap| item.total <= cap).unwrap_or(true)
+                                    && !contended_huge_prompt
+                                    && item.total >= MIN_TURN_PREFIX_TOKENS
+                                    && item.total.saturating_sub(item.cached) >= MIN_TURN_PREFIX_TOKENS
+                                    && slot.cache.seq_len == item.total
+                                    && prepare_prefix_budget(
+                                        &mut sys_prefix_cache,
+                                        &mut turn_prefix_cache,
+                                        item.total,
+                                        max_turn_prefix_bytes,
+                                        slot.cache.kv_fp8,
+                                    )
+                                {
+                                    let mut lh_host = vec![0u8; d_bytes];
+                                    if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
+                                        if let Ok(snap) = slot.cache.snapshot() {
+                                            tick += 1;
+                                            insert_turn_prefix(
+                                                &sys_prefix_cache,
+                                                &mut turn_prefix_cache,
+                                                r.prompt_ids.clone(),
+                                                snap,
+                                                Some(lh_host),
+                                                Some(greedy_tok),
+                                                tick,
+                                                max_turn_prefix_bytes,
+                                            );
+                                        }
+                                    }
+                                }
+                                r.ttft_ms = r.req_t0.elapsed().as_secs_f64() * 1000.0;
+                                r.dec_t0 = Instant::now();
+                                r.prefill_done = true;
+                                tracing::info!(
+                                    "NemoChonk [slot {}] batched prefill done ({}): prompt={} (cached={}), ttft={:.0}ms",
+                                    slot.id, item.req_id, item.total, item.cached, r.ttft_ms
+                                );
+                                if !r.ignore_eos && tok == TEKKEN_EOS_ID {
+                                    finish_reason = Some("stop");
+                                } else {
+                                    r.gen_count += 1;
+                                    if r.tx.send(NemoEvent::Token(tok)).is_err() {
+                                        finish_reason = Some("stop");
+                                    } else if r.gen_count >= r.max_new || slot.cache.seq_len + 1 >= slot.cache.max_ctx {
+                                        finish_reason = Some("length");
+                                    } else {
+                                        r.next_tok = tok;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(fr) = finish_reason {
+                            finish_slot_req(slot, &telemetry, fr, &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0, prefix_cache_enabled, prefix_max_tokens);
+                        }
+                    }
+                    telemetry.record_prefill_tokens(packed_tokens, ct0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+        }
+
+        if !did_prefill {
         for slot in slots.iter_mut() {
             let need_prefill = slot.req.as_ref().map(|r| !r.prefill_done).unwrap_or(false);
             if !need_prefill {
@@ -1179,7 +1482,7 @@ fn run_scheduler_loop(
                 let r = slot.req.as_ref().unwrap();
                 let total = r.prompt_ids.len();
                 let off = r.prefill_off;
-                let mut end = (off + ws.max_t).min(total);
+                let mut end = (off + prefill_budget).min(total);
                 if r.need_save_prefix {
                     if let Some(sp) = r.sys_end_pos {
                         if off < sp && end > sp {
@@ -1349,7 +1652,7 @@ fn run_scheduler_loop(
                                 "NemoChonk [slot {}] prefill done ({}): prompt={} (cached={}), ttft={:.0}ms",
                                 slot.id, req_id, total, cached, r.ttft_ms
                             );
-                            if tok == TEKKEN_EOS_ID {
+                            if !r.ignore_eos && tok == TEKKEN_EOS_ID {
                                 finish_reason = Some("stop");
                             } else {
                                 r.gen_count += 1;
@@ -1372,18 +1675,19 @@ fn run_scheduler_loop(
             if let Some(fr) = finish_reason {
                 finish_slot_req(slot, &telemetry, fr, &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0, prefix_cache_enabled, prefix_max_tokens);
             }
+            if n_decoding_during_prefill > 0 {
+                break;
+            }
+        }
         }
         if did_prefill {
             publish_scheduler_telemetry(&telemetry, &slots, queue.len(), "prefilling");
-            // Prioritize draining quick normal prefills so concurrent slots join the batch,
-            // but yield to decode when only chunked logprobs requests remain so active users aren't stalled.
-            let has_non_logprobs_prefill = slots
-                .iter()
-                .any(|s| s.req.as_ref().map(|r| !r.prefill_done && r.logprobs_out.is_none()).unwrap_or(false));
+            // Yield to decode after each prefill chunk whenever any slot is actively streaming
+            // so staggered long-context streams never suffer multi-second visible token gaps.
             let any_decoding = slots
                 .iter()
                 .any(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false));
-            if has_non_logprobs_prefill || !any_decoding {
+            if !any_decoding {
                 continue;
             }
         }
@@ -1415,15 +1719,33 @@ fn run_scheduler_loop(
         }
 
         let b_cnt = active_idxs.len();
-        // Optimal MoE-aware MTP scaling for 512-expert MXFP4 on GB10:
-        // B=1 re-tested MTP-2 vs MTP-3 with the current kernels: MTP-2 ~63.6 tok/s
-        // (512-token decode, no SAM) vs MTP-3 ~50.1 tok/s, so keep MTP-2 as the
-        // default; at B>=3, 10*B MXFP4 experts already saturate DRAM and MTP is off.
-        let max_k_for_b = match b_cnt {
-            1 => env_mtp_k,
-            2 => env_mtp_k.min(1),
-            _ => 0,
+        // With unique-expert grouped W1, high-occupancy sparse FC2, Q2/BF16 LM-head (chunk<=8),
+        // and CUDA-graphed batched DSA indexer:
+        // - B=1..2: MTP-2 (T=3..6, hits small-M FP8 + single-pass Q2 LM-head)
+        // - B=3..4: MTP-1 (T=6..8, hits small-M FP8 + single-pass Q2 LM-head + 1 draft step; best C4 & staggered C4)
+        // - B=5..10: MTP-2 (T<=30, beats plain B=8 by +21 tok/s on RigMark C8 concurrency)
+        // Override with NEMO_MTP_K_B4 / NEMO_MTP_K_B8 for sweeps.
+        static K_B4_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        static K_B8_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let k_b4_cap = *K_B4_CAP.get_or_init(|| {
+            std::env::var("NEMO_MTP_K_B4")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+        });
+        let k_b8_cap = *K_B8_CAP.get_or_init(|| {
+            std::env::var("NEMO_MTP_K_B8")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(2)
+        });
+        let max_step_for_b = (32 / b_cnt).min(NEMO_MAX_VERIFY_T);
+        let target_k = match b_cnt {
+            1..=2 => env_mtp_k,
+            3..=4 => env_mtp_k.min(k_b4_cap),
+            _ => env_mtp_k.min(k_b8_cap),
         };
+        let max_k_for_b = target_k.min(max_step_for_b.saturating_sub(1));
         let can_mtp = use_mtp_cfg
             && max_k_for_b > 0
             && active_idxs.iter().all(|&i| {
@@ -1628,7 +1950,7 @@ fn run_scheduler_loop(
                     // Emit accepted draft tokens
                     for j in 0..accepted {
                         let tok = d_slice[j];
-                        if tok == TEKKEN_EOS_ID {
+                        if !r.ignore_eos && tok == TEKKEN_EOS_ID {
                             finish_reason = Some("stop");
                             break;
                         }
@@ -1647,7 +1969,7 @@ fn run_scheduler_loop(
                     }
                     // Emit bonus token (will be fed as next_tok on next step)
                     if finish_reason.is_none() {
-                        if bonus_tok == TEKKEN_EOS_ID {
+                        if !r.ignore_eos && bonus_tok == TEKKEN_EOS_ID {
                             finish_reason = Some("stop");
                         } else {
                             if use_suffix {
@@ -1675,7 +1997,7 @@ fn run_scheduler_loop(
             // Keep MTP KV synchronized during B >= 3 plain decode in ONE batched pass over
             // mtp_linear/wk/wv so turn-end snapshots and B >= 3 -> B <= 2 transitions stay aligned
             // without paying B separate weight reads per step.
-            if use_mtp_cfg {
+            if use_mtp_cfg && max_k_for_b > 0 {
                 let mut mtp_caches: Vec<&mut NemoSessionCache> = Vec::with_capacity(b_cnt);
                 let mut mtp_hiddens: Vec<&DeviceBuf> = Vec::with_capacity(b_cnt);
                 let mut mtp_toks: Vec<i32> = Vec::with_capacity(b_cnt);
@@ -1732,7 +2054,7 @@ fn run_scheduler_loop(
                 let mut finish_reason: Option<&'static str> = None;
                 if let Some(r) = slots[si].req.as_mut() {
                     r.fed_tokens.push(start_toks[b]);
-                    if tok == TEKKEN_EOS_ID {
+                    if !r.ignore_eos && tok == TEKKEN_EOS_ID {
                         finish_reason = Some("stop");
                     } else {
                         if use_suffix {
@@ -1917,6 +2239,7 @@ async fn handle_telemetry(State(st): State<Arc<NemoAppState>>) -> impl IntoRespo
 fn parse_tekken_output(
     tok: &TekkenTokenizer,
     gen_ids: &[i32],
+    start_in_think: bool,
 ) -> (Option<String>, String, Vec<serde_json::Value>) {
     let mut reasoning_ids: Vec<i32> = Vec::new();
     let mut content_ids: Vec<i32> = Vec::new();
@@ -1930,8 +2253,7 @@ fn parse_tekken_output(
         ToolCallId,
         ToolArgs,
     }
-    // Generation prompt starts with [THINK]
-    let mut mode = Mode::Think;
+    let mut mode = if start_in_think { Mode::Think } else { Mode::Content };
     let mut cur_name: Vec<i32> = Vec::new();
     let mut cur_id: Vec<i32> = Vec::new();
     let mut cur_args: Vec<i32> = Vec::new();
@@ -2045,7 +2367,22 @@ async fn handle_chat(
             tool_calls: tcs.iter().map(|(n, a)| (n.as_str(), a.as_str())).collect(),
         })
         .collect();
-    let effort = req.reasoning_effort.as_deref().or(Some("low"));
+    let disable_thinking = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+        == Some(false)
+        || matches!(
+            req.reasoning_effort.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+            Some("none") | Some("off") | Some("disabled")
+        );
+    let effort = if disable_thinking {
+        None
+    } else {
+        req.reasoning_effort.as_deref().or(Some("low"))
+    };
+    let start_in_think = effort.is_some();
     let prompt_ids = match st.tokenizer.build_chat_tokens_with_tools(
         sys_joined.as_deref(),
         tools_json.as_deref(),
@@ -2069,6 +2406,7 @@ async fn handle_chat(
         max_new,
         temperature,
         top_p,
+        ignore_eos: req.ignore_eos,
         eval_prompt_logprobs: false,
         tx: ev_tx,
     };
@@ -2088,7 +2426,7 @@ async fn handle_chat(
                 ToolCallId,
                 ToolArgs,
             }
-            let mut mode = SMode::Think;
+            let mut mode = if start_in_think { SMode::Think } else { SMode::Content };
             let mut finish_reason = "stop";
             let mut saw_done = false;
             let mut gen_count = 0usize;
@@ -2320,7 +2658,8 @@ async fn handle_chat(
         }
     }
 
-    let (reasoning, content, tool_calls) = parse_tekken_output(&st.tokenizer, &gen_ids);
+    let (reasoning, content, tool_calls) =
+        parse_tekken_output(&st.tokenizer, &gen_ids, start_in_think);
     let mut msg_obj = serde_json::json!({
         "role": "assistant",
         "content": if content.is_empty() && !tool_calls.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(content) },
@@ -2416,6 +2755,7 @@ async fn handle_completions(
             max_new: 0,
             temperature: 0.0,
             top_p: 1.0,
+            ignore_eos: false,
             eval_prompt_logprobs: true,
             tx: ev_tx,
         };
@@ -2470,6 +2810,7 @@ async fn handle_completions(
         max_new,
         temperature,
         top_p,
+        ignore_eos: false,
         eval_prompt_logprobs: false,
         tx: ev_tx,
     };
@@ -2639,6 +2980,51 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
 
 /// Quick smoke-test: loads NemoChonk, runs greedy 32-token generation, checks finite logits.
 pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp_k: usize) -> Result<()> {
+    if std::env::var("NEMO_PROFILE_DECODE").as_deref() == Ok("1") {
+        use crate::arch::nemochonk::NemoSessionCache;
+        let cfg = &inner.model.weights.config;
+        let kv_fp8 = inner.cache.kv_fp8;
+        let diverse_prompts = [
+            "Write a Python implementation of a lock-free ring buffer with atomic head and tail pointers.",
+            "Explain the geology of hydrothermal vents along the Mid-Atlantic Ridge and their ecosystems.",
+            "In Rust, compare Pin<Box<T>> and Unpin when implementing self-referential async futures.",
+            "Summarize the orbital mechanics of Lagrange points L1 through L5 in the Sun-Earth system.",
+            "Implement a Go worker pool with graceful shutdown, context cancellation, and bounded retries.",
+            "Describe how Kalman filters fuse IMU accelerometer and gyroscope measurements in robotics.",
+            "Write a SQL query using window functions to compute 7-day rolling revenue retention by cohort.",
+            "Explain the chemistry of lithium-iron-phosphate cathodes compared to NMC811 cells.",
+        ];
+        let mut slots: Vec<NemoSessionCache> = Vec::with_capacity(8);
+        for p in &diverse_prompts {
+            let mut c = NemoSessionCache::alloc(cfg, 4096, kv_fp8)?;
+            let mut ids = vec![TEKKEN_BOS_ID];
+            ids.extend(tok.encode_ordinary(p));
+            inner.model.forward_chunk(&inner.cublas, &mut c, &inner.ws, &ids, false)?;
+            slots.push(c);
+        }
+        cuda::sync()?;
+        for &(b, step_t, steps) in &[(4usize, 1usize, 15usize), (8, 1, 15), (4, 3, 10), (8, 3, 10)] {
+            for s in slots.iter_mut().take(b) { s.seq_len = 64; }
+            let toks: Vec<i32> = (0..(b * step_t)).map(|i| 1050 + (i as i32) * 373).collect();
+            for _ in 0..3 {
+                let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                let _ = inner.model.forward_batched_slots(&inner.cublas, &mut refs, &inner.ws, step_t, &toks, step_t > 1)?;
+            }
+            cuda::sync()?;
+            let t0 = Instant::now();
+            for _ in 0..steps {
+                let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                let _ = inner.model.forward_batched_slots(&inner.cublas, &mut refs, &inner.ws, step_t, &toks, step_t > 1)?;
+            }
+            cuda::sync()?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+            println!(
+                "DIVERSE_DECODE B={} step_t={} T={:2} | {:6.2} ms/step",
+                b, step_t, b * step_t, ms
+            );
+        }
+        return Ok(());
+    }
     if std::env::var("NEMO_BENCH_SUITE").as_deref() == Ok("1") {
         use crate::arch::nemochonk::NemoSessionCache;
         let sample = tok.encode_ordinary("The quick brown fox jumps over the lazy dog in Paris. ");
@@ -2772,6 +3158,52 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp
         println!("CHECK_GREEDY_TEXT={}", tok.decode(&gen0, false));
         if !match_ok {
             anyhow::bail!("Greedy parity mismatch between mtp=0 and mtp={}: {:?} vs {:?}", mtp_k, gen0, gen2);
+        }
+
+        // 4. Batched prefill (`forward_chunks_batched`) exact greedy parity vs sequential `forward_chunk`
+        // Covers mixed lengths >= 32 (so `launch_nemo_gdp_prefill_wy` runs on slot 0 and would clobber
+        // `ws.dequant_scratch` if `rs_base` wasn't consumed across all slots first!).
+        {
+            let p_texts = [
+                "Explain the geology of hydrothermal vents along the Mid-Atlantic Ridge and their ecosystems. ".repeat(5),
+                "Write a Python implementation of a lock-free ring buffer with atomic head and tail pointers. ".repeat(7),
+                "In Rust, compare Pin<Box<T>> and Unpin when implementing self-referential async futures. ".repeat(9),
+            ];
+            let p_ids: Vec<Vec<i32>> = p_texts
+                .iter()
+                .map(|t| {
+                    let mut v = vec![TEKKEN_BOS_ID];
+                    v.extend(tok.encode_ordinary(t));
+                    v
+                })
+                .collect();
+            let mut seq_argmax = Vec::with_capacity(p_ids.len());
+            for ids in &p_ids {
+                inner.cache.reset()?;
+                inner.model.forward_chunk(&inner.cublas, &mut inner.cache, &inner.ws, ids, true)?;
+                seq_argmax.push(inner.model.argmax_last(&inner.ws)?);
+            }
+            let cfg = &inner.model.weights.config;
+            let mut b_caches: Vec<NemoSessionCache> = (0..p_ids.len())
+                .map(|_| NemoSessionCache::alloc(cfg, 4096, kv_fp8))
+                .collect::<Result<Vec<_>>>()?;
+            let mut refs: Vec<&mut NemoSessionCache> = b_caches.iter_mut().collect();
+            let slices: Vec<&[i32]> = p_ids.iter().map(|v| v.as_slice()).collect();
+            let compute = vec![true; p_ids.len()];
+            let batch_out = inner.model.forward_chunks_batched(&inner.cublas, &mut refs, &inner.ws, &slices, &compute)?;
+            let batch_argmax: Vec<i32> = batch_out.into_iter().map(|o| o.unwrap().0).collect();
+            let bp_ok = seq_argmax == batch_argmax;
+            println!(
+                "CHECK_BATCHED_PREFILL_PARITY={} seq={:?} batch={:?}",
+                bp_ok, seq_argmax, batch_argmax
+            );
+            if !bp_ok {
+                anyhow::bail!(
+                    "Batched prefill parity mismatch: seq={:?} vs batch={:?}",
+                    seq_argmax,
+                    batch_argmax
+                );
+            }
         }
         return Ok(());
     }

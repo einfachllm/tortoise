@@ -297,8 +297,11 @@ static void ensure_lt_init() {
 
         // FP8 E4M3 Tensor Core descriptors (plain + outer-vector row/col scale)
         cublasLtMatmulDescCreate(&g_fp8_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-        cublasLtMatmulDescSetAttribute(g_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-        cublasLtMatmulDescSetAttribute(g_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        cublasOperation_t opT_fp8 = CUBLAS_OP_T, opN_fp8 = CUBLAS_OP_N;
+        cublasLtMatmulDescSetAttribute(g_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT_fp8, sizeof(opT_fp8));
+        cublasLtMatmulDescSetAttribute(g_fp8_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN_fp8, sizeof(opN_fp8));
+        int8_t fast_accum = 1;
+        cublasLtMatmulDescSetAttribute(g_fp8_op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum));
 
         cublasLtMatmulDescCreate(&g_fp8_outer_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
         cublasLtMatmulDescSetAttribute(g_fp8_outer_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
@@ -1464,6 +1467,52 @@ int cublaslt_gemm_fp8_nt(
         }
         return 0;
     }
+}
+
+// Raw FP8 E4M3 Tensor-Core GEMM WITHOUT outer scale epilogue (for fusing row_scale*col_scale into consumer kernel)
+extern "C" int cublaslt_gemm_fp8_nt_noscale(
+    int m, int n, int k,
+    const uint8_t* a_fp8, const uint8_t* w_fp8,
+    void* c_out, int out_f32
+) {
+    ensure_lt_init();
+    uint64_t key = (1ULL << 62) | ((uint64_t)(out_f32 ? 1 : 0) << 60) | ((uint64_t)m << 40) | ((uint64_t)n << 20) | (uint64_t)k;
+    auto it = g_fp8_plan_cache.find(key);
+    Fp4Plan plan;
+    if (it != g_fp8_plan_cache.end()) {
+        plan = it->second;
+    } else {
+        cudaDataType c_type = out_f32 ? CUDA_R_32F : CUDA_R_16BF;
+        cublasLtMatrixLayoutCreate(&plan.aDesc, CUDA_R_8F_E4M3, k, n, k);
+        cublasLtMatrixLayoutCreate(&plan.bDesc, CUDA_R_8F_E4M3, k, m, k);
+        cublasLtMatrixLayoutCreate(&plan.cDesc, c_type, n, m, n);
+        cublasLtMatmulPreference_t pref;
+        cublasLtMatmulPreferenceCreate(&pref);
+        size_t ws_size = G_LT_WS_BYTES;
+        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_size, sizeof(ws_size));
+        cublasLtMatmulHeuristicResult_t heur;
+        int returned = 0;
+        cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+            g_lt, g_fp8_op_desc, plan.aDesc, plan.bDesc, plan.cDesc, plan.cDesc, pref, 1, &heur, &returned
+        );
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+            cublasLtMatrixLayoutDestroy(plan.aDesc);
+            cublasLtMatrixLayoutDestroy(plan.bDesc);
+            cublasLtMatrixLayoutDestroy(plan.cDesc);
+            return (hs != CUBLAS_STATUS_SUCCESS) ? (int)hs : -1;
+        }
+        plan.use_outer_scale = false;
+        plan.algo = heur.algo;
+        g_fp8_plan_cache[key] = plan;
+    }
+    float alpha = 1.0f, beta = 0.0f;
+    return (int)cublasLtMatmul(
+        g_lt, g_fp8_op_desc, &alpha,
+        w_fp8, plan.aDesc, a_fp8, plan.bDesc, &beta,
+        c_out, plan.cDesc, c_out, plan.cDesc,
+        &plan.algo, g_lt_ws, G_LT_WS_BYTES, g_stream
+    );
 }
 
 void launch_quantize_bf16_to_mxfp8_swizzle(
