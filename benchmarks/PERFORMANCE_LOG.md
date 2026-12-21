@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-21 | `v0.1.29` (NemoChonk 1.5–3.3× prefill, +72% concurrency, C4 interleaving & `enable_thinking: false`) | `v0.1.29` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **62.9 code / 55.7–67.5 prose / 70.8 struct** *(15/15 gates; B=1 MTP-2 `28.58 ms`)* | **206.0–211.8 agg** *(C4 **158.4–159.1**, C2 100.0, C1 59.4; staggered C4 **30.13 s**, gap `2.02 s`, full streams)* | — | — | **0.00–0.01 s** *(8K cold **4,152**, 32K **3,809**, 65K **3,177**, 131K **2,337**, 262K **1,454**; replay **14.7–18.4M tok/s**)* |
 | 2026-12-20 | `v0.1.28` (NemoChonk & Muse CUDA prefill + decode speedups) | `v0.1.28` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | **NemoChonk B=1 MTP-2 `32.47 ms/step`** *(+5.1%)* · **Muse `T=1` `69.52 ms`** *(+1.1%)* | **NemoChonk B=8 plain `168.4 agg`** *(+2.1%; B=10 **177.9 agg**)* | — | — | **Prefill 4K–8K:** NemoChonk **2,759–2,905 tok/s** *(+19.7–23.5%)* · Muse **2,838 tok/s** *(+38.4%)* |
 | 2026-12-20 | `v0.1.26` (NemoChonk unique-expert grouped decode MoE) | `6f7b427` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians; B=1 path unchanged)* | **122.7 agg** *(C4 92.3, C2 71.9, C1 47.5; custom C10 **140.2**)* | — | — | — |
 | 2026-12-20 | `v0.1.25` (NemoChonk 10 tiered slots + decode/prefill speedups) | `e5eb9ac` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians)* | **115.8 agg** *(C4 91.5, C2 72.1, C1 48.0; custom C10 **131.4**)* | — | — | — |
@@ -23,6 +24,19 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-21` — `v0.1.29` (NemoChonk 1.5–3.3× prefill, +72% concurrency, C4 interleaving & `enable_thinking: false`)
+
+- **Blackwell `sm_121a`/`sm_120a` MXFP8×MXFP4 MoE & ReLU²-Sparse FC2:** Native `mxf8f6f4` block-scaled MoE prefill (`NEMO_MOE_MXF8F4`), in-place neuron-major `w2_col` transpose for sparse FC2 decode/verify (`NEMO_SPARSE_FC2`), L2-resident GDP WY prefill (`MAX_SUB_T=192`, `uint4` vectorized stores), DSA indexer L2 tiling + dense-Q4 attention + bank-conflict-free `s_KV[32][264]`, and fused-scale FP8 GEMMs (`CUBLASLT_MATMUL_DESC_FAST_ACCUM=1`).
+- **Packed Multi-Slot Batched Prefill & Adaptive Batched MTP:** Packed concurrent prefills (`forward_chunks_batched` with two-pass `ws.dequant_scratch` safety + `CHECK_BATCHED_PREFILL_PARITY=true`), adaptive MTP depth for `B=4..8`, `enable_thinking: false` (empty `[THINK][/THINK]` block) + `ignore_eos: true`, and 3072-token interleaved prefill chunking during active decode so Staggered C4 completes all streams with `~2.02 s` max visible gap.
+- **Full 7-lane SparkModelBench (`--max-context 1048576 --max-slots 10 --kv-dtype fp8 --mtp 2`, 0 errors):**
+  - **Decode:** `62.92` code · `55.66` prose (`67.53` in prior run) · `70.82` structured tok/s (`15/15` gates)
+  - **Concurrency:** `C1 59.38` · `C2 99.97` · **`C4 158.42`** · **`C8 206.02`** (up to `211.82` tok/s)
+  - **Prefill (cold / replay):** `8K 4,152` / `0.00 s` · `32K 3,809` / `0.00 s` · `65K 3,177` / `0.00 s` · `131K 2,337` / `0.01 s` · `262K 1,454` / `0.02 s` (`14.75M tok/s`)
+  - **Staggered C4:** `30.13 s` median wall, `2.02 s` max visible gap, `Full streams: True`
+  - **Quality & Fidelity:** `10/12` RigMark Quality · `24/24` 2-hop needles (`283.8 s`) · **`0.99847` overall NLL** (`1.45453` short / `0.64941` 32K, `0` non-finite, `20.0/20` lossless).
 
 ---
 
