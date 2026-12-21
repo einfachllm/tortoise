@@ -1317,7 +1317,7 @@ impl MuseEngine {
         let use_draft = !self.slots[si].dc_stale && blk >= 2;
         let draft = match (&self.drafter, &self.slots[si].dc, &mut self.dws) {
             (Some(d), Some(dc), Some(dws)) if use_draft => {
-                d.draft(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk)?
+                d.draft(&self.cublas, &self.model, dws, &[(dc, anchor, anchor_pos)], blk)?
             }
             _ => vec![anchor],
         };
@@ -1414,23 +1414,9 @@ impl MuseEngine {
         self.model.forward_batched_graphed(&self.cublas, &mut cache_refs, &mut self.ws, &anchors)?;
         drop(cache_refs);
         self.ws_taps_owner = None;
-        if let (Some(d), Some(dws)) = (&self.drafter, &self.dws) {
-            let mut dc_ptrs: Vec<Option<(*mut DraftCache, usize)>> = Vec::with_capacity(b);
-            for (bi, &si) in active_ids.iter().enumerate() {
-                if !self.slots[si].dc_stale {
-                    if let Some(ref mut dc) = self.slots[si].dc {
-                        dc_ptrs.push(Some((dc as *mut DraftCache, anchor_positions[bi])));
-                        continue;
-                    }
-                }
-                dc_ptrs.push(None);
-            }
-            let mut targets: Vec<Option<(&mut DraftCache, usize)>> = dc_ptrs
-                .into_iter()
-                .map(|opt| opt.map(|(p, pos)| (unsafe { &mut *p }, pos)))
-                .collect();
-            d.ingest_batched_one(&self.cublas, dws, self.ws.taps.as_ptr(), &mut targets)?;
-        }
+        let kept: Vec<(usize, usize, usize)> =
+            active_ids.iter().zip(&anchor_positions).map(|(&si, &pos)| (si, pos, 1)).collect();
+        self.ingest_taps_batched(&kept, 1, 0)?;
 
         let argmax_all = if all_greedy || params.iter().any(|&(t, _, _)| t <= 1e-5) {
             Some(self.model.argmax_rows(&self.ws, b)?)
@@ -1491,7 +1477,7 @@ impl MuseEngine {
         Ok(())
     }
 
-    /// Hybrid batched DFlash2 speculative verify across `active_ids` (`2..=4` decoding slots),
+    /// Hybrid batched DFlash2 speculative verify across `active_ids` (`2..=8` decoding slots),
     /// each drafting `blk` tokens (`B * blk <= MUSE_MAX_BATCH`).
     fn step_decode_batched_verify(&mut self, active_ids: &[usize], blk: usize) -> Result<()> {
         let b = active_ids.len();
@@ -1529,18 +1515,38 @@ impl MuseEngine {
             let anchor_pos = self.slots[si].cache.seq_len;
             prep.anchor_positions.push(anchor_pos);
             prep.params.push((temp, top_p, top_k));
-            if blk == 1 {
-                prep.packed_ids.push(anchor);
-            } else {
-                let draft = match (&self.drafter, &self.slots[si].dc, &mut self.dws) {
-                    (Some(d), Some(dc), Some(dws)) => d.draft(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk)?,
-                    _ => bail!("verify_prepare called without drafter"),
-                };
-                debug_assert_eq!(draft.len(), blk);
-                prep.packed_ids.extend_from_slice(&draft);
+            prep.packed_ids.push(anchor);
+        }
+        if blk > 1 {
+            let (Some(d), Some(dws)) = (&self.drafter, &mut self.dws) else {
+                bail!("verify_prepare called without drafter");
+            };
+            let mut reqs = Vec::with_capacity(b);
+            for (bi, &si) in active_ids.iter().enumerate() {
+                let dc = self.slots[si].dc.as_ref().ok_or_else(|| anyhow::anyhow!("verify_prepare: slot has no draft cache"))?;
+                reqs.push((dc, prep.packed_ids[bi], prep.anchor_positions[bi]));
             }
+            prep.packed_ids = d.draft(&self.cublas, &self.model, dws, &reqs, blk)?;
         }
         Ok(prep)
+    }
+
+    /// Feed accepted target taps to the drafter caches in one pass. `kept` lists `(slot, start_pos, n)`
+    /// in batch order; slot `i`'s taps start at `ws.taps` row `tap_off + i * stride`.
+    fn ingest_taps_batched(&mut self, kept: &[(usize, usize, usize)], stride: usize, tap_off: usize) -> Result<()> {
+        let (Some(d), Some(dws)) = (&self.drafter, &self.dws) else {
+            return Ok(());
+        };
+        let mut by_slot: Vec<Option<&mut DraftCache>> = self
+            .slots
+            .iter_mut()
+            .map(|s| if s.dc_stale { None } else { s.dc.as_mut() })
+            .collect();
+        let mut targets: Vec<Option<(&mut DraftCache, usize, usize)>> =
+            kept.iter().map(|&(si, pos, n)| by_slot[si].take().map(|dc| (dc, pos, n))).collect();
+        let row_bytes = self.model.tap_layers.len() * self.model.cfg.hidden * 2;
+        let taps = unsafe { (self.ws.taps.as_ptr() as *const u8).add(tap_off * row_bytes) as *const std::ffi::c_void };
+        d.ingest_batched(&self.cublas, dws, taps, stride, &mut targets)
     }
 
     /// Accept/sample against the verify logits (`ws.logits` rows `logit_off..`), ingest the accepted
@@ -1572,8 +1578,6 @@ impl MuseEngine {
         };
 
         let eos = self.model.cfg.eos.clone();
-        let n_taps = self.model.tap_layers.len();
-        let h = self.model.cfg.hidden;
         let v = self.model.cfg.vocab;
         let mut rng = rand::thread_rng();
         let mut total_emitted = 0usize;
@@ -1666,13 +1670,6 @@ impl MuseEngine {
             total_accepted += n_accept;
             self.slots[si].cache.seq_len = anchor_pos + n_accept;
             self.slots[si].cached.extend_from_slice(&draft[..n_accept]);
-            if blk >= 2 && !self.slots[si].dc_stale {
-                if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
-                    let tap_ptr = unsafe { (self.ws.taps.as_ptr() as *const u8).add((tap_off + row_base) * n_taps * h * 2) as *const std::ffi::c_void };
-                    d.ingest(&self.cublas, dws, dc, tap_ptr, n_accept, anchor_pos)?;
-                }
-            }
-
             let mut emit: Vec<i32> = draft[1..n_accept].to_vec();
             emit.push(next);
             let mut n_out = 0usize;
@@ -1718,28 +1715,13 @@ impl MuseEngine {
                 to_finish.push((si, fr));
             }
         }
-        if blk == 1 {
-            if let (Some(d), Some(dws)) = (&self.drafter, &self.dws) {
-                let mut dc_ptrs: Vec<Option<(*mut DraftCache, usize)>> = Vec::with_capacity(b);
-                for (bi, &si) in active_ids.iter().enumerate() {
-                    if !self.slots[si].dc_stale {
-                        if let Some(ref mut dc) = self.slots[si].dc {
-                            dc_ptrs.push(Some((dc as *mut DraftCache, prep.anchor_positions[bi])));
-                            continue;
-                        }
-                    }
-                    dc_ptrs.push(None);
-                }
-                let mut targets: Vec<Option<(&mut DraftCache, usize)>> = dc_ptrs
-                    .into_iter()
-                    .map(|opt| opt.map(|(p, pos)| (unsafe { &mut *p }, pos)))
-                    .collect();
-                let tap_ptr = unsafe {
-                    (self.ws.taps.as_ptr() as *const u8).add(tap_off * n_taps * h * 2) as *const std::ffi::c_void
-                };
-                d.ingest_batched_one(&self.cublas, dws, tap_ptr, &mut targets)?;
-            }
-        }
+        // Ingest what each slot kept (`seq_len` already excludes tokens after a stop).
+        let kept: Vec<(usize, usize, usize)> = active_ids
+            .iter()
+            .zip(anchor_positions)
+            .map(|(&si, &pos)| (si, pos, self.slots[si].cache.seq_len - pos))
+            .collect();
+        self.ingest_taps_batched(&kept, blk, tap_off)?;
         self.telemetry.record_decode_tokens(total_emitted);
         if blk >= 2 {
             self.telemetry.record_spec_round(total_accepted, b * (blk - 1));
@@ -1750,12 +1732,12 @@ impl MuseEngine {
         Ok(())
     }
 
-    /// Draft block for a speculative verify over `ids` (`1..=5` decoding slots that all have a
+    /// Draft block for a speculative verify over `ids` (`1..=8` decoding slots that all have a
     /// fresh DraftCache), bounded by context room and remaining output; `< 2` means no speculation.
     fn hybrid_block(&self, ids: &[usize]) -> usize {
         let b = ids.len();
         if b == 0
-            || b > 5
+            || b > MUSE_MAX_BATCH / 2
             || self.drafter.is_none()
             || self.draft_block < 2
             || !ids.iter().all(|&si| !self.slots[si].dc_stale && self.slots[si].dc.is_some())
@@ -1963,7 +1945,7 @@ impl MuseEngine {
                 }
             } else if decoding_ids.len() >= 2 {
                 self.publish_telemetry(queue.len(), "decoding");
-                // Hybrid batched DFlash2 for B = 2..=4 when all active slots have a valid DraftCache.
+                // Hybrid batched DFlash2 for B = 2..=8 when all active slots have a valid DraftCache.
                 let hybrid_blk = self.hybrid_block(&decoding_ids);
 
                 let res = if hybrid_blk >= 2 {
@@ -2969,15 +2951,15 @@ mod tests {
 
     #[test]
     fn ring_rollback_counts_rejected_draft_writes() {
-        use crate::arch::muse::{MuseCache, MUSE_RING_SLACK};
-        let mut c = MuseCache { k: vec![], v: vec![], cap: vec![], seq_len: 3000, max_ctx: 8192, hwm: 3000 };
-        assert!(c.can_roll_back_to(3000 - MUSE_RING_SLACK));
-        assert!(!c.can_roll_back_to(3000 - MUSE_RING_SLACK - 1));
+        use crate::arch::muse::{MuseCache, MUSE_ROLLBACK_SLACK};
+        let mut c = MuseCache { k: vec![], v: vec![], cap: vec![], seq_len: 9000, max_ctx: 65536, hwm: 9000, rollback: MUSE_ROLLBACK_SLACK };
+        assert!(c.can_roll_back_to(9000 - MUSE_ROLLBACK_SLACK));
+        assert!(!c.can_roll_back_to(9000 - MUSE_ROLLBACK_SLACK - 1));
         // a 16-token verify with only the anchor accepted wrote 15 slots past seq_len
-        c.seq_len = 3001;
-        c.hwm = 3016;
-        assert!(!c.can_roll_back_to(3001 - 60)); // old check (cached.len() - lcp <= 64) allowed this
-        assert!(c.can_roll_back_to(3016 - MUSE_RING_SLACK));
+        c.seq_len = 9001;
+        c.hwm = 9016;
+        assert!(!c.can_roll_back_to(9001 - MUSE_ROLLBACK_SLACK));
+        assert!(c.can_roll_back_to(9016 - MUSE_ROLLBACK_SLACK));
         c.reset();
         assert_eq!((c.seq_len, c.hwm), (0, 0));
     }

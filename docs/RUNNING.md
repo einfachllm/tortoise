@@ -41,23 +41,18 @@ tortoise
 | `tortoise models` / `tortoise doctor` | Check downloaded models or GPU/memory/disk/port |
 | `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (defaults to the saved host and port; `--url http://127.0.0.1:8080` overrides, `tortoise --monitor` is a shortcut, `--demo` previews) |
 | `tortoise run qwen4 --no-tui` | Start with standard logs instead of the live terminal dashboard (`TORTOISE_NO_TUI=1` also disables it) |
-| `tortoise run nemochonk --prefix-max-tokens 12000` | NemoChonk only: cap every cached prefix snapshot at 12k tokens (`0` = unlimited; default unlimited; min 64; save with `tortoise config nemochonk --prefix-max-tokens 12000`) |
 
 ### Generation settings
 
 The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, range 0–2; top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
 
-### NemoChonk prefix cache length
+### Muse prefix reuse
 
-By default NemoChonk prefix snapshots are bounded only by the slot context and the 16 GiB prefix-cache budget. To cap each cached prefix at 12k tokens:
+Muse keeps each idle slot's conversation and reuses it when a new prompt starts the same way. The slot can be rolled back by up to 4,160 tokens, so regenerating an answer, or sending the history back without the reasoning text, still reuses everything before the last reply. This costs about 0.23 GiB per slot. A new prompt that diverges earlier than that is prefilled from the start.
 
-```bash
-tortoise config nemochonk --prefix-max-tokens 12000   # save
-tortoise nemochonk --prefix-max-tokens 12000          # one launch
-TORTOISE_PREFIX_MAX_TOKENS=12000 tortoise nemochonk   # env override
-```
+### NemoChonk prefix cache
 
-Prompts longer than the cap snapshot their first `cap` tokens during prefill (system prompts are capped the same way), so later requests still reuse that shared 12k prefix; `0` restores unlimited. Values below `64` are rejected.
+NemoChonk saves the whole conversation after each turn, so the next turn only reads the new messages. Snapshots share a 16 GiB budget (less when free memory is low) and the oldest are dropped first.
 
 ## 3. Context window
 

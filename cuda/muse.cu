@@ -500,6 +500,59 @@ __global__ void muse_df_qk_norm_rope_kernel(
     for (int k = 0; k < 4; ++k) row[lane + 32 * k] = __float2bfloat16(v[k]);
 }
 
+// Drafter block attention for B slots x blk rows (bidirectional inside each block). Per slot, the
+// last `window` context positions are read from ring caches of `cap` slots. One warp per (row, q head).
+__global__ void muse_df_block_attn_kernel(
+    const __nv_bfloat16* __restrict__ q,                 // [B*blk, nq, 128]
+    const __nv_bfloat16* const* __restrict__ k_ptrs,     // [B] -> [cap, nkv, 128]
+    const __nv_bfloat16* const* __restrict__ v_ptrs,
+    const __nv_bfloat16* __restrict__ block_k,           // [B*blk, nkv, 128]
+    const __nv_bfloat16* __restrict__ block_v,
+    __nv_bfloat16* __restrict__ out,                     // [B*blk, nq, 128]
+    int blk, int nq, int nkv, const int* __restrict__ d_ctx, int window, int cap
+) {
+    const int idx = blockIdx.x, lane = threadIdx.x;
+    const int slot = idx / nq / blk;
+    const int kvh = (idx % nq) / (nq / nkv);
+    const int cl = d_ctx[slot];
+    const int first = max(0, cl - window);
+    const int n_ctx = cl - first;
+    const __nv_bfloat16 *kc = k_ptrs[slot], *vc = v_ptrs[slot];
+    const __nv_bfloat16* kb = block_k + (size_t)slot * blk * nkv * MUSE_HD;
+    const __nv_bfloat16* vb = block_v + (size_t)slot * blk * nkv * MUSE_HD;
+
+    const float scale = rsqrtf(128.0f);
+    float qf[4], o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(q + (size_t)idx * MUSE_HD) + 2 * lane;
+    float2 a = __bfloat1622float2(q2[0]), b = __bfloat1622float2(q2[1]);
+    qf[0] = a.x * scale; qf[1] = a.y * scale; qf[2] = b.x * scale; qf[3] = b.y * scale;
+
+    float m = -FLT_MAX, l = 0.0f;
+    for (int j = 0; j < n_ctx + blk; ++j) {
+        const bool ctx = j < n_ctx;
+        const size_t off = ((size_t)(ctx ? (first + j) % cap : j - n_ctx) * nkv + kvh) * MUSE_HD;
+        const uint2 ku = reinterpret_cast<const uint2*>((ctx ? kc : kb) + off)[lane];
+        const uint2 vu = reinterpret_cast<const uint2*>((ctx ? vc : vb) + off)[lane];
+        const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&ku);
+        const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&vu);
+        float2 k0 = __bfloat1622float2(k2[0]), k1 = __bfloat1622float2(k2[1]);
+        float2 v0 = __bfloat1622float2(v2[0]), v1 = __bfloat1622float2(v2[1]);
+        float dot = fmaf(qf[0], k0.x, fmaf(qf[1], k0.y, fmaf(qf[2], k1.x, qf[3] * k1.y)));
+        dot = __shfl_sync(0xffffffff, muse_warp_sum(dot), 0);
+        float mn = fmaxf(m, dot);
+        float al = (m == -FLT_MAX) ? 0.0f : expf(m - mn);
+        float p = expf(dot - mn);
+        l = fmaf(l, al, p);
+        o[0] = fmaf(o[0], al, p * v0.x); o[1] = fmaf(o[1], al, p * v0.y);
+        o[2] = fmaf(o[2], al, p * v1.x); o[3] = fmaf(o[3], al, p * v1.y);
+        m = mn;
+    }
+    const float inv = 1.0f / l;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(out + (size_t)idx * MUSE_HD) + 2 * lane;
+    o2[0] = __floats2bfloat162_rn(o[0] * inv, o[1] * inv);
+    o2[1] = __floats2bfloat162_rn(o[2] * inv, o[3] * inv);
+}
+
 // Ring write of [T, row] K/V into cache [cap, row] at slot (p0 + t) % cap (last `cap` rows only).
 // Store new K/V rows [T, nkv*128] into a ring cache [cap, nkv*128] at slot (p0+t) % cap.
 // Only the last `cap` tokens are written (earlier ones would be overwritten anyway).
@@ -1755,6 +1808,15 @@ void launch_muse_df_qk_norm_rope(void* x, const void* w, int T, int heads, int r
     int units = T * heads;
     muse_df_qk_norm_rope_kernel<<<(units + 3) / 4, 128, 0, tortoise_get_stream()>>>(
         (__nv_bfloat16*)x, (const __nv_bfloat16*)w, T, heads, row_stride, p0, d_p0, inv_freq, eps);
+}
+
+void launch_muse_df_block_attn(const void* q, const void* const* k_ptrs, const void* const* v_ptrs,
+                               const void* block_k, const void* block_v, void* out,
+                               int B, int blk, int nq, int nkv, const int* d_ctx, int window, int cap) {
+    muse_df_block_attn_kernel<<<B * blk * nq, 32, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16* const*)k_ptrs, (const __nv_bfloat16* const*)v_ptrs,
+        (const __nv_bfloat16*)block_k, (const __nv_bfloat16*)block_v, (__nv_bfloat16*)out,
+        blk, nq, nkv, d_ctx, window, cap);
 }
 
 void launch_muse_qk_prep_batched(const void* qkvg, int ld, void* q_out, void* k_new, void* v_new,

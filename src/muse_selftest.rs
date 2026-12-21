@@ -245,7 +245,7 @@ pub fn spec_generate(
         let anchor_pos = cache.seq_len;
         let ts = std::time::Instant::now();
         let draft = if blk >= 2 {
-            drafter.draft(cublas, model, dws, dc, anchor, anchor_pos, blk)?
+            drafter.draft(cublas, model, dws, &[(&*dc, anchor, anchor_pos)], blk)?
         } else {
             vec![anchor]
         };

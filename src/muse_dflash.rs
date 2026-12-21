@@ -13,7 +13,7 @@ use tracing::info;
 
 use crate::arch::muse::{
     launch_muse_dequant_nvfp4_to_fp8_rowwise, launch_muse_embed_nvfp4, launch_muse_silu_mul,
-    load_nvfp4_concat, MuseLinear, MuseModel,
+    load_nvfp4_concat, MuseLinear, MuseModel, MUSE_ROLLBACK_SLACK,
 };
 use crate::cuda::*;
 use crate::safetensors::ShardedSafeTensors;
@@ -23,10 +23,17 @@ extern "C" {
         x: *mut c_void, w: *const c_void, t: i32, heads: i32, row_stride: i32, p0: i32, d_p0: *const i32,
         inv_freq: *const f32, eps: f32,
     );
+    fn launch_muse_df_block_attn(
+        q: *const c_void, k_ptrs: *const *const c_void, v_ptrs: *const *const c_void,
+        block_k: *const c_void, block_v: *const c_void, out: *mut c_void,
+        b: i32, blk: i32, nq: i32, nkv: i32, d_ctx: *const i32, window: i32, cap: i32,
+    );
 }
 
 pub const DF_SELECTOR_RANK: usize = 256;
 pub const DF_TOPK: usize = 16;
+/// Rows (`slots * block`) one drafter pass can hold.
+pub const DF_MAX_ROWS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct MuseDraftConfig {
@@ -70,6 +77,8 @@ impl MuseDraftConfig {
     }
     pub fn q_dim(&self) -> usize { self.nq * 128 }
     pub fn kv_dim(&self) -> usize { self.nkv * 128 }
+    /// Context ring slots: the attention window plus the same rollback room as the target's rings.
+    pub fn ring_cap(&self) -> usize { self.window + MUSE_ROLLBACK_SLACK }
     pub fn conv_dim(&self) -> usize { 4 * (self.hidden / 16) }
 }
 
@@ -112,7 +121,8 @@ pub struct DraftCache {
 pub struct DraftWs {
     max_ctx_t: usize,
     blk_ids: DeviceBuf,
-    d_meta: DeviceBuf, // [anchor_pos, ctx_len]
+    d_meta: DeviceBuf, // [anchor_pos; DF_MAX_ROWS], [ctx_len; DF_MAX_ROWS]
+    kv_ptrs: DeviceBuf, // per layer: [K ptr; DF_MAX_ROWS], [V ptr; DF_MAX_ROWS]
     h: DeviceBuf,
     norm: DeviceBuf,
     conv_c: DeviceBuf,
@@ -132,6 +142,7 @@ pub struct DraftWs {
     ctx_k: DeviceBuf,
     ctx_v: DeviceBuf,
     wdeq: DeviceBuf,
+    /// Keyed by (slots, block); cache pointers and positions are read from device tables.
     graphs: std::collections::HashMap<(usize, usize), CudaGraphExec>,
 }
 
@@ -199,7 +210,7 @@ impl MuseDrafter {
     }
 
     pub fn alloc_cache(&self) -> Result<DraftCache> {
-        let bytes = self.cfg.window * self.cfg.kv_dim() * 2;
+        let bytes = self.cfg.ring_cap() * self.cfg.kv_dim() * 2;
         let mut k = Vec::new();
         let mut v = Vec::new();
         for _ in 0..self.cfg.n_layers {
@@ -211,12 +222,13 @@ impl MuseDrafter {
 
     pub fn alloc_ws(&self, max_ctx_t: usize) -> Result<DraftWs> {
         let c = &self.cfg;
-        let b = 16usize;
+        let b = DF_MAX_ROWS;
         let h = c.hidden;
         Ok(DraftWs {
             max_ctx_t,
             blk_ids: DeviceBuf::alloc(64)?,
-            d_meta: DeviceBuf::alloc(16)?,
+            d_meta: DeviceBuf::alloc(2 * DF_MAX_ROWS * 4)?,
+            kv_ptrs: DeviceBuf::alloc(c.n_layers * 2 * DF_MAX_ROWS * 8)?,
             h: DeviceBuf::alloc(b * h * 2)?,
             norm: DeviceBuf::alloc(b * h * 2)?,
             conv_c: DeviceBuf::alloc(b * c.conv_dim() * 2)?,
@@ -319,7 +331,7 @@ impl MuseDrafter {
                     );
                     crate::arch::muse::launch_muse_kv_store(
                         ws.ctx_k.as_ptr(), ws.ctx_v.as_ptr(), cache.k[l].as_mut_ptr(), cache.v[l].as_mut_ptr(),
-                        m as i32, c.kv_dim() as i32, pos as i32, std::ptr::null(), c.window as i32,
+                        m as i32, c.kv_dim() as i32, pos as i32, std::ptr::null(), c.ring_cap() as i32,
                     );
                 }
             }
@@ -329,62 +341,74 @@ impl MuseDrafter {
         Ok(())
     }
 
-    /// Batched 1-token-per-slot ingest for `B` slots whose taps sit contiguously at
-    /// `taps[bi * n_taps * H ..]`. Shares `fc`, `hidden_norm`, and per-layer `k`/`v` projections
-    /// across all `B` rows so weights are read once instead of `B` times.
-    /// Entries with `None` in `targets` are skipped during KV scatter (e.g. stale slots).
-    pub fn ingest_batched_one(
+    /// Batched ingest for `B` slots whose taps sit contiguously, `stride` rows per slot, at
+    /// `taps[bi * stride * n_taps * H ..]`. Shares `fc`, `hidden_norm`, and per-layer `k`/`v`
+    /// projections across all rows so weights are read once instead of `B` times.
+    /// Targets are `(cache, start_pos, n)` with `n <= stride` accepted rows; `None` (stale slot) is skipped.
+    pub fn ingest_batched(
         &self,
         cublas: &CublasHandle,
         ws: &DraftWs,
         taps: *const c_void,
-        targets: &mut [Option<(&mut DraftCache, usize)>],
+        stride: usize,
+        targets: &mut [Option<(&mut DraftCache, usize, usize)>],
     ) -> Result<()> {
-        let b = targets.len();
-        if b == 0 || !targets.iter().any(|t| t.is_some()) {
+        let rows = targets.len() * stride;
+        if rows == 0 || !targets.iter().any(|t| t.is_some()) {
             return Ok(());
         }
         let c = &self.cfg;
         let h = c.hidden;
         let kv_dim = c.kv_dim();
-        let kv_row_bytes = kv_dim * 2;
-        self.lin(cublas, ws, b, &self.fc, taps, ws.ctx.as_mut_ptr())?;
+        let slot_bytes = stride * kv_dim * 2;
+        self.lin(cublas, ws, rows, &self.fc, taps, ws.ctx.as_mut_ptr())?;
         unsafe {
-            launch_rmsnorm_plain_bf16(ws.ctx.as_ptr(), self.hidden_norm.as_ptr(), ws.ctx.as_mut_ptr(), b as i32, h as i32, c.eps);
+            launch_rmsnorm_plain_bf16(ws.ctx.as_ptr(), self.hidden_norm.as_ptr(), ws.ctx.as_mut_ptr(), rows as i32, h as i32, c.eps);
         }
         for (l, layer) in self.layers.iter().enumerate() {
-            self.lin(cublas, ws, b, &layer.k, ws.ctx.as_ptr(), ws.ctx_k.as_mut_ptr())?;
-            self.lin(cublas, ws, b, &layer.v, ws.ctx.as_ptr(), ws.ctx_v.as_mut_ptr())?;
+            self.lin(cublas, ws, rows, &layer.k, ws.ctx.as_ptr(), ws.ctx_k.as_mut_ptr())?;
+            self.lin(cublas, ws, rows, &layer.v, ws.ctx.as_ptr(), ws.ctx_v.as_mut_ptr())?;
             for (bi, slot) in targets.iter_mut().enumerate() {
-                if let Some((cache, pos)) = slot {
+                if let Some((cache, pos, n)) = slot {
                     unsafe {
-                        let k_row = (ws.ctx_k.as_mut_ptr() as *mut u8).add(bi * kv_row_bytes) as *mut c_void;
-                        let v_row = (ws.ctx_v.as_ptr() as *const u8).add(bi * kv_row_bytes) as *const c_void;
+                        let k_rows = (ws.ctx_k.as_mut_ptr() as *mut u8).add(bi * slot_bytes) as *mut c_void;
+                        let v_rows = (ws.ctx_v.as_ptr() as *const u8).add(bi * slot_bytes) as *const c_void;
                         launch_muse_df_qk_norm_rope(
-                            k_row, layer.k_norm.as_ptr(), 1, c.nkv as i32, kv_dim as i32,
+                            k_rows, layer.k_norm.as_ptr(), *n as i32, c.nkv as i32, kv_dim as i32,
                             *pos as i32, std::ptr::null(), self.inv_freq.as_f32_ptr(), c.eps,
                         );
                         crate::arch::muse::launch_muse_kv_store(
-                            k_row as *const c_void, v_row, cache.k[l].as_mut_ptr(), cache.v[l].as_mut_ptr(),
-                            1, kv_dim as i32, *pos as i32, std::ptr::null(), c.window as i32,
+                            k_rows as *const c_void, v_rows, cache.k[l].as_mut_ptr(), cache.v[l].as_mut_ptr(),
+                            *n as i32, kv_dim as i32, *pos as i32, std::ptr::null(), c.ring_cap() as i32,
                         );
                     }
                 }
             }
         }
-        for slot in targets.iter_mut() {
-            if let Some((cache, pos)) = slot {
-                cache.ctx_len = *pos + 1;
-            }
+        for (cache, pos, n) in targets.iter_mut().flatten() {
+            cache.ctx_len = *pos + *n;
         }
         Ok(())
     }
 
-    fn draft_ops(&self, cublas: &CublasHandle, target: &MuseModel, ws: &DraftWs, cache: &DraftCache, blk: usize) -> Result<()> {
+    fn draft_ops(&self, cublas: &CublasHandle, target: &MuseModel, ws: &DraftWs, n_slots: usize, blk: usize) -> Result<()> {
         let c = &self.cfg;
-        let (b, h) = (blk as i32, c.hidden as i32);
+        let rows = n_slots * blk;
+        let (b, h) = (rows as i32, c.hidden as i32);
         let d_pos = ws.d_meta.as_i32_ptr();
-        let d_ctx = unsafe { ws.d_meta.as_i32_ptr().add(1) };
+        let d_ctx = unsafe { ws.d_meta.as_i32_ptr().add(DF_MAX_ROWS) };
+        // Rows of slot `i` start at `i * blk`; the convolution, RoPE and selector run per slot.
+        let row = |buf: &DeviceBuf, r: usize, elems: usize| unsafe { (buf.as_mut_ptr() as *mut u8).add(r * elems * 2) as *mut c_void };
+        let conv = |x: &DeviceBuf, base: &DeviceBuf, side: i32| {
+            for i in 0..n_slots {
+                unsafe {
+                    launch_dflash_grouped_conv_bf16(
+                        row(x, i * blk, c.hidden), row(&ws.conv_c, i * blk, c.conv_dim()), base.as_ptr(),
+                        row(&ws.conv_out, i * blk, c.hidden), blk as i32, h, side,
+                    );
+                }
+            }
+        };
         unsafe {
             launch_muse_embed_nvfp4(
                 ws.blk_ids.as_i32_ptr(), target.embed.data.as_u8_ptr(), target.embed.scale_fp8.as_u8_ptr(),
@@ -397,85 +421,105 @@ impl MuseDrafter {
                 launch_rmsnorm_plain_bf16(ws.h.as_ptr(), layer.w_in.as_ptr(), ws.norm.as_mut_ptr(), b, h, c.eps);
             }
             cublas.linear_bf16_nt(b, c.conv_dim() as i32, h, ws.norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws.conv_c.as_mut_ptr(), false)?;
+            conv(&ws.norm, &layer.attn_conv_base, 0);
+            layer.q.gemm_small(rows, ws.conv_out.as_ptr(), ws.q.as_mut_ptr(), c.q_dim(), false);
+            layer.k.gemm_small(rows, ws.conv_out.as_ptr(), ws.k.as_mut_ptr(), c.kv_dim(), false);
+            layer.v.gemm_small(rows, ws.conv_out.as_ptr(), ws.v.as_mut_ptr(), c.kv_dim(), false);
             unsafe {
-                launch_dflash_grouped_conv_bf16(ws.norm.as_ptr(), ws.conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.conv_out.as_mut_ptr(), b, h, 0);
-            }
-            layer.q.gemm_small(blk, ws.conv_out.as_ptr(), ws.q.as_mut_ptr(), c.q_dim(), false);
-            layer.k.gemm_small(blk, ws.conv_out.as_ptr(), ws.k.as_mut_ptr(), c.kv_dim(), false);
-            layer.v.gemm_small(blk, ws.conv_out.as_ptr(), ws.v.as_mut_ptr(), c.kv_dim(), false);
-            unsafe {
-                launch_muse_df_qk_norm_rope(ws.q.as_mut_ptr(), layer.q_norm.as_ptr(), b, c.nq as i32, c.q_dim() as i32, 0, d_pos, self.inv_freq.as_f32_ptr(), c.eps);
-                launch_muse_df_qk_norm_rope(ws.k.as_mut_ptr(), layer.k_norm.as_ptr(), b, c.nkv as i32, c.kv_dim() as i32, 0, d_pos, self.inv_freq.as_f32_ptr(), c.eps);
-                launch_dflash_block_attn_bf16(
-                    ws.q.as_ptr(), cache.k[l].as_ptr(), cache.v[l].as_ptr(), ws.k.as_ptr(), ws.v.as_ptr(), ws.attn.as_mut_ptr(),
-                    b, c.nq as i32, c.nkv as i32, 0, d_ctx, c.window as i32,
+                for i in 0..n_slots {
+                    let p = d_pos.add(i);
+                    launch_muse_df_qk_norm_rope(row(&ws.q, i * blk, c.q_dim()), layer.q_norm.as_ptr(), blk as i32, c.nq as i32, c.q_dim() as i32, 0, p, self.inv_freq.as_f32_ptr(), c.eps);
+                    launch_muse_df_qk_norm_rope(row(&ws.k, i * blk, c.kv_dim()), layer.k_norm.as_ptr(), blk as i32, c.nkv as i32, c.kv_dim() as i32, 0, p, self.inv_freq.as_f32_ptr(), c.eps);
+                }
+                let k_ptrs = (ws.kv_ptrs.as_ptr() as *const *const c_void).add(l * 2 * DF_MAX_ROWS);
+                launch_muse_df_block_attn(
+                    ws.q.as_ptr(), k_ptrs, k_ptrs.add(DF_MAX_ROWS), ws.k.as_ptr(), ws.v.as_ptr(), ws.attn.as_mut_ptr(),
+                    n_slots as i32, blk as i32, c.nq as i32, c.nkv as i32, d_ctx, c.window as i32, c.ring_cap() as i32,
                 );
             }
-            layer.o.gemm_small(blk, ws.attn.as_ptr(), ws.o.as_mut_ptr(), c.hidden, false);
+            layer.o.gemm_small(rows, ws.attn.as_ptr(), ws.o.as_mut_ptr(), c.hidden, false);
+            conv(&ws.o, &layer.attn_conv_base, 1);
             unsafe {
-                launch_dflash_grouped_conv_bf16(ws.o.as_ptr(), ws.conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.conv_out.as_mut_ptr(), b, h, 1);
                 launch_add_bf16_inplace(ws.h.as_mut_ptr(), ws.conv_out.as_ptr(), b * h);
                 launch_rmsnorm_plain_bf16(ws.h.as_ptr(), layer.w_post.as_ptr(), ws.norm.as_mut_ptr(), b, h, c.eps);
             }
             cublas.linear_bf16_nt(b, c.conv_dim() as i32, h, ws.norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws.conv_c.as_mut_ptr(), false)?;
-            unsafe {
-                launch_dflash_grouped_conv_bf16(ws.norm.as_ptr(), ws.conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.conv_out.as_mut_ptr(), b, h, 0);
-            }
-            layer.gate_up.gemm_small(blk, ws.conv_out.as_ptr(), ws.gu.as_mut_ptr(), 2 * c.inter, false);
+            conv(&ws.norm, &layer.mlp_conv_base, 0);
+            layer.gate_up.gemm_small(rows, ws.conv_out.as_ptr(), ws.gu.as_mut_ptr(), 2 * c.inter, false);
             unsafe {
                 launch_muse_silu_mul(ws.gu.as_ptr(), ws.act.as_mut_ptr(), b, c.inter as i32);
             }
-            layer.down.gemm_small(blk, ws.act.as_ptr(), ws.o.as_mut_ptr(), c.hidden, false);
+            layer.down.gemm_small(rows, ws.act.as_ptr(), ws.o.as_mut_ptr(), c.hidden, false);
+            conv(&ws.o, &layer.mlp_conv_base, 1);
             unsafe {
-                launch_dflash_grouped_conv_bf16(ws.o.as_ptr(), ws.conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.conv_out.as_mut_ptr(), b, h, 1);
                 launch_add_bf16_inplace(ws.h.as_mut_ptr(), ws.conv_out.as_ptr(), b * h);
             }
         }
         unsafe {
             launch_rmsnorm_plain_bf16(ws.h.as_ptr(), self.norm.as_ptr(), ws.norm.as_mut_ptr(), b, h, c.eps);
         }
-        let slots = blk - 1;
-        let prop = unsafe { (ws.norm.as_ptr() as *const u8).add(c.hidden * 2) as *const c_void };
-        target.lm_head.gemm_small_rows(slots, prop, ws.logits.as_mut_ptr(), self.hot_vocab, true, self.hot_vocab);
+        // One slot: rows 1.. only. Several: all rows (the anchor rows are ignored), weights are read once either way.
+        let skip = if n_slots == 1 { 1 } else { 0 };
+        let n_prop = rows - skip;
+        let prop = row(&ws.norm, skip, c.hidden) as *const c_void;
+        target.lm_head.gemm_small_rows(n_prop, prop, ws.logits.as_mut_ptr(), self.hot_vocab, true, self.hot_vocab);
         // raw lm_head logits (no Muse softcap / multiplier): measured best acceptance
         unsafe {
-            launch_topk16_f32(ws.logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), slots as i32, self.hot_vocab as i32);
+            launch_topk16_f32(ws.logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), n_prop as i32, self.hot_vocab as i32);
         }
-        cublas.linear_bf16_nt(slots as i32, DF_SELECTOR_RANK as i32, h, prop, self.sel_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
-        unsafe {
-            launch_dflash_candidate_selector_bf16(
-                ws.blk_ids.as_mut_i32_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_vals.as_f32_ptr(), ws.sel_h.as_ptr(),
-                self.pred_cb.as_ptr(), self.succ_cb.as_ptr(), slots as i32,
-            );
+        cublas.linear_bf16_nt(n_prop as i32, DF_SELECTOR_RANK as i32, h, prop, self.sel_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
+        for i in 0..n_slots {
+            let r = i * blk + 1 - skip;
+            unsafe {
+                launch_dflash_candidate_selector_bf16(
+                    ws.blk_ids.as_mut_i32_ptr().add(i * blk), ws.topk_ids.as_i32_ptr().add(r * DF_TOPK), ws.topk_vals.as_f32_ptr().add(r * DF_TOPK),
+                    row(&ws.sel_h, r, DF_SELECTOR_RANK), self.pred_cb.as_ptr(), self.succ_cb.as_ptr(), blk as i32 - 1,
+                );
+            }
         }
         Ok(())
     }
 
-    /// Draft `blk - 1` tokens after `anchor` (at `anchor_pos`); returns `[anchor, d1 .. d_{blk-1}]`.
-    pub fn draft(&self, cublas: &CublasHandle, target: &MuseModel, ws: &mut DraftWs, cache: &DraftCache, anchor: i32, anchor_pos: usize, blk: usize) -> Result<Vec<i32>> {
-        let blk = blk.clamp(2, self.cfg.block);
-        let mut ids = vec![self.cfg.mask_id; blk];
-        ids[0] = anchor;
-        let ib = unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, blk * 4) };
-        ws.blk_ids.copy_from_host_async(ib)?;
-        let meta = [anchor_pos as i32, cache.ctx_len as i32];
-        let mb = unsafe { std::slice::from_raw_parts(meta.as_ptr() as *const u8, 8) };
-        ws.d_meta.copy_from_host_async(mb)?;
-        let key = (blk, cache.k[0].as_ptr() as usize);
+    /// Draft `blk - 1` tokens after each `(cache, anchor, anchor_pos)` in one drafter pass;
+    /// returns `[anchor, d1 .. d_{blk-1}]` per slot, concatenated.
+    pub fn draft(&self, cublas: &CublasHandle, target: &MuseModel, ws: &mut DraftWs, slots: &[(&DraftCache, i32, usize)], blk: usize) -> Result<Vec<i32>> {
+        fn bytes<T>(v: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        }
+        let b = slots.len();
+        if b == 0 || blk < 2 || blk > self.cfg.block || b * blk > DF_MAX_ROWS {
+            bail!("draft: {} slot(s) x block {} not supported", b, blk);
+        }
+        let mut ids = vec![self.cfg.mask_id; b * blk];
+        let mut meta = [0i32; 2 * DF_MAX_ROWS];
+        let mut ptrs = vec![0u64; self.layers.len() * 2 * DF_MAX_ROWS];
+        for (i, (cache, anchor, pos)) in slots.iter().enumerate() {
+            ids[i * blk] = *anchor;
+            meta[i] = *pos as i32;
+            meta[DF_MAX_ROWS + i] = cache.ctx_len as i32;
+            for l in 0..self.layers.len() {
+                ptrs[l * 2 * DF_MAX_ROWS + i] = cache.k[l].as_ptr() as u64;
+                ptrs[(l * 2 + 1) * DF_MAX_ROWS + i] = cache.v[l].as_ptr() as u64;
+            }
+        }
+        ws.blk_ids.copy_from_host_async(bytes(&ids))?;
+        ws.d_meta.copy_from_host_async(bytes(&meta))?;
+        ws.kv_ptrs.copy_from_host_async(bytes(&ptrs))?;
+        let key = (b, blk);
         if std::env::var_os("MUSE_NO_GRAPH").is_some() {
-            self.draft_ops(cublas, target, ws, cache, blk)?;
+            self.draft_ops(cublas, target, ws, b, blk)?;
         } else {
             if !ws.graphs.contains_key(&key) {
                 sync()?;
                 CudaGraphExec::begin_capture()?;
-                let r = self.draft_ops(cublas, target, ws, cache, blk);
+                let r = self.draft_ops(cublas, target, ws, b, blk);
                 let g = CudaGraphExec::end_capture()?;
                 r?;
                 ws.graphs.insert(key, g);
             }
             ws.graphs[&key].launch()?;
         }
-        let ob = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, blk * 4) };
+        let ob = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, b * blk * 4) };
         ws.blk_ids.copy_to_host(ob)?;
         Ok(ids)
     }

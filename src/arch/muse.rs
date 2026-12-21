@@ -7,7 +7,7 @@
 //! and `T * tanh(logits * output_multiplier / T)` softcapped logits.
 //!
 //! All linears (incl. embedding and lm_head) are ModelOpt NVFP4 (1x16 FP8 block scales +
-//! FP32 tensor scale). KV cache is BF16: ring buffers of `window + 64` for local layers and
+//! FP32 tensor scale). KV cache is BF16: ring buffers of `window + MUSE_ROLLBACK_SLACK` for local layers and
 //! `max_ctx` for global layers.
 
 use anyhow::{bail, Context, Result};
@@ -144,7 +144,11 @@ impl MuseLinear {
     }
 }
 
-pub const MUSE_RING_SLACK: usize = 64;
+/// Largest pass that may write K/V into the ring before its attention reads it.
+pub const MUSE_FUSED_KV_MAX_T: usize = 64;
+/// Extra ring slots beyond the sliding window: how far a slot can be rolled back for prefix reuse.
+/// Covers a full default-length reply (4096 tokens) that the client does not send back verbatim.
+pub const MUSE_ROLLBACK_SLACK: usize = 4096 + 64;
 pub const MUSE_MAX_SPLITS: usize = 32;
 pub const MUSE_MAX_SPLIT_T: usize = 64;
 pub const MUSE_MAX_LOGIT_ROWS: usize = 64;
@@ -272,8 +276,10 @@ pub struct MuseCache {
     pub max_ctx: usize,
     /// One past the highest position ever written into the ring buffers, including speculative
     /// draft slots that were later rejected (`seq_len` is rolled back, the K/V writes are not).
-    /// A rollback to `p` keeps the sliding-window rings exact only while `hwm - p <= MUSE_RING_SLACK`.
+    /// A rollback to `p` keeps the sliding-window rings exact only while `hwm - p <= rollback`.
     pub hwm: usize,
+    /// Ring slots beyond the sliding window (`usize::MAX` when the rings hold the whole context).
+    pub rollback: usize,
 }
 
 impl MuseCache {
@@ -285,7 +291,7 @@ impl MuseCache {
 
     /// Whether rolling back to `pos` keeps every sliding-window slot the new queries can see intact.
     pub fn can_roll_back_to(&self, pos: usize) -> bool {
-        self.hwm.max(self.seq_len).saturating_sub(pos) <= MUSE_RING_SLACK
+        self.hwm.max(self.seq_len).saturating_sub(pos) <= self.rollback
     }
 }
 
@@ -433,16 +439,17 @@ impl MuseModel {
 
     pub fn alloc_cache(&self, max_ctx: usize) -> Result<MuseCache> {
         let row = self.cfg.kv_dim() * 2;
+        let ring_cap = self.cfg.window + MUSE_ROLLBACK_SLACK;
         let mut k = Vec::new();
         let mut v = Vec::new();
         let mut cap = Vec::new();
         for l in 0..self.cfg.n_layers {
-            let c = if self.cfg.sliding[l] { (self.cfg.window + MUSE_RING_SLACK).min(max_ctx) } else { max_ctx };
+            let c = if self.cfg.sliding[l] { ring_cap.min(max_ctx) } else { max_ctx };
             k.push(DeviceBuf::alloc(c * row)?);
             v.push(DeviceBuf::alloc(c * row)?);
             cap.push(c);
         }
-        Ok(MuseCache { k, v, cap, seq_len: 0, max_ctx, hwm: 0 })
+        Ok(MuseCache { k, v, cap, seq_len: 0, max_ctx, hwm: 0, rollback: if ring_cap >= max_ctx { usize::MAX } else { MUSE_ROLLBACK_SLACK } })
     }
 
     pub fn alloc_workspace(&self, max_t: usize, n_taps: usize) -> Result<MuseWorkspace> {
@@ -1020,7 +1027,7 @@ impl MuseModel {
                 let attn = ws.attn.as_mut_ptr() as *mut u8;
 
                 // Segment 1: prompt chunk (contiguous positions p0.. in `pf_cache`).
-                let fuse_pf_kv = t_p <= MUSE_RING_SLACK;
+                let fuse_pf_kv = t_p <= MUSE_FUSED_KV_MAX_T;
                 launch_muse_qk_prep(
                     qkvg as *const c_void, c.qkvg_dim() as i32, q as *mut c_void, k_new as *mut c_void, v_new as *mut c_void,
                     if fuse_pf_kv { pf_cache.k[l].as_mut_ptr() } else { std::ptr::null_mut() },
@@ -1042,7 +1049,7 @@ impl MuseModel {
                     );
                 }
 
-                // Segment 2: B x blk verify rows (per-row positions / cache pointers, blk <= MUSE_RING_SLACK).
+                // Segment 2: B x blk verify rows (per-row positions / cache pointers, blk <= MUSE_FUSED_KV_MAX_T).
                 let cap = cap_per_layer[l] as i32;
                 let skp = (ws.bv_slot_k_ptrs.as_ptr() as *const *const c_void).add(l * b);
                 let svp = (ws.bv_slot_v_ptrs.as_ptr() as *const *const c_void).add(l * b);
@@ -1255,7 +1262,7 @@ impl MuseModel {
             let s1 = mark(profile);
             let window = if c.sliding[l] { c.window } else { 0 };
             let n_split = self.attn_splits(t);
-            let fuse_kv = t <= MUSE_RING_SLACK;
+            let fuse_kv = t <= MUSE_FUSED_KV_MAX_T;
             unsafe {
                 launch_muse_qk_prep(
                     ws.qkvg.as_ptr(), c.qkvg_dim() as i32, ws.q.as_mut_ptr(), ws.k_new.as_mut_ptr(), ws.v_new.as_mut_ptr(),

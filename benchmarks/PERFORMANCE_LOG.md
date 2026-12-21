@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-22 | `v0.1.31` (NemoChonk sparse MTP attention; Muse batched drafting + 4K rollback) | `v0.1.31` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | unchanged at short context | **Muse 130–131 agg** *(C4 93.3, C2 50.2; mixed prompts, incl. prefill)* | **NemoChonk 50–52** *(25K; 48–53 @ 54K)* | — | **NemoChonk 0.08 s** *(24K follow-up turn)* |
 | 2026-12-21 | `v0.1.30` (NemoChonk zero-score-table Fused FP8 TC DSA Indexer + FP8 K-cache + Selective Dual W4A16 GDP/FFN/MoE + NVFP4 MTP-2) | `perf/nemochonk-v0130` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **74.1 code / 64.9 prose / 82.8 struct** *(15/15 gates; B=1 MTP-2 `22.95 ms`, plain `16.17 ms`)* | **225.2 agg** *(C4 **172.7**, C2 108.7, C1 71.2; staggered C4 **29.73 s**, gap `1.987 s`, full streams)* | — | — | **0.00–0.02 s** *(8K cold **4,199**, 32K **4,134**, 65K **4,008**, 131K **3,818**, 262K **3,462** [+138%]; replay **14.9M tok/s**)* |
 | 2026-12-21 | `v0.1.29` (NemoChonk 1.5–3.3× prefill, +72% concurrency, C4 interleaving & `enable_thinking: false`) | `v0.1.29` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **62.9 code / 55.7–67.5 prose / 70.8 struct** *(15/15 gates; B=1 MTP-2 `28.58 ms`)* | **206.0–211.8 agg** *(C4 **158.4–159.1**, C2 100.0, C1 59.4; staggered C4 **30.13 s**, gap `2.02 s`, full streams)* | — | — | **0.00–0.01 s** *(8K cold **4,152**, 32K **3,809**, 65K **3,177**, 131K **2,337**, 262K **1,454**; replay **14.7–18.4M tok/s**)* |
 | 2026-12-20 | `v0.1.28` (NemoChonk & Muse CUDA prefill + decode speedups) | `v0.1.28` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | **NemoChonk B=1 MTP-2 `32.47 ms/step`** *(+5.1%)* · **Muse `T=1` `69.52 ms`** *(+1.1%)* | **NemoChonk B=8 plain `168.4 agg`** *(+2.1%; B=10 **177.9 agg**)* | — | — | **Prefill 4K–8K:** NemoChonk **2,759–2,905 tok/s** *(+19.7–23.5%)* · Muse **2,838 tok/s** *(+38.4%)* |
@@ -25,6 +26,25 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-22` — `v0.1.31` (Muse rollback room + batched DFlash2 drafting; NemoChonk sparse MTP attention)
+
+Measured on GB10 over HTTP against the `v0.1.30` binary. Muse: greedy, `reasoning_effort: low`, 200 output tokens, 8 mixed prompts, 1–2 runs. NemoChonk: B=1, 256 output tokens, temperature 0.7 (speculation on) and 0.9 (off), 1–2 runs.
+
+- **Muse prefix rollback (`MUSE_ROLLBACK_SLACK`, 64 → 4,160 tokens):** resending an 8.3K prompt after a 300-token reply: prefill `3,355 → 73 ms` (reused `0 → 8,291` tokens). Replay before and after a 1,500-token reply gives identical text. Costs ~0.23 GiB per slot.
+- **Muse batched drafting and ingest:** one drafter pass for all slots instead of one per slot; C4 step ~`125 → 88 ms`. Aggregate including prefill: C2 `45.1 → 50.2`, C4 `79.5 → 93.3` tok/s.
+- **Muse speculation at 6–8 sessions (block 2, was plain decode):** C8 `101.6 → 130–131` tok/s.
+- **NemoChonk MTP layer uses its own top-2048 indexer past 2,048 tokens** instead of attending to the whole history. Greedy parity selftest passes.
+
+  | Context | v0.1.30, speculation on | v0.1.31, speculation on | v0.1.31, off |
+  | ---: | ---: | ---: | ---: |
+  | 5.6K | 52–53 | 49–54 | 46 |
+  | 25K | 37–38 | **50–52** | 44 |
+  | 54K | 27–29 | **48–53** | 42 |
+
+- **Removed `--prefix-max-tokens`** (also `prefix_max_tokens` and `TORTOISE_PREFIX_MAX_TOKENS`): the cap forced everything past it to be prefilled again on every turn. In a 24K conversation, follow-up turns start in `0.08 s`.
 
 ---
 
