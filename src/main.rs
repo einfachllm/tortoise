@@ -453,6 +453,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         let model = crate::arch::nemochonk::NemoChonkModel::load(&args.model_dir)?;
         let nemo_mtp_k = crate::nemochonk_api::resolve_nemo_mtp_k(args.mtp, model.weights.mtp.is_some());
         let cublas = cuda::CublasHandle::new()?;
+        cublas.set_dual_nvfp4_max_m(24);
         let max_ctx = args.max_context.min(cfg.max_position_embeddings);
         let kv_fp8 = match args.kv_dtype.to_ascii_lowercase().as_str() {
             "fp8" => true,

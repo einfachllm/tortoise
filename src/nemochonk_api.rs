@@ -791,6 +791,7 @@ fn run_scheduler_loop(
     let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
     let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
     let mut tick: u64 = 0;
+    let mut decode_burst_rem: usize = 0;
     let prefix_cache_enabled = crate::gen_defaults::prefix_cache_enabled();
     let vram_budget = available_vram_bytes()
         .map(|free| free.saturating_sub(MIN_VRAM_HEADROOM_BYTES) / 2);
@@ -1135,6 +1136,13 @@ fn run_scheduler_loop(
             .iter()
             .filter(|s| s.req.as_ref().map(|r| r.prefill_done).unwrap_or(false))
             .count();
+        let skip_prefill_for_burst = if decode_burst_rem > 0 && n_decoding_during_prefill > 0 {
+            decode_burst_rem -= 1;
+            true
+        } else {
+            decode_burst_rem = 0;
+            false
+        };
 
         // Drop disconnected prefill slots up front
         for slot in slots.iter_mut() {
@@ -1159,13 +1167,17 @@ fn run_scheduler_loop(
         let mut packed: Vec<PackedPrefillItem> = Vec::new();
         let mut packed_tokens = 0usize;
         // When other slots are already decoding, cap prefill chunk to 3072 tokens (~0.75 s)
-        // so active streams get an interleaved decode step well below the 2.0 s visible-gap target.
+        // and run 4 interleaved decode steps after each chunk so active streams stay smooth
+        // strictly below the 2.0 s visible-gap target while keeping prefill throughput high.
         let prefill_budget = if n_decoding_during_prefill > 0 {
             ws.max_t.min(3072)
         } else {
             ws.max_t
         };
         for (si, slot) in slots.iter().enumerate() {
+            if skip_prefill_for_burst {
+                break;
+            }
             let Some(r) = slot.req.as_ref() else { continue };
             if r.prefill_done || r.logprobs_out.is_some() {
                 continue;
@@ -1425,7 +1437,7 @@ fn run_scheduler_loop(
             }
         }
 
-        if !did_prefill {
+        if !did_prefill && !skip_prefill_for_burst {
         for slot in slots.iter_mut() {
             let need_prefill = slot.req.as_ref().map(|r| !r.prefill_done).unwrap_or(false);
             if !need_prefill {
@@ -1690,6 +1702,9 @@ fn run_scheduler_loop(
             if !any_decoding {
                 continue;
             }
+            // Run 4 interleaved decode steps (~8 tokens in ~0.12s) before the next prefill chunk
+            // so active streams flush reasoning/multi-token deltas with < 1.6s visible gap.
+            decode_burst_rem = 3;
         }
 
         // 4. True Continuous-Batched Decode across ALL active decoding slots!

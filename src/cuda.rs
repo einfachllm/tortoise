@@ -858,6 +858,30 @@ extern "C" {
         scores: *const f32, seq_starts: *const i32, use_topk: *const i32,
         topk_out: *mut i32, b: i32, step_t: i32, scores_stride: i32, k: i32,
     );
+    pub fn launch_nemo_idx_k_layernorm_write_fp8(
+        raw: *const c_void, w: *const c_void, b: *const c_void,
+        dst_fp8: *mut u8, dst_scale: *mut f32,
+        t: i32, seq_start: i32, eps: f32,
+    );
+    pub fn launch_nemo_idx_k_layernorm_write_batched_fp8(
+        raw: *const c_void, w: *const c_void, b: *const c_void,
+        dst_fp8_ptrs: *const *mut u8, dst_scale_ptrs: *const *mut f32,
+        seq_starts: *const i32, b: i32, step_t: i32, eps: f32,
+    );
+    pub fn launch_nemo_dsa_indexer_scores_fp8(
+        q: *const c_void, w: *const c_void, k_cache_fp8: *const u8, k_scale: *const f32,
+        scores: *mut f32, t: i32, h: i32, d: i32, seq_start: i32, seq_len_stride: i32, w_scale: f32,
+    );
+    pub fn launch_nemo_dsa_indexer_scores_batched_fp8(
+        q: *const c_void, w: *const c_void, k_ptrs: *const *const u8, k_scale_ptrs: *const *const f32,
+        seq_starts: *const i32, use_topk: *const i32, scores: *mut f32,
+        b: i32, step_t: i32, h: i32, d: i32, scores_stride: i32, w_scale: f32,
+    );
+    pub fn launch_nemo_dsa_indexer_topk_fp8_tc(
+        q: *const c_void, w: *const c_void, k_fp8: *const u8, k_scale: *const f32,
+        topk_out: *mut i32, scratch: *mut c_void, scratch_bytes: usize,
+        t: i32, s: i32, seq_start: i32, k: i32, w_scale: f32,
+    );
     pub fn launch_nemo_split_qkvz_bf16(
         qkvz: *const c_void, q: *mut c_void, k: *mut c_void, v: *mut c_void, z: *mut c_void,
         t: i32, q_dim: i32, k_dim: i32, v_dim: i32, z_dim: i32,
@@ -1211,7 +1235,7 @@ impl Drop for DeviceBuf {
 
 pub struct CublasHandle {
     ptr: *mut c_void,
-    dual_nvfp4_max_m: i32,
+    dual_nvfp4_max_m: std::sync::atomic::AtomicI32,
 }
 unsafe impl Send for CublasHandle {}
 unsafe impl Sync for CublasHandle {}
@@ -1220,11 +1244,15 @@ impl CublasHandle {
     pub fn new() -> Result<Self> {
         let ptr = unsafe { cublas_create_handle() };
         if ptr.is_null() { bail!("cublasCreate failed"); }
-        Ok(Self { ptr, dual_nvfp4_max_m: 8 })
+        Ok(Self { ptr, dual_nvfp4_max_m: std::sync::atomic::AtomicI32::new(8) })
     }
 
-    pub fn set_dual_nvfp4_max_m(&mut self, max_m: i32) {
-        self.dual_nvfp4_max_m = max_m;
+    pub fn set_dual_nvfp4_max_m(&self, max_m: i32) {
+        self.dual_nvfp4_max_m.store(max_m, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn get_dual_nvfp4_max_m(&self) -> i32 {
+        self.dual_nvfp4_max_m.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn linear_bf16_nt(
@@ -1256,13 +1284,18 @@ impl CublasHandle {
             LinearWeight::Nvfp4(nw) => self.linear_nvfp4_nt(m, nw, a, c, out_f32, scratch_bf16),
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
             LinearWeight::Dual { fp8, nvfp4 } => {
-                static DUAL_NVFP4_MAX_M_ENV: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-                let max_m = (*DUAL_NVFP4_MAX_M_ENV.get_or_init(|| {
-                    std::env::var("TORTOISE_DUAL_NVFP4_MAX_M")
-                        .ok()
-                        .and_then(|v| v.parse::<i32>().ok())
-                }))
-                .unwrap_or(self.dual_nvfp4_max_m);
+                let cur_max_m = self.dual_nvfp4_max_m.load(std::sync::atomic::Ordering::Relaxed);
+                let max_m = if cur_max_m <= 0 {
+                    0
+                } else {
+                    static DUAL_NVFP4_MAX_M_ENV: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+                    (*DUAL_NVFP4_MAX_M_ENV.get_or_init(|| {
+                        std::env::var("TORTOISE_DUAL_NVFP4_MAX_M")
+                            .ok()
+                            .and_then(|v| v.parse::<i32>().ok())
+                    }))
+                    .unwrap_or(cur_max_m)
+                };
                 if m <= max_m {
                     self.linear_nvfp4_nt(m, nvfp4, a, c, out_f32, scratch_bf16)
                 } else {
