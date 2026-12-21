@@ -36,16 +36,16 @@ tortoise
 | `tortoise run qwen4 --max-context 524288` | Override context window (see below) |
 | `tortoise run qwen4 --mtp 1` | Use built-in MTP instead of the DFlash2 drafter (`--mtp 0` = no speculative decoding; NemoChonk: depth 1–3, default 2) |
 | `tortoise run qwen4 --max-tokens 8192` | Default output limit when a request doesn't set `max_tokens` (default 4096) |
-| `tortoise run qwen4 --temperature 0` | Default sampling temperature when a request doesn't set one (default 0.7, `0` = deterministic; `--top-p` sets default top-p) |
+| `tortoise run qwen4 --temperature 0` | Default sampling temperature when a request doesn't set one (0–2, default 0.7, `0` = deterministic; `--top-p` sets default top-p) |
 | `tortoise run /path/to/model` | Use a model folder elsewhere |
 | `tortoise models` / `tortoise doctor` | Check downloaded models or GPU/memory/disk/port |
-| `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (`--url http://127.0.0.1:8089`, or `--demo` to preview) |
+| `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (defaults to the saved host and port; `--url http://127.0.0.1:8080` overrides, `tortoise --monitor` is a shortcut, `--demo` previews) |
 | `tortoise run qwen4 --no-tui` | Start with standard logs instead of the live terminal dashboard (`TORTOISE_NO_TUI=1` also disables it) |
 | `tortoise run nemochonk --prefix-max-tokens 12000` | NemoChonk only: cap every cached prefix snapshot at 12k tokens (`0` = unlimited; default unlimited; min 64; save with `tortoise config nemochonk --prefix-max-tokens 12000`) |
 
 ### Generation settings
 
-The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
+The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, range 0–2; top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
 
 ### NemoChonk prefix cache length
 

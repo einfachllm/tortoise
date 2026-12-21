@@ -219,8 +219,9 @@ async fn main() -> Result<()> {
     let is_raw_flag_mode = matches!(
         first_arg.as_deref(),
         Some(a) if a.starts_with('-')
-            && !matches!(a, "-h" | "--help" | "-V" | "--version" | "--config")
+            && !matches!(a, "-h" | "--help" | "-V" | "--version" | "--config" | "--monitor")
             && !a.starts_with("--config=")
+            && !a.starts_with("--monitor=")
     );
 
     if is_raw_flag_mode {
@@ -232,10 +233,16 @@ async fn main() -> Result<()> {
     if let Some(path) = parsed.config.as_deref() {
         cli::set_config_path(path);
     }
+    if parsed.monitor == Some(true) && parsed.command.is_none() {
+        return tui::run_remote_monitor(cli::default_monitor_url(), false).await;
+    }
     match parsed.command {
         Some(cli::CliCommand::Models(a)) => cli::run_models_cmd(a),
         Some(cli::CliCommand::Doctor) => cli::run_doctor_cmd(),
-        Some(cli::CliCommand::Monitor(a)) => tui::run_remote_monitor(a.url, a.demo).await,
+        Some(cli::CliCommand::Monitor(a)) => {
+            let url = a.url.unwrap_or_else(cli::default_monitor_url);
+            tui::run_remote_monitor(url, a.demo).await
+        }
         Some(cli::CliCommand::Config(a)) => cli::run_config_cmd(a),
         Some(cli::CliCommand::Pull(a)) => cli::run_pull_cmd(a),
         Some(cli::CliCommand::Serve(args)) => run_server(args, false).await,

@@ -22,6 +22,15 @@ pub struct Cli {
     /// Use this config file instead of ~/.config/tortoise/config.json (or set TORTOISE_CONFIG)
     #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
+    /// Open the live Rosa dashboard for the running server (same as `tortoise monitor`)
+    #[arg(
+        long,
+        value_name = "on|off",
+        num_args = 0..=1,
+        default_missing_value = "on",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub monitor: Option<bool>,
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 }
@@ -147,12 +156,40 @@ pub fn parse_shortcut(argv: &[String]) -> Result<(RunArgs, Option<PathBuf>)> {
 
 #[derive(Args, Debug, Clone)]
 pub struct MonitorArgs {
-    /// Server base URL or telemetry endpoint (default: http://127.0.0.1:8089)
-    #[arg(long, default_value = "http://127.0.0.1:8089")]
-    pub url: String,
+    /// Server base URL or telemetry endpoint (default: saved host and port from config)
+    #[arg(long)]
+    pub url: Option<String>,
     /// Preview the Rosa dashboard with sample telemetry (no running server required)
     #[arg(long)]
     pub demo: bool,
+}
+
+fn monitor_url_for(host: &str, port: u16) -> String {
+    let host = host.trim();
+    let host = match host {
+        "" | "0.0.0.0" | "::" | "::0" => "127.0.0.1",
+        h => h,
+    };
+    if host.contains(':') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+/// Default URL for `tortoise monitor`: the saved host/port (HOST/PORT env vars win, like the server).
+pub fn default_monitor_url() -> String {
+    let cfg = load_config().unwrap_or_default();
+    let host = std::env::var("HOST")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(cfg.host);
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(cfg.port);
+    monitor_url_for(&host, port)
 }
 
 #[derive(Args, Debug, Clone)]
@@ -3205,6 +3242,34 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+    #[test]
+    fn monitor_url_defaults_to_saved_host_and_port() {
+        assert_eq!(monitor_url_for("0.0.0.0", 8080), "http://127.0.0.1:8080");
+        assert_eq!(monitor_url_for("::", 8080), "http://127.0.0.1:8080");
+        assert_eq!(monitor_url_for("127.0.0.1", 9000), "http://127.0.0.1:9000");
+        assert_eq!(monitor_url_for("192.168.1.5", 8080), "http://192.168.1.5:8080");
+    }
+
+    #[test]
+    fn cli_accepts_monitor_shortcut_and_monitor_command() {
+        let c = Cli::try_parse_from(["tortoise"]).unwrap();
+        assert_eq!(c.monitor, None);
+        let c = Cli::try_parse_from(["tortoise", "--monitor"]).unwrap();
+        assert_eq!(c.monitor, Some(true));
+        let c = Cli::try_parse_from(["tortoise", "--monitor", "on"]).unwrap();
+        assert_eq!(c.monitor, Some(true));
+        let c = Cli::try_parse_from(["tortoise", "--monitor", "off"]).unwrap();
+        assert_eq!(c.monitor, Some(false));
+        let c = Cli::try_parse_from(["tortoise", "monitor"]).unwrap();
+        match c.command {
+            Some(CliCommand::Monitor(a)) => {
+                assert!(a.url.is_none());
+                assert!(!a.demo);
+            }
+            other => panic!("expected monitor command, got {other:?}"),
+        }
+    }
+
     #[test]
     fn prefix_max_tokens_validation_and_profile_roundtrip() {
         let p = ModelProfile { prefix_max_tokens: Some(12_000), ..Default::default() };
