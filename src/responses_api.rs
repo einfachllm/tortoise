@@ -16,7 +16,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -715,7 +715,7 @@ async fn create_response(State(state): State<Arc<AppState>>, Json(req): Json<Cre
             let (s, b) = submit_error_response(e);
             return (s, Json(b)).into_response();
         }
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+        let (tx, rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         let st = state.clone();
         tokio::spawn(async move {
             if let Err(e) = run_streaming(
@@ -735,10 +735,10 @@ async fn create_response(State(state): State<Arc<AppState>>, Json(req): Json<Cre
             .await
             {
                 error!("Streaming error: {:?}", e);
-                let _ = tx.send(Ok(Event::default().event("error").data(json!({"type": "error", "error": {"message": e.to_string()}}).to_string()))).await;
+                let _ = tx.send(Ok(Event::default().event("error").data(json!({"type": "error", "error": {"message": e.to_string()}}).to_string())));
             }
         });
-        Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
+        Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response()
     } else {
         match run_non_streaming(state, req).await {
             Ok(r) => Json(r).into_response(),
@@ -884,7 +884,7 @@ async fn run_streaming(
     temp: f32,
     mut tok_rx: mpsc::UnboundedReceiver<JobEvent>,
     fin_rx: oneshot::Receiver<crate::scheduler::FinalizeHandle>,
-    tx: mpsc::Sender<Result<Event, Infallible>>,
+    tx: mpsc::UnboundedSender<Result<Event, Infallible>>,
 ) -> anyhow::Result<()> {
     let created_at = unix_now();
     let mut seq = 0usize;
@@ -907,11 +907,11 @@ async fn run_streaming(
     };
     info!("stream_req resp={} prev={:?} delta={} sys_prefix={} tools={} temp={:.2} in={}", resp_id, req.previous_response_id, delta_len, system_prefix_len, req.tools.as_ref().map(|t| t.len()).unwrap_or(0), temp, last_input_summary);
 
-    let send_sse = |tx: &mpsc::Sender<Result<Event, Infallible>>, seq: &mut usize, ev: &str, mut p: Value| {
+    let send_sse = |tx: &mpsc::UnboundedSender<Result<Event, Infallible>>, seq: &mut usize, ev: &str, mut p: Value| {
         p["type"] = Value::String(ev.to_string());
         p["sequence_number"] = json!(*seq);
         *seq += 1;
-        let _ = tx.try_send(Ok(Event::default().event(ev).data(p.to_string())));
+        let _ = tx.send(Ok(Event::default().event(ev).data(p.to_string())));
     };
 
     let init = json!({
