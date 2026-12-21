@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-21 | `v0.1.30` (NemoChonk zero-score-table Fused FP8 TC DSA Indexer + FP8 K-cache + Selective Dual W4A16 GDP/FFN/MoE + NVFP4 MTP-2) | `perf/nemochonk-v0130` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **74.1 code / 64.9 prose / 82.8 struct** *(15/15 gates; B=1 MTP-2 `22.95 ms`, plain `16.17 ms`)* | **225.2 agg** *(C4 **172.7**, C2 108.7, C1 71.2; staggered C4 **29.73 s**, gap `1.987 s`, full streams)* | — | — | **0.00–0.02 s** *(8K cold **4,199**, 32K **4,134**, 65K **4,008**, 131K **3,818**, 262K **3,462** [+138%]; replay **14.9M tok/s**)* |
 | 2026-12-21 | `v0.1.29` (NemoChonk 1.5–3.3× prefill, +72% concurrency, C4 interleaving & `enable_thinking: false`) | `v0.1.29` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **62.9 code / 55.7–67.5 prose / 70.8 struct** *(15/15 gates; B=1 MTP-2 `28.58 ms`)* | **206.0–211.8 agg** *(C4 **158.4–159.1**, C2 100.0, C1 59.4; staggered C4 **30.13 s**, gap `2.02 s`, full streams)* | — | — | **0.00–0.01 s** *(8K cold **4,152**, 32K **3,809**, 65K **3,177**, 131K **2,337**, 262K **1,454**; replay **14.7–18.4M tok/s**)* |
 | 2026-12-20 | `v0.1.28` (NemoChonk & Muse CUDA prefill + decode speedups) | `v0.1.28` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | **NemoChonk B=1 MTP-2 `32.47 ms/step`** *(+5.1%)* · **Muse `T=1` `69.52 ms`** *(+1.1%)* | **NemoChonk B=8 plain `168.4 agg`** *(+2.1%; B=10 **177.9 agg**)* | — | — | **Prefill 4K–8K:** NemoChonk **2,759–2,905 tok/s** *(+19.7–23.5%)* · Muse **2,838 tok/s** *(+38.4%)* |
 | 2026-12-20 | `v0.1.26` (NemoChonk unique-expert grouped decode MoE) | `6f7b427` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **53.1 code / 61.2 prose / 62.4 struct** *(RigMark medians; B=1 path unchanged)* | **122.7 agg** *(C4 92.3, C2 71.9, C1 47.5; custom C10 **140.2**)* | — | — | — |
@@ -24,6 +25,24 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-21` — `v0.1.30` (NemoChonk Fused FP8 TC DSA Indexer + Selective Dual W4A16 Decode)
+
+- **Zero-Score-Table Fused FP8 Tensor-Core DSA Indexer & FP8 Indexer K-Cache (`NEMO_IDX_FP8=1` default, `NEMO_IDX_FP8=0` BF16 fallback):**
+  - Replaced prefill (`t >= 16`) cuBLAS BF16 `[T, 4, S]` GEMM + `nemo_dsa_indexer_reduce_f32` (`[T, S]`) + `nemo_dsa_topk_select` with a fused `sm_121a` `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` two-pass histogram + gather pipeline (`nemo_dsa_indexer_fp8_pass1_hist_kernel`, `nemo_dsa_indexer_fp8_find_thresh_kernel`, `nemo_dsa_indexer_fp8_pass2_gather_kernel`, `nemo_dsa_indexer_fp8_finalize_kernel`) that never materializes `[T, 4, S]` or `[T, S]` in global memory, handles `S` up to `1,048,576` in one launch with zero host syncs, and stores the indexer K cache in per-row FP8 E4M3 (`nemo_idx_k_layernorm_write_fp8_kernel` / `batched_fp8`) with updated decode/verify readers (`nemo_dsa_indexer_scores_fp8_kernel` / `batched_fp8`, supporting both fast SMEM `step_t <= 8` and general `step_t > 8` Suffix Automaton drafts).
+  - **Synthetic GPU top-k overlap (`test_dsa_indexer_fp8_tc_overlap`):** `8K` mean `97.96%` (min `97.46%`), `64K` mean `96.48%` (min `95.65%`), `256K` mean `95.66%` (min `95.02%`), `1M` mean `94.90%` (min `93.90%`); real-model 8-layer overlap at 4K: `99.63%–99.95%`.
+- **Selective Dual W4A16 (`dual_ffn_gdp` default, `NEMO_DENSE_DTYPE=fp8` fallback) + NVFP4 MTP-2 Drafter:**
+  - GDP, Dense FFN, and MoE shared/latent projections use Dual NVFP4/FP8 weights (NVFP4 for `M <= 24` decode/verify, FP8 for prefill and forced `M=0` FP8 inside `eval_prompt_logprobs_chunk` for bit-exact NLL), while DSA attention remains FP8; MTP-2 drafter uses NVFP4 (lossless under main-model verification).
+  - Interleaved C4 scheduler (`prefill_budget = 3072` + 4-step decode burst) brings max visible gap strictly below `2.0 s` (`1.987 s` median across all 3 runs).
+- **SparkModelBench (`--max-context 1048576 --max-slots 10 --kv-dtype fp8 --mtp 2 --effort low`):**
+  - **Prefill (cold / replay):** `8K 4,199` / `0.002 s` · `32K 4,134` (+8.5%) / `0.003 s` · `65K 4,008` (+26.2%) / `0.005 s` · `131K 3,818` (+63.4%) / `0.010 s` · **`262K 3,462 tok/s`** (**+138.1% / 2.38×** vs `1,454`) / `0.017 s` (`14.9M tok/s`).
+  - **Decode (`B=1`):** **`74.1` code (+17.8%) · `64.9` prose (+16.6%) · `82.8` structured (+16.9%) tok/s** (`15/15` gates; `NEMO_BENCH_SUITE` `B=1` plain `16.17 ms`, `B=1 MTP-2` `22.95 ms`).
+  - **Concurrency:** `C1 71.2` (+19.9%) · `C2 108.7` (+8.7%) · **`C4 172.7`** (+9.0%) · **`C8 225.2 tok/s`** (+9.3%).
+  - **Staggered C4:** `29.73 s` median wall, **`1.987 s`** max visible gap (full `3.0/3.0` gap score), `Full streams: True`.
+  - **Fidelity (`20.0/20` lossless):** **`24/24` 2-hop needles** (`243.0 s`) · **`0.99861` overall NLL** (`1.45485` short / `0.64942` 32K, `0` non-finite).
+  - **Projected Composite:** **`81.14`** (up from `78.5`, `+2.64` pts; `Q=21.70, F=20.00, C4=14.75, PF=10.69, D=7.83, Conc=6.17`).
 
 ---
 
