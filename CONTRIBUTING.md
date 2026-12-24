@@ -24,7 +24,7 @@ cargo build --release
 - `src/` — Rust server, OpenAI-compatible APIs, scheduler, CLI, and model architectures (`src/arch/`).
 - `cuda/` — Blackwell CUDA kernels (`kernels.cu`, `muse.cu`, `nemochonk.cu`).
 - `benchmarks/` — Versioned benchmark history ([`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)) and throughput-interactivity curves.
-- `docs/` — Operational reference ([`docs/RUNNING.md`](docs/RUNNING.md)), optimization techniques ([`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md)), and experiment notes ([`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)).
+- `docs/` — Operational reference ([`docs/RUNNING.md`](docs/RUNNING.md)), benchmarking method ([`docs/BENCHMARKING.md`](docs/BENCHMARKING.md)), and optimization techniques ([`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md)).
 
 ---
 
@@ -45,9 +45,18 @@ Every change must preserve numerical accuracy and stability:
 
 ## 4. Performance Changes & Updating `benchmarks/PERFORMANCE_LOG.md`
 
-Before writing a kernel optimization, read [`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md) (especially §1 on roofline measurement and benchmark hygiene) and check [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) to avoid repeating approaches that already lost end-to-end.
+Before writing a kernel optimization, read [`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md) (especially §1 on roofline measurement and benchmark hygiene) and check its [negative results (§15)](docs/OPTIMIZATION_PLAYBOOK.md#15-negative-results-index) to avoid repeating approaches that already lost end-to-end.
+
+**Do your own engineering:** don't just copy techniques from other repositories or inference engines.
+- Start from a bottleneck you measured in Tortoise, and design the change for our kernels, models and hardware.
+- Don't paste or lightly rewrite code from other engines, including through an AI agent.
+- Learning from papers, vendor documentation and public ideas is fine. Credit the source in the PR, and explain what you changed and why it fits Tortoise.
+- "Engine X does this" is not a reason to merge. You must be able to explain how the change works and show the gain with our benchmark method.
+
+**Use the shared method:** follow [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) for the exact setup, commands and report template, so results from different contributors are comparable.
 
 **Benchmarking rules:**
+- Measure `main` and your change on the same machine with the pinned SparkModelBench commit, the same flags and the same `--trial`.
 - Benchmark an **uninstrumented** `--release` binary (never quote `nsys` or `ncu` timings as throughput).
 - Use a **fresh server/process** for each A/B configuration so caches, CUDA graphs, and allocator state do not leak across runs.
 - Keep the machine quiet (especially on unified-memory DGX Spark, where disk I/O can evict `mmap`'d weights), warm up, run multiple trials, and report the median and spread.
@@ -57,7 +66,7 @@ Before writing a kernel optimization, read [`docs/OPTIMIZATION_PLAYBOOK.md`](doc
 - Any PR that meaningfully changes throughput, latency, memory footprint, or concurrency **must update [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md)**:
   - Add or update the entry in the **Version History Summary** table (for releases or major milestones).
   - Add a dated section with: commit/label, hardware (`GB10 sm_121` / `sm_120`), exact model & flags, before → after numbers, and parity/fidelity gate results.
-- If you also want to document a notable negative/reverted optimization with lessons learned, add a short note to [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
+- If you also want to document a notable negative/reverted optimization with lessons learned, add a short row to [playbook §15](docs/OPTIMIZATION_PLAYBOOK.md#15-negative-results-index).
 
 ---
 
@@ -85,9 +94,10 @@ Per [`AGENTS.md`](AGENTS.md):
 AI agents and automated optimization loops are welcome as long as they follow the same engineering bar as human contributors:
 
 - **Locked evaluator:** Never modify benchmark scripts, selftest tolerances, or quality gates to make a change appear faster or pass parity.
+- **No copied engines:** Don't point an agent at another engine's source to port its kernels. The originality rules in §4 apply to agents too.
 - **One hypothesis per commit/PR:** Keep each optimization isolated so gains and regressions can be attributed and bisected cleanly.
 - **Measure → Gate → Keep/Revert:** Every iteration must pass build, CUDA safety, and parity gates *and* beat the baseline beyond noise on a fresh uninstrumented `--release` process before being kept.
-- **Mandatory logs:** Record winning changes in [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) and notable rejected experiments in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) so future loops do not repeat dead ends.
+- **Mandatory logs:** Record winning changes in [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) and notable rejected experiments in [playbook §15](docs/OPTIMIZATION_PLAYBOOK.md#15-negative-results-index) so future loops do not repeat dead ends.
 - **Human-readable diffs:** Explain the roofline rationale (bytes, ALU, occupancy, or sync saved) in the PR description and disclose any quality/precision tradeoff explicitly.
 
 ---
