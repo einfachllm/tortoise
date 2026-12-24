@@ -653,6 +653,14 @@ extern "C" {
         sc_read_logit: *const c_void, sc_norm_w: *const c_void, sc_out: *mut c_void,
         t: i32, s: i32, d: i32, max_forget: f32, eps: f32,
     );
+    pub fn launch_nemo_wide_write_read_rmsnorm_mxfp8(
+        streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
+        write_logit: *const c_void, retention_logit: *const c_void,
+        read_logit: *const c_void, norm_w: *const c_void,
+        out_fp8: *mut u8, out_sc_swz: *mut u8,
+        sc_read_logit: *const c_void, sc_norm_w: *const c_void, sc_out: *mut c_void,
+        t: i32, s: i32, d: i32, max_forget: f32, eps: f32,
+    );
     pub fn launch_nemo_gdp_decay_beta_proj_fused(
         x: *const c_void, w: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
         g_out: *mut f32, beta_out: *mut f32, t: i32, h: i32, nh: i32, k: i32,
@@ -781,6 +789,30 @@ extern "C" {
         w2_is_col: i32,
         use_f32_slot: i32,
     );
+    pub fn launch_nemo_mxfp4_moe_prefill_mxf8f4_ex(
+        x_latent: *const c_void,
+        sorted_ts: *const i32,
+        topk_weights: *const f32,
+        counts: *const i32,
+        offsets: *const i32,
+        w1_fp4_all: *const u8,
+        w1_sc_all: *const u8,
+        w2_fp4_all: *const u8,
+        w2_sc_all: *const u8,
+        norm_w: *const c_void,
+        out_latent_norm: *mut c_void,
+        out_mxfp8: *mut u8,
+        out_mxfp8_sc: *mut u8,
+        slot_out_bf16: *mut c_void,
+        scratch_base: *mut c_void,
+        t: i32,
+        e: i32,
+        topk: i32,
+        clamp_scale: f32,
+        eps: f32,
+        w2_is_col: i32,
+        use_f32_slot: i32,
+    );
     pub fn launch_nemo_transpose_mxfp4_experts_inplace(
         data_all: *mut u8, scale_all: *mut u8, e: i32, n: i32, k: i32,
     ) -> i32;
@@ -792,6 +824,13 @@ extern "C" {
     );
     pub fn launch_nemo_mxfp4_moe_w2_col_sparse_k4096(
         h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        w2_col_fp4: *const u8, w2_col_scale: *const u8, out_latent: *mut c_void,
+        accum_f32_scratch: *mut f32, t: i32, topk: i32, n: i32,
+        norm_w: *const c_void, eps: f32,
+    );
+    pub fn launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
+        h_mid: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
+        sorted_ts: *const i32,
         w2_col_fp4: *const u8, w2_col_scale: *const u8, out_latent: *mut c_void,
         accum_f32_scratch: *mut f32, t: i32, topk: i32, n: i32,
         norm_w: *const c_void, eps: f32,
@@ -931,7 +970,7 @@ extern "C" {
         x: *mut c_void, state_ptrs: *const *mut c_void, hist_ptrs: *const *mut c_void, w: *const c_void,
         b: i32, step_t: i32, c: i32,
     );
-    pub fn launch_nemo_restore_gdp_hist(entries: *const u64, num_entries: i32, pos: i32);
+    pub fn launch_nemo_restore_gdp_hist(entries: *const u64, n_gdp: i32, h: i32, nh: i32, pos: i32);
     pub fn launch_nemo_gdp_recurrent_batched(
         q: *const c_void, k: *const c_void, v: *const c_void,
         g: *const f32, beta: *const f32,
@@ -1599,8 +1638,20 @@ impl CublasHandle {
         &self, m: i32, w: &LinearWeight,
         a: *const c_void, argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
     ) -> Result<()> {
+        self.linear_lmhead_argmax_shortlist_nt(m, w, None, a, argmax_out, logits_fallback, scratch_bf16)
+    }
+
+    /// Greedy-only LM-head + argmax with optional top-`n_limit` vocab shortlist (for lossless MTP drafting).
+    pub fn linear_lmhead_argmax_shortlist_nt(
+        &self, m: i32, w: &LinearWeight, n_limit: Option<i32>,
+        a: *const c_void, argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
+    ) -> Result<()> {
         if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } = w {
             if *k == 3072 && (1..=32).contains(&m) {
+                let n_eff = match n_limit {
+                    Some(nl) if nl >= 1024 && nl < *n => nl,
+                    _ => *n,
+                };
                 unsafe {
                     launch_q2_bf16_lmhead_argmax_k3072_mma(
                         a,
@@ -1610,7 +1661,7 @@ impl CublasHandle {
                         scratch_bf16.as_mut_i32_ptr(),
                         argmax_out,
                         m,
-                        *n,
+                        n_eff,
                     );
                 }
                 return Ok(());

@@ -99,3 +99,57 @@ Measured with `NEMO_BENCH_SUITE=1 ./target/release/tortoise serve --model-dir /h
 2. **Routing `M = 1..4` Q2 LM-head through `q2_lmhead_screen_k3072_mma_kernel` (replaced with RT/MMA split):** Using `m16n8k16` MMA at `M=1` wasted 15/16 rows and added `+0.68 ms` per LM-head call (`+1.37 ms` on `B=1 MTP-2 draft`). Replaced with `q2_lmhead_screen_k3072_rt_kernel<M, ROWS, WRITE_Y>` for `M <= 4` and `mma_kernel` for `M = 5..32`, turning `B=1 MTP-2 draft` into a win (`3.26 -> 3.18 ms`).
 3. **Routing `M = 1` NVFP4 Dual GEMV through `muse_nvfp4_mma_gemm_kernel` or `N/32`-block GEMV (replaced with `N/8`-block `muse_nvfp4_gemv_m1_kernel`):** `N/32` blocks left 50% of SMs idle on `N=768` (`routed_down_proj`) and regressed `B=1` plain decode by `+0.51..+0.74 ms`. Switching to `N/8` blocks × 128 threads (128 B SMEM) flipped `B=1` plain decode from `16.81 ms` to **`16.08 ms`** (faster than baseline `16.30 ms`).
 4. **Lowering `use_mxf8f4` threshold to `t >= 64` (adjusted to `t >= 80`):** At `T=64` (avg 1.25 tokens/expert), `mxf8f4` `BM=32` regressed `T=64` prefill from `85.39 ms` to `99.59 ms` (`+14.2 ms`). Setting `t >= 80` preserves `T=64` on `direct_grouped` while keeping `T >= 80` on deterministic `mxf8f4`.
+
+---
+
+## 4. Phase 2 Lossless Optimizations (on top of `0c6ba5b`)
+
+Measured with `NEMO_BENCH_SUITE=1`, `compute-sanitizer --tool memcheck`, `cargo test --release` (80/80), `MUSE_BENCH=512` (zero regression), and live SparkModelBench (`fidelity`, `decode`, `c4`, `concurrency`):
+
+### End-to-End Benchmark Summary (Phase 1 `0c6ba5b` → Phase 2)
+
+| Benchmark | Phase 1 (`0c6ba5b`) | Phase 2 | Phase 2 Delta | Cumulative vs `bd5a546` |
+| :--- | ---: | ---: | ---: | ---: |
+| **Prefill `T=64`** | `84.87 ms` (`754.1 tok/s`) | **`84.16 ms` (`760.5 tok/s`)** | **+0.8%** (`-0.71 ms`) | **+1.5%** |
+| **Prefill `T=128`** | `118.84 ms` (`1,077.1 tok/s`) | **`113.57 ms` (`1,127.1 tok/s`)** | **+4.6%** (`-5.27 ms`) | — |
+| **Prefill `T=512`** | `239.51 ms` (`2,137.7 tok/s`) | **`211.89 ms` (`2,416.3 tok/s`)** | **+13.0%** (`-27.62 ms`) | **+21.0%** |
+| **Prefill `T=4096`** | `879.91 ms` (`4,655.0 tok/s`) | **`841.20 ms` (`4,869.2 tok/s`)** | **+4.6%** (`-38.71 ms`) | **+19.2%** |
+| **Prefill `T=8192`** | `1,712.28 ms` (`4,784.3 tok/s`) | **`1,562.85 ms` (`5,241.7 tok/s`)** | **+9.6%** (`-149.43 ms`) | **+25.8%** |
+| **Live C4 (4×15.5K+400)** | `27.51 s` median wall | **`26.66 s` median wall** (`26.62–27.30 s`) | **+3.2%** (`-0.85 s`) | **+7.7%** (`-2.05 s`) |
+| **Live `B=1` Decode (JSON)** | `82.8 tok/s` | **`103.6 tok/s`** (`101.7–106.0`, 5/5) | **+25.1%** | **+25.1%** |
+| **Live `B=1` Decode (Prose / Code)** | `64.9` / `74.1 tok/s` | **`66.5` / `74.2 tok/s`** (`72.8–78.4` code, 10/10) | **+2.5%** / **+0.2%** | — |
+| **Live `C8` Concurrency** | `225.2 tok/s` | **`228.7 tok/s`** (`228.4–236.5`) | **+1.6%** | — |
+| **Decode Plain `B=8`** | `24.10 ms/step` (`331.9 agg`) | **`24.10 ms/step` (`331.9 agg`)** | `0.0%` | **+1.9%** |
+| **Decode MTP-2 `B=1`** | `23.50 ms` (`3.19` + `20.31`) | **`21.53 ms` (`1.56` + `19.97`)** | **+9.1%** (`-1.97 ms`) | **+7.8%** |
+| **Decode MTP-2 `B=4`** | `31.04 ms` (`3.69` + `27.34`) | **`28.34 ms` (`2.03` + `26.31`)** | **+9.5%** (`-2.70 ms`) | **+19.5%** |
+| **Decode MTP-2 `B=8`** | `44.99 ms` (`5.83` + `39.16`) | **`41.31 ms` (`2.81` + `38.50`)** | **+8.9%** (`-3.68 ms`) | **+16.1%** |
+| **VRAM Saved (`D2-5`)** | — | **`~1.25 GiB` freed** (8 slots) | `~156 MiB`/slot `gdp_ssm_hist` | **`~1.9 GiB` total** |
+
+### Quality & Safety Verification (Phase 2)
+
+- **SparkModelBench Fidelity (52,384 tokens):** **`0.99733` NLL (`ppl 2.71`)**, `short 1.45365`, `32K 0.64808`, `0` non-finite (strictly better than `bd5a546` `0.999171`, `<= 0.999` gate passed).
+- **`CHECK_PREFILL_4096_ARGMAX`:** `2599` (exact match).
+- **`CHECK_GREEDY_MTP2_MATCH`:** `true`, `mtp_avg=1.88` (exact match).
+- **`CHECK_BATCHED_PREFILL_PARITY`:** `true`, `min_cos=0.999569` across all 3 mixed-length slots (`0.999653`, `0.999569`, `0.999584`), exact argmax match on all 3 slots (`[1049, 28830, 1050]`).
+- **`compute-sanitizer --tool memcheck`:** `0 errors` across all 5 GPU tests (`test_gdp_replay_hist_parity` bitwise `max_abs=0.0`, `test_wide_write_read_rmsnorm_mxfp8_parity`, `test_mxf8f4_moe_parity`, `test_phase2_kernels_parity`, `test_phase3a_decode_parity` for both `N=768` and `N=1536` `D3` NVFP4 MMA).
+- **`cargo test --release`:** 80/80 unit tests pass.
+- **Muse selftest (`MUSE_BENCH=512`):** `prefill 512: 2,973 tok/s`, `decode T=1: 69.22 ms/step`, `verify T=12: 71.05 ms/step`, `T=16: 71.43 ms/step` (zero regression).
+
+### Implemented Phase 2 Optimizations
+
+1. **Bugfix 1 (`src/arch/nemochonk.rs`, `src/nemochonk_api.rs`):** Chunked the `!use_mxf8f4` fallback path in `forward_chunks_batched` by `NEMO_MOE_DIRECT_PREFILL_MAX_T` (128) so `t_tot > 128` never overflows `ws.moe_mid`, and added per-slot cosine similarity & top-2 margin logging in `CHECK_BATCHED_PREFILL_PARITY`.
+2. **`D2-1` — Lossless Draft-Only Top-64K Vocab Shortlist (`src/cuda.rs`, `src/arch/nemochonk.rs`):** Added `linear_lmhead_argmax_shortlist_nt` and enabled default `NEMO_MTP_DRAFT_VOCAB=65536` (cached via `OnceLock`, frequency-ordered Tekken v15 BPE) in `draft_mtp_batched`, cutting draft LM-head DRAM traffic by 4× (`B=1` draft `3.19 → 1.56 ms`, `B=8` draft `5.83 → 2.81 ms`) while full 262K target verify guarantees 100% lossless output.
+3. **`D2-3` — Small-N W4A16 NVFP4 MMA Specialization (`cuda/muse.cu`):** Added `muse_nvfp4_mma_gemm_smalln_kernel` and `muse_nvfp4_mma_gemm_m32_smalln_kernel` (`N/8` × 128t for `N<=768`, `N/16` × 128t for `N<=1536`) to saturate all 48 SMs on `routed_down_proj` (`N=768`) without regressing Muse.
+4. **`D2-4` — Coalesced 64B Streaming Q2 LM-Head Loads (`cuda/kernels.cu`):** Upgraded `q2_lmhead_screen_k3072_mma_kernel` to load 4 consecutive Q2 groups (64 contiguous bytes) via `ld.global.cs.v4.u32` + `uint2` scales + warp shuffle, keeping `x` in L1 and cutting `B=8` full-vocab draft by `-1.10 ms`.
+5. **`D2-5` — `S_0`-Only `gdp_ssm_hist` + Fused Register Replay (`cuda/nemochonk.cu`, `src/cuda.rs`, `src/arch/nemochonk.rs`):** Replaced full `[NEMO_MAX_VERIFY_T, H, 128, 64]` SSM history snapshots with `S_0` + compact `(decay, beta, k_norm, v)` replay vectors (`4 + NH*192` floats/head/step) and single-launch `nemo_replay_gdp_ssm_hist_kernel`, saving `24 MiB * (step_t - 2)` DRAM writes per slot per verify step and freeing `~1.25 GiB` VRAM across 8 slots. Verified bitwise (`max_abs=0.0`) for `pos=0,1,2` in `test_gdp_replay_hist_parity`.
+6. **`D2-7` — Expert-Sorted CTA Ordering in Sparse FC2 (`cuda/nemochonk.cu`, `src/cuda.rs`, `src/arch/nemochonk.rs`):** Added `sorted_ts` CTA indexing to `nemo_mxfp4_moe_w2_col_sparse_k4096_kernel` for L2 expert-weight locality.
+7. **`D2-2 + D2-6` — Adaptive `MTP-2/3` & SuffixAutomaton Tuning (`src/nemochonk_api.rs`):** Added per-slot `k`-invariant Bernoulli trial EMA (`mtp_acc_num / mtp_acc_den`, exact `E[accepted]/E[accepted + (accepted < k)] == p` for all `k`) to automatically promote `B=1` from `MTP-2` to `MTP-3` when `p_hat >= 0.70`, and tuned `SuffixAutomaton` (`min_match=4`, `max_step_for_b=8`), boosting live JSON decode to **`103.6 tok/s` (+25.1%)**, prose to **`66.5 tok/s` (+2.5%)**, and code to **`74.2 tok/s`** (`72.8–78.4`).
+8. **`P2-1a + P2-1b` — `mxf8f4` MoE `cp.async` + `BM=128, BN=128` + L2 Expert-Group Scheduling (`cuda/nemochonk.cu`):** Added `cp.async.cg.shared.global` pipelining, `BM=128, BN=128, 512t` (`WARP_M_TILES=2`, `W_STRIDE=48`), and persistent-CTA 16/32-expert-group `w1 → w2` scheduling so `h_fp8` (`~10.5 MiB/group`) stays inside GB10's 24 MiB L2 (`moe_rt` at 8K dropped `~800 → 618 ms`).
+9. **`P2-3` — Native FP8 `QK^T` (`m16n8k32`) + Hardware `cvt.rn.f16x2.e4m3x2` `PV` (`cuda/nemochonk.cu`):** Upgraded `nemo_dsa_mqa_attn_fp8_tc_kernel` to per-head FP8 `Q`, raw FP8 `K` copies (0 dequant), 2×-throughput `mma.sync.m16n8k32.e4m3` `QK^T`, and 1-instruction `cvt.rn.f16x2.e4m3x2` + FP16 `mma.sync.m16n8k16` `PV` (`dsa` at 8K dropped `214.4 → 188.8 ms`, `-25.6 ms`).
+10. **`P2-4` — Fused MXFP8 Quant in `nemo_moe_reduce_topk_rmsnorm` & `nemo_wide_write_read_rmsnorm` (`cuda/nemochonk.cu`, `src/cuda.rs`, `src/arch/nemochonk.rs`):** Added `nemo_moe_reduce_topk_rmsnorm_to_mxfp8_swz_kernel` (for `routed_up_proj`) and `nemo_wide_write_read_rmsnorm_kernel<HAS_SC, OUT_MXFP8=true>` (for MoE `shared_w1` + DenseFfn `w1`) in both `forward_chunk` and `forward_chunks_batched`, eliminating BF16 write/read round-trips and 60 standalone quant launches per prefill chunk.
+11. **`P2-5` — Vectorized `T_TILE=64` `uint4` Split-QKVZ Conv1D (`cuda/nemochonk.cu`):** Added `nemo_split_qkvz_conv1d_prefill_vec8_kernel` with `T_TILE=64` and 128-bit `uint4` loads/stores (4× fewer halo & weight reads).
+
+### Phase 2 Rejected / Reverted Experiments
+
+1. **`P2-2` — Fused 1-Launch GDP WY (`grid=(24, 2)`, `72 KiB` dynamic SMEM — reverted):** Passed `test_phase2_kernels_parity` cleanly, but regressed `gdp_rec` at `T=8192` from `332.7 ms` to `576.1 ms` (`+243.4 ms`) because `72 KiB` SMEM limited occupancy to 1 CTA/SM (4 warps/SM) and both `dv_half=0,1` CTAs duplicated `prep` and `P=Q K^T` 2× while serializing 512 chunks. Reverted immediately to the faster 3-stage L2-resident WY (`MAX_SUB_T=192`).
+2. **`P2-1` with `WARP_M_TILES=4` (`256t`) & non-persistent `g_max_tiles=656` (replaced):** Spilled registers and launched 650K+ empty CTAs/layer (`moe_rt` regressed to `1,742 ms`). Replaced with `BM=128, BN=128, 512t` (`WARP_M_TILES=2`, 0 spills) + persistent `grid.y=48` + `W_STRIDE=48`, dropping `moe_rt` to `618 ms`.

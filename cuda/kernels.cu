@@ -7436,31 +7436,58 @@ __global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_mma_kernel(
             acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
 
         #pragma unroll 1
-        for (int g = 0; g < 48; ++g) {
-            uint4 w16 = row_ok ? __ldg(&w_row[g]) : make_uint4(0, 0, 0, 0);
-            float sc = row_ok ? __bfloat162float(__ldg(&sc_row[g])) : 0.0f;
-            const uint32_t ww[4] = {w16.x, w16.y, w16.z, w16.w};
+        for (int g4 = 0; g4 < 48; g4 += 4) {
+            // Coalesced 64B streaming load of 4 consecutive Q2 groups per row (tid_g 0..3 -> g4..g4+3),
+            // using ld.global.cs so 200 MB W_q2 doesn't evict x from L1!
+            uint4 w16_mine = make_uint4(0, 0, 0, 0);
+            if (row_ok) {
+                const uint4* wp = &w_row[g4 + tid_g];
+                asm volatile(
+                    "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(w16_mine.x), "=r"(w16_mine.y), "=r"(w16_mine.z), "=r"(w16_mine.w)
+                    : "l"(wp));
+            }
+            uint2 sc4 = (row_ok && tid_g == 0)
+                ? __ldg(reinterpret_cast<const uint2*>(&sc_row[g4]))
+                : make_uint2(0, 0);
+            sc4.x = __shfl_sync(0xFFFFFFFFu, sc4.x, groupID * 4);
+            sc4.y = __shfl_sync(0xFFFFFFFFu, sc4.y, groupID * 4);
             #pragma unroll
-            for (int ks = 0; ks < 4; ++ks) {
-                uint32_t w32 = ww[ks];
-                float2 f0 = unpack_q2_pair_f32(w32 >> (tid_g * 4));
-                float2 f1 = unpack_q2_pair_f32(w32 >> (16 + tid_g * 4));
-                __nv_bfloat162 bf0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
-                __nv_bfloat162 bf1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
-                uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bf0);
-                uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bf1);
-                int kw = (g * 64 + ks * 16) / 2 + tid_g;
+            for (int dg = 0; dg < 4; ++dg) {
+                int src_lane = groupID * 4 + dg;
+                const uint32_t ww[4] = {
+                    __shfl_sync(0xFFFFFFFFu, w16_mine.x, src_lane),
+                    __shfl_sync(0xFFFFFFFFu, w16_mine.y, src_lane),
+                    __shfl_sync(0xFFFFFFFFu, w16_mine.z, src_lane),
+                    __shfl_sync(0xFFFFFFFFu, w16_mine.w, src_lane),
+                };
+                uint16_t sc_bits = (dg < 2)
+                    ? (uint16_t)(sc4.x >> (dg * 16))
+                    : (uint16_t)(sc4.y >> ((dg - 2) * 16));
+                float sc = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&sc_bits));
+                int g = g4 + dg;
                 #pragma unroll
-                for (int mt = 0; mt < M_TILES; ++mt) {
-                    uint32_t a0 = r_valid[mt][0] ? __ldg(x_u32[mt][0] + kw) : 0u;
-                    uint32_t a1 = r_valid[mt][1] ? __ldg(x_u32[mt][1] + kw) : 0u;
-                    uint32_t a2 = r_valid[mt][0] ? __ldg(x_u32[mt][0] + kw + 4) : 0u;
-                    uint32_t a3 = r_valid[mt][1] ? __ldg(x_u32[mt][1] + kw + 4) : 0u;
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                        : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
-                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                for (int ks = 0; ks < 4; ++ks) {
+                    uint32_t w32 = ww[ks];
+                    float2 f0 = unpack_q2_pair_f32(w32 >> (tid_g * 4));
+                    float2 f1 = unpack_q2_pair_f32(w32 >> (16 + tid_g * 4));
+                    __nv_bfloat162 bf0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+                    __nv_bfloat162 bf1 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&bf0);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&bf1);
+                    int kw = (g * 64 + ks * 16) / 2 + tid_g;
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        uint32_t a0 = r_valid[mt][0] ? __ldg(x_u32[mt][0] + kw) : 0u;
+                        uint32_t a1 = r_valid[mt][1] ? __ldg(x_u32[mt][1] + kw) : 0u;
+                        uint32_t a2 = r_valid[mt][0] ? __ldg(x_u32[mt][0] + kw + 4) : 0u;
+                        uint32_t a3 = r_valid[mt][1] ? __ldg(x_u32[mt][1] + kw + 4) : 0u;
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                            : "+f"(acc[mt][0]), "+f"(acc[mt][1]), "+f"(acc[mt][2]), "+f"(acc[mt][3])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    }
                 }
             }
         }

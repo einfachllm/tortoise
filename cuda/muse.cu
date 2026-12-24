@@ -1666,6 +1666,212 @@ __global__ void __launch_bounds__(128, 8) muse_nvfp4_gemv_m1_kernel(
     }
 }
 
+// Small-N specialization of muse_nvfp4_mma_gemm_kernel for N <= 1536 (e.g. N=768 routed_down_proj):
+// Uses N/(8*J_TILES) blocks x 128 threads (4 warps split K) so all 48 SMs stay saturated with tiny SMEM!
+template <bool OUT_F32, bool M_LE_8, bool DO_SOFTCAP, int J_TILES>
+__global__ void __launch_bounds__(128) muse_nvfp4_mma_gemm_smalln_kernel(
+    const __nv_bfloat16* __restrict__ A, int M, int lda,
+    const uint4* __restrict__ Wm, const uint2* __restrict__ Sm, const float* __restrict__ row_scale,
+    void* __restrict__ C, int ldc, int N, int K, float sc_mult, float sc_cap
+) {
+    constexpr int RED_COLS = M_LE_8 ? (J_TILES * 2 + 1) : (J_TILES * 4 + 1);
+    __shared__ float red[4][32][RED_COLS];
+    constexpr int SUBS = 4 / J_TILES;
+    const int b32 = blockIdx.x / SUBS;
+    const int j0 = (blockIdx.x % SUBS) * J_TILES;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, c = lane & 3;
+    const int n_chunks = K / 128;
+    const bool rA = g < M;
+    const bool rB = !M_LE_8 && (g + 8 < M);
+    const uint32_t* A0 = reinterpret_cast<const uint32_t*>(A + (size_t)(rA ? g : 0) * lda);
+    const uint32_t* A1 = reinterpret_cast<const uint32_t*>(A + (size_t)(rB ? g + 8 : 0) * lda);
+    float acc[J_TILES][4];
+    #pragma unroll
+    for (int j = 0; j < J_TILES; ++j) { acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f; }
+
+    for (int ch = warp; ch < n_chunks; ch += 4) {
+        const int64_t tile = ((int64_t)b32 * n_chunks + ch) * 4 + j0;
+        uint4 w[J_TILES];
+        uint2 s[J_TILES];
+        #pragma unroll
+        for (int j = 0; j < J_TILES; ++j) {
+            w[j] = muse_ldcs_u4(Wm + (tile + j) * 32 + lane);
+            s[j] = __ldg(Sm + (tile + j) * 8 + g);
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kw = (ch * 128 + ks * 16) / 2 + c;
+            uint32_t a0 = rA ? __ldg(A0 + kw) : 0u;
+            uint32_t a1 = rB ? __ldg(A1 + kw) : 0u;
+            uint32_t a2 = rA ? __ldg(A0 + kw + 4) : 0u;
+            uint32_t a3 = rB ? __ldg(A1 + kw + 4) : 0u;
+            #pragma unroll
+            for (int j = 0; j < J_TILES; ++j) {
+                uint32_t word = (ks < 2) ? w[j].x : (ks < 4) ? w[j].y : (ks < 6) ? w[j].z : w[j].w;
+                uint32_t sh = (ks & 1) * 16;
+                uint32_t sword = (ks < 4) ? s[j].x : s[j].y;
+                float sc = muse_fp8_to_f32((uint8_t)(sword >> ((ks & 3) * 8)));
+                uint32_t b0 = muse_deq_fp4x2_bf16(word >> sh, sc);
+                uint32_t b1 = muse_deq_fp4x2_bf16(word >> (sh + 8), sc);
+                muse_mma_bf16(acc[j], a0, a1, a2, a3, b0, b1);
+            }
+        }
+    }
+    if constexpr (M_LE_8) {
+        #pragma unroll
+        for (int j = 0; j < J_TILES; ++j) {
+            red[warp][lane][j * 2 + 0] = acc[j][0];
+            red[warp][lane][j * 2 + 1] = acc[j][1];
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < J_TILES; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) red[warp][lane][j * 4 + e] = acc[j][e];
+        }
+    }
+    __syncthreads();
+    const float inv_cap = DO_SOFTCAP ? (sc_mult / sc_cap) : 0.0f;
+    if constexpr (M_LE_8) {
+        constexpr int TOTAL = 32 * J_TILES * 2;
+        if (threadIdx.x < TOTAL) {
+            int o = threadIdx.x;
+            int ln = o / (J_TILES * 2), je = o % (J_TILES * 2);
+            float v = (red[0][ln][je] + red[1][ln][je]) + (red[2][ln][je] + red[3][ln][je]);
+            int j = je >> 1, e = je & 1;
+            int gg = ln >> 2, cc = ln & 3;
+            int m = gg;
+            int n = b32 * 32 + (j0 + j) * 8 + 2 * cc + e;
+            if (m < M) {
+                v *= __ldg(&row_scale[n]);
+                if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+                if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
+                else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
+            }
+        }
+    } else {
+        constexpr int REPS = J_TILES;
+        #pragma unroll
+        for (int rep = 0; rep < REPS; ++rep) {
+            int o = threadIdx.x + rep * 128;
+            int ln = o / (J_TILES * 4), je = o % (J_TILES * 4);
+            float v = (red[0][ln][je] + red[1][ln][je]) + (red[2][ln][je] + red[3][ln][je]);
+            int j = je >> 2, e = je & 3;
+            int gg = ln >> 2, cc = ln & 3;
+            int m = gg + ((e >> 1) ? 8 : 0);
+            int n = b32 * 32 + (j0 + j) * 8 + 2 * cc + (e & 1);
+            if (m < M) {
+                v *= __ldg(&row_scale[n]);
+                if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+                if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
+                else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
+            }
+        }
+    }
+}
+
+template <bool OUT_F32, bool DO_SOFTCAP, int J_TILES>
+__global__ void __launch_bounds__(128) muse_nvfp4_mma_gemm_m32_smalln_kernel(
+    const __nv_bfloat16* __restrict__ A, int M, int lda,
+    const uint4* __restrict__ Wm, const uint2* __restrict__ Sm, const float* __restrict__ row_scale,
+    void* __restrict__ C, int ldc, int N, int K, float sc_mult, float sc_cap
+) {
+    __shared__ float red[4][32][J_TILES * 4 + 1];
+    constexpr int SUBS = 4 / J_TILES;
+    const int b32 = blockIdx.x / SUBS;
+    const int j0 = (blockIdx.x % SUBS) * J_TILES;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, c = lane & 3;
+    const int n_chunks = K / 128;
+    const bool r2 = (g + 16) < M;
+    const bool r3 = (g + 24) < M;
+    const uint32_t* A0 = reinterpret_cast<const uint32_t*>(A + (size_t)g * lda);
+    const uint32_t* A1 = reinterpret_cast<const uint32_t*>(A + (size_t)(g + 8) * lda);
+    const uint32_t* A2 = reinterpret_cast<const uint32_t*>(A + (size_t)(r2 ? (g + 16) : 0) * lda);
+    const uint32_t* A3 = reinterpret_cast<const uint32_t*>(A + (size_t)(r3 ? (g + 24) : 0) * lda);
+    float acc0[J_TILES][4], acc1[J_TILES][4];
+    #pragma unroll
+    for (int j = 0; j < J_TILES; ++j) {
+        acc0[j][0] = acc0[j][1] = acc0[j][2] = acc0[j][3] = 0.0f;
+        acc1[j][0] = acc1[j][1] = acc1[j][2] = acc1[j][3] = 0.0f;
+    }
+
+    for (int ch = warp; ch < n_chunks; ch += 4) {
+        const int64_t tile = ((int64_t)b32 * n_chunks + ch) * 4 + j0;
+        uint4 w[J_TILES];
+        uint2 s[J_TILES];
+        #pragma unroll
+        for (int j = 0; j < J_TILES; ++j) {
+            w[j] = muse_ldcs_u4(Wm + (tile + j) * 32 + lane);
+            s[j] = __ldg(Sm + (tile + j) * 8 + g);
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kw = (ch * 128 + ks * 16) / 2 + c;
+            uint32_t a0 = __ldg(A0 + kw), a1 = __ldg(A1 + kw);
+            uint32_t a2 = __ldg(A0 + kw + 4), a3 = __ldg(A1 + kw + 4);
+            uint32_t c0 = r2 ? __ldg(A2 + kw) : 0u, c1 = r3 ? __ldg(A3 + kw) : 0u;
+            uint32_t c2 = r2 ? __ldg(A2 + kw + 4) : 0u, c3 = r3 ? __ldg(A3 + kw + 4) : 0u;
+            #pragma unroll
+            for (int j = 0; j < J_TILES; ++j) {
+                uint32_t word = (ks < 2) ? w[j].x : (ks < 4) ? w[j].y : (ks < 6) ? w[j].z : w[j].w;
+                uint32_t sh = (ks & 1) * 16;
+                uint32_t sword = (ks < 4) ? s[j].x : s[j].y;
+                float sc = muse_fp8_to_f32((uint8_t)(sword >> ((ks & 3) * 8)));
+                uint32_t b0 = muse_deq_fp4x2_bf16(word >> sh, sc);
+                uint32_t b1 = muse_deq_fp4x2_bf16(word >> (sh + 8), sc);
+                muse_mma_bf16(acc0[j], a0, a1, a2, a3, b0, b1);
+                muse_mma_bf16(acc1[j], c0, c1, c2, c3, b0, b1);
+            }
+        }
+    }
+    const float inv_cap = DO_SOFTCAP ? (sc_mult / sc_cap) : 0.0f;
+    #pragma unroll
+    for (int j = 0; j < J_TILES; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) red[warp][lane][j * 4 + e] = acc0[j][e];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int rep = 0; rep < J_TILES; ++rep) {
+        int o = threadIdx.x + rep * 128;
+        int ln = o / (J_TILES * 4), je = o % (J_TILES * 4);
+        float v = (red[0][ln][je] + red[1][ln][je]) + (red[2][ln][je] + red[3][ln][je]);
+        int j = je >> 2, e = je & 3;
+        int gg = ln >> 2, cc = ln & 3;
+        int m = gg + ((e >> 1) ? 8 : 0);
+        int n = b32 * 32 + (j0 + j) * 8 + 2 * cc + (e & 1);
+        v *= __ldg(&row_scale[n]);
+        if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+        if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
+        else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < J_TILES; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) red[warp][lane][j * 4 + e] = acc1[j][e];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int rep = 0; rep < J_TILES; ++rep) {
+        int o = threadIdx.x + rep * 128;
+        int ln = o / (J_TILES * 4), je = o % (J_TILES * 4);
+        float v = (red[0][ln][je] + red[1][ln][je]) + (red[2][ln][je] + red[3][ln][je]);
+        int j = je >> 2, e = je & 3;
+        int gg = ln >> 2, cc = ln & 3;
+        int m = 16 + gg + ((e >> 1) ? 8 : 0);
+        int n = b32 * 32 + (j0 + j) * 8 + 2 * cc + (e & 1);
+        if (m < M) {
+            v *= __ldg(&row_scale[n]);
+            if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+            if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
+            else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
+        }
+    }
+}
+
 // Grid: N/32 blocks x 256 threads (8 warps split K). C[M, N] (+ ldc) = A[M, K] W^T * row_scale.
 // Specialized for M <= 8 (halves SMEM 17.4 -> 9.2 KiB, skips A1 loads & half epilogue) + optional fused softcap.
 template <bool OUT_F32, bool M_LE_8, bool DO_SOFTCAP>
@@ -2519,19 +2725,45 @@ void launch_muse_repack_mma(const uint8_t* W, const uint8_t* S, uint8_t* Wm, uin
 void launch_muse_nvfp4_mma_gemm(const void* A, int M, int lda, const uint8_t* Wm, const uint8_t* Sm, const float* row_scale,
                                 void* C, int ldc, int N, int K, int out_f32) {
     cudaStream_t st = tortoise_get_stream();
+    const bool use_j1 = (N <= 768 && (N & 31) == 0 && (K / 128) >= 4);
+    const bool use_j2 = (!use_j1 && N <= 1536 && (N & 31) == 0 && (K / 128) >= 4);
     if (out_f32) {
         if (M == 1) {
             muse_nvfp4_gemv_m1_kernel<true><<<N / 8, 128, 0, st>>>(
                 (const __nv_bfloat16*)A, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, N, K);
         } else if (M <= 8) {
-            muse_nvfp4_mma_gemm_kernel<true, true, false><<<N / 32, 256, 0, st>>>(
-                (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            if (use_j1) {
+                muse_nvfp4_mma_gemm_smalln_kernel<true, true, false, 1><<<N / 8, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else if (use_j2) {
+                muse_nvfp4_mma_gemm_smalln_kernel<true, true, false, 2><<<N / 16, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else {
+                muse_nvfp4_mma_gemm_kernel<true, true, false><<<N / 32, 256, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            }
         } else if (M <= 16) {
-            muse_nvfp4_mma_gemm_kernel<true, false, false><<<N / 32, 256, 0, st>>>(
-                (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            if (use_j1) {
+                muse_nvfp4_mma_gemm_smalln_kernel<true, false, false, 1><<<N / 8, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else if (use_j2) {
+                muse_nvfp4_mma_gemm_smalln_kernel<true, false, false, 2><<<N / 16, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else {
+                muse_nvfp4_mma_gemm_kernel<true, false, false><<<N / 32, 256, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            }
         } else if (M <= 32) {
-            muse_nvfp4_mma_gemm_m32_kernel<true, false><<<N / 32, 256, 0, st>>>(
-                (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            if (use_j1) {
+                muse_nvfp4_mma_gemm_m32_smalln_kernel<true, false, 1><<<N / 8, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else if (use_j2) {
+                muse_nvfp4_mma_gemm_m32_smalln_kernel<true, false, 2><<<N / 16, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else {
+                muse_nvfp4_mma_gemm_m32_kernel<true, false><<<N / 32, 256, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            }
         } else {
             muse_nvfp4_mma_gemm_m64_kernel<true, false><<<N / 32, 256, 0, st>>>(
                 (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
@@ -2541,14 +2773,38 @@ void launch_muse_nvfp4_mma_gemm(const void* A, int M, int lda, const uint8_t* Wm
             muse_nvfp4_gemv_m1_kernel<false><<<N / 8, 128, 0, st>>>(
                 (const __nv_bfloat16*)A, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, N, K);
         } else if (M <= 8) {
-            muse_nvfp4_mma_gemm_kernel<false, true, false><<<N / 32, 256, 0, st>>>(
-                (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            if (use_j1) {
+                muse_nvfp4_mma_gemm_smalln_kernel<false, true, false, 1><<<N / 8, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else if (use_j2) {
+                muse_nvfp4_mma_gemm_smalln_kernel<false, true, false, 2><<<N / 16, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else {
+                muse_nvfp4_mma_gemm_kernel<false, true, false><<<N / 32, 256, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            }
         } else if (M <= 16) {
-            muse_nvfp4_mma_gemm_kernel<false, false, false><<<N / 32, 256, 0, st>>>(
-                (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            if (use_j1) {
+                muse_nvfp4_mma_gemm_smalln_kernel<false, false, false, 1><<<N / 8, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else if (use_j2) {
+                muse_nvfp4_mma_gemm_smalln_kernel<false, false, false, 2><<<N / 16, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else {
+                muse_nvfp4_mma_gemm_kernel<false, false, false><<<N / 32, 256, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            }
         } else if (M <= 32) {
-            muse_nvfp4_mma_gemm_m32_kernel<false, false><<<N / 32, 256, 0, st>>>(
-                (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            if (use_j1) {
+                muse_nvfp4_mma_gemm_m32_smalln_kernel<false, false, 1><<<N / 8, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else if (use_j2) {
+                muse_nvfp4_mma_gemm_m32_smalln_kernel<false, false, 2><<<N / 16, 128, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            } else {
+                muse_nvfp4_mma_gemm_m32_kernel<false, false><<<N / 32, 256, 0, st>>>(
+                    (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
+            }
         } else {
             muse_nvfp4_mma_gemm_m64_kernel<false, false><<<N / 32, 256, 0, st>>>(
                 (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
