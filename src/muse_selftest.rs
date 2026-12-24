@@ -185,7 +185,7 @@ pub fn bench(model: &mut MuseModel, ctx: usize, steps: usize) -> Result<()> {
     }
     let dt = t1.elapsed().as_secs_f64();
     println!("decode T=1: {:.2} ms/step ({:.1} tok/s)", dt * 1e3 / steps as f64, steps as f64 / dt);
-    for &t in &[2usize, 4, 8, 12, 16] {
+    for &t in &[2usize, 4, 8, 12, 16, 24, 32, 48, 64] {
         let base = cache.seq_len;
         let ids = vec![tok; t];
         let n = 10;
@@ -244,15 +244,24 @@ pub fn spec_generate(
     while out.len() < max_new && !eos.contains(&anchor) {
         let anchor_pos = cache.seq_len;
         let ts = std::time::Instant::now();
-        let draft = if blk >= 2 {
-            drafter.draft(cublas, model, dws, &[(&*dc, anchor, anchor_pos)], blk)?
+        let (t, draft_on_dev) = if blk >= 2 {
+            drafter.draft_to_device(cublas, model, dws, &[(&*dc, anchor, anchor_pos)], blk, Some(&ws.ids))?;
+            (blk, true)
+        } else {
+            (1, false)
+        };
+        let td = ts.elapsed().as_secs_f64();
+        if draft_on_dev {
+            model.forward_graphed_device_ids(cublas, cache, ws, t, t)?;
+        } else {
+            model.forward_graphed(cublas, cache, ws, &[anchor], 1)?;
+        }
+        let verified = model.argmax_rows(ws, t)?;
+        let draft = if draft_on_dev {
+            crate::muse_dflash::MuseDrafter::read_drafted_ids(dws, t)?
         } else {
             vec![anchor]
         };
-        let t = draft.len();
-        let td = ts.elapsed().as_secs_f64();
-        model.forward_graphed(cublas, cache, ws, &draft, t)?;
-        let verified = model.argmax_rows(ws, t)?;
         let tv = ts.elapsed().as_secs_f64();
         let mut k = 0;
         while k + 1 < t && verified[k] == draft[k + 1] {
@@ -539,5 +548,136 @@ pub fn mixed_test(model: &mut MuseModel, chunk: usize, b: usize, blk: usize) -> 
     crate::cuda::sync()?;
     let t_mix = t1.elapsed().as_secs_f64() * 1e3 / n as f64;
     println!("time: separate {:.1} ms  mixed {:.1} ms  ({:+.1}%)", t_sep, t_mix, (t_mix / t_sep - 1.0) * 100.0);
+    Ok(())
+}
+
+/// Isolated numerical verification of D5 depth-1 tree speculative verification (`MUSE_TREE_TEST=1`):
+/// checks main chain rows `0..blk`, all `k_alts` depth-1 alternative branches `blk..blk+k_alts`,
+/// and post-tree-hit `copy_kv_slot_all_layers` + follow-up token logits against sequential `forward`
+/// at both `p0 = 100` (inside SWA-2048) and `p0 = 2500` (crossing the SWA-2048 ring window).
+pub fn tree_test(model: &mut MuseModel) -> Result<()> {
+    let cublas = CublasHandle::new()?;
+    let mut ws = model.alloc_workspace(2048, model.tap_layers.len())?;
+    let vocab = model.cfg.vocab;
+    let ctx = 8192;
+    let blk = 16usize;
+    let k_alts = 8usize;
+    let total_t = blk + k_alts;
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut rnd = |n: usize| -> Vec<i32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                1000 + (seed % 100_000) as i32
+            })
+            .collect()
+    };
+    let rows = |ws: &crate::arch::muse::MuseWorkspace, n: usize| -> Result<Vec<f32>> {
+        crate::cuda::sync()?;
+        let mut out = vec![0f32; n * vocab];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * vocab * 4) };
+        ws.logits.copy_to_host_offset(0, bytes)?;
+        Ok(out)
+    };
+    let row_metrics = |a: &[f32], b: &[f32]| -> (bool, f32, f64) {
+        let mut max_d = 0.0f32;
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut ia, mut va) = (0usize, f32::NEG_INFINITY);
+        let (mut ib, mut vb) = (0usize, f32::NEG_INFINITY);
+        for i in 0..a.len() {
+            let (x, y) = (a[i], b[i]);
+            max_d = max_d.max((x - y).abs());
+            dot += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+            if x > va { va = x; ia = i; }
+            if y > vb { vb = y; ib = i; }
+        }
+        (ia == ib, max_d, dot / (na.sqrt() * nb.sqrt() + 1e-12))
+    };
+
+    for &p0 in &[100usize, 2500usize] {
+        let hist = rnd(p0);
+        let tree_ids = rnd(total_t);
+        let next_tok = rnd(1)[0];
+        let mut c_tree = model.alloc_cache(ctx)?;
+        let mut c_ref = model.alloc_cache(ctx)?;
+        for off in (0..p0).step_by(2048) {
+            let end = (off + 2048).min(p0);
+            model.forward(&cublas, &mut c_tree, &ws, &hist[off..end], 0)?;
+            model.forward(&cublas, &mut c_ref, &ws, &hist[off..end], 0)?;
+        }
+
+        // Run tree verify pass (graphed unless MUSE_NO_GRAPH=1)
+        let id_bytes = unsafe { std::slice::from_raw_parts(tree_ids.as_ptr() as *const u8, total_t * 4) };
+        ws.ids.copy_from_host_async(id_bytes)?;
+        model.forward_graphed_device_ids_tree(&cublas, &mut c_tree, &mut ws, total_t, total_t, blk)?;
+        let tree_logits = rows(&ws, total_t)?;
+
+        // 1. Compare main chain 0..blk against same-T (T=24, tree_chain_len=0) -> must be bit-for-bit identical!
+        c_ref.seq_len = p0;
+        ws.ids.copy_from_host_async(id_bytes)?;
+        model.forward_graphed_device_ids_tree(&cublas, &mut c_ref, &mut ws, total_t, total_t, 0)?;
+        let ref_same_t = rows(&ws, blk)?;
+        let mut same_t_max_d = 0.0f32;
+        for r in 0..blk {
+            let (_, md, _) = row_metrics(&tree_logits[r * vocab..(r + 1) * vocab], &ref_same_t[r * vocab..(r + 1) * vocab]);
+            same_t_max_d = same_t_max_d.max(md);
+        }
+
+        // 1b. Compare main chain 0..blk against normal forward_graphed(blk) (different n_split)
+        c_ref.seq_len = p0;
+        model.forward_graphed(&cublas, &mut c_ref, &mut ws, &tree_ids[..blk], blk)?;
+        let ref_chain = rows(&ws, blk)?;
+        let (mut chain_agree, mut chain_max_d, mut chain_min_cos) = (0usize, 0.0f32, 1.0f64);
+        for r in 0..blk {
+            let (ok, md, cos) = row_metrics(&tree_logits[r * vocab..(r + 1) * vocab], &ref_chain[r * vocab..(r + 1) * vocab]);
+            if ok { chain_agree += 1; }
+            chain_max_d = chain_max_d.max(md);
+            chain_min_cos = chain_min_cos.min(cos);
+        }
+
+        // 2. Compare all 8 depth-1 alt branches against sequential forward([anchor, alt_j])
+        let (mut alt_agree, mut alt_max_d, mut alt_min_cos) = (0usize, 0.0f32, 1.0f64);
+        for j in 0..k_alts {
+            c_ref.seq_len = p0;
+            model.forward(&cublas, &mut c_ref, &ws, &[tree_ids[0], tree_ids[blk + j]], 2)?;
+            let ref_alt = rows(&ws, 2)?;
+            let (ok, md, cos) = row_metrics(
+                &tree_logits[(blk + j) * vocab..(blk + j + 1) * vocab],
+                &ref_alt[vocab..2 * vocab],
+            );
+            if ok { alt_agree += 1; }
+            alt_max_d = alt_max_d.max(md);
+            alt_min_cos = alt_min_cos.min(cos);
+        }
+
+        // 3. Post-tree-hit K/V copy (branch j = 3) + follow-up token logits
+        let win_j = 3usize;
+        model.copy_kv_slot_all_layers(&mut c_tree, p0 + blk + win_j, p0 + 1)?;
+        c_tree.seq_len = p0 + 2;
+        model.forward(&cublas, &mut c_tree, &ws, &[next_tok], 1)?;
+        let tree_next = rows(&ws, 1)?;
+
+        c_ref.seq_len = p0;
+        model.forward(&cublas, &mut c_ref, &ws, &[tree_ids[0], tree_ids[blk + win_j], next_tok], 1)?;
+        let ref_next = rows(&ws, 1)?;
+        let (next_ok, next_md, next_cos) = row_metrics(&tree_next, &ref_next);
+
+        println!(
+            "tree_test p0={:4} (no_graph={}): chain_sameT max_d={:.6} | chain_T16 argmax={}/{} max_d={:.4} min_cos={:.6} | alts argmax={}/{} max_d={:.4} min_cos={:.6} | post-hit-kv argmax={} max_d={:.4} cos={:.6}",
+            p0,
+            std::env::var_os("MUSE_NO_GRAPH").is_some(),
+            same_t_max_d,
+            chain_agree, blk, chain_max_d, chain_min_cos,
+            alt_agree, k_alts, alt_max_d, alt_min_cos,
+            next_ok, next_md, next_cos
+        );
+        if same_t_max_d > 0.0 || chain_min_cos < 0.9995 || alt_min_cos < 0.9999 || next_cos < 0.9999 {
+            bail!("tree_test failed numerical equivalence at p0={}", p0);
+        }
+    }
     Ok(())
 }

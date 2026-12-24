@@ -586,7 +586,7 @@ impl ModelProfile {
         }
         if let Some(s) = self.max_slots {
             let max_allowed = if is_muse {
-                crate::arch::muse::MUSE_MAX_BATCH
+                crate::arch::muse::MUSE_MAX_SLOTS
             } else if model_id == "nemochonk" {
                 crate::arch::nemochonk::NEMO_MAX_SLOTS
             } else {
@@ -2465,7 +2465,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
         // Step 3: Concurrent slots (1..=16 for Muse, 1..=12 for NemoChonk, 1..=8 for other models)
         {
             let max_s = if chosen_spec.id == "muse" {
-                crate::arch::muse::MUSE_MAX_BATCH
+                crate::arch::muse::MUSE_MAX_SLOTS
             } else if chosen_spec.id == "nemochonk" {
                 crate::arch::nemochonk::NEMO_MAX_SLOTS
             } else {

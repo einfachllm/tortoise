@@ -348,6 +348,9 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
                 let (chunk, b, blk) = (v.first().copied().unwrap_or(512), v.get(1).copied().unwrap_or(4), v.get(2).copied().unwrap_or(4));
                 return crate::muse_selftest::mixed_test(&mut model, chunk, b, blk);
             }
+            if std::env::var_os("MUSE_TREE_TEST").is_some() {
+                return crate::muse_selftest::tree_test(&mut model);
+            }
             if let Ok(ctx) = std::env::var("MUSE_BENCH") {
                 let ctx: usize = ctx.parse().unwrap_or(1024);
                 return crate::muse_selftest::bench(&mut model, ctx, 64);
@@ -380,7 +383,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             .or_else(|| std::env::var("MUSE_DRAFT_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()))
             .unwrap_or(drafter.as_ref().map(|d| d.cfg.block).unwrap_or(1)).clamp(1, 16);
         let max_ctx = args.max_context.min(model.cfg.max_pos).max(4096);
-        let num_slots = args.max_slots.clamp(1, crate::arch::muse::MUSE_MAX_BATCH);
+        let num_slots = args.max_slots.clamp(1, crate::arch::muse::MUSE_MAX_SLOTS);
         let prefix_cache_enabled = crate::gen_defaults::prefix_cache_enabled();
         let model_name = "muse-glimmer-1.5-30b".to_string();
         let spec_label = if drafter.is_some() { format!("DFlash2 block {}", draft_block) } else { "no speculative decoding".to_string() };

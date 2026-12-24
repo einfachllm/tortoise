@@ -27,10 +27,11 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info};
 
-use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace, MUSE_GPU_TOPK_MAX, MUSE_MAX_BATCH};
+use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace, PrefillSeg, MUSE_GPU_TOPK_MAX, MUSE_MAX_BATCH, MUSE_MAX_SLOTS};
 use crate::cuda::CublasHandle;
 use crate::muse_dflash::{DraftCache, DraftWs, MuseDrafter};
 use crate::muse_tokenizer::*;
+use crate::suffix::SuffixAutomaton;
 use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 
 // ---------------------------------------------------------------------------------------------
@@ -656,6 +657,8 @@ struct ActiveJob {
     produced: usize,
     steps: usize,
     acc_total: usize,
+    ema_accept: f32,
+    sam: SuffixAutomaton,
 }
 
 struct MuseSlot {
@@ -840,7 +843,7 @@ impl MuseEngine {
         prefix_cache_enabled: bool,
         telemetry: Arc<Telemetry>,
     ) -> Result<Self> {
-        let num_slots = num_slots.clamp(1, MUSE_MAX_BATCH);
+        let num_slots = num_slots.clamp(1, MUSE_MAX_SLOTS);
         let cublas = CublasHandle::new()?;
         let n_taps = drafter.as_ref().map(|d| d.cfg.taps.len()).unwrap_or(0);
         let ws = model.alloc_workspace(2048, n_taps)?;
@@ -1162,6 +1165,8 @@ impl MuseEngine {
                     dc.ctx_len = 0;
                 }
             }
+            let mut sam = SuffixAutomaton::new(65_536);
+            sam.extend_slice(&job.prompt);
             slot.active = Some(ActiveJob {
                 job,
                 reuse,
@@ -1172,6 +1177,8 @@ impl MuseEngine {
                 produced: 0,
                 steps: 0,
                 acc_total: 0,
+                ema_accept: 4.0,
+                sam,
             });
         }
     }
@@ -1237,6 +1244,20 @@ impl MuseEngine {
     /// Bookkeeping after `chunk` went through the model: drafter ingest of its taps (`ws.taps`
     /// rows `0..len`), telemetry, and on the last chunk sampling the first token from `ws.logits[0]`.
     fn prefill_finish_chunk(&mut self, si: usize, chunk: &PrefillChunk, t_chunk: Instant) -> Result<()> {
+        self.prefill_finish_chunk_at(si, chunk, 0, 0, None, t_chunk)
+    }
+
+    /// Generalized [`prefill_finish_chunk`] for packed multi-prefill passes where this slot's taps
+    /// start at `ws.taps[tap_off..]` and its last-token logits (when `is_last`) sit at `ws.logits[logit_row]`.
+    fn prefill_finish_chunk_at(
+        &mut self,
+        si: usize,
+        chunk: &PrefillChunk,
+        logit_row: usize,
+        tap_off: usize,
+        argmax_opt: Option<&[i32]>,
+        t_chunk: Instant,
+    ) -> Result<()> {
         let PrefillChunk { off, end, n, is_last, .. } = *chunk;
         let (temp, top_p, top_k, max_new) = {
             let act = self.slots[si].active.as_ref().unwrap();
@@ -1245,7 +1266,9 @@ impl MuseEngine {
         let mut next_not_ingested = None;
         if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
             if end + d.cfg.window > n {
-                d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), end - off, off)?;
+                let row_bytes = self.model.tap_layers.len() * self.model.cfg.hidden * 2;
+                let taps = unsafe { (self.ws.taps.as_ptr() as *const u8).add(tap_off * row_bytes) as *const std::ffi::c_void };
+                d.ingest(&self.cublas, dws, dc, taps, end - off, off)?;
                 self.slots[si].dc_stale = false;
             } else {
                 dc.ctx_len = end;
@@ -1262,9 +1285,14 @@ impl MuseEngine {
             return Ok(());
         }
 
-        // Prefill finished: sample first token from ws.logits[0].
-        let (k0, anchor) = self.accept(&[0], 1, temp, top_p, top_k)?;
-        debug_assert_eq!(k0, 0);
+        // Prefill finished: sample first token from ws.logits[logit_row].
+        let anchor = if logit_row == 0 && argmax_opt.is_none() {
+            let (k0, a) = self.accept(&[0], 1, temp, top_p, top_k)?;
+            debug_assert_eq!(k0, 0);
+            a
+        } else {
+            self.sample_row(logit_row, argmax_opt, temp, top_p, top_k)?
+        };
         crate::cuda::sync()?;
 
         let eos = self.model.cfg.eos.clone();
@@ -1274,6 +1302,7 @@ impl MuseEngine {
             slot.cached = act.job.prompt.clone();
             act.prefill_ms = act.t_start.elapsed().as_secs_f64() * 1e3;
             act.produced = 1;
+            act.sam.push(anchor);
             let ok = act.job.tx.send(EngineEv::Tok(anchor)).is_ok();
             (act.prefill_ms, ok)
         };
@@ -1300,12 +1329,12 @@ impl MuseEngine {
 
     /// Run one DFlash2 speculative decode step on a single active decoding slot `si`.
     fn step_decode_single(&mut self, si: usize) -> Result<()> {
-        let (anchor, produced, max_new, temp, top_p, top_k) = {
+        let (anchor, produced, max_new, temp, top_p, top_k, ema_accept) = {
             let act = self.slots[si].active.as_ref().unwrap();
             let SlotPhase::Decoding { anchor } = act.phase else {
                 return Ok(());
             };
-            (anchor, act.produced, act.job.max_new, act.job.temperature, act.job.top_p, act.job.top_k)
+            (anchor, act.produced, act.job.max_new, act.job.temperature, act.job.top_p, act.job.top_k, act.ema_accept)
         };
         let anchor_pos = self.slots[si].cache.seq_len;
         let room = self.max_ctx.saturating_sub(anchor_pos);
@@ -1315,14 +1344,263 @@ impl MuseEngine {
         }
         let blk = self.draft_block.min(room).min(max_new - produced + 1);
         let use_draft = !self.slots[si].dc_stale && blk >= 2;
-        let draft = match (&self.drafter, &self.slots[si].dc, &mut self.dws) {
-            (Some(d), Some(dc), Some(dws)) if use_draft => {
-                d.draft(&self.cublas, &self.model, dws, &[(dc, anchor, anchor_pos)], blk)?
-            }
-            _ => vec![anchor],
+        static USE_SUFFIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_suffix = *USE_SUFFIX.get_or_init(|| std::env::var("MUSE_NO_SUFFIX").as_deref() != Ok("1"));
+        static TREE_MODE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        // 0 = off, 1 = always on, 2 = auto (activate on low-acceptance prose/reasoning, zero overhead on code/JSON)
+        let tree_mode = *TREE_MODE.get_or_init(|| match std::env::var("MUSE_TREE").as_deref() {
+            Ok("0") => 0,
+            Ok("1") => 1,
+            _ => 2,
+        });
+        let sam_draft = if use_suffix && blk >= 2 {
+            let has_drafter = self.drafter.is_some() && use_draft;
+            // When DFlash2 is active, only bypass it for high-confidence verbatim suffix matches (>= 8 tokens);
+            // when no drafter is active, fall back to a lower threshold (>= 4 tokens) for free speculation.
+            let min_m = if has_drafter { 8usize } else { 4usize };
+            let min_prop = min_m.min(blk - 1);
+            self.slots[si].active.as_ref().and_then(|act| {
+                act.sam.draft(min_m, blk - 1).and_then(|(_mlen, toks)| {
+                    if toks.len() >= min_prop {
+                        let mut v = Vec::with_capacity(1 + toks.len());
+                        v.push(anchor);
+                        v.extend_from_slice(&toks);
+                        Some(v)
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
         };
-        let t = draft.len();
-        self.model.forward_graphed(&self.cublas, &mut self.slots[si].cache, &mut self.ws, &draft, t)?;
+        const TREE_ALTS: usize = 8;
+        let use_tree = sam_draft.is_none()
+            && use_draft
+            && self.drafter.is_some()
+            && self.slots[si].dc.is_some()
+            && self.dws.is_some()
+            && blk >= 8
+            && blk + TREE_ALTS <= 32
+            && room >= blk + TREE_ALTS
+            && (max_new - produced) >= 2
+            && (tree_mode == 1 || (tree_mode == 2 && ema_accept < 5.5));
+
+        if use_tree {
+            let total_t = blk + TREE_ALTS;
+            {
+                let d = self.drafter.as_ref().unwrap();
+                let dc = self.slots[si].dc.as_ref().unwrap();
+                let dws = self.dws.as_mut().unwrap();
+                d.draft_to_device_tree(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk, TREE_ALTS, &self.ws.ids)?;
+            }
+            self.model.forward_graphed_device_ids_tree(&self.cublas, &mut self.slots[si].cache, &mut self.ws, total_t, total_t, blk)?;
+            self.ws_taps_owner = Some(si);
+
+            let (k, next, tree_hit_row, verified_opt) = if temp <= 1e-5 {
+                let verified = self.model.argmax_rows(&self.ws, total_t)?;
+                let mut tree_ids = vec![0i32; total_t];
+                self.ws.ids.copy_to_host_slice(&mut tree_ids)?;
+                let mut k = 0;
+                while k + 1 < blk && verified[k] == tree_ids[k + 1] {
+                    k += 1;
+                }
+                let next = verified[k];
+                let hit = if k == 0 {
+                    (0..TREE_ALTS).find(|&j| tree_ids[blk + j] == next).map(|j| blk + j)
+                } else {
+                    None
+                };
+                (k, next, hit, Some((verified, tree_ids)))
+            } else {
+                let mut tree_ids = vec![0i32; total_t];
+                self.ws.ids.copy_to_host_slice(&mut tree_ids)?;
+                let (k, next) = self.accept(&tree_ids[..blk], blk, temp, top_p, top_k)?;
+                let hit = if k == 0 {
+                    (0..TREE_ALTS).find(|&j| tree_ids[blk + j] == next).map(|j| blk + j)
+                } else {
+                    None
+                };
+                (k, next, hit, Some((Vec::new(), tree_ids)))
+            };
+
+            let (verified, tree_ids) = verified_opt.unwrap();
+            let (n_accept, emit, next_anchor) = if let Some(r) = tree_hit_row {
+                let tok2 = if temp <= 1e-5 {
+                    verified[r]
+                } else if (1..=MUSE_GPU_TOPK_MAX).contains(&top_k) {
+                    let (tk_ids, tk_vals, tk_cnt) = self.model.topk_rows(&self.ws, r + 1, top_k)?;
+                    let m = (tk_cnt[r] as usize).min(top_k);
+                    let base = r * top_k;
+                    let Some((ids, p)) = topk_dist(&tk_ids[base..base + m], &tk_vals[base..base + m], temp, top_p) else {
+                        bail!("logits row {} has no finite value (numerical blow-up)", r);
+                    };
+                    let mut rng = rand::thread_rng();
+                    sample_from(&ids, &p, &mut rng)
+                } else {
+                    self.sample_row(r, None, temp, top_p, top_k)?
+                };
+                // Commit winning branch K/V from slot (anchor_pos + r) -> (anchor_pos + 1) across all layers
+                self.model.copy_kv_slot_all_layers(&mut self.slots[si].cache, anchor_pos + r, anchor_pos + 1)?;
+                let tap_row_bytes = self.model.tap_layers.len() * self.model.cfg.hidden * 2;
+                if tap_row_bytes > 0 {
+                    let src_tap = unsafe { (self.ws.taps.as_ptr() as *const u8).add(r * tap_row_bytes) as *const std::ffi::c_void };
+                    self.ws.taps.copy_from_raw_device_offset(tap_row_bytes, src_tap, tap_row_bytes)?;
+                }
+                self.slots[si].cache.seq_len = anchor_pos + 2;
+                self.slots[si].cached.push(anchor);
+                self.slots[si].cached.push(next);
+                (2usize, vec![next, tok2], tok2)
+            } else {
+                let n_acc = k + 1;
+                self.slots[si].cache.seq_len = anchor_pos + n_acc;
+                self.slots[si].cached.extend_from_slice(&tree_ids[..n_acc]);
+                let mut em: Vec<i32> = tree_ids[1..n_acc].to_vec();
+                em.push(next);
+                (n_acc, em, next)
+            };
+
+            if !self.slots[si].dc_stale {
+                if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
+                    d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), n_accept, anchor_pos)?;
+                }
+            }
+
+            let eos = self.model.cfg.eos.clone();
+            let mut n_out = 0usize;
+            let mut finish: Option<&'static str> = None;
+            {
+                let act = self.slots[si].active.as_mut().unwrap();
+                act.steps += 1;
+                act.acc_total += n_accept;
+                act.ema_accept = 0.75 * act.ema_accept + 0.25 * (n_accept as f32);
+                for tkn in emit {
+                    if act.produced >= act.job.max_new {
+                        finish = Some("length");
+                        break;
+                    }
+                    act.produced += 1;
+                    act.sam.push(tkn);
+                    n_out += 1;
+                    if act.job.tx.send(EngineEv::Tok(tkn)).is_err() {
+                        info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
+                        finish = Some("cancelled");
+                        break;
+                    }
+                    if eos.contains(&tkn) {
+                        finish = Some("stop");
+                        break;
+                    }
+                }
+                if finish.is_none() && act.produced >= act.job.max_new {
+                    finish = Some("length");
+                }
+                if finish.is_none() {
+                    act.phase = SlotPhase::Decoding { anchor: next_anchor };
+                }
+            }
+            self.telemetry.record_decode_tokens(n_out);
+            self.telemetry.record_spec_round(n_accept, blk - 1);
+            if let Some(fr) = finish {
+                let keep = kept_after_stop(n_accept, n_out);
+                let new_len = anchor_pos + keep;
+                self.slots[si].cache.seq_len = new_len;
+                self.slots[si].cached.truncate(new_len);
+                if let Some(ref mut dc) = self.slots[si].dc {
+                    dc.ctx_len = dc.ctx_len.min(new_len);
+                }
+                self.finish_slot(si, fr);
+            }
+            return Ok(());
+        }
+        let (draft, t) = if let Some(sd) = sam_draft {
+            let t = sd.len();
+            self.model.forward_graphed(&self.cublas, &mut self.slots[si].cache, &mut self.ws, &sd, t)?;
+            (sd, t)
+        } else if use_draft && self.drafter.is_some() && self.slots[si].dc.is_some() && self.dws.is_some() {
+            // Zero-bubble GPU handoff: launch drafter -> async D2D blk_ids -> launch target verify!
+            {
+                let d = self.drafter.as_ref().unwrap();
+                let dc = self.slots[si].dc.as_ref().unwrap();
+                let dws = self.dws.as_mut().unwrap();
+                d.draft_to_device(&self.cublas, &self.model, dws, &[(dc, anchor, anchor_pos)], blk, Some(&self.ws.ids))?;
+            }
+            self.model.forward_graphed_device_ids(&self.cublas, &mut self.slots[si].cache, &mut self.ws, blk, blk)?;
+            // For greedy/GPU-topk, accept() will launch argmax/topk first, or read_drafted_ids syncs once.
+            // Launch argmax before reading drafted IDs when greedy so only one GPU->CPU sync happens!
+            if temp <= 1e-5 {
+                let verified = self.model.argmax_rows(&self.ws, blk)?;
+                let draft = MuseDrafter::read_drafted_ids(self.dws.as_ref().unwrap(), blk)?;
+                self.ws_taps_owner = Some(si);
+                let mut k = 0;
+                while k + 1 < blk && verified[k] == draft[k + 1] {
+                    k += 1;
+                }
+                let next = verified[k];
+                let n_accept = k + 1;
+                self.slots[si].cache.seq_len = anchor_pos + n_accept;
+                self.slots[si].cached.extend_from_slice(&draft[..n_accept]);
+                if !self.slots[si].dc_stale {
+                    if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
+                        d.ingest(&self.cublas, dws, dc, self.ws.taps.as_ptr(), n_accept, anchor_pos)?;
+                    }
+                }
+                let eos = self.model.cfg.eos.clone();
+                let mut emit: Vec<i32> = draft[1..n_accept].to_vec();
+                emit.push(next);
+                let mut n_out = 0usize;
+                let mut finish: Option<&'static str> = None;
+                {
+                    let act = self.slots[si].active.as_mut().unwrap();
+                    act.steps += 1;
+                    act.acc_total += n_accept;
+                    act.ema_accept = 0.75 * act.ema_accept + 0.25 * (n_accept as f32);
+                    for tkn in emit {
+                        if act.produced >= act.job.max_new {
+                            finish = Some("length");
+                            break;
+                        }
+                        act.produced += 1;
+                        act.sam.push(tkn);
+                        n_out += 1;
+                        if act.job.tx.send(EngineEv::Tok(tkn)).is_err() {
+                            info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
+                            finish = Some("cancelled");
+                            break;
+                        }
+                        if eos.contains(&tkn) {
+                            finish = Some("stop");
+                            break;
+                        }
+                    }
+                    if finish.is_none() && act.produced >= act.job.max_new {
+                        finish = Some("length");
+                    }
+                    if finish.is_none() {
+                        act.phase = SlotPhase::Decoding { anchor: next };
+                    }
+                }
+                self.telemetry.record_decode_tokens(n_out);
+                self.telemetry.record_spec_round(n_accept, blk - 1);
+                if let Some(fr) = finish {
+                    let keep = kept_after_stop(n_accept, n_out);
+                    let new_len = anchor_pos + keep;
+                    self.slots[si].cache.seq_len = new_len;
+                    self.slots[si].cached.truncate(new_len);
+                    if let Some(ref mut dc) = self.slots[si].dc {
+                        dc.ctx_len = dc.ctx_len.min(new_len);
+                    }
+                    self.finish_slot(si, fr);
+                }
+                return Ok(());
+            }
+            let draft = MuseDrafter::read_drafted_ids(self.dws.as_ref().unwrap(), blk)?;
+            (draft, blk)
+        } else {
+            let draft = vec![anchor];
+            self.model.forward_graphed(&self.cublas, &mut self.slots[si].cache, &mut self.ws, &draft, 1)?;
+            (draft, 1)
+        };
         self.ws_taps_owner = Some(si);
         let (k, next) = self.accept(&draft, t, temp, top_p, top_k)?;
         let n_accept = k + 1;
@@ -1343,12 +1621,14 @@ impl MuseEngine {
             let act = self.slots[si].active.as_mut().unwrap();
             act.steps += 1;
             act.acc_total += n_accept;
+            act.ema_accept = 0.75 * act.ema_accept + 0.25 * (n_accept as f32);
             for tkn in emit {
                 if act.produced >= act.job.max_new {
                     finish = Some("length");
                     break;
                 }
                 act.produced += 1;
+                act.sam.push(tkn);
                 n_out += 1;
                 if act.job.tx.send(EngineEv::Tok(tkn)).is_err() {
                     info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
@@ -1458,6 +1738,7 @@ impl MuseEngine {
             act.steps += 1;
             act.acc_total += 1;
             act.produced += 1;
+            act.sam.push(next);
             total_emitted += 1;
             if act.job.tx.send(EngineEv::Tok(next)).is_err() {
                 info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
@@ -1477,10 +1758,63 @@ impl MuseEngine {
         Ok(())
     }
 
-    /// Hybrid batched DFlash2 speculative verify across `active_ids` (`2..=8` decoding slots),
+    /// Hybrid batched DFlash2 speculative verify across `active_ids` (`2..=16` decoding slots),
     /// each drafting `blk` tokens (`B * blk <= MUSE_MAX_BATCH`).
     fn step_decode_batched_verify(&mut self, active_ids: &[usize], blk: usize) -> Result<()> {
         let b = active_ids.len();
+        static USE_SUFFIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_suffix = *USE_SUFFIX.get_or_init(|| std::env::var("MUSE_NO_SUFFIX").as_deref() != Ok("1"));
+
+        // Check if any slot has a high-confidence verbatim suffix match; if none do, use zero-bubble GPU handoff!
+        let has_any_sam = use_suffix
+            && blk >= 2
+            && active_ids.iter().any(|&si| {
+                self.slots[si]
+                    .active
+                    .as_ref()
+                    .and_then(|act| act.sam.draft(8, blk - 1))
+                    .is_some_and(|(_, toks)| toks.len() >= blk - 1)
+            });
+
+        if !has_any_sam && blk >= 2 {
+            let mut anchor_positions = Vec::with_capacity(b);
+            let mut params = Vec::with_capacity(b);
+            let mut anchors = Vec::with_capacity(b);
+            let mut any_greedy = false;
+            for &si in active_ids {
+                let act = self.slots[si].active.as_ref().unwrap();
+                let SlotPhase::Decoding { anchor } = act.phase else { unreachable!() };
+                if act.job.temperature <= 1e-5 {
+                    any_greedy = true;
+                }
+                anchor_positions.push(self.slots[si].cache.seq_len);
+                params.push((act.job.temperature, act.job.top_p, act.job.top_k));
+                anchors.push(anchor);
+            }
+            {
+                let (Some(d), Some(dws)) = (&self.drafter, &mut self.dws) else {
+                    bail!("step_decode_batched_verify called without drafter");
+                };
+                let mut reqs = Vec::with_capacity(b);
+                for (bi, &si) in active_ids.iter().enumerate() {
+                    let dc = self.slots[si].dc.as_ref().ok_or_else(|| anyhow::anyhow!("batched_verify: slot has no draft cache"))?;
+                    reqs.push((dc, anchors[bi], anchor_positions[bi]));
+                }
+                d.draft_to_device(&self.cublas, &self.model, dws, &reqs, blk, Some(&self.ws.ids))?;
+            }
+            let mut cache_ptrs: Vec<*mut MuseCache> = Vec::with_capacity(b);
+            for &si in active_ids {
+                cache_ptrs.push(&mut self.slots[si].cache as *mut MuseCache);
+            }
+            let mut cache_refs: Vec<&mut MuseCache> = cache_ptrs.into_iter().map(|p| unsafe { &mut *p }).collect();
+            self.model.forward_batched_verify_graphed_device_ids(&self.cublas, &mut cache_refs, &mut self.ws, b, blk)?;
+            drop(cache_refs);
+            self.ws_taps_owner = None;
+            let packed_ids = MuseDrafter::read_drafted_ids(self.dws.as_ref().unwrap(), b * blk)?;
+            let prep = VerifyPrep { packed_ids, anchor_positions, params, any_greedy };
+            return self.verify_finish(active_ids, blk, &prep, 0, 0);
+        }
+
         let prep = self.verify_prepare(active_ids, blk)?;
         let mut cache_ptrs: Vec<*mut MuseCache> = Vec::with_capacity(b);
         for &si in active_ids {
@@ -1494,7 +1828,8 @@ impl MuseEngine {
     }
 
     /// Prepare `blk` tokens per slot in `active_ids`: `[anchor]` when `blk == 1` (plain decode,
-    /// no drafter required), or anchor + `blk - 1` DFlash2 proposals when `blk >= 2`.
+    /// no drafter required), or anchor + `blk - 1` proposals (SuffixAutomaton for high-confidence
+    /// verbatim matches, DFlash2 for the remaining slots) when `blk >= 2`.
     fn verify_prepare(&mut self, active_ids: &[usize], blk: usize) -> Result<VerifyPrep> {
         let b = active_ids.len();
         let mut prep = VerifyPrep {
@@ -1503,6 +1838,7 @@ impl MuseEngine {
             params: Vec::with_capacity(b),
             any_greedy: false,
         };
+        let mut anchors = Vec::with_capacity(b);
         for &si in active_ids {
             let (anchor, temp, top_p, top_k) = {
                 let act = self.slots[si].active.as_ref().unwrap();
@@ -1515,18 +1851,59 @@ impl MuseEngine {
             let anchor_pos = self.slots[si].cache.seq_len;
             prep.anchor_positions.push(anchor_pos);
             prep.params.push((temp, top_p, top_k));
-            prep.packed_ids.push(anchor);
+            anchors.push(anchor);
         }
-        if blk > 1 {
+        if blk == 1 {
+            prep.packed_ids = anchors;
+            return Ok(prep);
+        }
+
+        static USE_SUFFIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_suffix = *USE_SUFFIX.get_or_init(|| std::env::var("MUSE_NO_SUFFIX").as_deref() != Ok("1"));
+
+        let mut sam_hits: Vec<Option<Vec<i32>>> = Vec::with_capacity(b);
+        let mut df_indices: Vec<usize> = Vec::new();
+        for (bi, &si) in active_ids.iter().enumerate() {
+            let hit = if use_suffix {
+                self.slots[si]
+                    .active
+                    .as_ref()
+                    .and_then(|act| act.sam.draft(8, blk - 1))
+                    .and_then(|(_, toks)| if toks.len() >= blk - 1 { Some(toks) } else { None })
+            } else {
+                None
+            };
+            if hit.is_none() {
+                df_indices.push(bi);
+            }
+            sam_hits.push(hit);
+        }
+
+        let df_packed = if !df_indices.is_empty() {
             let (Some(d), Some(dws)) = (&self.drafter, &mut self.dws) else {
                 bail!("verify_prepare called without drafter");
             };
-            let mut reqs = Vec::with_capacity(b);
-            for (bi, &si) in active_ids.iter().enumerate() {
+            let mut reqs = Vec::with_capacity(df_indices.len());
+            for &bi in &df_indices {
+                let si = active_ids[bi];
                 let dc = self.slots[si].dc.as_ref().ok_or_else(|| anyhow::anyhow!("verify_prepare: slot has no draft cache"))?;
-                reqs.push((dc, prep.packed_ids[bi], prep.anchor_positions[bi]));
+                reqs.push((dc, anchors[bi], prep.anchor_positions[bi]));
             }
-            prep.packed_ids = d.draft(&self.cublas, &self.model, dws, &reqs, blk)?;
+            d.draft(&self.cublas, &self.model, dws, &reqs, blk)?
+        } else {
+            Vec::new()
+        };
+
+        let mut df_cursor = 0usize;
+        for bi in 0..b {
+            if let Some(ref toks) = sam_hits[bi] {
+                prep.packed_ids.push(anchors[bi]);
+                prep.packed_ids.extend_from_slice(&toks[..blk - 1]);
+            } else {
+                let off = df_cursor * blk;
+                prep.packed_ids.extend_from_slice(&df_packed[off..off + blk]);
+                df_cursor += 1;
+            }
         }
         Ok(prep)
     }
@@ -1679,12 +2056,14 @@ impl MuseEngine {
                 let act = self.slots[si].active.as_mut().unwrap();
                 act.steps += 1;
                 act.acc_total += n_accept;
+                act.ema_accept = 0.75 * act.ema_accept + 0.25 * (n_accept as f32);
                 for tkn in emit {
                     if act.produced >= act.job.max_new {
                         finish = Some("length");
                         break;
                     }
                     act.produced += 1;
+                    act.sam.push(tkn);
                     n_out += 1;
                     total_emitted += 1;
                     if act.job.tx.send(EngineEv::Tok(tkn)).is_err() {
@@ -1753,41 +2132,103 @@ impl MuseEngine {
             })
             .min()
             .unwrap_or(0);
-        (MUSE_MAX_BATCH / b).min(self.draft_block).min(min_room).min(min_rem + 1)
+        let mut blk = (MUSE_MAX_BATCH / b).min(self.draft_block).min(min_room).min(min_rem + 1);
+        // For B=3..=4, total_t=32 (blk=8) runs ~20ms faster than total_t=64 (blk=16) when
+        // average acceptance is low (<6); only step up to blk>8 when sessions are accepting long spans.
+        if b * blk > 32 && blk > 8 {
+            let avg_ema: f32 = ids
+                .iter()
+                .filter_map(|&si| self.slots[si].active.as_ref().map(|a| a.ema_accept))
+                .sum::<f32>()
+                / (b as f32);
+            if avg_ema < 6.0 {
+                blk = (32 / b).max(1).min(blk);
+            }
+        }
+        blk
     }
 
-    /// One mixed pass: a prompt chunk of prefilling slot `psi` plus `blk` tokens (`blk == 1` plain
-    /// decode or `blk >= 2` speculative verify) for every slot in `dec_ids`, sharing all linear layers.
-    fn step_mixed(&mut self, psi: usize, dec_ids: &[usize], blk: usize) -> Result<()> {
+    /// One packed multi-prefill + optional verify pass: packs chunks from `pf_ids` (up to `pf_budget`
+    /// total tokens) plus `blk` tokens for every slot in `dec_ids` (`dec_ids` may be empty for pure
+    /// multi-slot prefill bursts), sharing all linear layers in one 30B weight read.
+    fn step_packed_mixed(&mut self, pf_ids: &[usize], dec_ids: &[usize], blk: usize, pf_budget: usize) -> Result<()> {
         let b = dec_ids.len();
-        let max_chunk = self.mixed_chunk.min(self.ws.max_t - b * blk);
-        let Some(chunk) = self.prefill_take_chunk(psi, max_chunk)? else {
-            return Ok(()); // client went away; the decoding slots run on the next iteration
+        let v_rows = if b > 0 { b * blk } else { 0 };
+        let mut rem_budget = pf_budget.min(self.ws.max_t.saturating_sub(v_rows));
+        let mut taken: Vec<(usize, PrefillChunk)> = Vec::with_capacity(pf_ids.len());
+        for &psi in pf_ids {
+            if rem_budget == 0 {
+                break;
+            }
+            if let Some(chunk) = self.prefill_take_chunk(psi, rem_budget)? {
+                rem_budget = rem_budget.saturating_sub(chunk.ids.len());
+                taken.push((psi, chunk));
+            }
+        }
+        if taken.is_empty() {
+            return Ok(()); // all prefilling clients went away; decoding slots run on next iteration
+        }
+        let prep = if b > 0 {
+            Some(self.verify_prepare(dec_ids, blk)?)
+        } else {
+            None
         };
-        let prep = self.verify_prepare(dec_ids, blk)?;
         let t0 = Instant::now();
-        let pf_cache = &mut self.slots[psi].cache as *mut MuseCache;
+        let mut pf_ptrs: Vec<(*mut MuseCache, usize, bool)> = Vec::with_capacity(taken.len());
+        let mut t_p = 0usize;
+        let mut n_pf_logits = 0usize;
+        for (idx, &(psi, ref ch)) in taken.iter().enumerate() {
+            pf_ptrs.push((&mut self.slots[psi].cache as *mut MuseCache, idx, ch.is_last));
+            t_p += ch.ids.len();
+            if ch.is_last {
+                n_pf_logits += 1;
+            }
+        }
         let mut cache_ptrs: Vec<*mut MuseCache> = Vec::with_capacity(b);
         for &si in dec_ids {
-            debug_assert_ne!(si, psi);
             cache_ptrs.push(&mut self.slots[si].cache as *mut MuseCache);
         }
+        let mut pf_segs: Vec<PrefillSeg<'_>> = pf_ptrs
+            .into_iter()
+            .map(|(p, idx, want_logit)| PrefillSeg {
+                cache: unsafe { &mut *p },
+                ids: &taken[idx].1.ids,
+                want_logit,
+            })
+            .collect();
         let mut cache_refs: Vec<&mut MuseCache> = cache_ptrs.into_iter().map(|p| unsafe { &mut *p }).collect();
-        self.model.forward_mixed(
-            &self.cublas,
-            unsafe { &mut *pf_cache },
-            &chunk.ids,
-            chunk.is_last,
-            &mut cache_refs,
-            &mut self.ws,
-            &prep.packed_ids,
-            b,
-            blk,
-        )?;
+        let v_ids: &[i32] = prep.as_ref().map(|p| p.packed_ids.as_slice()).unwrap_or(&[]);
+        self.model.forward_packed_mixed(&self.cublas, &mut pf_segs, &mut cache_refs, &mut self.ws, v_ids, b, blk)?;
+        drop(pf_segs);
         drop(cache_refs);
-        self.ws_taps_owner = Some(psi); // taps rows 0..chunk.len() belong to the prompt chunk
-        self.verify_finish(dec_ids, blk, &prep, chunk.is_last as usize, chunk.ids.len())?;
-        self.prefill_finish_chunk(psi, &chunk, t0)
+
+        self.ws_taps_owner = if taken.len() == 1 { Some(taken[0].0) } else { None };
+
+        // Batched argmax across finished prefill rows when any greedy slot finished prefill.
+        let any_pf_greedy = n_pf_logits > 0
+            && taken.iter().any(|&(psi, ref ch)| {
+                ch.is_last && self.slots[psi].active.as_ref().is_some_and(|a| a.job.temperature <= 1e-5)
+            });
+        let pf_argmax = if any_pf_greedy {
+            Some(self.model.argmax_rows(&self.ws, n_pf_logits)?)
+        } else {
+            None
+        };
+
+        if let Some(ref prep) = prep {
+            self.verify_finish(dec_ids, blk, prep, n_pf_logits, t_p)?;
+        }
+        let mut tap_off = 0usize;
+        let mut logit_row = 0usize;
+        for &(psi, ref chunk) in &taken {
+            let lr = logit_row;
+            if chunk.is_last {
+                logit_row += 1;
+            }
+            self.prefill_finish_chunk_at(psi, chunk, lr, tap_off, pf_argmax.as_deref(), t0)?;
+            tap_off += chunk.ids.len();
+        }
+        Ok(())
     }
 
     /// Run the continuous-batching scheduler loop until `rx` is closed.
@@ -1826,64 +2267,71 @@ impl MuseEngine {
                 self.finish_slot(si, "cancelled");
             }
 
-            // 0. Mixed pass: one prompt chunk + decode/verify of decoding slots in one forward.
-            if self.mixed_chunk > 0 {
-                let psi = self
-                    .slots
-                    .iter()
-                    .position(|s| matches!(s.active.as_ref().map(|a| &a.phase), Some(SlotPhase::Prefilling { .. })));
-                let dec_ids: Vec<usize> = self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| match s.active.as_ref().map(|a| &a.phase) {
-                        Some(SlotPhase::Decoding { .. }) => Some(i),
-                        _ => None,
-                    })
-                    .collect();
-                if let (Some(psi), false) = (psi, dec_ids.is_empty()) {
-                    let mut mixed_dec = Vec::with_capacity(dec_ids.len().min(MUSE_MAX_BATCH));
-                    for &si in &dec_ids {
-                        if self.slots[si].cache.seq_len >= self.max_ctx {
-                            self.finish_slot(si, "length");
-                        } else if mixed_dec.len() < MUSE_MAX_BATCH {
-                            mixed_dec.push(si);
-                        }
-                    }
-                    if !mixed_dec.is_empty() {
-                        let blk = self.hybrid_block(&mixed_dec).max(1);
-                        self.publish_telemetry(queue.len(), "decoding");
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.step_mixed(psi, &mixed_dec, blk)
-                        }));
-                        let err = match res {
-                            Ok(Ok(())) => None,
-                            Ok(Err(e)) => Some(e.to_string()),
-                            Err(p) => Some(format!(
-                                "internal error: {}",
-                                p.downcast_ref::<&str>()
-                                    .map(|s| s.to_string())
-                                    .or_else(|| p.downcast_ref::<String>().cloned())
-                                    .unwrap_or_else(|| "unknown panic".to_string())
-                            )),
-                        };
-                        if let Some(m) = err {
-                            error!(
-                                "muse mixed pass (prefill slot {}, B={}, blk={}) failed: {}",
-                                psi + 1,
-                                mixed_dec.len(),
-                                blk,
-                                m
-                            );
-                            for si in std::iter::once(psi).chain(mixed_dec.iter().copied()) {
-                                if self.slots[si].active.is_some() {
-                                    self.fail_slot(si, m.clone());
-                                }
-                            }
-                        }
-                        continue;
+            // 0. Packed multi-prefill + optional decode/verify pass:
+            //    - When both prefilling and decoding slots exist (and mixed_chunk > 0): pack prefill chunks
+            //      (up to mixed_chunk) alongside decoding slots in one forward.
+            //    - When >= 2 slots are prefilling with no decoding slots yet (cold-start C4/C8/C16 burst):
+            //      pack up to ws.max_t (2048) tokens across all prefilling slots in ONE forward!
+            let pf_ids: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s.active.as_ref().map(|a| &a.phase) {
+                    Some(SlotPhase::Prefilling { .. }) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            let dec_ids: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s.active.as_ref().map(|a| &a.phase) {
+                    Some(SlotPhase::Decoding { .. }) => Some(i),
+                    _ => None,
+                })
+                .collect();
+
+            if !pf_ids.is_empty() && ((self.mixed_chunk > 0 && !dec_ids.is_empty()) || (pf_ids.len() >= 2 && dec_ids.is_empty())) {
+                let mut mixed_dec = Vec::with_capacity(dec_ids.len().min(MUSE_MAX_BATCH));
+                for &si in &dec_ids {
+                    if self.slots[si].cache.seq_len >= self.max_ctx {
+                        self.finish_slot(si, "length");
+                    } else if mixed_dec.len() < MUSE_MAX_BATCH {
+                        mixed_dec.push(si);
                     }
                 }
+                let blk = if mixed_dec.is_empty() { 0 } else { self.hybrid_block(&mixed_dec).max(1) };
+                let pf_budget = if mixed_dec.is_empty() { self.ws.max_t } else { self.mixed_chunk };
+                self.publish_telemetry(queue.len(), if mixed_dec.is_empty() { "prefilling" } else { "decoding" });
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.step_packed_mixed(&pf_ids, &mixed_dec, blk, pf_budget)
+                }));
+                let err = match res {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(p) => Some(format!(
+                        "internal error: {}",
+                        p.downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| p.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string())
+                    )),
+                };
+                if let Some(m) = err {
+                    error!(
+                        "muse packed/mixed pass (pf={:?}, B={}, blk={}) failed: {}",
+                        pf_ids,
+                        mixed_dec.len(),
+                        blk,
+                        m
+                    );
+                    for si in pf_ids.iter().copied().chain(mixed_dec.iter().copied()) {
+                        if self.slots[si].active.is_some() {
+                            self.fail_slot(si, m.clone());
+                        }
+                    }
+                }
+                continue;
             }
 
             // 1. Run one prefill chunk if any slot is prefilling (interleaves smoothly with decoding slots).
