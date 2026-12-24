@@ -3324,7 +3324,8 @@ __global__ void __launch_bounds__(THREADS, (THREADS >= 512) ? 2 : 3) nemo_mxfp4_
 
     __shared__ __align__(16) uint8_t s_A[2][BM][A_STRIDE];
     __shared__ __align__(16) uint8_t s_Asc[2][BM][4];
-    __shared__ __align__(16) uint8_t s_W[2][BN][W_STRIDE];
+    __shared__ __align__(16) uint8_t s_W[W2_COL ? 1 : 2][BN][W_STRIDE];
+    __shared__ __align__(16) uint8_t s_Wraw[2][64][W2_COL ? (BN >> 1) : 1];
     __shared__ __align__(16) uint8_t s_Wsc[2][BN][4];
 
     for (int tile_idx = t_start + (int)blockIdx.y; tile_idx < t_end; tile_idx += (int)gridDim.y) {
@@ -3361,6 +3362,16 @@ __global__ void __launch_bounds__(THREADS, (THREADS >= 512) ? 2 : 3) nemo_mxfp4_
                 int half = idx & 1;
                 nemo_cp_async_cg_16(&s_W[st][bn][half * 16], w2_e + (size_t)bn * 2048 + (k0 >> 1) + half * 16, true);
             }
+        } else {
+            // Pipelined cp.async.cg load of raw [64, BN/2] w2_col tile (overlapped with MMA!)
+            constexpr int ROW_VECS = BN >> 5; // BN/2 / 16 = 4 for BN=128, 2 for BN=64
+            constexpr int WRAW_VEC = 64 * ROW_VECS;
+            #pragma unroll
+            for (int idx = tid; idx < WRAW_VEC; idx += THREADS) {
+                int r = idx / ROW_VECS;
+                int c16 = idx % ROW_VECS;
+                nemo_cp_async_cg_16(&s_Wraw[st][r][c16 * 16], w2_e + (size_t)(k0 + r) * 384 + c16 * 16, true);
+            }
         }
         nemo_cp_async_commit();
         if (tid < BM) {
@@ -3369,23 +3380,6 @@ __global__ void __launch_bounds__(THREADS, (THREADS >= 512) ? 2 : 3) nemo_mxfp4_
                 : 0x7f7fu;
         }
         if constexpr (W2_COL) {
-            constexpr int NC_PER_KP = BN >> 3;
-            constexpr int TOTAL_W = 32 * NC_PER_KP;
-            #pragma unroll
-            for (int idx = tid; idx < TOTAL_W; idx += THREADS) {
-                int kp = idx / NC_PER_KP;
-                int nc = idx % NC_PER_KP;
-                uint32_t v_even = __ldg(reinterpret_cast<const uint32_t*>(w2_e + (size_t)(k0 + kp * 2 + 0) * 384 + nc * 4));
-                uint32_t v_odd  = __ldg(reinterpret_cast<const uint32_t*>(w2_e + (size_t)(k0 + kp * 2 + 1) * 384 + nc * 4));
-                int bn_base = nc * 8;
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    uint8_t be = (uint8_t)(v_even >> (j * 8));
-                    uint8_t bo = (uint8_t)(v_odd  >> (j * 8));
-                    s_W[st][bn_base + j * 2 + 0][kp] = (be & 0xFu) | ((bo & 0xFu) << 4);
-                    s_W[st][bn_base + j * 2 + 1][kp] = (be >> 4)   | (bo & 0xF0u);
-                }
-            }
             constexpr int TOTAL_SC = 2 * BN;
             #pragma unroll
             for (int idx = tid; idx < TOTAL_SC; idx += THREADS) {
@@ -3398,6 +3392,29 @@ __global__ void __launch_bounds__(THREADS, (THREADS >= 512) ? 2 : 3) nemo_mxfp4_
                 *reinterpret_cast<uint16_t*>(&s_Wsc[st][tid][0]) =
                     __ldg(reinterpret_cast<const uint16_t*>(sc_e + (size_t)tid * 128 + kb0));
             }
+        }
+    };
+
+    auto unpack_w2_col_smem = [&](int st) {
+        if constexpr (W2_COL) {
+            constexpr int NC_PER_KP = BN >> 3;
+            constexpr int TOTAL_W = 32 * NC_PER_KP;
+            #pragma unroll
+            for (int idx = tid; idx < TOTAL_W; idx += THREADS) {
+                int kp = idx / NC_PER_KP;
+                int nc = idx % NC_PER_KP;
+                uint32_t v_even = *reinterpret_cast<const uint32_t*>(&s_Wraw[st][kp * 2 + 0][nc * 4]);
+                uint32_t v_odd  = *reinterpret_cast<const uint32_t*>(&s_Wraw[st][kp * 2 + 1][nc * 4]);
+                int bn_base = nc * 8;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t be = (uint8_t)(v_even >> (j * 8));
+                    uint8_t bo = (uint8_t)(v_odd  >> (j * 8));
+                    s_W[0][bn_base + j * 2 + 0][kp] = (be & 0xFu) | ((bo & 0xFu) << 4);
+                    s_W[0][bn_base + j * 2 + 1][kp] = (be >> 4)   | (bo & 0xF0u);
+                }
+            }
+            __syncthreads();
         }
     };
 
@@ -3418,6 +3435,7 @@ __global__ void __launch_bounds__(THREADS, (THREADS >= 512) ? 2 : 3) nemo_mxfp4_
         if (k_it + 1 < 64) {
             load_stage_async(nxt, (k_it + 1) * 64);
         }
+        unpack_w2_col_smem(cur);
 
         if (wm * (16 * WARP_M_TILES) < m_cur) {
             uint32_t sfa[WARP_M_TILES];
@@ -3439,11 +3457,12 @@ __global__ void __launch_bounds__(THREADS, (THREADS >= 512) ? 2 : 3) nemo_mxfp4_
                 int kb = b * 32;
                 int w_kb = kb >> 1;
                 uint32_t b0[4], b1[4];
+                int w_st = W2_COL ? 0 : cur;
                 #pragma unroll
                 for (int nj = 0; nj < 4; ++nj) {
                     int bn = wn * 32 + nj * 8 + groupID;
-                    b0[nj] = nemo_unpack4_e2m1_sh2(*reinterpret_cast<const uint16_t*>(&s_W[cur][bn][w_kb + tid_g * 2]));
-                    b1[nj] = nemo_unpack4_e2m1_sh2(*reinterpret_cast<const uint16_t*>(&s_W[cur][bn][w_kb + tid_g * 2 + 8]));
+                    b0[nj] = nemo_unpack4_e2m1_sh2(*reinterpret_cast<const uint16_t*>(&s_W[w_st][bn][w_kb + tid_g * 2]));
+                    b1[nj] = nemo_unpack4_e2m1_sh2(*reinterpret_cast<const uint16_t*>(&s_W[w_st][bn][w_kb + tid_g * 2 + 8]));
                 }
                 int c16_lo = b * 2;
                 int c16_hi = c16_lo + 1;
@@ -4254,7 +4273,7 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_wy_prep_kernel(
     }
 }
 
-__global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
+__global__ void __launch_bounds__(128, 4) nemo_gdp_wy_state_scan_wmma_kernel(
     const __nv_bfloat16* __restrict__ W_buf,      // [N_CHUNKS, H, 48, 128]
     const __nv_bfloat16* __restrict__ K_dec_buf,  // [N_CHUNKS, H, 48, 128]
     const __nv_bfloat16* __restrict__ U_buf,      // [N_CHUNKS, H, 48, 64]
@@ -4267,25 +4286,25 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
 ) {
     using namespace nvcuda;
     int h = blockIdx.x;
-    int dv_half = blockIdx.y; // 0 or 1 (32 columns each)
+    int dv_quarter = blockIdx.y; // 0..3 (16 columns each -> 96 CTAs, 2x SM occupancy!)
     if (h >= H) return;
 
     int tid = threadIdx.x;
     int wid = tid >> 5; // 0..3
-    int dv_off = dv_half * 32;
+    int dv_off = dv_quarter * 16;
 
-    __shared__ __align__(16) float s_S_f32[128][32];       // 16 KiB
-    __shared__ __align__(16) __nv_bfloat16 s_S_bf16[128][32]; // 8 KiB
-    __shared__ __align__(16) float s_tmp[64][32];          // 8 KiB (rows 0..47: W*S, rows 48..63: Q*S)
-    __shared__ __align__(16) __nv_bfloat16 s_Vhat[48][32]; // 3 KiB
+    __shared__ __align__(16) float s_S_f32[128][16];          // 8 KiB
+    __shared__ __align__(16) __nv_bfloat16 s_S_bf16[128][16]; // 4 KiB
+    __shared__ __align__(16) float s_tmp[64][16];             // 4 KiB (rows 0..47: W*S, rows 48..63: Q*S)
+    __shared__ __align__(16) __nv_bfloat16 s_Vhat[48][16];    // 1.5 KiB (total 17.5 KiB -> 4 CTAs/SM!)
 
-    // Vectorized load of initial FP32 state S[h, :, dv_off..dv_off+32] (1024 float4s = 8/thread)
+    // Vectorized load of initial FP32 state S[h, :, dv_off..dv_off+16] (512 float4s = 4/thread)
     float* S_base = state + (int64_t)h * (128 * 64) + dv_off;
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        int idx = tid + i * 128; // 0..1023
-        int r = idx >> 3;        // 0..127
-        int c4 = (idx & 7) << 2; // 0, 4, ..., 28
+    for (int i = 0; i < 4; ++i) {
+        int idx = tid + i * 128; // 0..511
+        int r = idx >> 2;        // 0..127
+        int c4 = (idx & 3) << 2; // 0, 4, 8, 12
         *reinterpret_cast<float4*>(&s_S_f32[r][c4]) = *reinterpret_cast<const float4*>(S_base + r * 64 + c4);
     }
     __syncthreads();
@@ -4300,12 +4319,12 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
         __nv_bfloat16* Vh_c = V_hat_buf + ch_idx * (48 * 64) + dv_off;
         float* Oi_c = O_inter_buf + ch_idx * (16 * 64) + dv_off;
 
-        // 1. Vectorized cast FP32 state -> BF16 (1024 float4s = 8/thread)
+        // 1. Vectorized cast FP32 state -> BF16 (512 float4s = 4/thread)
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 4; ++i) {
             int idx = tid + i * 128;
-            int r = idx >> 3;
-            int c4 = (idx & 7) << 2;
+            int r = idx >> 2;
+            int c4 = (idx & 3) << 2;
             float4 fv = *reinterpret_cast<const float4*>(&s_S_f32[r][c4]);
             uint2 bv;
             __nv_bfloat162* bp = reinterpret_cast<__nv_bfloat162*>(&bv);
@@ -4315,13 +4334,10 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
         }
         __syncthreads();
 
-        // 2+3. Fused balanced 8-tile GEMM: rows 0..47 = W_c * S, rows 48..63 = Q_c * S
-        // 8 tiles across 4 warps = EXACTLY 2 tiles/warp (ZERO idle warps!)
-        #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            int tile = wid + pass * 4; // 0..7
-            int mt = tile >> 1;        // 0..2 -> W_c, 3 -> Q_c
-            int nt = tile & 1;         // 0..1
+        // 2+3. Fused balanced 4-tile GEMM: rows 0..47 = W_c * S, rows 48..63 = Q_c * S
+        // 4 tiles across 4 warps = EXACTLY 1 tile/warp (ZERO idle warps!)
+        {
+            int mt = wid; // 0..2 -> W_c, 3 -> Q_c
             const __nv_bfloat16* A_row = (mt < 3) ? (W_c + (mt * 16) * 128) : Q_c;
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
             wmma::fill_fragment(c_frag, 0.0f);
@@ -4330,22 +4346,20 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b_frag;
                 wmma::load_matrix_sync(a_frag, A_row + kt * 16, 128);
-                wmma::load_matrix_sync(b_frag, &s_S_bf16[kt * 16][nt * 16], 32);
+                wmma::load_matrix_sync(b_frag, &s_S_bf16[kt * 16][0], 16);
                 wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
             }
-            wmma::store_matrix_sync(&s_tmp[mt * 16][nt * 16], c_frag, 32, wmma::mem_row_major);
+            wmma::store_matrix_sync(&s_tmp[mt * 16][0], c_frag, 16, wmma::mem_row_major);
         }
         __syncthreads();
 
-        // Vectorized V_hat = U - W*S (384 float4s = 3/thread) + O_inter = exp(G) * (Q*S) (128 float4s = 1/thread)
-        // + Decay FP32 state by exp(G_47) (1024 float4s = 8/thread) — ALL before a single __syncthreads()!
-        // Note: s_Vhat stores exp(G_47 - G_r) * V_hat so step 4 uses K_norm_buf directly (dropping K_dec_buf)!
+        // Vectorized V_hat = U - W*S (192 float4s) + O_inter = exp(G) * (Q*S) (64 float4s)
+        // + Decay FP32 state by exp(G_47) (512 float4s = 4/thread) — ALL before a single __syncthreads()!
         float g_end_c = G_c[47];
         #pragma unroll
-        for (int i = 0; i < 3; ++i) {
-            int idx = tid + i * 128; // 0..383
-            int r = idx >> 3;        // 0..47
-            int c4 = (idx & 7) << 2;
+        for (int idx = tid; idx < 192; idx += 128) {
+            int r = idx >> 2;        // 0..47
+            int c4 = (idx & 3) << 2; // 0, 4, 8, 12
             uint2 uv = *reinterpret_cast<const uint2*>(U_c + r * 64 + c4);
             const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
             float2 u0 = __bfloat1622float2(up[0]);
@@ -4363,9 +4377,9 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
             vdp[1] = __floats2bfloat162_rn(v2 * dec_r, v3 * dec_r);
             *reinterpret_cast<uint2*>(&s_Vhat[r][c4]) = vhd;
         }
-        {
-            int tau = tid >> 3;      // 0..15
-            int c4 = (tid & 7) << 2; // 0..28
+        if (tid < 64) {
+            int tau = tid >> 2;      // 0..15
+            int c4 = (tid & 3) << 2; // 0, 4, 8, 12
             float scale_g = __expf(G_c[tau * 3 + 2]);
             float4 qs = *reinterpret_cast<const float4*>(&s_tmp[48 + tau][c4]);
             qs.x *= scale_g; qs.y *= scale_g; qs.z *= scale_g; qs.w *= scale_g;
@@ -4373,43 +4387,41 @@ __global__ void __launch_bounds__(128, 2) nemo_gdp_wy_state_scan_wmma_kernel(
         }
         float dec_end = __expf(G_c[47]);
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 4; ++i) {
             int idx = tid + i * 128;
-            int r = idx >> 3;
-            int c4 = (idx & 7) << 2;
+            int r = idx >> 2;
+            int c4 = (idx & 3) << 2;
             float4 sv = *reinterpret_cast<const float4*>(&s_S_f32[r][c4]);
             sv.x *= dec_end; sv.y *= dec_end; sv.z *= dec_end; sv.w *= dec_end;
             *reinterpret_cast<float4*>(&s_S_f32[r][c4]) = sv;
         }
         __syncthreads();
 
-        // 4. Accumulate Kd_c^T[128, 48] * s_Vhat[48, 32] (16 tiles = 4/warp)
+        // 4. Accumulate Kd_c^T[128, 48] * s_Vhat[48, 16] (8 tiles = 2/warp)
         #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
-            int tile = wid + pass * 4;
-            int mt = tile >> 1; // 0..7
-            int nt = tile & 1;  // 0..1
+        for (int pass = 0; pass < 2; ++pass) {
+            int mt = wid + pass * 4; // 0..7
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
-            wmma::load_matrix_sync(c_frag, &s_S_f32[mt * 16][nt * 16], 32, wmma::mem_row_major);
+            wmma::load_matrix_sync(c_frag, &s_S_f32[mt * 16][0], 16, wmma::mem_row_major);
             #pragma unroll
             for (int kt = 0; kt < 3; ++kt) {
                 wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::col_major> a_frag;
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b_frag;
                 wmma::load_matrix_sync(a_frag, Kd_c + (kt * 16) * 128 + mt * 16, 128);
-                wmma::load_matrix_sync(b_frag, &s_Vhat[kt * 16][nt * 16], 32);
+                wmma::load_matrix_sync(b_frag, &s_Vhat[kt * 16][0], 16);
                 wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
             }
-            wmma::store_matrix_sync(&s_S_f32[mt * 16][nt * 16], c_frag, 32, wmma::mem_row_major);
+            wmma::store_matrix_sync(&s_S_f32[mt * 16][0], c_frag, 16, wmma::mem_row_major);
         }
         __syncthreads();
     }
 
     // Vectorized store of final FP32 state back to global memory
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 4; ++i) {
         int idx = tid + i * 128;
-        int r = idx >> 3;
-        int c4 = (idx & 7) << 2;
+        int r = idx >> 2;
+        int c4 = (idx & 3) << 2;
         *reinterpret_cast<float4*>(S_base + r * 64 + c4) = *reinterpret_cast<const float4*>(&s_S_f32[r][c4]);
     }
 }
@@ -5689,18 +5701,18 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
     int q_pos_max = seq_start + min(t_base + 3, T - 1);
     int n_keys_max = q_pos_max + 1;
 
-    __shared__ __align__(16) __nv_bfloat16 s_Q[4][16][256]; // 32 KiB
-    __shared__ __align__(16) __nv_bfloat16 s_KV[32][264];   // 16.5 KiB (shared across all 4 queries, +8 pad avoids bank conflicts!)
-    __shared__ __align__(16) float s_S0[4][16][32];         // 8 KiB
-    __shared__ __align__(16) float s_S1[4][16][32];         // 8 KiB
-    __shared__ __align__(16) __nv_bfloat16 s_P[4][16][32];  // 4 KiB
+    __shared__ __align__(16) __half s_Q[4][16][256]; // 32 KiB (FP16 for 1-inst cvt.rn.f16x2.e4m3x2 K/V!)
+    __shared__ __align__(16) __half s_KV[32][264];   // 16.5 KiB (shared across all 4 queries, +8 pad avoids bank conflicts!)
+    __shared__ __align__(16) float s_S0[4][16][32];  // 8 KiB
+    __shared__ __align__(16) float s_S1[4][16][32];  // 8 KiB
+    __shared__ __align__(16) __half s_P[4][16][32];  // 4 KiB
     __shared__ float s_ks[32];
     __shared__ float s_vs[32];
     __shared__ float s_m[4][16];
     __shared__ float s_l[4][16];
     __shared__ float s_alpha[4][16];
 
-    // Load Q for all 4 query tokens (2048 uint4s = 4 uint4s/thread)
+    // Load Q for all 4 query tokens (2048 uint4s = 4 uint4s/thread) and convert BF16 -> FP16 once
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int idx = tid + i * 512; // 0..2047
@@ -5710,7 +5722,16 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
         uint4* dst = reinterpret_cast<uint4*>(s_Q[qq]);
         if (tt < T) {
             const uint4* src = reinterpret_cast<const uint4*>(q + (int64_t)tt * q_stride);
-            dst[sub] = __ldg(&src[sub]);
+            uint4 qv = __ldg(&src[sub]);
+            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&qv);
+            uint4 hv;
+            __half2* hp = reinterpret_cast<__half2*>(&hv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(bp[j]);
+                hp[j] = __floats2half2_rn(f.x, f.y);
+            }
+            dst[sub] = hv;
         } else {
             dst[sub] = make_uint4(0, 0, 0, 0);
         }
@@ -5734,7 +5755,7 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             s_ks[tid] = ok ? (__ldg(&k_scales[pos]) * scale) : 0.0f;
             s_vs[tid] = ok ? __ldg(&v_scales[pos]) : 0.0f;
         }
-        // 512 chunks of 16 FP8 -> EXACTLY 1 chunk/thread!! (4x fewer per thread!)
+        // 512 chunks of 16 FP8 -> EXACTLY 1 chunk/thread via 1-instruction hardware cvt.rn.f16x2.e4m3x2!
         {
             int u = tid >> 4;     // 0..31
             int d_grp = tid & 15; // 0..15
@@ -5743,17 +5764,16 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             if (pos < n_keys_max) {
                 uint4 fp8_16 = __ldg(&reinterpret_cast<const uint4*>(k_cache + (int64_t)pos * 256)[d_grp]);
                 const uint16_t* hp = reinterpret_cast<const uint16_t*>(&fp8_16);
-                uint4 b0, b1;
-                __nv_bfloat162* p0 = reinterpret_cast<__nv_bfloat162*>(&b0);
-                __nv_bfloat162* p1 = reinterpret_cast<__nv_bfloat162*>(&b1);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    float2 f0 = nemo_fp8x2_to_float2(hp[i]);
-                    float2 f1 = nemo_fp8x2_to_float2(hp[i + 4]);
-                    p0[i] = __floats2bfloat162_rn(f0.x, f0.y);
-                    p1[i] = __floats2bfloat162_rn(f1.x, f1.y);
-                }
-                dst[0] = b0; dst[1] = b1;
+                uint4 h0, h1;
+                h0.x = nemo_fp8x2_to_f16x2(hp[0]);
+                h0.y = nemo_fp8x2_to_f16x2(hp[1]);
+                h0.z = nemo_fp8x2_to_f16x2(hp[2]);
+                h0.w = nemo_fp8x2_to_f16x2(hp[3]);
+                h1.x = nemo_fp8x2_to_f16x2(hp[4]);
+                h1.y = nemo_fp8x2_to_f16x2(hp[5]);
+                h1.z = nemo_fp8x2_to_f16x2(hp[6]);
+                h1.w = nemo_fp8x2_to_f16x2(hp[7]);
+                dst[0] = h0; dst[1] = h1;
             } else {
                 uint4 zv = make_uint4(0, 0, 0, 0);
                 dst[0] = zv; dst[1] = zv;
@@ -5770,8 +5790,8 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             wmma::fill_fragment(c_frag, 0.0f);
             #pragma unroll
             for (int kt = 0; kt < 8; ++kt) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
                 wmma::load_matrix_sync(a_frag, &s_Q[qg][0][(kt0 + kt) * 16], 256);
                 wmma::load_matrix_sync(b_frag, &s_KV[nt * 16][(kt0 + kt) * 16], 264);
                 wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
@@ -5813,7 +5833,7 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
                 int u = slane + i * 8;
                 float p = (sc[i] > -1e30f && m_new > -1e30f) ? __expf(sc[i] - m_new) : 0.0f;
                 p_sum += p;
-                s_P[qq][h][u] = __float2bfloat16(p * s_vs[u]);
+                s_P[qq][h][u] = __float2half(p * s_vs[u]);
             }
             p_sum += __shfl_xor_sync(0xffffffffu, p_sum, 4);
             p_sum += __shfl_xor_sync(0xffffffffu, p_sum, 2);
@@ -5825,7 +5845,7 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             }
         }
 
-        // Load V[32, 256] FP8 -> s_KV[32][256] BF16 (1 chunk/thread!)
+        // Load V[32, 256] FP8 -> s_KV[32][256] FP16 via 1-instruction hardware cvt.rn.f16x2.e4m3x2!
         {
             int u = tid >> 4;
             int d_grp = tid & 15;
@@ -5834,17 +5854,16 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             if (pos < n_keys_max) {
                 uint4 fp8_16 = __ldg(&reinterpret_cast<const uint4*>(v_cache + (int64_t)pos * 256)[d_grp]);
                 const uint16_t* hp = reinterpret_cast<const uint16_t*>(&fp8_16);
-                uint4 b0, b1;
-                __nv_bfloat162* p0 = reinterpret_cast<__nv_bfloat162*>(&b0);
-                __nv_bfloat162* p1 = reinterpret_cast<__nv_bfloat162*>(&b1);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    float2 f0 = nemo_fp8x2_to_float2(hp[i]);
-                    float2 f1 = nemo_fp8x2_to_float2(hp[i + 4]);
-                    p0[i] = __floats2bfloat162_rn(f0.x, f0.y);
-                    p1[i] = __floats2bfloat162_rn(f1.x, f1.y);
-                }
-                dst[0] = b0; dst[1] = b1;
+                uint4 h0, h1;
+                h0.x = nemo_fp8x2_to_f16x2(hp[0]);
+                h0.y = nemo_fp8x2_to_f16x2(hp[1]);
+                h0.z = nemo_fp8x2_to_f16x2(hp[2]);
+                h0.w = nemo_fp8x2_to_f16x2(hp[3]);
+                h1.x = nemo_fp8x2_to_f16x2(hp[4]);
+                h1.y = nemo_fp8x2_to_f16x2(hp[5]);
+                h1.z = nemo_fp8x2_to_f16x2(hp[6]);
+                h1.w = nemo_fp8x2_to_f16x2(hp[7]);
+                dst[0] = h0; dst[1] = h1;
             } else {
                 uint4 zv = make_uint4(0, 0, 0, 0);
                 dst[0] = zv; dst[1] = zv;
@@ -5879,8 +5898,8 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
                         uint16_t v3 = *reinterpret_cast<const uint16_t*>(&s_KV[k_off + tid_g * 2 + 9][col]);
                         uint32_t b0 = (uint32_t)v0 | ((uint32_t)v1 << 16);
                         uint32_t b1 = (uint32_t)v2 | ((uint32_t)v3 << 16);
-                        nemo_mma_m16n8k16_bf16(o_acc[j][0], o_acc[j][1], o_acc[j][2], o_acc[j][3],
-                                               a0, a1, a2, a3, b0, b1);
+                        nemo_mma_m16n8k16_f16(o_acc[j][0], o_acc[j][1], o_acc[j][2], o_acc[j][3],
+                                              a0, a1, a2, a3, b0, b1);
                     }
                 }
             }
@@ -9819,7 +9838,7 @@ void launch_nemo_gdp_prefill_wy(
         );
         NEMO_DEBUG_CHECK_LAUNCH("nemo_gdp_wy_prep_kernel");
 
-        dim3 g_scan(H, 2);
+        dim3 g_scan(H, 4);
         nemo_gdp_wy_state_scan_wmma_kernel<<<g_scan, 128, 0, st>>>(
             W_buf, K_norm_buf, U_buf, Q_norm_buf, G_cum_buf,
             state, V_hat_buf, O_inter_buf, H, n_chunks

@@ -1881,7 +1881,7 @@ impl NemoChonkModel {
                             + ((t * ((lat as usize) / 32) + 255) & !255)
                             + 2 * sz_tiles_est
                             + 256;
-                        let use_f32_slot = t <= 4096
+                        let use_f32_slot = t <= 1024
                             && t * (topk as usize) * (lat as usize) * 4 <= ws.ffn_mid.len_bytes();
                         let use_mxf8f4 = e == 512
                             && e_hid == 4096
@@ -3575,22 +3575,16 @@ impl NemoChonkModel {
                     &ws.dequant_scratch,
                 )?;
             } else {
-                cublas.linear_weight_nt(
+                cublas.linear_lmhead_topk20_nt(
                     ti,
                     &self.weights.output,
                     ws.verify_hidden.as_ptr(),
+                    ws.sample_ids.as_mut_i32_ptr(),
+                    ws.sample_vals.as_mut_f32_ptr(),
+                    ws.argmax_out.as_mut_i32_ptr(),
                     ws.logits.as_mut_ptr(),
-                    true,
                     &ws.dequant_scratch,
                 )?;
-                unsafe {
-                    launch_argmax_batched_f32(
-                        ws.logits.as_f32_ptr(),
-                        ws.argmax_out.as_mut_i32_ptr(),
-                        ti,
-                        cfg.vocab_size as i32,
-                    );
-                }
             }
             if let Some(tl) = lt_lm {
                 let _ = crate::cuda::sync();
@@ -4527,17 +4521,46 @@ impl NemoChonkModel {
         temps: &[f32],
         top_ps: &[f32],
     ) -> Result<Vec<i32>> {
+        self.sample_logits_rows_inner(ws, n_rows, temps, top_ps, false)
+    }
+
+    /// Sample from precomputed `ws.sample_ids`/`ws.sample_vals` produced by `linear_lmhead_topk20_nt`
+    /// inside `forward_batched_slots_ex` (zero extra GPU kernel when Q2Bf16 fast path is active).
+    pub fn sample_precomputed_topk20_rows(
+        &self,
+        ws: &NemoWorkspace,
+        n_rows: usize,
+        temps: &[f32],
+        top_ps: &[f32],
+    ) -> Result<Vec<i32>> {
+        let precomputed = matches!(
+            &self.weights.output,
+            LinearWeight::Q2Bf16 { k, .. } if *k == 3072 && ws.dequant_scratch.len_bytes() >= 320 * 1024
+        );
+        self.sample_logits_rows_inner(ws, n_rows, temps, top_ps, precomputed)
+    }
+
+    fn sample_logits_rows_inner(
+        &self,
+        ws: &NemoWorkspace,
+        n_rows: usize,
+        temps: &[f32],
+        top_ps: &[f32],
+        precomputed_topk20: bool,
+    ) -> Result<Vec<i32>> {
         if n_rows == 0 || n_rows > 32 || temps.len() != n_rows || top_ps.len() != n_rows {
             bail!("sample_logits_rows: invalid n_rows={} temps={} top_ps={}", n_rows, temps.len(), top_ps.len());
         }
-        unsafe {
-            crate::cuda::launch_topk20_batched_f32(
-                ws.logits.as_f32_ptr(),
-                ws.sample_ids.as_mut_i32_ptr(),
-                ws.sample_vals.as_mut_f32_ptr(),
-                n_rows as i32,
-                self.weights.config.vocab_size as i32,
-            );
+        if !precomputed_topk20 {
+            unsafe {
+                crate::cuda::launch_topk20_batched_f32(
+                    ws.logits.as_f32_ptr(),
+                    ws.sample_ids.as_mut_i32_ptr(),
+                    ws.sample_vals.as_mut_f32_ptr(),
+                    n_rows as i32,
+                    self.weights.config.vocab_size as i32,
+                );
+            }
         }
         let mut ids = vec![0i32; n_rows * 20];
         let mut vals = vec![0.0f32; n_rows * 20];

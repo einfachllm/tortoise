@@ -146,7 +146,7 @@ fn apply_sampling(
     if !any {
         return Ok(());
     }
-    let sampled = model.sample_logits_rows(ws, toks.len(), &temps, &top_ps)?;
+    let sampled = model.sample_precomputed_topk20_rows(ws, toks.len(), &temps, &top_ps)?;
     for (i, tok) in toks.iter_mut().enumerate() {
         if temps[i] > GREEDY_TEMP {
             *tok = sampled[i];
@@ -1710,11 +1710,14 @@ fn run_scheduler_loop(
                 }
                 let mean_p = sum_p / (b_cnt as f32);
                 let batch_cap = match b_cnt {
-                    2 => 3usize,
-                    3..=4 => k_b4_cap.max(3),
+                    2..=4 => 7usize,
                     _ => k_b8_cap.max(3),
                 };
-                target_k = if mean_p >= 0.72 {
+                target_k = if mean_p >= 0.85 {
+                    7.min(batch_cap)
+                } else if mean_p >= 0.80 {
+                    5.min(batch_cap)
+                } else if mean_p >= 0.72 {
                     3.min(batch_cap)
                 } else if mean_p < 0.35 {
                     1

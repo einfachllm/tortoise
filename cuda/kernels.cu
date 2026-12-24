@@ -8039,6 +8039,166 @@ void launch_q2_bf16_lmhead_argmax_k3072_mma(
     );
 }
 
+// Fast sampled decode LM-head: rescores top-64 Q2-screened candidates + 40 control tokens (104 rows total,
+// 10x fewer BF16 reads than full 1064-row rescore, ZERO [M, 262144] FP32 logits traffic!).
+// Grid: (13, M), Block: 256 (8 warps/block -> 104 warps/row = 1 warp per candidate).
+__global__ void bf16_lmhead_rescore_top104_k3072_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, 3072]
+    const __nv_bfloat16* __restrict__ W_bf16, // [N, 3072]
+    const int32_t* __restrict__ top64_ids,    // [M, 64]
+    int32_t* __restrict__ out_ids,            // [M, 104]
+    float* __restrict__ out_vals,             // [M, 104]
+    int M, int N
+) {
+    constexpr int K_VEC = 3072 >> 3; // 384 uint4s
+    int m = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int cidx = blockIdx.x * 8 + wid; // 0..103
+    if (m >= M || cidx >= 104) return;
+
+    int32_t row = (cidx < 64) ? top64_ids[m * 64 + cidx] : (cidx - 64);
+    float acc = -1e30f;
+    if (row >= 0 && row < N) {
+        const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * 3072);
+        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * 3072);
+        acc = 0.0f;
+        #pragma unroll
+        for (int c = lane; c < K_VEC; c += 32) {
+            uint4 wv = __ldg(&w_vec[c]);
+            uint4 xv = __ldg(&x_vec[c]);
+            const uint2* w2 = reinterpret_cast<const uint2*>(&wv);
+            const uint2* x2 = reinterpret_cast<const uint2*>(&xv);
+            float wf0, wf1, wf2, wf3, xf0, xf1, xf2, xf3;
+            unpack_bf16_u2(w2[0], wf0, wf1, wf2, wf3);
+            unpack_bf16_u2(x2[0], xf0, xf1, xf2, xf3);
+            acc = fmaf(wf0, xf0, fmaf(wf1, xf1, fmaf(wf2, xf2, fmaf(wf3, xf3, acc))));
+            unpack_bf16_u2(w2[1], wf0, wf1, wf2, wf3);
+            unpack_bf16_u2(x2[1], xf0, xf1, xf2, xf3);
+            acc = fmaf(wf0, xf0, fmaf(wf1, xf1, fmaf(wf2, xf2, fmaf(wf3, xf3, acc))));
+        }
+        acc = warp_reduce_sum(acc);
+    }
+    if (lane == 0) {
+        out_ids[m * 104 + cidx] = row;
+        out_vals[m * 104 + cidx] = acc;
+    }
+}
+
+// Deduplicate the 104 rescored candidates and select exact top-20 (descending) + argmax_out[m].
+// Grid: M, Block: 128.
+__global__ void bf16_lmhead_select_topk20_from_104_kernel(
+    const int32_t* __restrict__ in_ids,   // [M, 104]
+    const float* __restrict__ in_vals,    // [M, 104]
+    int32_t* __restrict__ sample_ids,     // [M, 20]
+    float* __restrict__ sample_vals,      // [M, 20]
+    int32_t* __restrict__ argmax_out,     // [M]
+    int M
+) {
+    int m = blockIdx.x;
+    int tid = threadIdx.x;
+    if (m >= M) return;
+
+    __shared__ int32_t s_id[104];
+    __shared__ float s_val[104];
+    if (tid < 104) {
+        s_id[tid] = in_ids[m * 104 + tid];
+        s_val[tid] = in_vals[m * 104 + tid];
+    }
+    __syncthreads();
+
+    // Deduplicate control tokens (64..103) that already appeared in top-64 (0..63)
+    if (tid >= 64 && tid < 104) {
+        int32_t my_id = s_id[tid];
+        for (int j = 0; j < 64; ++j) {
+            if (s_id[j] == my_id) {
+                s_val[tid] = -1e30f;
+                break;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Select top-20 in descending order (single warp / thread 0 over 104 shared elems = ~1 us)
+    if (tid == 0) {
+        for (int k = 0; k < 20; ++k) {
+            int best_j = k;
+            float best_v = s_val[k];
+            int32_t best_id = s_id[k];
+            for (int j = k + 1; j < 104; ++j) {
+                float v = s_val[j];
+                int32_t id = s_id[j];
+                if (v > best_v || (v == best_v && id < best_id)) {
+                    best_v = v;
+                    best_id = id;
+                    best_j = j;
+                }
+            }
+            if (best_j != k) {
+                s_val[best_j] = s_val[k];
+                s_id[best_j] = s_id[k];
+                s_val[k] = best_v;
+                s_id[k] = best_id;
+            }
+            sample_ids[m * 20 + k] = best_id;
+            sample_vals[m * 20 + k] = best_v;
+        }
+        argmax_out[m] = s_id[0];
+    }
+}
+
+void launch_q2_bf16_lmhead_topk20_k3072_mma(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, int32_t* sample_ids_out, float* sample_vals_out, int32_t* argmax_out,
+    int M, int N
+) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
+    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
+    // Scratch layout (fits in <312 KiB for M <= 32):
+    // [0..32768):        cand_ids[M, 1024]
+    // [32768..65536):    cand_vals[M, 1024]
+    // [65536..67584):    top64_ids[M, 64]
+    // [67584..69632):    top64_vals[M, 64]
+    // [69632..69664):    q2_65th[M]
+    // [70000..73328):    out104_ids[M, 104]
+    // [73328..76656):    out104_vals[M, 104]
+    float* cand_vals     = reinterpret_cast<float*>(cand_ids_scratch + 32768);
+    int32_t* top64_ids   = cand_ids_scratch + 65536;
+    float* top64_vals    = reinterpret_cast<float*>(cand_ids_scratch + 67584);
+    float* q2_65th       = reinterpret_cast<float*>(cand_ids_scratch + 69632);
+    int32_t* out104_ids  = cand_ids_scratch + 70000;
+    float* out104_vals   = reinterpret_cast<float*>(cand_ids_scratch + 73328);
+
+    if (M <= 4) {
+#define LAUNCH_Q2_RT_NOY_SAMP(MV, ROWS) \
+        q2_lmhead_screen_k3072_rt_kernel<MV, ROWS, false><<<512, 256, (MV) * 32 * 48 * (int)sizeof(__nv_bfloat162), g_stream>>>( \
+            x, W_q2, sc, nullptr, cand_ids_scratch, N, cand_vals)
+        switch (M) {
+            case 1: LAUNCH_Q2_RT_NOY_SAMP(1, 2); break;
+            case 2: LAUNCH_Q2_RT_NOY_SAMP(2, 4); break;
+            case 3: LAUNCH_Q2_RT_NOY_SAMP(3, 4); break;
+            case 4: LAUNCH_Q2_RT_NOY_SAMP(4, 4); break;
+            default: break;
+        }
+#undef LAUNCH_Q2_RT_NOY_SAMP
+    } else if (M <= 16) {
+        q2_lmhead_screen_k3072_mma_kernel<1, false><<<512, 256, 0, g_stream>>>(x, W_q2, sc, nullptr, cand_ids_scratch, M, N, cand_vals);
+    } else {
+        q2_lmhead_screen_k3072_mma_kernel<2, false><<<512, 256, 0, g_stream>>>(x, W_q2, sc, nullptr, cand_ids_scratch, M, N, cand_vals);
+    }
+    q2_lmhead_select_top64_kernel<<<M, 512, 0, g_stream>>>(
+        cand_ids_scratch, cand_vals, top64_ids, top64_vals, q2_65th, M
+    );
+    dim3 g104(13, M);
+    bf16_lmhead_rescore_top104_k3072_kernel<<<g104, 256, 0, g_stream>>>(
+        x, wb, top64_ids, out104_ids, out104_vals, M, N
+    );
+    bf16_lmhead_select_topk20_from_104_kernel<<<M, 128, 0, g_stream>>>(
+        out104_ids, out104_vals, sample_ids_out, sample_vals_out, argmax_out, M
+    );
+}
+
 void launch_quantize_bf16_to_nvfp4_group16(const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_fp8, float* dst_row_scale, int N, int K) {
     quantize_bf16_to_nvfp4_group16_kernel<<<N, 256, 0, g_stream>>>(
         (const __nv_bfloat16*)src_bf16, dst_fp4, dst_scale_fp8, dst_row_scale, N, K

@@ -903,6 +903,11 @@ extern "C" {
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, argmax_out: *mut i32, m: i32, n: i32,
     );
+    pub fn launch_q2_bf16_lmhead_topk20_k3072_mma(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, sample_ids_out: *mut i32, sample_vals_out: *mut f32, argmax_out: *mut i32,
+        m: i32, n: i32,
+    );
     pub fn launch_nemo_add_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, n: i64);
     pub fn launch_nemo_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64);
     pub fn launch_nemo_kv_write_bf16(src: *const c_void, cache: *mut c_void, t: i32, d: i32, seq_start: i32);
@@ -1631,6 +1636,45 @@ impl CublasHandle {
         }
         self.linear_weight_nt(m, w, a, c, false, scratch_bf16)?;
         Ok(None)
+    }
+
+    /// Fast sampled LM-head: Q2 screen -> top-64 + 40 control tokens BF16 rescore -> exact top-20 + argmax.
+    /// Zero [M, vocab] FP32 logits traffic! Returns Ok(true) if top-20 was populated directly,
+    /// or Ok(false) if it fell back to full logits + argmax.
+    pub fn linear_lmhead_topk20_nt(
+        &self, m: i32, w: &LinearWeight,
+        a: *const c_void, sample_ids_out: *mut i32, sample_vals_out: *mut f32,
+        argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
+    ) -> Result<bool> {
+        if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } = w {
+            if *k == 3072 && (1..=32).contains(&m) && scratch_bf16.len_bytes() >= 320 * 1024 {
+                unsafe {
+                    launch_q2_bf16_lmhead_topk20_k3072_mma(
+                        a,
+                        q2_data.as_u8_ptr(),
+                        q2_scale.as_ptr(),
+                        bf16_data.as_ptr(),
+                        scratch_bf16.as_mut_i32_ptr(),
+                        sample_ids_out,
+                        sample_vals_out,
+                        argmax_out,
+                        m,
+                        *n,
+                    );
+                }
+                return Ok(true);
+            }
+        }
+        let n = match w {
+            LinearWeight::Nvfp4(nw) => nw.n,
+            LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => fw.n,
+            LinearWeight::Bf16 { n, .. } | LinearWeight::Q2Bf16 { n, .. } => *n,
+        };
+        self.linear_weight_nt(m, w, a, logits_fallback, true, scratch_bf16)?;
+        unsafe {
+            launch_argmax_batched_f32(logits_fallback as *const f32, argmax_out, m, n);
+        }
+        Ok(false)
     }
 
     /// Greedy-only LM-head + argmax: skips writing & reading `[M, vocab]` FP32 logits (saves ~50 MB DRAM at M=24!).
