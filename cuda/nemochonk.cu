@@ -139,9 +139,11 @@ __device__ __forceinline__ float nemo_sigmoidf(float x) {
 }
 
 __device__ __forceinline__ float nemo_clamped_relu2(float x, float scale, float inv_scale) {
-    float c = scale * tanhf(x * inv_scale);
-    float r = c > 0.0f ? c : 0.0f;
-    return r * r;
+    if (x <= 0.0f) return 0.0f;
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * inv_scale));
+    float c = scale * t;
+    return c * c;
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {

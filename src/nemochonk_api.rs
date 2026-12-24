@@ -1677,26 +1677,51 @@ fn run_scheduler_loop(
             3..=4 => env_mtp_k.min(k_b4_cap),
             _ => env_mtp_k.min(k_b8_cap),
         };
-        // Adaptive MTP-2..7 for B=1: with graphed step_t=3..8 and top-64 Q2 LM-head rescore,
-        // dynamically scale draft depth K in {2, 3, 5, 7} driven by k-invariant Bernoulli trial EMA
+        // Adaptive MTP depth driven by k-invariant Bernoulli trial EMA:
         // p_hat = E[accepted] / E[accepted + (accepted < k)] == p.
-        // Skips K=4 (step_t=5) because step_t=4 (21.88 ms) beats step_t=5 (25.07 ms) until p >= 0.80,
-        // where K=5 (step_t=6, 26.12 ms) already dominates K=4.
-        if adaptive_mtp3 && b_cnt == 1 && env_mtp_k == 2 {
-            let p_hat = slots[active_idxs[0]]
-                .req
-                .as_ref()
-                .map(|r| r.mtp_acc_num / r.mtp_acc_den.max(1e-6))
-                .unwrap_or(0.65);
-            target_k = if p_hat >= 0.85 {
-                7
-            } else if p_hat >= 0.80 {
-                5
-            } else if p_hat >= 0.55 {
-                3
-            } else {
-                2
-            };
+        // - B=1: scale K in {2, 3, 5, 7} (skips K=4 where step_t=5 loses to step_t=4 or step_t=6).
+        // - B=2..8: scale K in {1, 2, 3} based on mean batch p_hat (capped by max_step_for_b - 1),
+        //   increasing K to 3 on high-acceptance code/JSON bursts and dropping to K=1 on low-acceptance prose.
+        if adaptive_mtp3 && env_mtp_k == 2 {
+            if b_cnt == 1 {
+                let p_hat = slots[active_idxs[0]]
+                    .req
+                    .as_ref()
+                    .map(|r| r.mtp_acc_num / r.mtp_acc_den.max(1e-6))
+                    .unwrap_or(0.65);
+                target_k = if p_hat >= 0.85 {
+                    7
+                } else if p_hat >= 0.80 {
+                    5
+                } else if p_hat >= 0.55 {
+                    3
+                } else {
+                    2
+                };
+            } else if b_cnt <= 8 {
+                let mut sum_p = 0.0f32;
+                for &si in &active_idxs {
+                    let p_i = slots[si]
+                        .req
+                        .as_ref()
+                        .map(|r| r.mtp_acc_num / r.mtp_acc_den.max(1e-6))
+                        .unwrap_or(0.65);
+                    sum_p += p_i;
+                }
+                let mean_p = sum_p / (b_cnt as f32);
+                let batch_cap = match b_cnt {
+                    2 => 3usize,
+                    3..=4 => k_b4_cap.max(3),
+                    _ => k_b8_cap.max(3),
+                };
+                target_k = if mean_p >= 0.72 {
+                    3.min(batch_cap)
+                } else if mean_p < 0.35 {
+                    1
+                } else {
+                    2.min(batch_cap)
+                };
+            }
         }
         let min_rem_tokens = active_idxs
             .iter()
@@ -1729,8 +1754,11 @@ fn run_scheduler_loop(
             .collect();
 
         // Zero-GPU-cost CPU Suffix Automaton front-end drafter (code/JSON/tool/multi-turn edits):
-        // proposes up to 15 exact continuation tokens (step_t=16) in <0.05 ms and falls back to native MTP.
-        let suffix_drafts: Option<Vec<Vec<i32>>> = if use_suffix
+        // - If ALL active slots have a strong suffix match (>= 3 tokens), skip MTP drafting completely.
+        // - If only a SUBSET of slots have suffix matches (>= max_k_for_b) during batched decode (B>1),
+        //   mix per-slot Suffix drafts with MTP drafts for the remaining slots instead of aborting!
+        let mut per_slot_suffix: Vec<Option<Vec<i32>>> = vec![None; b_cnt];
+        let suffix_all_drafts: Option<Vec<Vec<i32>>> = if use_suffix
             && active_idxs.iter().all(|&i| {
                 let s = &slots[i];
                 let r = s.req.as_ref().unwrap();
@@ -1742,10 +1770,9 @@ fn run_scheduler_loop(
             let max_k_cap = max_step_for_b.saturating_sub(1);
             if max_k_cap >= 2 {
                 let min_match = 4;
-                let mut per_slot: Vec<Vec<i32>> = Vec::with_capacity(b_cnt);
                 let mut all_ok = true;
                 let mut common_k = max_k_cap;
-                for &si in &active_idxs {
+                for (b, &si) in active_idxs.iter().enumerate() {
                     let s = &slots[si];
                     let r = s.req.as_ref().unwrap();
                     let slot_cap = max_k_cap
@@ -1753,7 +1780,7 @@ fn run_scheduler_loop(
                         .min(r.max_new.saturating_sub(r.gen_count));
                     if slot_cap < 2 {
                         all_ok = false;
-                        break;
+                        continue;
                     }
                     if let Some((_mlen, d)) = r.sam.draft(min_match, slot_cap) {
                         let worth_it = if b_cnt == 1 {
@@ -1763,21 +1790,25 @@ fn run_scheduler_loop(
                         };
                         if worth_it {
                             common_k = common_k.min(d.len());
-                            per_slot.push(d);
+                            per_slot_suffix[b] = Some(d);
                         } else {
+                            if d.len() >= max_k_for_b && max_k_for_b >= 2 {
+                                per_slot_suffix[b] = Some(d);
+                            }
                             all_ok = false;
-                            break;
                         }
                     } else {
                         all_ok = false;
-                        break;
                     }
                 }
                 if all_ok && common_k >= 1 {
-                    for d in &mut per_slot {
+                    let mut out = Vec::with_capacity(b_cnt);
+                    for d_opt in &mut per_slot_suffix {
+                        let mut d = d_opt.take().unwrap();
                         d.truncate(common_k);
+                        out.push(d);
                     }
-                    Some(per_slot)
+                    Some(out)
                 } else {
                     None
                 }
@@ -1788,44 +1819,83 @@ fn run_scheduler_loop(
             None
         };
 
-        let spec_round: Option<(Vec<Vec<i32>>, bool)> = if let Some(sd) = suffix_drafts {
-            Some((sd, false))
+        let spec_round: Option<(Vec<Vec<i32>>, Vec<bool>)> = if let Some(sd) = suffix_all_drafts {
+            Some((sd, vec![false; b_cnt]))
         } else if can_mtp {
             let k = max_k_for_b;
-            // Load each active slot's last_hidden into ws.mtp_h[0..B]
-            for (b, &si) in active_idxs.iter().enumerate() {
-                unsafe {
-                    let dst = ws.mtp_h.as_mut_u8_ptr().add(b * d_bytes) as *mut std::ffi::c_void;
-                    let _ = slots[si].last_hidden.copy_to_raw_device(dst, d_bytes);
+            let mut slot_used_mtp = vec![true; b_cnt];
+            let mut mtp_b_indices: Vec<usize> = Vec::with_capacity(b_cnt);
+            for b in 0..b_cnt {
+                if let Some(ref sd) = per_slot_suffix[b] {
+                    if sd.len() >= k {
+                        slot_used_mtp[b] = false;
+                        continue;
+                    }
                 }
+                mtp_b_indices.push(b);
             }
 
-            // Collect mutable refs to active caches safely via raw ptrs (distinct indices)
-            let drafts_res = {
-                let mut cache_refs: Vec<&mut NemoSessionCache> = Vec::with_capacity(b_cnt);
-                for &si in &active_idxs {
-                    let ptr = &mut slots[si].cache as *mut NemoSessionCache;
-                    cache_refs.push(unsafe { &mut *ptr });
+            if mtp_b_indices.is_empty() {
+                let mut out = Vec::with_capacity(b_cnt);
+                for b in 0..b_cnt {
+                    let mut d = per_slot_suffix[b].take().unwrap();
+                    d.truncate(k);
+                    out.push(d);
                 }
-                model.draft_mtp_batched(&cublas, &mut cache_refs, &ws, &start_toks, k)
-            };
-
-            match drafts_res {
-                Ok(d) => Some((d, true)),
-                Err(e) => {
-                    for &si in &active_idxs {
-                        if let Some(r) = slots[si].req.take() {
-                            let _ = r.tx.send(NemoEvent::Error(e.to_string()));
-                        }
+                Some((out, slot_used_mtp))
+            } else {
+                // Load ONLY MTP-drafted slots' last_hidden into ws.mtp_h[0..mtp_b]
+                let mut mtp_start_toks: Vec<i32> = Vec::with_capacity(mtp_b_indices.len());
+                for (mb, &b) in mtp_b_indices.iter().enumerate() {
+                    let si = active_idxs[b];
+                    mtp_start_toks.push(start_toks[b]);
+                    unsafe {
+                        let dst = ws.mtp_h.as_mut_u8_ptr().add(mb * d_bytes) as *mut std::ffi::c_void;
+                        let _ = slots[si].last_hidden.copy_to_raw_device(dst, d_bytes);
                     }
-                    continue;
+                }
+
+                // Collect mutable refs to MTP-drafted caches safely via raw ptrs (distinct indices)
+                let drafts_res = {
+                    let mut cache_refs: Vec<&mut NemoSessionCache> = Vec::with_capacity(mtp_b_indices.len());
+                    for &b in &mtp_b_indices {
+                        let si = active_idxs[b];
+                        let ptr = &mut slots[si].cache as *mut NemoSessionCache;
+                        cache_refs.push(unsafe { &mut *ptr });
+                    }
+                    model.draft_mtp_batched(&cublas, &mut cache_refs, &ws, &mtp_start_toks, k)
+                };
+
+                match drafts_res {
+                    Ok(mtp_d) => {
+                        let mut combined: Vec<Vec<i32>> = vec![Vec::new(); b_cnt];
+                        for (mb, &b) in mtp_b_indices.iter().enumerate() {
+                            combined[b] = mtp_d[mb].clone();
+                        }
+                        for b in 0..b_cnt {
+                            if !slot_used_mtp[b] {
+                                let mut d = per_slot_suffix[b].take().unwrap();
+                                d.truncate(k);
+                                combined[b] = d;
+                            }
+                        }
+                        Some((combined, slot_used_mtp))
+                    }
+                    Err(e) => {
+                        for &si in &active_idxs {
+                            if let Some(r) = slots[si].req.take() {
+                                let _ = r.tx.send(NemoEvent::Error(e.to_string()));
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
         } else {
             None
         };
 
-        if let Some((drafts, used_mtp)) = spec_round {
+        if let Some((drafts, slot_used_mtp)) = spec_round {
             let k = drafts[0].len();
             let step_t = 1 + k;
 
@@ -1881,7 +1951,8 @@ fn run_scheduler_loop(
                 }
                 total_emitted += 1 + accepted;
                 total_drafted += k;
-                if used_mtp && k > 0 {
+                let used_mtp_b = slot_used_mtp[b];
+                if used_mtp_b && k > 0 {
                     if let Some(r) = slots[si].req.as_mut() {
                         let trials = (accepted + usize::from(accepted < k)) as f32;
                         r.mtp_acc_num = 0.80 * r.mtp_acc_num + 0.20 * (accepted as f32);
@@ -1890,7 +1961,7 @@ fn run_scheduler_loop(
                 }
 
                 // Keep MTP KV synchronized when suffix drafting bypassed draft_mtp_batched
-                if used_mtp {
+                if used_mtp_b {
                     slots[si].cache.mtp_seq_len += 1 + accepted;
                 } else if use_mtp_cfg && slots[si].cache.mtp_seq_len + 1 == saved_seqs[b] {
                     let mut committed = Vec::with_capacity(1 + accepted);
