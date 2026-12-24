@@ -1617,6 +1617,55 @@ __device__ __forceinline__ uint4 muse_ldcs_u4(const uint4* p) {
     return v;
 }
 
+// Dedicated M=1 W4A16 GEMV directly on MMA-repacked Wm/Sm (N/8 blocks x 128 threads, 128 B SMEM,
+// 0 extra VRAM, saturates all 48 SMs even for N=768 routed_down_proj and N=3072 projections!).
+template <bool OUT_F32>
+__global__ void __launch_bounds__(128, 8) muse_nvfp4_gemv_m1_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint4* __restrict__ Wm, const uint2* __restrict__ Sm, const float* __restrict__ row_scale,
+    void* __restrict__ C, int N, int K
+) {
+    __shared__ float red[4][8];
+    const int b = blockIdx.x >> 2;
+    const int j = blockIdx.x & 3;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, c = lane & 3;
+    const int n_chunks = K / 128;
+    const __nv_bfloat162* A0 = reinterpret_cast<const __nv_bfloat162*>(A);
+    float acc = 0.0f;
+
+    for (int ch = warp; ch < n_chunks; ch += 4) {
+        const int64_t tile = ((int64_t)b * n_chunks + ch) * 4 + j;
+        uint4 w = muse_ldcs_u4(Wm + tile * 32 + lane);
+        uint2 s = __ldg(Sm + tile * 8 + g);
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kw = (ch * 128 + ks * 16) / 2 + c;
+            float2 x0 = __bfloat1622float2(__ldg(A0 + kw));
+            float2 x1 = __bfloat1622float2(__ldg(A0 + kw + 4));
+            uint32_t word = (ks < 2) ? w.x : (ks < 4) ? w.y : (ks < 6) ? w.z : w.w;
+            uint32_t sh = (ks & 1) * 16;
+            uint32_t sword = (ks < 4) ? s.x : s.y;
+            float sc = muse_fp8_to_f32((uint8_t)(sword >> ((ks & 3) * 8)));
+            float2 f0 = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)((word >> sh) & 0xFFu), __NV_E2M1)));
+            float2 f1 = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)((word >> (sh + 8)) & 0xFFu), __NV_E2M1)));
+            acc = fmaf(sc, fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x1.x, f1.y * x1.y))), acc);
+        }
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    if (c == 0) red[warp][g] = acc;
+    __syncthreads();
+    if (threadIdx.x < 8) {
+        int r = threadIdx.x;
+        float v = red[0][r] + red[1][r] + red[2][r] + red[3][r];
+        int n = b * 32 + j * 8 + r;
+        v *= __ldg(&row_scale[n]);
+        if constexpr (OUT_F32) ((float*)C)[n] = v;
+        else ((__nv_bfloat16*)C)[n] = __float2bfloat16(v);
+    }
+}
+
 // Grid: N/32 blocks x 256 threads (8 warps split K). C[M, N] (+ ldc) = A[M, K] W^T * row_scale.
 // Specialized for M <= 8 (halves SMEM 17.4 -> 9.2 KiB, skips A1 loads & half epilogue) + optional fused softcap.
 template <bool OUT_F32, bool M_LE_8, bool DO_SOFTCAP>
@@ -2471,7 +2520,10 @@ void launch_muse_nvfp4_mma_gemm(const void* A, int M, int lda, const uint8_t* Wm
                                 void* C, int ldc, int N, int K, int out_f32) {
     cudaStream_t st = tortoise_get_stream();
     if (out_f32) {
-        if (M <= 8) {
+        if (M == 1) {
+            muse_nvfp4_gemv_m1_kernel<true><<<N / 8, 128, 0, st>>>(
+                (const __nv_bfloat16*)A, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, N, K);
+        } else if (M <= 8) {
             muse_nvfp4_mma_gemm_kernel<true, true, false><<<N / 32, 256, 0, st>>>(
                 (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
         } else if (M <= 16) {
@@ -2485,7 +2537,10 @@ void launch_muse_nvfp4_mma_gemm(const void* A, int M, int lda, const uint8_t* Wm
                 (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
         }
     } else {
-        if (M <= 8) {
+        if (M == 1) {
+            muse_nvfp4_gemv_m1_kernel<false><<<N / 8, 128, 0, st>>>(
+                (const __nv_bfloat16*)A, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, N, K);
+        } else if (M <= 8) {
             muse_nvfp4_mma_gemm_kernel<false, true, false><<<N / 32, 256, 0, st>>>(
                 (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
         } else if (M <= 16) {

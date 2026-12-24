@@ -47,7 +47,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **Start time** | **~10–15 s** | **~67–78 s** | **~87 s** | **~24–31 s** |
 | **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **74.1** code · **64.9** prose · **82.8** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
 | **Multi-agent** | **176.6** C4 · **231.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **172.7** C4 · **225.2** C8 tok/s *(10 tiered slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
-| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **4,199 tok/s** *(8K; **3,462 tok/s** @ 262K; 0.01 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
+| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **4,945 tok/s** *(8K; **3,462 tok/s** @ 262K; 0.01 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
 | **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~69 GiB** base *(~107 GiB w/ 4×1M + 6×256K)* | **~37 GiB** base *(~53 GiB w/ 8×131K)* |
 | **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **10/12** RigMark · `0.9986` NLL (`20/20`) · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
@@ -254,7 +254,7 @@ Environment variables are also supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `H
 - **Run & Configure:** [`docs/RUNNING.md`](docs/RUNNING.md)
 - **Performance & Benchmarks:** [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) · [`benchmarks/ti_curve_cached_32k_1k_256.md`](benchmarks/ti_curve_cached_32k_1k_256.md) · [`benchmarks/ti_curve_cold_1k_256.md`](benchmarks/ti_curve_cold_1k_256.md)
 - **Example game:** [`examples/games/`](examples/games/) — *Midnight Manor*, a browser mystery where four AI suspects answer in parallel sessions (`python3 examples/games/serve.py`, then open `http://127.0.0.1:8765/manor/`)
-- **Engineering & Optimization Guide:** [`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md)
+- **Engineering & Optimization Guide:** [`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md) · [`docs/NEMOCHONK_OPTIMIZATION_LOG.md`](docs/NEMOCHONK_OPTIMIZATION_LOG.md)
 - **Releases & Support:** [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · [GitHub Issues](https://github.com/einfachllm/tortoise/issues) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`AGENTS.md`](AGENTS.md)
 
 ## License

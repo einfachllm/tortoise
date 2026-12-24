@@ -11,9 +11,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::cuda::{
-    cublaslt_gemm_mxfp8_nt, launch_argmax_batched_f32, launch_argmax_f32, launch_embed_lookup_bf16,
+    cublaslt_gemm_fp8_nt, cublaslt_gemm_mxfp8_nt, launch_argmax_batched_f32, launch_argmax_f32,
+    launch_embed_lookup_bf16,
     launch_nemo_add_rmsnorm_bf16, launch_nemo_bf16_to_f32,
-    launch_nemo_causal_conv1d_silu, launch_nemo_clamped_relu2, launch_nemo_concat_2x_bf16,
+    launch_nemo_causal_conv1d_silu, launch_nemo_clamped_relu2,
+    launch_nemo_clamped_relu2_to_mxfp8_swizzle, launch_nemo_concat_2x_bf16,
     launch_nemo_dequant_mxfp4_to_bf16, launch_nemo_dsa_indexer_reduce_f32,
     launch_nemo_dsa_indexer_scores, launch_nemo_dsa_indexer_scores_batched,
     launch_nemo_dsa_indexer_scores_batched_fp8, launch_nemo_dsa_indexer_scores_fp8,
@@ -37,13 +39,14 @@ use crate::cuda::{
     launch_nemo_mxfp4_moe_w2_accum, launch_nemo_mxfp4_moe_w2_col_sparse_k4096,
     launch_nemo_mxfp4_moe_w2_col_unique_sparse_k4096, launch_nemo_mxfp4_moe_w2_unique_k4096,
     launch_nemo_mxfp4_to_mxfp8_swizzle, launch_nemo_restore_gdp_hist, launch_nemo_rmsnorm_gated,
+    launch_nemo_rmsnorm_gated_to_mxfp8_swizzle, launch_nemo_scaled_clamped_relu2_to_fp8_rowwise,
     launch_nemo_scatter_add_weighted_f32, launch_nemo_scatter_rows_bf16,
     launch_nemo_sigmoid_bias_topk, launch_nemo_split_qkvz_bf16,
     launch_nemo_split_qkvz_conv1d_prefill_scaled,
     launch_nemo_split_qkvz_conv1d_silu_batched,
     launch_nemo_transpose_mxfp4_experts_inplace,
     launch_nemo_wide_init_from_emb,
-    launch_nemo_wide_read_rmsnorm, launch_nemo_wide_read_rmsnorm_copy, launch_nemo_wide_write,
+    launch_nemo_wide_read_rmsnorm, launch_nemo_wide_write,
     launch_nemo_wide_write_read_rmsnorm,
     launch_quantize_bf16_to_mxfp8_swizzle, launch_rmsnorm_plain_bf16, CublasHandle, CudaGraphExec,
     DeviceBuf,
@@ -935,7 +938,6 @@ pub struct NemoWorkspace {
     pub d_token_ids: DeviceBuf,      // [max_t] i32
     pub emb: DeviceBuf,              // [max_t, dim] BF16
     pub streams: DeviceBuf,          // [max_t, 3, dim] BF16
-    pub streams_pre_attn: DeviceBuf, // [max_t, 3, dim] BF16 (for shortcut_moe_pos1)
     pub normed: DeviceBuf,           // [max_t, dim] BF16
     pub normed_shortcut: DeviceBuf,  // [max_t, dim] BF16
     pub sub_out: DeviceBuf,          // [max_t, dim] BF16
@@ -996,7 +998,7 @@ pub struct NemoWorkspace {
     pub batch_seq_starts: DeviceBuf, // [8] i32
     pub batch_use_topk: DeviceBuf,   // [8] i32
     // CUDA Graph caches (keyed by shape; 1 warm-up pass then captured replay)
-    pub decode_graphs: RefCell<HashMap<(usize, usize, bool, bool, bool), Option<CudaGraphExec>>>,
+    pub decode_graphs: RefCell<HashMap<(usize, usize, bool, bool, bool, bool), Option<CudaGraphExec>>>,
     pub mtp_graphs: RefCell<HashMap<(usize, bool, bool), Option<CudaGraphExec>>>,
 }
 
@@ -1020,7 +1022,6 @@ impl NemoWorkspace {
             d_token_ids: DeviceBuf::alloc(max_t * 4)?,
             emb: DeviceBuf::alloc(max_t * d * 2)?,
             streams: DeviceBuf::alloc(max_t * s * d * 2)?,
-            streams_pre_attn: DeviceBuf::alloc(max_t * s * d * 2)?,
             normed: DeviceBuf::alloc(max_t * d * 2)?,
             normed_shortcut: DeviceBuf::alloc(max_t * d * 2)?,
             sub_out: DeviceBuf::alloc(max_t * d * 2)?,
@@ -1109,6 +1110,160 @@ impl NemoChonkModel {
             NemoLayerWeights::DenseFfn(f) => (f.conn.read_logit.as_ptr(), f.norm.as_ptr()),
             NemoLayerWeights::Moe(m) => (m.conn.read_logit.as_ptr(), m.norm.as_ptr()),
         }
+    }
+
+    #[inline]
+    fn layer_shortcut_read_norm(&self, idx: usize) -> Option<(*const std::ffi::c_void, *const std::ffi::c_void)> {
+        match self.weights.layers.get(idx) {
+            Some(NemoLayerWeights::Moe(m)) => Some((m.shortcut_read_logit.as_ptr(), m.shortcut_pre_norm.as_ptr())),
+            _ => None,
+        }
+    }
+
+    fn fused_gdp_wo(
+        &self, cublas: &CublasHandle, g: &NemoGdpLayerWeights, ws: &NemoWorkspace,
+        ti: i32, h_gdp: i32, dv: i32, per_head_onorm: i32, eps: f32,
+    ) -> Result<()> {
+        static USE_MXFP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_mxfp8 = *USE_MXFP8.get_or_init(|| std::env::var("TORTOISE_MXFP8_PREFILL").as_deref() != Ok("0"));
+        if use_mxfp8 && ti >= 32 && dv == 64 {
+            let fp8_w = match &g.wo {
+                LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => Some(fw),
+                _ => None,
+            };
+            if let Some(fw) = fp8_w {
+                if let (Some(ref mx_w), Some(ref mx_s)) = (&fw.mx_data, &fw.mx_scale) {
+                    let k = (h_gdp * dv) as usize;
+                    let act_fp8_bytes = ((ti as usize) * k + 255) & !255;
+                    let num_k_tiles = ((k / 32) + 3) / 4;
+                    let act_sc_bytes = (((ti as usize) + 127) / 128) * num_k_tiles * 512;
+                    if act_fp8_bytes + ((act_sc_bytes + 255) & !255) <= ws.dequant_scratch.len_bytes() {
+                        let base = ws.dequant_scratch.as_mut_u8_ptr();
+                        let act_fp8 = base;
+                        let act_sc = unsafe { base.add(act_fp8_bytes) };
+                        unsafe {
+                            launch_nemo_rmsnorm_gated_to_mxfp8_swizzle(
+                                ws.gdp_o.as_ptr(), ws.gdp_z.as_ptr(), g.o_norm.as_ptr(),
+                                act_fp8, act_sc, ti, h_gdp, per_head_onorm, eps,
+                            );
+                        }
+                        let err = unsafe {
+                            cublaslt_gemm_mxfp8_nt(
+                                ti, fw.n, fw.k, act_fp8, act_sc,
+                                mx_w.as_u8_ptr(), mx_s.as_u8_ptr(),
+                                ws.sub_out.as_mut_ptr(), 0,
+                            )
+                        };
+                        if err == 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            launch_nemo_rmsnorm_gated(
+                ws.gdp_o.as_ptr(), ws.gdp_z.as_ptr(), g.o_norm.as_ptr(),
+                ws.gdp_o_normed.as_mut_ptr(), ti, h_gdp, dv, per_head_onorm, eps,
+            );
+        }
+        cublas.linear_weight_nt(ti, &g.wo, ws.gdp_o_normed.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)
+    }
+
+    fn fused_dense_ffn(
+        &self, cublas: &CublasHandle, f: &NemoDenseFfnWeights, ws: &NemoWorkspace,
+        ti: i32, d: i32, hid: i32, clamp_scale: f32,
+    ) -> Result<()> {
+        let t = ti as usize;
+        if ti >= 16 {
+            let w2_fp8 = match &f.w2 {
+                LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => Some(fw),
+                _ => None,
+            };
+            if let Some(fw2) = w2_fp8 {
+                let off1_end = ((t * (d as usize) + 255) & !255) + ((t * 4 + 255) & !255);
+                let act2_fp8_bytes = (t * (hid as usize) + 255) & !255;
+                let act2_sc_bytes = (t * 4 + 255) & !255;
+                if off1_end + act2_fp8_bytes + act2_sc_bytes <= ws.dequant_scratch.len_bytes()
+                    && (fw2.k & 15) == 0 && (fw2.n & 15) == 0
+                {
+                    let scales = cublas.linear_weight_nt_maybe_noscale(
+                        ti, &f.w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), &ws.dequant_scratch,
+                    )?;
+                    let (rs_ptr, cs_ptr, rs_stride) = scales.unwrap_or((std::ptr::null(), std::ptr::null(), 1));
+                    let base = ws.dequant_scratch.as_mut_u8_ptr();
+                    let act2_fp8 = unsafe { base.add(off1_end) };
+                    let act2_sc = unsafe { base.add(off1_end + act2_fp8_bytes) as *mut f32 };
+                    unsafe {
+                        launch_nemo_scaled_clamped_relu2_to_fp8_rowwise(
+                            ws.ffn_mid.as_ptr(), rs_ptr, cs_ptr, rs_stride,
+                            act2_fp8, act2_sc, ti, hid, clamp_scale,
+                        );
+                    }
+                    let err = unsafe {
+                        cublaslt_gemm_fp8_nt(
+                            ti, fw2.n, fw2.k, act2_fp8, act2_sc,
+                            fw2.data.as_u8_ptr(), fw2.scale.as_f32_ptr(),
+                            ws.sub_out.as_mut_ptr(), 0,
+                        )
+                    };
+                    if err == 0 {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        cublas.linear_weight_nt(ti, &f.w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        unsafe {
+            launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t as i64) * (hid as i64), clamp_scale);
+        }
+        cublas.linear_weight_nt(ti, &f.w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)
+    }
+
+    fn fused_shared_w2(
+        &self, cublas: &CublasHandle, w2: &LinearWeight, ws: &NemoWorkspace,
+        ti: i32, e_hid: i32, clamp_scale: f32,
+    ) -> Result<()> {
+        static USE_MXFP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_mxfp8 = *USE_MXFP8.get_or_init(|| std::env::var("TORTOISE_MXFP8_PREFILL").as_deref() != Ok("0"));
+        if use_mxfp8 && ti >= 32 {
+            let fp8_w = match w2 {
+                LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => Some(fw),
+                _ => None,
+            };
+            if let Some(fw) = fp8_w {
+                if let (Some(ref mx_w), Some(ref mx_s)) = (&fw.mx_data, &fw.mx_scale) {
+                    let k = e_hid as usize;
+                    let act_fp8_bytes = ((ti as usize) * k + 255) & !255;
+                    let num_k_tiles = ((k / 32) + 3) / 4;
+                    let act_sc_bytes = (((ti as usize) + 127) / 128) * num_k_tiles * 512;
+                    if act_fp8_bytes + ((act_sc_bytes + 255) & !255) <= ws.dequant_scratch.len_bytes() {
+                        let base = ws.dequant_scratch.as_mut_u8_ptr();
+                        let act_fp8 = base;
+                        let act_sc = unsafe { base.add(act_fp8_bytes) };
+                        unsafe {
+                            launch_nemo_clamped_relu2_to_mxfp8_swizzle(
+                                ws.ffn_mid.as_ptr(), act_fp8, act_sc, ti, e_hid, clamp_scale,
+                            );
+                        }
+                        let err = unsafe {
+                            cublaslt_gemm_mxfp8_nt(
+                                ti, fw.n, fw.k, act_fp8, act_sc,
+                                mx_w.as_u8_ptr(), mx_s.as_u8_ptr(),
+                                ws.sub_out.as_mut_ptr(), 0,
+                            )
+                        };
+                        if err == 0 {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (ti as i64) * (e_hid as i64), clamp_scale);
+        }
+        cublas.linear_weight_nt(ti, w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)
     }
 
     #[inline]
@@ -1211,15 +1366,19 @@ impl NemoChonkModel {
         // use fused wide_write_read_rmsnorm (eliminating 71 full ws.streams reads + 71 launches!).
         {
             let (r0, n0) = self.layer_read_norm(0);
-            let cp0 = if self.layer_kinds.get(1).copied() == Some(NemoLayerKind::Moe) && cfg.moe.shortcut_moe_pos1 {
-                ws.streams_pre_attn.as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            };
             unsafe {
-                launch_nemo_wide_read_rmsnorm_copy(
-                    ws.streams.as_ptr(), r0, n0, ws.normed.as_mut_ptr(), cp0, ti, s, d, eps,
+                launch_nemo_wide_read_rmsnorm(
+                    ws.streams.as_ptr(), r0, n0, ws.normed.as_mut_ptr(), ti, s, d, eps,
                 );
+            }
+            if cfg.moe.shortcut_moe_pos1 {
+                if let Some((sr, sn)) = self.layer_shortcut_read_norm(1) {
+                    unsafe {
+                        launch_nemo_wide_read_rmsnorm(
+                            ws.streams.as_ptr(), sr, sn, ws.normed_shortcut.as_mut_ptr(), ti, s, d, eps,
+                        );
+                    }
+                }
             }
         }
 
@@ -1326,17 +1485,13 @@ impl NemoChonkModel {
                                 ti, h_gdp, nh, dk, dv,
                             );
                         }
-                        launch_nemo_rmsnorm_gated(
-                            ws.gdp_o.as_ptr(), ws.gdp_z.as_ptr(), g.o_norm.as_ptr(),
-                            ws.gdp_o_normed.as_mut_ptr(), ti, h_gdp, dv, per_head_onorm, eps,
-                        );
                     }
                     let lt_wo = if let Some(tr) = lt_rec {
                         let _ = crate::cuda::sync();
                         t_gdp_rec += tr.elapsed().as_secs_f64() * 1000.0;
                         Some(std::time::Instant::now())
                     } else { None };
-                    cublas.linear_weight_nt(ti, &g.wo, ws.gdp_o_normed.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.fused_gdp_wo(cublas, g, ws, ti, h_gdp, dv, per_head_onorm, eps)?;
                     if let Some(tw) = lt_wo {
                         let _ = crate::cuda::sync();
                         t_gdp_lin += tw.elapsed().as_secs_f64() * 1000.0;
@@ -1578,11 +1733,7 @@ impl NemoChonkModel {
 
                 NemoLayerWeights::DenseFfn(f) => {
                     let hid = cfg.hidden_dim as i32;
-                    cublas.linear_weight_nt(ti, &f.w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    unsafe {
-                        launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t as i64) * (hid as i64), clamp_scale);
-                    }
-                    cublas.linear_weight_nt(ti, &f.w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.fused_dense_ffn(cublas, f, ws, ti, d, hid, clamp_scale)?;
                     if let Some(t0) = lt0 {
                         let _ = crate::cuda::sync();
                         t_dense += t0.elapsed().as_secs_f64() * 1000.0;
@@ -1597,30 +1748,25 @@ impl NemoChonkModel {
 
                     // Shared expert reads post-attention streams (ws.normed already computed by fused wide_write_read_rmsnorm)
                     cublas.linear_weight_nt(ti, &m.shared_w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    unsafe {
-                        launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t as i64) * (e_hid as i64), clamp_scale);
-                    }
-                    cublas.linear_weight_nt(ti, &m.shared_w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.fused_shared_w2(cublas, &m.shared_w2, ws, ti, e_hid, clamp_scale)?;
                     let lt_routed = if let Some(t0) = lt0 {
                         let _ = crate::cuda::sync();
                         t_moe_shared += t0.elapsed().as_secs_f64() * 1000.0;
                         Some(std::time::Instant::now())
                     } else { None };
 
-                    // Routed latent MoE reads pre-attention shortcut streams (when shortcut_moe_pos1)
-                    let routed_src_streams = if cfg.moe.shortcut_moe_pos1 {
-                        ws.streams_pre_attn.as_ptr()
-                    } else {
-                        ws.streams.as_ptr()
-                    };
-                    unsafe {
-                        launch_nemo_wide_read_rmsnorm(
-                            routed_src_streams,
-                            m.shortcut_read_logit.as_ptr(),
-                            m.shortcut_pre_norm.as_ptr(),
-                            ws.normed_shortcut.as_mut_ptr(),
-                            ti, s, d, eps,
-                        );
+                    // Routed latent MoE: when shortcut_moe_pos1, ws.normed_shortcut was already computed
+                    // directly from registers in the preceding fused wide_write_read_rmsnorm!
+                    if !cfg.moe.shortcut_moe_pos1 {
+                        unsafe {
+                            launch_nemo_wide_read_rmsnorm(
+                                ws.streams.as_ptr(),
+                                m.shortcut_read_logit.as_ptr(),
+                                m.shortcut_pre_norm.as_ptr(),
+                                ws.normed_shortcut.as_mut_ptr(),
+                                ti, s, d, eps,
+                            );
+                        }
                     }
                     // Router logits [T, 512] F32
                     cublas.linear_bf16_nt(ti, e, d, ws.normed_shortcut.as_ptr(), m.gate.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
@@ -1645,13 +1791,22 @@ impl NemoChonkModel {
                     cublas.linear_weight_nt(ti, &m.routed_down_proj, ws.normed_shortcut.as_ptr(), ws.moe_latent_in.as_mut_ptr(), false, &ws.dequant_scratch)?;
                     let mut normed_done = false;
                     if t >= 24 && lat == 768 {
-                        let mxf8f4_needed = t * (topk as usize) * (e_hid as usize + (e_hid as usize) / 32)
-                            + t * ((lat as usize) * 4 + (lat as usize) + (lat as usize) / 32)
-                            + 4096;
+                        let bm_est = if t <= 1024 { 32 } else if t <= 4096 { 128 } else { 256 };
+                        let max_tiles_est = ((e as usize) + (t * (topk as usize)) / bm_est).min(t * (topk as usize)).max(1);
+                        let sz_tiles_est = (max_tiles_est * 4 + 255) & !255;
+                        let mxf8f4_needed = ((t * (topk as usize) * (e_hid as usize) + 255) & !255)
+                            + ((t * (topk as usize) * ((e_hid as usize) / 32) + 255) & !255)
+                            + ((t * (lat as usize) + 255) & !255)
+                            + ((t * ((lat as usize) / 32) + 255) & !255)
+                            + 2 * sz_tiles_est
+                            + 256;
+                        let use_f32_slot = t <= 4096
+                            && t * (topk as usize) * (lat as usize) * 4 <= ws.ffn_mid.len_bytes();
                         let use_mxf8f4 = e == 512
                             && e_hid == 4096
-                            && t >= 128
+                            && t >= 80
                             && mxf8f4_needed <= ws.dequant_scratch.len_bytes()
+                            && t * (topk as usize) * (lat as usize) * 2 <= ws.ffn_mid.len_bytes()
                             && std::env::var("NEMO_MOE_MXF8F4").as_deref() != Ok("0");
                         let direct_grouped = !use_mxf8f4 && t <= NEMO_MOE_DIRECT_PREFILL_MAX_T && e == 512 && e_hid == 4096;
                         if use_mxf8f4 {
@@ -1678,6 +1833,7 @@ impl NemoChonkModel {
                                     m.experts_w2.scale_ue8m0.as_u8_ptr(),
                                     m.routed_norm.as_ptr(),
                                     ws.moe_latent_norm.as_mut_ptr(),
+                                    ws.ffn_mid.as_mut_ptr(),
                                     ws.dequant_scratch.as_mut_ptr(),
                                     ti,
                                     e,
@@ -1685,6 +1841,7 @@ impl NemoChonkModel {
                                     clamp_scale,
                                     eps,
                                     if self.weights.w2_is_col { 1 } else { 0 },
+                                    if use_f32_slot { 1 } else { 0 },
                                 );
                             }
                             normed_done = true;
@@ -2021,17 +2178,19 @@ impl NemoChonkModel {
             let extra_ptr = if has_extra_out { ws.extra_out.as_ptr() } else { std::ptr::null() };
             if layer_i + 1 < self.weights.layers.len() {
                 let (next_r, next_n) = self.layer_read_norm(layer_i + 1);
-                let next_cp = if self.layer_kinds.get(layer_i + 2).copied() == Some(NemoLayerKind::Moe)
-                    && cfg.moe.shortcut_moe_pos1
-                {
-                    ws.streams_pre_attn.as_mut_ptr()
+                let (sc_r, sc_n, sc_out) = if cfg.moe.shortcut_moe_pos1 {
+                    if let Some((sr, sn)) = self.layer_shortcut_read_norm(layer_i + 2) {
+                        (sr, sn, ws.normed_shortcut.as_mut_ptr())
+                    } else {
+                        (std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
+                    }
                 } else {
-                    std::ptr::null_mut()
+                    (std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
                 };
                 unsafe {
                     launch_nemo_wide_write_read_rmsnorm(
                         ws.streams.as_mut_ptr(), ws.sub_out.as_ptr(), extra_ptr,
-                        wl, rl, next_r, next_n, ws.normed.as_mut_ptr(), next_cp,
+                        wl, rl, next_r, next_n, ws.normed.as_mut_ptr(), sc_r, sc_n, sc_out,
                         ti, s, d, max_forget, eps,
                     );
                 }
@@ -2158,15 +2317,19 @@ impl NemoChonkModel {
 
         {
             let (r0, n0) = self.layer_read_norm(0);
-            let cp0 = if self.layer_kinds.get(1).copied() == Some(NemoLayerKind::Moe) && cfg.moe.shortcut_moe_pos1 {
-                ws.streams_pre_attn.as_mut_ptr()
-            } else {
-                std::ptr::null_mut()
-            };
             unsafe {
-                launch_nemo_wide_read_rmsnorm_copy(
-                    ws.streams.as_ptr(), r0, n0, ws.normed.as_mut_ptr(), cp0, ti, s, d, eps,
+                launch_nemo_wide_read_rmsnorm(
+                    ws.streams.as_ptr(), r0, n0, ws.normed.as_mut_ptr(), ti, s, d, eps,
                 );
+            }
+            if cfg.moe.shortcut_moe_pos1 {
+                if let Some((sr, sn)) = self.layer_shortcut_read_norm(1) {
+                    unsafe {
+                        launch_nemo_wide_read_rmsnorm(
+                            ws.streams.as_ptr(), sr, sn, ws.normed_shortcut.as_mut_ptr(), ti, s, d, eps,
+                        );
+                    }
+                }
             }
         }
 
@@ -2250,13 +2413,7 @@ impl NemoChonkModel {
                             }
                         }
                     }
-                    unsafe {
-                        launch_nemo_rmsnorm_gated(
-                            ws.gdp_o.as_ptr(), ws.gdp_z.as_ptr(), g.o_norm.as_ptr(),
-                            ws.gdp_o_normed.as_mut_ptr(), ti, h_gdp, dv, per_head_onorm, eps,
-                        );
-                    }
-                    cublas.linear_weight_nt(ti, &g.wo, ws.gdp_o_normed.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.fused_gdp_wo(cublas, g, ws, ti, h_gdp, dv, per_head_onorm, eps)?;
                     gdp_idx += 1;
                 }
 
@@ -2460,11 +2617,7 @@ impl NemoChonkModel {
 
                 NemoLayerWeights::DenseFfn(f) => {
                     let hid = cfg.hidden_dim as i32;
-                    cublas.linear_weight_nt(ti, &f.w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    unsafe {
-                        launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t_tot as i64) * (hid as i64), clamp_scale);
-                    }
-                    cublas.linear_weight_nt(ti, &f.w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.fused_dense_ffn(cublas, f, ws, ti, d, hid, clamp_scale)?;
                 }
 
                 NemoLayerWeights::Moe(m) => {
@@ -2474,17 +2627,15 @@ impl NemoChonkModel {
                     let e_hid = cfg.moe.expert_hidden_dim as i32;
 
                     cublas.linear_weight_nt(ti, &m.shared_w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    unsafe {
-                        launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t_tot as i64) * (e_hid as i64), clamp_scale);
-                    }
-                    cublas.linear_weight_nt(ti, &m.shared_w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    self.fused_shared_w2(cublas, &m.shared_w2, ws, ti, e_hid, clamp_scale)?;
 
-                    let routed_src_streams = if cfg.moe.shortcut_moe_pos1 { ws.streams_pre_attn.as_ptr() } else { ws.streams.as_ptr() };
-                    unsafe {
-                        launch_nemo_wide_read_rmsnorm(
-                            routed_src_streams, m.shortcut_read_logit.as_ptr(), m.shortcut_pre_norm.as_ptr(),
-                            ws.normed_shortcut.as_mut_ptr(), ti, s, d, eps,
-                        );
+                    if !cfg.moe.shortcut_moe_pos1 {
+                        unsafe {
+                            launch_nemo_wide_read_rmsnorm(
+                                ws.streams.as_ptr(), m.shortcut_read_logit.as_ptr(), m.shortcut_pre_norm.as_ptr(),
+                                ws.normed_shortcut.as_mut_ptr(), ti, s, d, eps,
+                            );
+                        }
                     }
                     cublas.linear_bf16_nt(ti, e, d, ws.normed_shortcut.as_ptr(), m.gate.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
                     let bias_f32_ptr = if m.router_biases.len_bytes() == (e as usize) * 4 {
@@ -2501,14 +2652,23 @@ impl NemoChonkModel {
                         );
                     }
                     cublas.linear_weight_nt(ti, &m.routed_down_proj, ws.normed_shortcut.as_ptr(), ws.moe_latent_in.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    let mxf8f4_needed = t_tot * (topk as usize) * (e_hid as usize + (e_hid as usize) / 32)
-                        + t_tot * ((lat as usize) * 4 + (lat as usize) + (lat as usize) / 32)
-                        + 4096;
+                    let bm_est = if t_tot <= 1024 { 32 } else if t_tot <= 4096 { 128 } else { 256 };
+                    let max_tiles_est = ((e as usize) + (t_tot * (topk as usize)) / bm_est).min(t_tot * (topk as usize)).max(1);
+                    let sz_tiles_est = (max_tiles_est * 4 + 255) & !255;
+                    let mxf8f4_needed = ((t_tot * (topk as usize) * (e_hid as usize) + 255) & !255)
+                        + ((t_tot * (topk as usize) * ((e_hid as usize) / 32) + 255) & !255)
+                        + ((t_tot * (lat as usize) + 255) & !255)
+                        + ((t_tot * ((lat as usize) / 32) + 255) & !255)
+                        + 2 * sz_tiles_est
+                        + 256;
+                    let use_f32_slot = t_tot <= 4096
+                        && t_tot * (topk as usize) * (lat as usize) * 4 <= ws.ffn_mid.len_bytes();
                     let use_mxf8f4 = e == 512
                         && lat == 768
                         && e_hid == 4096
-                        && t_tot >= 128
+                        && t_tot >= 80
                         && mxf8f4_needed <= ws.dequant_scratch.len_bytes()
+                        && t_tot * (topk as usize) * (lat as usize) * 2 <= ws.ffn_mid.len_bytes()
                         && std::env::var("NEMO_MOE_MXF8F4").as_deref() != Ok("0");
                     if use_mxf8f4 {
                         unsafe {
@@ -2524,8 +2684,10 @@ impl NemoChonkModel {
                                 ws.moe_expert_counts.as_i32_ptr(), ws.moe_expert_offsets.as_i32_ptr(),
                                 m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
                                 m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
-                                m.routed_norm.as_ptr(), ws.moe_latent_norm.as_mut_ptr(), ws.dequant_scratch.as_mut_ptr(),
+                                m.routed_norm.as_ptr(), ws.moe_latent_norm.as_mut_ptr(),
+                                ws.ffn_mid.as_mut_ptr(), ws.dequant_scratch.as_mut_ptr(),
                                 ti, e, topk, clamp_scale, eps, if self.weights.w2_is_col { 1 } else { 0 },
+                                if use_f32_slot { 1 } else { 0 },
                             );
                         }
                     } else {
@@ -2570,17 +2732,19 @@ impl NemoChonkModel {
             let extra_ptr = if has_extra_out { ws.extra_out.as_ptr() } else { std::ptr::null() };
             if layer_i + 1 < self.weights.layers.len() {
                 let (next_r, next_n) = self.layer_read_norm(layer_i + 1);
-                let next_cp = if self.layer_kinds.get(layer_i + 2).copied() == Some(NemoLayerKind::Moe)
-                    && cfg.moe.shortcut_moe_pos1
-                {
-                    ws.streams_pre_attn.as_mut_ptr()
+                let (sc_r, sc_n, sc_out) = if cfg.moe.shortcut_moe_pos1 {
+                    if let Some((sr, sn)) = self.layer_shortcut_read_norm(layer_i + 2) {
+                        (sr, sn, ws.normed_shortcut.as_mut_ptr())
+                    } else {
+                        (std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
+                    }
                 } else {
-                    std::ptr::null_mut()
+                    (std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
                 };
                 unsafe {
                     launch_nemo_wide_write_read_rmsnorm(
                         ws.streams.as_mut_ptr(), ws.sub_out.as_ptr(), extra_ptr,
-                        wl, rl, next_r, next_n, ws.normed.as_mut_ptr(), next_cp,
+                        wl, rl, next_r, next_n, ws.normed.as_mut_ptr(), sc_r, sc_n, sc_out,
                         ti, s, d, max_forget, eps,
                     );
                 }
@@ -2662,6 +2826,19 @@ impl NemoChonkModel {
         step_t: usize,
         flat_tokens: &[i32],
         save_gdp_hist: bool,
+    ) -> Result<Vec<i32>> {
+        self.forward_batched_slots_ex(cublas, caches, ws, step_t, flat_tokens, save_gdp_hist, true)
+    }
+
+    pub fn forward_batched_slots_ex(
+        &self,
+        cublas: &CublasHandle,
+        caches: &mut [&mut NemoSessionCache],
+        ws: &NemoWorkspace,
+        step_t: usize,
+        flat_tokens: &[i32],
+        save_gdp_hist: bool,
+        greedy_only: bool,
     ) -> Result<Vec<i32>> {
         let b_cnt = caches.len();
         let t_tot = b_cnt * step_t;
@@ -2787,15 +2964,19 @@ impl NemoChonkModel {
             // use fused wide_write_read_rmsnorm (eliminating 72 ws.streams reads + 72 launches per step!).
             {
                 let (r0, n0) = self.layer_read_norm(0);
-                let cp0 = if self.layer_kinds.get(1).copied() == Some(NemoLayerKind::Moe) && cfg.moe.shortcut_moe_pos1 {
-                    ws.streams_pre_attn.as_mut_ptr()
-                } else {
-                    std::ptr::null_mut()
-                };
                 unsafe {
-                    launch_nemo_wide_read_rmsnorm_copy(
-                        ws.streams.as_ptr(), r0, n0, ws.normed.as_mut_ptr(), cp0, ti, s, d, eps,
+                    launch_nemo_wide_read_rmsnorm(
+                        ws.streams.as_ptr(), r0, n0, ws.normed.as_mut_ptr(), ti, s, d, eps,
                     );
+                }
+                if cfg.moe.shortcut_moe_pos1 {
+                    if let Some((sr, sn)) = self.layer_shortcut_read_norm(1) {
+                        unsafe {
+                            launch_nemo_wide_read_rmsnorm(
+                                ws.streams.as_ptr(), sr, sn, ws.normed_shortcut.as_mut_ptr(), ti, s, d, eps,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -3018,12 +3199,13 @@ impl NemoChonkModel {
                         }
                         cublas.linear_weight_nt(ti, &m.shared_w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
 
-                        let routed_src_streams = if cfg.moe.shortcut_moe_pos1 { ws.streams_pre_attn.as_ptr() } else { ws.streams.as_ptr() };
-                        unsafe {
-                            launch_nemo_wide_read_rmsnorm(
-                                routed_src_streams, m.shortcut_read_logit.as_ptr(), m.shortcut_pre_norm.as_ptr(),
-                                ws.normed_shortcut.as_mut_ptr(), ti, s, d, eps,
-                            );
+                        if !cfg.moe.shortcut_moe_pos1 {
+                            unsafe {
+                                launch_nemo_wide_read_rmsnorm(
+                                    ws.streams.as_ptr(), m.shortcut_read_logit.as_ptr(), m.shortcut_pre_norm.as_ptr(),
+                                    ws.normed_shortcut.as_mut_ptr(), ti, s, d, eps,
+                                );
+                            }
                         }
                         cublas.linear_bf16_nt(ti, e, d, ws.normed_shortcut.as_ptr(), m.gate.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
                         let bias_f32_ptr = if m.router_biases.len_bytes() == (e as usize) * 4 {
@@ -3133,17 +3315,19 @@ impl NemoChonkModel {
                 let extra_ptr = if has_extra_out { ws.extra_out.as_ptr() } else { std::ptr::null() };
                 if layer_i + 1 < self.weights.layers.len() {
                     let (next_r, next_n) = self.layer_read_norm(layer_i + 1);
-                    let next_cp = if self.layer_kinds.get(layer_i + 2).copied() == Some(NemoLayerKind::Moe)
-                        && cfg.moe.shortcut_moe_pos1
-                    {
-                        ws.streams_pre_attn.as_mut_ptr()
+                    let (sc_r, sc_n, sc_out) = if cfg.moe.shortcut_moe_pos1 {
+                        if let Some((sr, sn)) = self.layer_shortcut_read_norm(layer_i + 2) {
+                            (sr, sn, ws.normed_shortcut.as_mut_ptr())
+                        } else {
+                            (std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
+                        }
                     } else {
-                        std::ptr::null_mut()
+                        (std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
                     };
                     unsafe {
                         launch_nemo_wide_write_read_rmsnorm(
                             ws.streams.as_mut_ptr(), ws.sub_out.as_ptr(), extra_ptr,
-                            wl, rl, next_r, next_n, ws.normed.as_mut_ptr(), next_cp,
+                            wl, rl, next_r, next_n, ws.normed.as_mut_ptr(), sc_r, sc_n, sc_out,
                             ti, s, d, max_forget, eps,
                         );
                     }
@@ -3153,7 +3337,7 @@ impl NemoChonkModel {
                             ws.streams.as_mut_ptr(), ws.sub_out.as_ptr(), extra_ptr,
                             wl, rl,
                             self.weights.wide_residual_readout.as_ptr(), self.weights.norm.as_ptr(),
-                            ws.verify_hidden.as_mut_ptr(), std::ptr::null_mut(),
+                            ws.verify_hidden.as_mut_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut(),
                             ti, s, d, max_forget, eps,
                         );
                     }
@@ -3163,21 +3347,32 @@ impl NemoChonkModel {
 
             // 3. Batched Q2/BF16 LM-head + batched argmax (verify_hidden already computed by final fused wide_write_read_rmsnorm!)
             let lt_lm = p_sync(profile);
-            cublas.linear_weight_nt(
-                ti,
-                &self.weights.output,
-                ws.verify_hidden.as_ptr(),
-                ws.logits.as_mut_ptr(),
-                true,
-                &ws.dequant_scratch,
-            )?;
-            unsafe {
-                launch_argmax_batched_f32(
-                    ws.logits.as_f32_ptr(),
-                    ws.argmax_out.as_mut_i32_ptr(),
+            if greedy_only {
+                cublas.linear_lmhead_argmax_nt(
                     ti,
-                    cfg.vocab_size as i32,
-                );
+                    &self.weights.output,
+                    ws.verify_hidden.as_ptr(),
+                    ws.argmax_out.as_mut_i32_ptr(),
+                    ws.logits.as_mut_ptr(),
+                    &ws.dequant_scratch,
+                )?;
+            } else {
+                cublas.linear_weight_nt(
+                    ti,
+                    &self.weights.output,
+                    ws.verify_hidden.as_ptr(),
+                    ws.logits.as_mut_ptr(),
+                    true,
+                    &ws.dequant_scratch,
+                )?;
+                unsafe {
+                    launch_argmax_batched_f32(
+                        ws.logits.as_f32_ptr(),
+                        ws.argmax_out.as_mut_i32_ptr(),
+                        ti,
+                        cfg.vocab_size as i32,
+                    );
+                }
             }
             if let Some(tl) = lt_lm {
                 let _ = crate::cuda::sync();
@@ -3196,7 +3391,7 @@ impl NemoChonkModel {
             && step_t <= 4
             && std::env::var("NEMO_NO_GRAPH").as_deref() != Ok("1");
         if use_graph {
-            let key = (b_cnt, step_t, save_gdp_hist, kv_fp8, any_topk);
+            let key = (b_cnt, step_t, save_gdp_hist, kv_fp8, any_topk, greedy_only);
             let mut graphs = ws.decode_graphs.borrow_mut();
             match graphs.get(&key) {
                 Some(Some(g)) => {
@@ -3475,10 +3670,14 @@ impl NemoChonkModel {
                     bi, d, eps,
                 );
             }
-            cublas.linear_weight_nt(bi, &self.weights.output, ws.normed.as_ptr(), ws.logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
-            unsafe {
-                launch_argmax_batched_f32(ws.logits.as_f32_ptr(), ws.argmax_out.as_mut_i32_ptr(), bi, cfg.vocab_size as i32);
-            }
+            cublas.linear_lmhead_argmax_nt(
+                bi,
+                &self.weights.output,
+                ws.normed.as_ptr(),
+                ws.argmax_out.as_mut_i32_ptr(),
+                ws.logits.as_mut_ptr(),
+                &ws.dequant_scratch,
+            )?;
             Ok(())
         };
 
@@ -4504,6 +4703,820 @@ mod tests {
             }
             eprintln!("BATCHED_DEC_FP8_CHECK mean_abs={:.5} max_rel={:.5} (n={})", sum_abs / cnt_v as f64, max_rel, cnt_v);
             assert!(max_rel < 0.15, "batched decode FP8 mismatch: max_rel={max_rel}");
+        }
+    }
+
+    #[test]
+    fn test_mxf8f4_moe_parity() {
+        use half::bf16;
+        let t = 366usize;
+        let e = 512usize;
+        let topk = 10usize;
+        let lat = 768usize;
+        let e_hid = 4096usize;
+        let clamp_scale = 16.0f32;
+        let eps = 1e-5f32;
+
+        let mut rng: u64 = 0xdead_beef_cafe_1234;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng
+        };
+
+        // Random x_latent [T, 768] BF16
+        let mut h_x = vec![bf16::ZERO; t * lat];
+        for v in &mut h_x {
+            let f = ((next_u64() >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+            *v = bf16::from_f32(f * 0.5);
+        }
+        // Skewed routing so some experts have cnt > 32 (exercises m0 > 0 tiles!)
+        let mut h_topk_ids = vec![0i32; t * topk];
+        let mut h_topk_w = vec![0.0f32; t * topk];
+        for tok in 0..t {
+            for k in 0..topk {
+                h_topk_ids[tok * topk + k] = k as i32;
+                h_topk_w[tok * topk + k] = 0.316;
+            }
+        }
+        // Random MXFP4 w1 [E, 4096, 384], w1_sc [E, 4096, 24], w2_col [E, 4096, 384], w2_sc [E, 128, 768]
+        let mut h_w1 = vec![0u8; e * e_hid * 384];
+        for (i, b) in h_w1.iter_mut().enumerate() { *b = (((i * 73) ^ (i >> 9) ^ (i >> 17)) & 0xFF) as u8; }
+        let mut h_w1_sc = vec![121u8; e * e_hid * 24];
+        for (i, b) in h_w1_sc.iter_mut().enumerate() { *b = (119 + ((i * 17 ^ (i >> 5)) & 7)) as u8; }
+        let mut h_w2 = vec![0u8; e * e_hid * 384];
+        for (i, b) in h_w2.iter_mut().enumerate() { *b = (((i * 131) ^ (i >> 10) ^ (i >> 18)) & 0xFF) as u8; }
+        let mut h_w2_sc = vec![121u8; e * 128 * lat];
+        for (i, b) in h_w2_sc.iter_mut().enumerate() { *b = (119 + ((i * 29 ^ (i >> 4)) & 7)) as u8; }
+        let h_norm: Vec<bf16> = (0..lat).map(|i| bf16::from_f32(0.5 + ((i * 13) % 17) as f32 * 0.1)).collect();
+
+        let d_x = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_x.as_ptr() as *const u8, h_x.len() * 2) }).unwrap();
+        let d_ids = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_topk_ids.as_ptr() as *const u8, h_topk_ids.len() * 4) }).unwrap();
+        let d_w = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_topk_w.as_ptr() as *const u8, h_topk_w.len() * 4) }).unwrap();
+        let d_w1 = DeviceBuf::from_bytes(&h_w1).unwrap();
+        let d_w1_sc = DeviceBuf::from_bytes(&h_w1_sc).unwrap();
+        let d_w2 = DeviceBuf::from_bytes(&h_w2).unwrap();
+        let d_w2_sc = DeviceBuf::from_bytes(&h_w2_sc).unwrap();
+        let d_norm = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_norm.as_ptr() as *const u8, h_norm.len() * 2) }).unwrap();
+
+        let d_counts = DeviceBuf::alloc(e * 4).unwrap();
+        let d_offsets = DeviceBuf::alloc((e + 1) * 4).unwrap();
+        let d_sorted = DeviceBuf::alloc(t * topk * 4).unwrap();
+        let d_mid = DeviceBuf::alloc(t * topk * e_hid * 2).unwrap();
+        let d_out_ref = DeviceBuf::alloc(t * lat * 2).unwrap();
+        let d_out_new = DeviceBuf::alloc(t * lat * 2).unwrap();
+        let nan_v = vec![f32::NAN; t * topk * lat];
+        let d_slot_out = DeviceBuf::from_bytes(unsafe {
+            std::slice::from_raw_parts(nan_v.as_ptr() as *const u8, nan_v.len() * 4)
+        }).unwrap();
+        let d_scratch = DeviceBuf::alloc(64 * 1024 * 1024).unwrap();
+
+        unsafe {
+            launch_nemo_moe_bucket_experts(
+                d_ids.as_i32_ptr(), d_counts.as_mut_i32_ptr(), d_offsets.as_mut_i32_ptr(),
+                d_sorted.as_mut_i32_ptr(), (t * topk) as i32, e as i32,
+            );
+            // Reference: direct_grouped W1 + W2_col_sparse
+            launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
+                d_x.as_ptr(), d_ids.as_i32_ptr(),
+                d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(), d_sorted.as_i32_ptr(),
+                d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                d_mid.as_mut_ptr(), t as i32, topk as i32, e_hid as i32, clamp_scale,
+            );
+            launch_nemo_mxfp4_moe_w2_col_sparse_k4096(
+                d_mid.as_ptr(), d_ids.as_i32_ptr(), d_w.as_f32_ptr(),
+                d_w2.as_u8_ptr(), d_w2_sc.as_u8_ptr(),
+                d_out_ref.as_mut_ptr(), d_scratch.as_mut_f32_ptr(),
+                t as i32, topk as i32, lat as i32, d_norm.as_ptr(), eps,
+            );
+            // New: mxf8f4 (FP32 slot_out)
+            launch_nemo_mxfp4_moe_prefill_mxf8f4(
+                d_x.as_ptr(), d_sorted.as_i32_ptr(), d_w.as_f32_ptr(),
+                d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(),
+                d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                d_w2.as_u8_ptr(), d_w2_sc.as_u8_ptr(),
+                d_norm.as_ptr(), d_out_new.as_mut_ptr(), d_slot_out.as_mut_ptr(),
+                d_scratch.as_mut_ptr(), t as i32, e as i32, topk as i32, clamp_scale, eps, 1, 1,
+            );
+        }
+        crate::cuda::sync().unwrap();
+
+        let mut ref_b = vec![0u16; t * lat];
+        let mut new_b = vec![0u16; t * lat];
+        d_out_ref.copy_to_host_slice(&mut ref_b).unwrap();
+        d_out_new.copy_to_host_slice(&mut new_b).unwrap();
+        let mut dot = 0.0f64;
+        let mut nr = 0.0f64;
+        let mut nn = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for i in 0..ref_b.len() {
+            let a = bf16::from_bits(ref_b[i]).to_f32();
+            let b = bf16::from_bits(new_b[i]).to_f32();
+            dot += (a as f64) * (b as f64);
+            nr += (a as f64) * (a as f64);
+            nn += (b as f64) * (b as f64);
+            let d = (a - b).abs();
+            if d > max_abs { max_abs = d; }
+        }
+        let cos = dot / (nr.sqrt() * nn.sqrt());
+        eprintln!("MXF8F4_VS_REF T={t} cos={cos:.6} max_abs={max_abs:.5}");
+        assert!(cos > 0.99, "mxf8f4 vs ref cos too low: {cos}");
+        let mut slot_f = vec![0.0f32; t * topk * lat];
+        d_slot_out.copy_to_host_slice(&mut slot_f).unwrap();
+        let nan_cnt = slot_f.iter().filter(|v| v.is_nan()).count();
+        assert_eq!(nan_cnt, 0, "slot_out has NaNs: {nan_cnt}");
+
+        // Also test FP16 slot_out path (use_f32_slot = 0) with exact 2-byte buffer size (guards against OOB)!
+        let d_slot_f16 = DeviceBuf::alloc(t * topk * lat * 2).unwrap();
+        let d_out_f16 = DeviceBuf::alloc(t * lat * 2).unwrap();
+        unsafe {
+            launch_nemo_mxfp4_moe_prefill_mxf8f4(
+                d_x.as_ptr(), d_sorted.as_i32_ptr(), d_w.as_f32_ptr(),
+                d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(),
+                d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                d_w2.as_u8_ptr(), d_w2_sc.as_u8_ptr(),
+                d_norm.as_ptr(), d_out_f16.as_mut_ptr(), d_slot_f16.as_mut_ptr(),
+                d_scratch.as_mut_ptr(), t as i32, e as i32, topk as i32, clamp_scale, eps, 1, 0,
+            );
+        }
+        crate::cuda::sync().unwrap();
+        let mut f16_b = vec![0u16; t * lat];
+        d_out_f16.copy_to_host_slice(&mut f16_b).unwrap();
+        let (mut f_dot, mut f_na, mut f_nb) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..new_b.len() {
+            let a = bf16::from_bits(new_b[i]).to_f32() as f64;
+            let b = bf16::from_bits(f16_b[i]).to_f32() as f64;
+            f_dot += a * b; f_na += a * a; f_nb += b * b;
+        }
+        let f16_cos = f_dot / (f_na.sqrt() * f_nb.sqrt());
+        eprintln!("MXF8F4_F16_SLOT_PARITY T={t} cos={f16_cos:.6}");
+        assert!(f16_cos > 0.9999, "FP16 slot_out vs FP32 slot_out cos too low: {f16_cos}");
+
+        // Compare mxf8f4(T=160) vs mxf8f4(T=366) on the EXACT SAME first 160 tokens!
+        // With FP32 slot_out, they MUST be 100% bit-for-bit identical!
+        let t_sub = 160usize;
+        let d_out_sub = DeviceBuf::alloc(t_sub * lat * 2).unwrap();
+        unsafe {
+            launch_nemo_moe_bucket_experts(
+                d_ids.as_i32_ptr(), d_counts.as_mut_i32_ptr(), d_offsets.as_mut_i32_ptr(),
+                d_sorted.as_mut_i32_ptr(), (t_sub * topk) as i32, e as i32,
+            );
+            launch_nemo_mxfp4_moe_prefill_mxf8f4(
+                d_x.as_ptr(), d_sorted.as_i32_ptr(), d_w.as_f32_ptr(),
+                d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(),
+                d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                d_w2.as_u8_ptr(), d_w2_sc.as_u8_ptr(),
+                d_norm.as_ptr(), d_out_sub.as_mut_ptr(), d_slot_out.as_mut_ptr(),
+                d_scratch.as_mut_ptr(), t_sub as i32, e as i32, topk as i32, clamp_scale, eps, 1, 1,
+            );
+        }
+        crate::cuda::sync().unwrap();
+        let mut sub_b = vec![0u16; t_sub * lat];
+        d_out_sub.copy_to_host_slice(&mut sub_b).unwrap();
+        let mut diff_cnt = 0usize;
+        for i in 0..sub_b.len() {
+            if sub_b[i] != new_b[i] {
+                if diff_cnt < 5 {
+                    eprintln!("  SUB_DIFF tok={} col={} sub={} full={}", i / lat, i % lat,
+                        bf16::from_bits(sub_b[i]).to_f32(), bf16::from_bits(new_b[i]).to_f32());
+                }
+                diff_cnt += 1;
+            }
+        }
+        eprintln!("EXACT_SUB_PARITY T=160 vs T=366: diff_cnt={diff_cnt}/{}", sub_b.len());
+        // Also verify BM=128 (256-thread W2_COL=1 loader) at T=1025 matches T=160 (128-thread) BIT-FOR-BIT!
+        let t_big = 1025usize;
+        let mut h_x_big = vec![bf16::ZERO; t_big * lat];
+        h_x_big[..t * lat].copy_from_slice(&h_x);
+        let mut h_ids_big = vec![0i32; t_big * topk];
+        h_ids_big[..t * topk].copy_from_slice(&h_topk_ids);
+        let mut h_w_big = vec![0.316f32; t_big * topk];
+        h_w_big[..t * topk].copy_from_slice(&h_topk_w);
+        let d_x_big = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_x_big.as_ptr() as *const u8, h_x_big.len() * 2) }).unwrap();
+        let d_ids_big = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_ids_big.as_ptr() as *const u8, h_ids_big.len() * 4) }).unwrap();
+        let d_w_big = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_w_big.as_ptr() as *const u8, h_w_big.len() * 4) }).unwrap();
+        let d_sorted_big = DeviceBuf::alloc(t_big * topk * 4).unwrap();
+        let d_slot_big = DeviceBuf::alloc(t_big * topk * lat * 4).unwrap();
+        let d_out_big = DeviceBuf::alloc(t_big * lat * 2).unwrap();
+        unsafe {
+            launch_nemo_moe_bucket_experts(
+                d_ids_big.as_i32_ptr(), d_counts.as_mut_i32_ptr(), d_offsets.as_mut_i32_ptr(),
+                d_sorted_big.as_mut_i32_ptr(), (t_big * topk) as i32, e as i32,
+            );
+            launch_nemo_mxfp4_moe_prefill_mxf8f4(
+                d_x_big.as_ptr(), d_sorted_big.as_i32_ptr(), d_w_big.as_f32_ptr(),
+                d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(),
+                d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                d_w2.as_u8_ptr(), d_w2_sc.as_u8_ptr(),
+                d_norm.as_ptr(), d_out_big.as_mut_ptr(), d_slot_big.as_mut_ptr(),
+                d_scratch.as_mut_ptr(), t_big as i32, e as i32, topk as i32, clamp_scale, eps, 1, 1,
+            );
+        }
+        crate::cuda::sync().unwrap();
+        let mut big_b = vec![0u16; t_sub * lat];
+        d_out_big.copy_to_host_slice(&mut big_b).unwrap();
+        let diff_big = sub_b.iter().zip(big_b.iter()).filter(|(a, b)| a != b).count();
+        eprintln!("EXACT_SUB_PARITY T=160 (BM=32/128t) vs T=1025 (BM=128/256t): diff_cnt={diff_big}/{}", sub_b.len());
+        // Also test realistic random 512-expert routing at T=500 (average cnt ~ 10/expert, many cnt < 16 & some cnt = 0!)
+        {
+            let tr = 500usize;
+            let mut hx = vec![bf16::ZERO; tr * lat];
+            for v in &mut hx {
+                let f = ((next_u64() >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                *v = bf16::from_f32(f * 0.5);
+            }
+            let mut hids = vec![0i32; tr * topk];
+            let mut hw = vec![0.0f32; tr * topk];
+            for tok in 0..tr {
+                for k in 0..topk {
+                    hids[tok * topk + k] = (((tok * 37 + k * 53 + (next_u64() as usize & 7)) % e)) as i32;
+                    hw[tok * topk + k] = 0.25 + 0.05 * (k as f32);
+                }
+            }
+            let dx = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(hx.as_ptr() as *const u8, hx.len() * 2) }).unwrap();
+            let dids = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(hids.as_ptr() as *const u8, hids.len() * 4) }).unwrap();
+            let dw = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(hw.as_ptr() as *const u8, hw.len() * 4) }).unwrap();
+            let dsorted = DeviceBuf::alloc(tr * topk * 4).unwrap();
+            let dmid = DeviceBuf::alloc(tr * topk * e_hid * 2).unwrap();
+            let dout_ref = DeviceBuf::alloc(tr * lat * 2).unwrap();
+            let dout_new = DeviceBuf::alloc(tr * lat * 2).unwrap();
+            let nan_v2 = vec![f32::NAN; tr * topk * lat];
+            let dslot = DeviceBuf::from_bytes(unsafe {
+                std::slice::from_raw_parts(nan_v2.as_ptr() as *const u8, nan_v2.len() * 4)
+            }).unwrap();
+            unsafe {
+                launch_nemo_moe_bucket_experts(
+                    dids.as_i32_ptr(), d_counts.as_mut_i32_ptr(), d_offsets.as_mut_i32_ptr(),
+                    dsorted.as_mut_i32_ptr(), (tr * topk) as i32, e as i32,
+                );
+                launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
+                    dx.as_ptr(), dids.as_i32_ptr(),
+                    d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(), dsorted.as_i32_ptr(),
+                    d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                    dmid.as_mut_ptr(), tr as i32, topk as i32, e_hid as i32, clamp_scale,
+                );
+                launch_nemo_mxfp4_moe_w2_col_sparse_k4096(
+                    dmid.as_ptr(), dids.as_i32_ptr(), dw.as_f32_ptr(),
+                    d_w2.as_u8_ptr(), d_w2_sc.as_u8_ptr(),
+                    dout_ref.as_mut_ptr(), d_scratch.as_mut_f32_ptr(),
+                    tr as i32, topk as i32, lat as i32, d_norm.as_ptr(), eps,
+                );
+                launch_nemo_mxfp4_moe_prefill_mxf8f4(
+                    dx.as_ptr(), dsorted.as_i32_ptr(), dw.as_f32_ptr(),
+                    d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(),
+                    d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                    d_w2.as_u8_ptr(), d_w2_sc.as_u8_ptr(),
+                    d_norm.as_ptr(), dout_new.as_mut_ptr(), dslot.as_mut_ptr(),
+                    d_scratch.as_mut_ptr(), tr as i32, e as i32, topk as i32, clamp_scale, eps, 1, 1,
+                );
+            }
+            crate::cuda::sync().unwrap();
+            let mut rb = vec![0u16; tr * lat];
+            let mut nb = vec![0u16; tr * lat];
+            dout_ref.copy_to_host_slice(&mut rb).unwrap();
+            dout_new.copy_to_host_slice(&mut nb).unwrap();
+            let (mut d, mut na, mut n_b) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..rb.len() {
+                let a = bf16::from_bits(rb[i]).to_f32() as f64;
+                let b = bf16::from_bits(nb[i]).to_f32() as f64;
+                d += a * b; na += a * a; n_b += b * b;
+            }
+            let rcos = d / (na.sqrt() * n_b.sqrt());
+            let mut sf = vec![0.0f32; tr * topk * lat];
+            dslot.copy_to_host_slice(&mut sf).unwrap();
+            let nans = sf.iter().filter(|v| v.is_nan()).count();
+            eprintln!("RANDOM_512E_PARITY T={tr} cos={rcos:.6} nans={nans}/{}", sf.len());
+            assert_eq!(nans, 0, "random 512E slot_out has NaNs!");
+            assert!(rcos > 0.99, "random 512E cos too low: {rcos}");
+        }
+        assert_eq!(diff_big, 0, "mxf8f4(T=160) != mxf8f4(T=1025) on same tokens!");
+        assert_eq!(diff_cnt, 0, "mxf8f4(T=160) != mxf8f4(T=366) on same tokens!");
+    }
+
+    #[test]
+    fn test_phase2_kernels_parity() {
+        use half::bf16;
+        let mut rng: u64 = 0x1234_5678_abcd_ef01;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+
+        // 1. Test P2: launch_nemo_gdp_prefill_wy vs launch_nemo_gdp_recurrent (T=64, H=24)
+        {
+            let t = 64usize;
+            let h = 24usize;
+            let q: Vec<bf16> = (0..t * h * 128).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            let k: Vec<bf16> = (0..t * h * 3 * 128).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            let v: Vec<bf16> = (0..t * h * 3 * 64).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            let g: Vec<f32> = (0..t * h).map(|_| -0.1 * (next_f32().abs())).collect();
+            let beta: Vec<f32> = (0..t * h * 3).map(|_| 0.1 + 0.3 * next_f32().abs()).collect();
+            let dq = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q.len() * 2) }).unwrap();
+            let dk = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(k.as_ptr() as *const u8, k.len() * 2) }).unwrap();
+            let dv = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }).unwrap();
+            let dg = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(g.as_ptr() as *const u8, g.len() * 4) }).unwrap();
+            let db = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(beta.as_ptr() as *const u8, beta.len() * 4) }).unwrap();
+            let st_ref = DeviceBuf::alloc(h * 128 * 64 * 4).unwrap();
+            let st_wy = DeviceBuf::alloc(h * 128 * 64 * 4).unwrap();
+            st_ref.zero().unwrap();
+            st_wy.zero().unwrap();
+            let out_ref = DeviceBuf::alloc(t * h * 64 * 2).unwrap();
+            let out_wy = DeviceBuf::alloc(t * h * 64 * 2).unwrap();
+            let scratch = DeviceBuf::alloc(64 * 1024 * 1024).unwrap();
+            unsafe {
+                launch_nemo_gdp_recurrent(
+                    dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), dg.as_f32_ptr(), db.as_f32_ptr(),
+                    st_ref.as_mut_f32_ptr(), std::ptr::null_mut(), out_ref.as_mut_ptr(),
+                    t as i32, h as i32, 3, 128, 64,
+                );
+                launch_nemo_gdp_prefill_wy(
+                    dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), dg.as_f32_ptr(), db.as_f32_ptr(),
+                    st_wy.as_mut_f32_ptr(), out_wy.as_mut_ptr(), scratch.as_mut_ptr(),
+                    t as i32, h as i32,
+                );
+            }
+            crate::cuda::sync().unwrap();
+            let mut hr = vec![0u16; t * h * 64];
+            let mut hw = vec![0u16; t * h * 64];
+            out_ref.copy_to_host_slice(&mut hr).unwrap();
+            out_wy.copy_to_host_slice(&mut hw).unwrap();
+            let mut max_d = 0.0f32;
+            let (mut dot, mut nr, mut nw) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..hr.len() {
+                let a = bf16::from_bits(hr[i]).to_f32();
+                let b = bf16::from_bits(hw[i]).to_f32();
+                dot += (a as f64) * (b as f64); nr += (a as f64) * (a as f64); nw += (b as f64) * (b as f64);
+                max_d = max_d.max((a - b).abs());
+            }
+            let cos = dot / (nr.sqrt() * nw.sqrt());
+            eprintln!("P2_GDP_WY_PARITY cos={cos:.6} max_abs={max_d:.5}");
+            assert!(cos > 0.999, "P2 GDP WY mismatch: cos={cos:.6} max_abs={max_d:.5}");
+        }
+
+        // 2. Test P4: nemo_dsa_mqa_attn_fp8_tc_kernel vs nemo_dsa_mqa_attn_bf16 (T=64, seq_start=0)
+        {
+            let t = 64usize;
+            let hq = 16usize;
+            let hd = 256usize;
+            let q: Vec<bf16> = (0..t * hq * hd).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            let k: Vec<bf16> = (0..t * hd).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            let v: Vec<bf16> = (0..t * hd).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            let dq = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, q.len() * 2) }).unwrap();
+            let dk = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(k.as_ptr() as *const u8, k.len() * 2) }).unwrap();
+            let dv = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }).unwrap();
+            let dk_fp8 = DeviceBuf::alloc(t * hd).unwrap();
+            let dv_fp8 = DeviceBuf::alloc(t * hd).unwrap();
+            let dk_sc = DeviceBuf::alloc(t * 4).unwrap();
+            let dv_sc = DeviceBuf::alloc(t * 4).unwrap();
+            let out_bf16 = DeviceBuf::alloc(t * hq * hd * 2).unwrap();
+            let out_fp8 = DeviceBuf::alloc(t * hq * hd * 2).unwrap();
+            let scale = (hd as f32).powf(-0.5);
+            unsafe {
+                launch_nemo_kv_write_fp8(dk.as_ptr(), dk_fp8.as_mut_u8_ptr(), dk_sc.as_mut_f32_ptr(), t as i32, hd as i32, 0);
+                launch_nemo_kv_write_fp8(dv.as_ptr(), dv_fp8.as_mut_u8_ptr(), dv_sc.as_mut_f32_ptr(), t as i32, hd as i32, 0);
+                launch_nemo_dsa_mqa_attn_bf16(
+                    dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), std::ptr::null(), out_bf16.as_mut_ptr(),
+                    t as i32, hq as i32, hd as i32, 0, 2048, scale, (hq * hd) as i32,
+                );
+                launch_nemo_dsa_mqa_attn_fp8(
+                    dq.as_ptr(), dk_fp8.as_u8_ptr(), dv_fp8.as_u8_ptr(),
+                    dk_sc.as_f32_ptr(), dv_sc.as_f32_ptr(),
+                    std::ptr::null(), out_fp8.as_mut_ptr(),
+                    t as i32, hq as i32, hd as i32, 0, 2048, scale, (hq * hd) as i32,
+                );
+            }
+            crate::cuda::sync().unwrap();
+            let mut hb = vec![0u16; t * hq * hd];
+            let mut hf = vec![0u16; t * hq * hd];
+            out_bf16.copy_to_host_slice(&mut hb).unwrap();
+            out_fp8.copy_to_host_slice(&mut hf).unwrap();
+            let mut max_d = 0.0f32;
+            let (mut dot, mut nb, mut nf) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..hb.len() {
+                let a = bf16::from_bits(hb[i]).to_f32();
+                let b = bf16::from_bits(hf[i]).to_f32();
+                dot += (a as f64) * (b as f64); nb += (a as f64) * (a as f64); nf += (b as f64) * (b as f64);
+                max_d = max_d.max((a - b).abs());
+            }
+            let cos = dot / (nb.sqrt() * nf.sqrt());
+            eprintln!("P4_DSA_ATTN_PARITY cos={cos:.6} max_abs={max_d:.5}");
+            assert!(cos > 0.995, "P4 DSA ATTN mismatch: cos={cos:.6} max_abs={max_d:.5}");
+        }
+
+        // 3. Test P3a: nemo_rmsnorm_gated_to_mxfp8_swizzle vs rmsnorm_gated + quantize_bf16_to_mxfp8_swizzle
+        {
+            let t = 95usize;
+            let h = 24usize;
+            let dv = 64usize;
+            let k = h * dv;
+            let o: Vec<bf16> = (0..t * k).map(|_| bf16::from_f32(next_f32())).collect();
+            let z: Vec<bf16> = (0..t * k).map(|_| bf16::from_f32(next_f32())).collect();
+            let w: Vec<bf16> = (0..k).map(|_| bf16::from_f32(0.5 + 0.5 * next_f32().abs())).collect();
+            let do_b = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(o.as_ptr() as *const u8, o.len() * 2) }).unwrap();
+            let dz_b = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(z.as_ptr() as *const u8, z.len() * 2) }).unwrap();
+            let dw_b = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) }).unwrap();
+            let mid = DeviceBuf::alloc(t * k * 2).unwrap();
+            let num_k_tiles = ((k / 32) + 3) / 4;
+            let sc_bytes = ((t + 127) / 128) * num_k_tiles * 512;
+            let fp8_ref = DeviceBuf::alloc(t * k).unwrap();
+            let sc_ref = DeviceBuf::alloc(sc_bytes).unwrap();
+            let fp8_new = DeviceBuf::alloc(t * k).unwrap();
+            let sc_new = DeviceBuf::alloc(sc_bytes).unwrap();
+            unsafe {
+                launch_nemo_rmsnorm_gated(do_b.as_ptr(), dz_b.as_ptr(), dw_b.as_ptr(), mid.as_mut_ptr(), t as i32, h as i32, dv as i32, 1, 1e-5);
+                launch_quantize_bf16_to_mxfp8_swizzle(mid.as_ptr(), fp8_ref.as_mut_u8_ptr(), sc_ref.as_mut_u8_ptr(), t as i32, k as i32);
+                launch_nemo_rmsnorm_gated_to_mxfp8_swizzle(do_b.as_ptr(), dz_b.as_ptr(), dw_b.as_ptr(), fp8_new.as_mut_u8_ptr(), sc_new.as_mut_u8_ptr(), t as i32, h as i32, 1, 1e-5);
+            }
+            crate::cuda::sync().unwrap();
+            let mut r1 = vec![0u8; t * k]; let mut n1 = vec![0u8; t * k];
+            let mut s1 = vec![0u8; sc_bytes]; let mut s2 = vec![0u8; sc_bytes];
+            fp8_ref.copy_to_host_slice(&mut r1).unwrap(); fp8_new.copy_to_host_slice(&mut n1).unwrap();
+            sc_ref.copy_to_host_slice(&mut s1).unwrap(); sc_new.copy_to_host_slice(&mut s2).unwrap();
+            let df = r1.iter().zip(n1.iter()).filter(|(a, b)| a != b).count();
+            let ds = s1.iter().zip(s2.iter()).filter(|(a, b)| a != b).count();
+            eprintln!("P3a_RMSNORM_GATED_MXFP8 fp8_diff={df}/{} sc_diff={ds}/{}", r1.len(), s1.len());
+            assert!(ds < 32 && df < r1.len() / 20, "P3a mismatch: fp8_diff={df} sc_diff={ds}");
+        }
+
+        // 4. Test P3b: nemo_scaled_clamped_relu2_to_fp8_rowwise vs reference
+        {
+            let t = 95usize;
+            let k = 12288usize;
+            let x: Vec<bf16> = (0..t * k).map(|_| bf16::from_f32(next_f32() * 100.0)).collect();
+            let rs: Vec<f32> = (0..t).map(|_| 0.01 + 0.01 * next_f32().abs()).collect();
+            let cs: Vec<f32> = (0..k).map(|_| 0.02 + 0.01 * next_f32().abs()).collect();
+            let dx = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 2) }).unwrap();
+            let drs = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(rs.as_ptr() as *const u8, rs.len() * 4) }).unwrap();
+            let dcs = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(cs.as_ptr() as *const u8, cs.len() * 4) }).unwrap();
+            let dfp8 = DeviceBuf::alloc(t * k).unwrap();
+            let dsc = DeviceBuf::alloc(t * 4).unwrap();
+            unsafe {
+                launch_nemo_scaled_clamped_relu2_to_fp8_rowwise(
+                    dx.as_ptr(), drs.as_f32_ptr(), dcs.as_f32_ptr(), 1,
+                    dfp8.as_mut_u8_ptr(), dsc.as_mut_f32_ptr(), t as i32, k as i32, 16.0,
+                );
+            }
+            crate::cuda::sync().unwrap();
+            let mut h_sc = vec![0.0f32; t];
+            dsc.copy_to_host_slice(&mut h_sc).unwrap();
+            let mut max_sc_err = 0.0f32;
+            for r in 0..t {
+                let mut amax = 0.0f32;
+                for c in 0..k {
+                    let v = x[r * k + c].to_f32() * rs[r] * cs[c];
+                    let y = if v > 0.0 { 16.0 * ((v * v) / 16.0).tanh() } else { 0.0 };
+                    amax = amax.max(y);
+                }
+                let exp_sc = if amax > 0.0 { amax / 448.0 } else { 1.0 };
+                max_sc_err = max_sc_err.max((h_sc[r] - exp_sc).abs());
+            }
+            eprintln!("P3b_DENSE_FFN_FP8 max_sc_err={max_sc_err:.6}");
+            assert!(max_sc_err < 1e-4, "P3b mismatch: max_sc_err={max_sc_err}");
+        }
+    }
+
+    #[test]
+    fn test_phase3a_decode_parity() {
+        use crate::cuda::*;
+        use half::bf16;
+        let _ = CublasHandle::new().unwrap();
+
+        let mut seed: u64 = 0x55aa_1234_9876_fedc;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0
+        };
+
+        // 1. D3: launch_muse_nvfp4_mma_gemm vs launch_nvfp4_gemv_nt / launch_nvfp4_gemm_small_m_nt
+        {
+            let n = 1536usize;
+            let k = 3072usize;
+            let w_bf16: Vec<bf16> = (0..n * k).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            let dw_bf16 = DeviceBuf::from_bytes(unsafe {
+                std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2)
+            }).unwrap();
+            let d_fp4 = DeviceBuf::alloc(n * (k / 2)).unwrap();
+            let d_sc = DeviceBuf::alloc(n * (k / 16)).unwrap();
+            let d_rsc = DeviceBuf::alloc(n * 4).unwrap();
+            let d_wm = DeviceBuf::alloc(n * (k / 2)).unwrap();
+            let d_sm = DeviceBuf::alloc(n * (k / 16)).unwrap();
+            unsafe {
+                launch_quantize_bf16_to_nvfp4_group16(
+                    dw_bf16.as_ptr(), d_fp4.as_mut_u8_ptr(), d_sc.as_mut_u8_ptr(), d_rsc.as_mut_f32_ptr(), n as i32, k as i32,
+                );
+                launch_muse_repack_mma(
+                    d_fp4.as_u8_ptr(), d_sc.as_u8_ptr(), d_wm.as_mut_u8_ptr(), d_sm.as_mut_u8_ptr(), n as i32, k as i32,
+                );
+            }
+            for &m in &[1usize, 3, 12, 24] {
+                let a_bf16: Vec<bf16> = (0..m * k).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+                let da = DeviceBuf::from_bytes(unsafe {
+                    std::slice::from_raw_parts(a_bf16.as_ptr() as *const u8, a_bf16.len() * 2)
+                }).unwrap();
+                let dc_ref = DeviceBuf::alloc(m * n * 4).unwrap();
+                let dc_mma = DeviceBuf::alloc(m * n * 4).unwrap();
+                unsafe {
+                    if m == 1 {
+                        launch_nvfp4_gemv_nt(da.as_ptr(), d_fp4.as_u8_ptr(), d_sc.as_u8_ptr(), d_rsc.as_f32_ptr(), dc_ref.as_mut_ptr(), n as i32, k as i32, 1);
+                    } else {
+                        for r in 0..m {
+                            let ap = (da.as_u8_ptr()).add(r * k * 2) as *const std::ffi::c_void;
+                            let cp = (dc_ref.as_mut_u8_ptr()).add(r * n * 4) as *mut std::ffi::c_void;
+                            launch_nvfp4_gemv_nt(ap, d_fp4.as_u8_ptr(), d_sc.as_u8_ptr(), d_rsc.as_f32_ptr(), cp, n as i32, k as i32, 1);
+                        }
+                    }
+                    launch_muse_nvfp4_mma_gemm(
+                        da.as_ptr(), m as i32, k as i32,
+                        d_wm.as_u8_ptr(), d_sm.as_u8_ptr(), d_rsc.as_f32_ptr(),
+                        dc_mma.as_mut_ptr(), n as i32, n as i32, k as i32, 1,
+                    );
+                }
+                crate::cuda::sync().unwrap();
+                let mut h_ref = vec![0.0f32; m * n];
+                let mut h_mma = vec![0.0f32; m * n];
+                dc_ref.copy_to_host_slice(&mut h_ref).unwrap();
+                dc_mma.copy_to_host_slice(&mut h_mma).unwrap();
+                let mut max_abs = 0.0f32;
+                let mut dot = 0.0f64; let mut n1 = 0.0f64; let mut n2 = 0.0f64;
+                for i in 0..m * n {
+                    let a = h_ref[i]; let b = h_mma[i];
+                    max_abs = max_abs.max((a - b).abs());
+                    dot += (a as f64) * (b as f64);
+                    n1 += (a as f64) * (a as f64);
+                    n2 += (b as f64) * (b as f64);
+                }
+                let cos = dot / (n1.sqrt() * n2.sqrt()).max(1e-12);
+                eprintln!("D3_NVFP4_MMA m={m:2} f32 cos={cos:.6} max_abs={max_abs:.5}");
+                assert!(cos > 0.9999 && max_abs < 0.05, "D3 f32 mismatch m={m}: cos={cos} max_abs={max_abs}");
+
+                // Also test BF16 output (out_f32 = 0)!
+                let dc_ref16 = DeviceBuf::alloc(m * n * 2).unwrap();
+                let dc_mma16 = DeviceBuf::alloc(m * n * 2).unwrap();
+                unsafe {
+                    for r in 0..m {
+                        let ap = da.as_u8_ptr().add(r * k * 2) as *const std::ffi::c_void;
+                        let cp = dc_ref16.as_mut_u8_ptr().add(r * n * 2) as *mut std::ffi::c_void;
+                        launch_nvfp4_gemv_nt(ap, d_fp4.as_u8_ptr(), d_sc.as_u8_ptr(), d_rsc.as_f32_ptr(), cp, n as i32, k as i32, 0);
+                    }
+                    launch_muse_nvfp4_mma_gemm(
+                        da.as_ptr(), m as i32, k as i32,
+                        d_wm.as_u8_ptr(), d_sm.as_u8_ptr(), d_rsc.as_f32_ptr(),
+                        dc_mma16.as_mut_ptr(), n as i32, n as i32, k as i32, 0,
+                    );
+                }
+                crate::cuda::sync().unwrap();
+                let mut h_r16 = vec![bf16::from_f32(0.0); m * n];
+                let mut h_m16 = vec![bf16::from_f32(0.0); m * n];
+                dc_ref16.copy_to_host_slice(&mut h_r16).unwrap();
+                dc_mma16.copy_to_host_slice(&mut h_m16).unwrap();
+                let mut max_abs16 = 0.0f32;
+                for i in 0..m * n {
+                    max_abs16 = max_abs16.max((h_r16[i].to_f32() - h_m16[i].to_f32()).abs());
+                }
+                eprintln!("D3_NVFP4_MMA m={m:2} bf16 max_abs={max_abs16:.5}");
+                assert!(max_abs16 < 0.05, "D3 bf16 mismatch m={m}: max_abs={max_abs16}");
+            }
+            // Verify CublasHandle::linear_nvfp4_nt tiles M > 64 safely without touching dummy 16B legacy buffers
+            {
+                let m = 72usize;
+                let a_bf16: Vec<bf16> = (0..m * k).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+                let da = DeviceBuf::from_bytes(unsafe {
+                    std::slice::from_raw_parts(a_bf16.as_ptr() as *const u8, a_bf16.len() * 2)
+                }).unwrap();
+                let dc_ref = DeviceBuf::alloc(m * n * 4).unwrap();
+                let dc_tiled = DeviceBuf::alloc(m * n * 4).unwrap();
+                let dummy_scratch = DeviceBuf::alloc(256).unwrap();
+                unsafe {
+                    for r in 0..m {
+                        let ap = da.as_u8_ptr().add(r * k * 2) as *const std::ffi::c_void;
+                        let cp = dc_ref.as_mut_u8_ptr().add(r * n * 4) as *mut std::ffi::c_void;
+                        launch_nvfp4_gemv_nt(ap, d_fp4.as_u8_ptr(), d_sc.as_u8_ptr(), d_rsc.as_f32_ptr(), cp, n as i32, k as i32, 1);
+                    }
+                }
+                let nv_mma = crate::safetensors::Nvfp4Weight {
+                    data: DeviceBuf::alloc(16).unwrap(),
+                    scale_fp8: DeviceBuf::alloc(16).unwrap(),
+                    scale_fp8_swz: DeviceBuf::alloc(16).unwrap(),
+                    row_scale: d_rsc,
+                    wm: Some(d_wm),
+                    sm: Some(d_sm),
+                    n: n as i32,
+                    k: k as i32,
+                };
+                let cublas = CublasHandle::new().unwrap();
+                cublas.linear_nvfp4_nt(m as i32, &nv_mma, da.as_ptr(), dc_tiled.as_mut_ptr(), true, &dummy_scratch).unwrap();
+                crate::cuda::sync().unwrap();
+                let mut h_ref = vec![0.0f32; m * n];
+                let mut h_tiled = vec![0.0f32; m * n];
+                dc_ref.copy_to_host_slice(&mut h_ref).unwrap();
+                dc_tiled.copy_to_host_slice(&mut h_tiled).unwrap();
+                let max_abs = h_ref.iter().zip(h_tiled.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("D3_NVFP4_MMA m={m:2} tiled f32 max_abs={max_abs:.5}");
+                assert!(max_abs < 0.05, "D3 tiled m=72 mismatch: max_abs={max_abs}");
+            }
+        }
+
+        // 2. D2: launch_q2_bf16_lmhead_rescore_k3072_mma & argmax vs launch_q2_bf16_lmhead_rescore_k3072_rt
+        {
+            let n = 16384usize;
+            let k = 3072usize;
+            let w_bf16: Vec<bf16> = (0..n * k).map(|_| bf16::from_f32(next_f32() * 0.25)).collect();
+            let dw_bf16 = DeviceBuf::from_bytes(unsafe {
+                std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2)
+            }).unwrap();
+            let d_q2 = DeviceBuf::alloc(n * (k / 4)).unwrap();
+            let d_q2_sc = DeviceBuf::alloc(n * (k / 64) * 2).unwrap();
+            unsafe {
+                launch_quantize_bf16_to_q2_group64(dw_bf16.as_ptr(), d_q2.as_mut_u8_ptr(), d_q2_sc.as_mut_ptr(), n as i32, k as i32);
+            }
+            let d_cand = DeviceBuf::alloc(1024 * 1024).unwrap();
+            for &m in &[1usize, 3, 12, 24] {
+                let mut x_bf16: Vec<bf16> = (0..m * k).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+                // Plant a clear peak row for each m so argmax is unambiguous
+                let mut planted = Vec::new();
+                for r in 0..m {
+                    let target_row = (r * 997 + 1234) % n;
+                    planted.push(target_row as i32);
+                    for j in 0..k {
+                        x_bf16[r * k + j] = bf16::from_f32(w_bf16[target_row * k + j].to_f32() * 2.0 + next_f32() * 0.05);
+                    }
+                }
+                let dx = DeviceBuf::from_bytes(unsafe {
+                    std::slice::from_raw_parts(x_bf16.as_ptr() as *const u8, x_bf16.len() * 2)
+                }).unwrap();
+                let dy_ref = DeviceBuf::alloc(m * n * 4).unwrap();
+                let dy_mma = DeviceBuf::alloc(m * n * 4).unwrap();
+                let d_arg_ref = DeviceBuf::alloc(m * 4).unwrap();
+                let d_arg_mma = DeviceBuf::alloc(m * 4).unwrap();
+                unsafe {
+                    let mut off = 0usize;
+                    while off < m {
+                        let ch = (m - off).min(8);
+                        launch_q2_bf16_lmhead_rescore_k3072_rt(
+                            dx.as_u8_ptr().add(off * k * 2) as *const std::ffi::c_void,
+                            d_q2.as_u8_ptr(), d_q2_sc.as_ptr(), dw_bf16.as_ptr(),
+                            d_cand.as_mut_i32_ptr(), dy_ref.as_mut_f32_ptr().add(off * n),
+                            ch as i32, n as i32,
+                        );
+                        off += ch;
+                    }
+                    launch_argmax_batched_f32(dy_ref.as_f32_ptr(), d_arg_ref.as_mut_i32_ptr(), m as i32, n as i32);
+                    launch_q2_bf16_lmhead_rescore_k3072_mma(
+                        dx.as_ptr(), d_q2.as_u8_ptr(), d_q2_sc.as_ptr(), dw_bf16.as_ptr(),
+                        d_cand.as_mut_i32_ptr(), dy_mma.as_mut_f32_ptr(), m as i32, n as i32,
+                    );
+                    launch_q2_bf16_lmhead_argmax_k3072_mma(
+                        dx.as_ptr(), d_q2.as_u8_ptr(), d_q2_sc.as_ptr(), dw_bf16.as_ptr(),
+                        d_cand.as_mut_i32_ptr(), d_arg_mma.as_mut_i32_ptr(), m as i32, n as i32,
+                    );
+                }
+                crate::cuda::sync().unwrap();
+                let mut h_arg_ref = vec![0i32; m];
+                let mut h_arg_mma = vec![0i32; m];
+                d_arg_ref.copy_to_host_slice(&mut h_arg_ref).unwrap();
+                d_arg_mma.copy_to_host_slice(&mut h_arg_mma).unwrap();
+                let mut h_y_ref = vec![0.0f32; m * n];
+                let mut h_y_mma = vec![0.0f32; m * n];
+                dy_ref.copy_to_host_slice(&mut h_y_ref).unwrap();
+                dy_mma.copy_to_host_slice(&mut h_y_mma).unwrap();
+                let mut arg_y_mma = vec![0i32; m];
+                let mut q2_max_abs = 0.0f32;
+                let mut q2_big_diffs = 0usize;
+                for r in 0..m {
+                    let mut bi = 0i32; let mut bv = -1e30f32;
+                    for c in 0..n {
+                        let v = h_y_mma[r * n + c];
+                        if v > bv { bv = v; bi = c as i32; }
+                        let vr = h_y_ref[r * n + c];
+                        if v < -500.0 && vr < -500.0 {
+                            let d = (v - vr).abs();
+                            q2_max_abs = q2_max_abs.max(d);
+                            if d > 0.25 { q2_big_diffs += 1; }
+                        }
+                    }
+                    arg_y_mma[r] = bi;
+                }
+                eprintln!("D2_Q2_MMA m={m:2} q2_max_abs={q2_max_abs:.4} big_diffs={q2_big_diffs} ref={:?} mma_arg={:?}", &h_arg_ref[..m.min(4)], &h_arg_mma[..m.min(4)]);
+                assert!(q2_max_abs < 0.25, "D2 q2 screen mismatch m={m}: q2_max_abs={q2_max_abs}");
+                assert_eq!(h_arg_ref, planted, "D2 ref failed m={m}");
+                assert_eq!(arg_y_mma, planted, "D2 mma_y failed m={m}");
+                assert_eq!(h_arg_mma, planted, "D2 mma_arg failed m={m}");
+            }
+        }
+
+        // 3. NEW-1: nemo_wide_write_read_rmsnorm<HAS_SC=true> vs separate wide_write + 2x wide_read_rmsnorm
+        {
+            let t = 6usize;
+            let s = 3usize;
+            let d = 3072usize;
+            let st_h: Vec<bf16> = (0..t * s * d).map(|_| bf16::from_f32(next_f32())).collect();
+            let u_h: Vec<bf16> = (0..t * d).map(|_| bf16::from_f32(next_f32())).collect();
+            let eu_h: Vec<bf16> = (0..t * d).map(|_| bf16::from_f32(next_f32())).collect();
+            let wl_h: Vec<bf16> = (0..s).map(|_| bf16::from_f32(next_f32())).collect();
+            let rl_h: Vec<bf16> = (0..s).map(|_| bf16::from_f32(next_f32())).collect();
+            let rdl_h: Vec<bf16> = (0..s).map(|_| bf16::from_f32(next_f32())).collect();
+            let nw_h: Vec<bf16> = (0..d).map(|_| bf16::from_f32(0.5 + next_f32().abs())).collect();
+            let sc_rdl_h: Vec<bf16> = (0..s).map(|_| bf16::from_f32(next_f32())).collect();
+            let sc_nw_h: Vec<bf16> = (0..d).map(|_| bf16::from_f32(0.5 + next_f32().abs())).collect();
+
+            let to_dev = |v: &[bf16]| DeviceBuf::from_bytes(unsafe {
+                std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2)
+            }).unwrap();
+            let d_st_ref = to_dev(&st_h);
+            let d_st_new = to_dev(&st_h);
+            let d_u = to_dev(&u_h);
+            let d_eu = to_dev(&eu_h);
+            let d_wl = to_dev(&wl_h);
+            let d_rl = to_dev(&rl_h);
+            let d_rdl = to_dev(&rdl_h);
+            let d_nw = to_dev(&nw_h);
+            let d_sc_rdl = to_dev(&sc_rdl_h);
+            let d_sc_nw = to_dev(&sc_nw_h);
+
+            let d_out_ref = DeviceBuf::alloc(t * d * 2).unwrap();
+            let d_sc_ref = DeviceBuf::alloc(t * d * 2).unwrap();
+            let d_out_new = DeviceBuf::alloc(t * d * 2).unwrap();
+            let d_sc_new = DeviceBuf::alloc(t * d * 2).unwrap();
+            unsafe {
+                launch_nemo_wide_write(d_st_ref.as_mut_ptr(), d_u.as_ptr(), d_eu.as_ptr(), d_wl.as_ptr(), d_rl.as_ptr(), t as i32, s as i32, d as i32, 0.5);
+                launch_nemo_wide_read_rmsnorm(d_st_ref.as_ptr(), d_rdl.as_ptr(), d_nw.as_ptr(), d_out_ref.as_mut_ptr(), t as i32, s as i32, d as i32, 1e-5);
+                launch_nemo_wide_read_rmsnorm(d_st_ref.as_ptr(), d_sc_rdl.as_ptr(), d_sc_nw.as_ptr(), d_sc_ref.as_mut_ptr(), t as i32, s as i32, d as i32, 1e-5);
+                launch_nemo_wide_write_read_rmsnorm(
+                    d_st_new.as_mut_ptr(), d_u.as_ptr(), d_eu.as_ptr(), d_wl.as_ptr(), d_rl.as_ptr(),
+                    d_rdl.as_ptr(), d_nw.as_ptr(), d_out_new.as_mut_ptr(),
+                    d_sc_rdl.as_ptr(), d_sc_nw.as_ptr(), d_sc_new.as_mut_ptr(),
+                    t as i32, s as i32, d as i32, 0.5, 1e-5,
+                );
+            }
+            crate::cuda::sync().unwrap();
+            let mut h_o1 = vec![bf16::from_f32(0.0); t * d]; let mut h_o2 = vec![bf16::from_f32(0.0); t * d];
+            let mut h_s1 = vec![bf16::from_f32(0.0); t * d]; let mut h_s2 = vec![bf16::from_f32(0.0); t * d];
+            d_out_ref.copy_to_host_slice(&mut h_o1).unwrap(); d_out_new.copy_to_host_slice(&mut h_o2).unwrap();
+            d_sc_ref.copy_to_host_slice(&mut h_s1).unwrap(); d_sc_new.copy_to_host_slice(&mut h_s2).unwrap();
+            let mut max_o = 0.0f32; let mut max_s = 0.0f32;
+            for i in 0..t * d {
+                max_o = max_o.max((h_o1[i].to_f32() - h_o2[i].to_f32()).abs());
+                max_s = max_s.max((h_s1[i].to_f32() - h_s2[i].to_f32()).abs());
+            }
+            eprintln!("NEW1_WIDE_SC max_o={max_o:.6} max_s={max_s:.6}");
+            assert!(max_o < 1e-2 && max_s < 1e-2, "NEW1 mismatch: max_o={max_o} max_s={max_s}");
+        }
+
+        // 4. D1: launch_nemo_mxfp4_moe_w1_relu2_grouped_k768 (cnt=1, 3, 8, 17) vs launch_nemo_mxfp4_moe_w1_relu2
+        {
+            let t = 29usize;
+            let e = 512usize;
+            let topk = 10usize;
+            let lat = 768usize;
+            let e_hid = 4096usize;
+            let clamp_scale = 16.0f32;
+            let h_x: Vec<bf16> = (0..t * lat).map(|_| bf16::from_f32(next_f32() * 0.5)).collect();
+            // Craft topk_ids so experts have cnt=1, 3, 8, 17!
+            let mut h_ids = vec![0i32; t * topk];
+            for tok in 0..t {
+                for k in 0..topk {
+                    h_ids[tok * topk + k] = match k {
+                        0 => (tok % 2) as i32,              // experts 0 (cnt=15), 1 (cnt=14)
+                        1 => (2 + tok % 4) as i32,          // cnt=7..8
+                        2 => (6 + tok % 10) as i32,         // cnt=2..3
+                        _ => (20 + (tok * 7 + k) % 480) as i32, // mostly cnt=1
+                    };
+                }
+            }
+            let h_w1: Vec<u8> = (0..e * e_hid * (lat / 2)).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let h_w1_sc: Vec<u8> = (0..e * e_hid * (lat / 32)).map(|i| (124 + (i % 5)) as u8).collect();
+            let d_x = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_x.as_ptr() as *const u8, h_x.len() * 2) }).unwrap();
+            let d_ids = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(h_ids.as_ptr() as *const u8, h_ids.len() * 4) }).unwrap();
+            let d_w1 = DeviceBuf::from_bytes(&h_w1).unwrap();
+            let d_w1_sc = DeviceBuf::from_bytes(&h_w1_sc).unwrap();
+            let d_counts = DeviceBuf::alloc(e * 4).unwrap();
+            let d_offsets = DeviceBuf::alloc((e + 1) * 4).unwrap();
+            let d_sorted = DeviceBuf::alloc(t * topk * 4).unwrap();
+            let d_mid_ref = DeviceBuf::alloc(t * topk * e_hid * 2).unwrap();
+            let d_mid_grp = DeviceBuf::alloc(t * topk * e_hid * 2).unwrap();
+            unsafe {
+                launch_nemo_moe_bucket_experts(
+                    d_ids.as_i32_ptr(), d_counts.as_mut_i32_ptr(), d_offsets.as_mut_i32_ptr(),
+                    d_sorted.as_mut_i32_ptr(), (t * topk) as i32, e as i32,
+                );
+                launch_nemo_mxfp4_moe_w1_relu2(
+                    d_x.as_ptr(), d_ids.as_i32_ptr(), d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                    d_mid_ref.as_mut_ptr(), t as i32, topk as i32, e_hid as i32, lat as i32, clamp_scale,
+                );
+                launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
+                    d_x.as_ptr(), d_ids.as_i32_ptr(),
+                    d_counts.as_i32_ptr(), d_offsets.as_i32_ptr(), d_sorted.as_i32_ptr(),
+                    d_w1.as_u8_ptr(), d_w1_sc.as_u8_ptr(),
+                    d_mid_grp.as_mut_ptr(), t as i32, topk as i32, e_hid as i32, clamp_scale,
+                );
+            }
+            crate::cuda::sync().unwrap();
+            let mut r1 = vec![0u16; t * topk * e_hid];
+            let mut r2 = vec![0u16; t * topk * e_hid];
+            d_mid_ref.copy_to_host_slice(&mut r1).unwrap();
+            d_mid_grp.copy_to_host_slice(&mut r2).unwrap();
+            let diffs = r1.iter().zip(r2.iter()).filter(|(a, b)| a != b).count();
+            eprintln!("D1_MOE_W1_GROUPED bitwise_diffs={diffs}/{}", r1.len());
+            assert_eq!(diffs, 0, "D1 mismatch: {diffs} diffs");
         }
     }
 }

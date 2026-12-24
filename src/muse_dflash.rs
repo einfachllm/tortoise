@@ -182,6 +182,8 @@ fn load_conv_proj(st: &ShardedSafeTensors, name: &str, n: usize, k: usize, use_n
         scale_fp8,
         scale_fp8_swz,
         row_scale,
+        wm: None,
+        sm: None,
         n: n as i32,
         k: k as i32,
     };

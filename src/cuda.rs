@@ -649,7 +649,8 @@ extern "C" {
         streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
         write_logit: *const c_void, retention_logit: *const c_void,
         read_logit: *const c_void, norm_w: *const c_void,
-        out: *mut c_void, streams_copy: *mut c_void,
+        out: *mut c_void,
+        sc_read_logit: *const c_void, sc_norm_w: *const c_void, sc_out: *mut c_void,
         t: i32, s: i32, d: i32, max_forget: f32, eps: f32,
     );
     pub fn launch_nemo_gdp_decay_beta_proj_fused(
@@ -770,6 +771,7 @@ extern "C" {
         w2_sc_all: *const u8,
         norm_w: *const c_void,
         out_latent_norm: *mut c_void,
+        slot_out_bf16: *mut c_void,
         scratch_base: *mut c_void,
         t: i32,
         e: i32,
@@ -777,6 +779,7 @@ extern "C" {
         clamp_scale: f32,
         eps: f32,
         w2_is_col: i32,
+        use_f32_slot: i32,
     );
     pub fn launch_nemo_transpose_mxfp4_experts_inplace(
         data_all: *mut u8, scale_all: *mut u8, e: i32, n: i32, k: i32,
@@ -830,6 +833,36 @@ extern "C" {
     pub fn launch_nemo_rmsnorm_gated(
         o: *const c_void, z: *const c_void, w: *const c_void, out: *mut c_void,
         t: i32, h: i32, dv: i32, per_head_w: i32, eps: f32,
+    );
+    pub fn launch_nemo_rmsnorm_gated_to_mxfp8_swizzle(
+        o: *const c_void, z: *const c_void, w: *const c_void,
+        dst_fp8: *mut u8, dst_sc_swz: *mut u8,
+        t: i32, h: i32, per_head_w: i32, eps: f32,
+    );
+    pub fn launch_nemo_clamped_relu2_to_mxfp8_swizzle(
+        src_bf16: *const c_void, dst_fp8: *mut u8, dst_sc_swz: *mut u8,
+        t: i32, k: i32, clamp_scale: f32,
+    );
+    pub fn launch_nemo_scaled_clamped_relu2_to_fp8_rowwise(
+        src_bf16: *const c_void, row_scale: *const f32, col_scale: *const f32, row_scale_stride: i32,
+        dst_fp8: *mut u8, dst_scale: *mut f32,
+        t: i32, k: i32, clamp_scale: f32,
+    );
+    pub fn launch_muse_repack_mma(
+        w: *const u8, s: *const u8, wm: *mut u8, sm: *mut u8, n: i32, k: i32,
+    );
+    pub fn launch_muse_nvfp4_mma_gemm(
+        a: *const c_void, m: i32, lda: i32,
+        wm: *const u8, sm: *const u8, row_scale: *const f32,
+        c: *mut c_void, ldc: i32, n: i32, k: i32, out_f32: i32,
+    );
+    pub fn launch_q2_bf16_lmhead_rescore_k3072_mma(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
+    );
+    pub fn launch_q2_bf16_lmhead_argmax_k3072_mma(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, argmax_out: *mut i32, m: i32, n: i32,
     );
     pub fn launch_nemo_add_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, n: i64);
     pub fn launch_nemo_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64);
@@ -1265,7 +1298,7 @@ impl CublasHandle {
             }
             return Ok(());
         }
-        if (2..=16).contains(&m) && (k & 7) == 0 && n <= 512 {
+        if (2..=8).contains(&m) && (k & 7) == 0 && n <= 512 {
             unsafe {
                 launch_bf16_gemm_small_m_nt(a, b, c, m, n, k, if out_f32 { 1 } else { 0 });
             }
@@ -1304,27 +1337,20 @@ impl CublasHandle {
             }
             LinearWeight::Bf16 { data, n, k } => self.linear_bf16_nt(m, *n, *k, a, data.as_ptr(), c, out_f32),
             LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } => {
-                // Q2 screen + BF16 rescore streams the 2-bit head (~200 MB vs 1.6 GB BF16)
-                // in chunks of up to 8 rows (2 CTAs/SM, avoids 73-98 KiB SMEM cliff at M=12..16).
+                // Single-pass Tensor-Core (mma.sync.m16n8k16) Q2 screen + BF16 rescore for M <= 32:
+                // streams the 200 MB 2-bit head ONCE for up to 32 rows (instead of 2-3x passes at M=12..24)!
                 if out_f32 && *k == 3072 && (1..=32).contains(&m) {
-                    let mut off = 0i32;
-                    while off < m {
-                        let chunk = (m - off).min(8);
-                        let a_ptr = unsafe { (a as *const u8).add((off as usize) * 3072 * 2) as *const c_void };
-                        let c_ptr = unsafe { (c as *mut f32).add((off as usize) * (*n as usize)) };
-                        unsafe {
-                            launch_q2_bf16_lmhead_rescore_k3072_rt(
-                                a_ptr,
-                                q2_data.as_u8_ptr(),
-                                q2_scale.as_ptr(),
-                                bf16_data.as_ptr(),
-                                scratch_bf16.as_mut_i32_ptr(),
-                                c_ptr,
-                                chunk,
-                                *n,
-                            );
-                        }
-                        off += chunk;
+                    unsafe {
+                        launch_q2_bf16_lmhead_rescore_k3072_mma(
+                            a,
+                            q2_data.as_u8_ptr(),
+                            q2_scale.as_ptr(),
+                            bf16_data.as_ptr(),
+                            scratch_bf16.as_mut_i32_ptr(),
+                            c as *mut f32,
+                            m,
+                            *n,
+                        );
                     }
                     return Ok(());
                 }
@@ -1568,10 +1594,65 @@ impl CublasHandle {
         Ok(None)
     }
 
+    /// Greedy-only LM-head + argmax: skips writing & reading `[M, vocab]` FP32 logits (saves ~50 MB DRAM at M=24!).
+    pub fn linear_lmhead_argmax_nt(
+        &self, m: i32, w: &LinearWeight,
+        a: *const c_void, argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
+    ) -> Result<()> {
+        if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } = w {
+            if *k == 3072 && (1..=32).contains(&m) {
+                unsafe {
+                    launch_q2_bf16_lmhead_argmax_k3072_mma(
+                        a,
+                        q2_data.as_u8_ptr(),
+                        q2_scale.as_ptr(),
+                        bf16_data.as_ptr(),
+                        scratch_bf16.as_mut_i32_ptr(),
+                        argmax_out,
+                        m,
+                        *n,
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let n = match w {
+            LinearWeight::Nvfp4(nw) => nw.n,
+            LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => fw.n,
+            LinearWeight::Bf16 { n, .. } | LinearWeight::Q2Bf16 { n, .. } => *n,
+        };
+        self.linear_weight_nt(m, w, a, logits_fallback, true, scratch_bf16)?;
+        unsafe {
+            launch_argmax_batched_f32(logits_fallback as *const f32, argmax_out, m, n);
+        }
+        Ok(())
+    }
+
     pub fn linear_nvfp4_nt(
         &self, m: i32, w: &Nvfp4Weight,
         a: *const c_void, c: *mut c_void, out_f32: bool, scratch_bf16: &DeviceBuf,
     ) -> Result<()> {
+        // W4A16 Tensor-Core MMA (`launch_muse_nvfp4_mma_gemm`):
+        // single kernel, BF16 activations (zero FP4 act quant + zero scale_rows_bf16)!
+        // Tile in chunks of 64 so MMA-repacked weights (which drop legacy data/scale_fp8)
+        // never fall through to dummy buffers even if M > 64 (e.g. TORTOISE_DUAL_NVFP4_MAX_M > 64).
+        if let (Some(ref wm), Some(ref sm)) = (&w.wm, &w.sm) {
+            let mut off = 0i32;
+            let out_elem_bytes = if out_f32 { 4usize } else { 2usize };
+            while off < m {
+                let chunk = (m - off).min(64);
+                let a_ptr = unsafe { (a as *const u8).add((off as usize) * (w.k as usize) * 2) as *const c_void };
+                let c_ptr = unsafe { (c as *mut u8).add((off as usize) * (w.n as usize) * out_elem_bytes) as *mut c_void };
+                unsafe {
+                    launch_muse_nvfp4_mma_gemm(
+                        a_ptr, chunk, w.k, wm.as_u8_ptr(), sm.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                        c_ptr, w.n, w.n, w.k, if out_f32 { 1 } else { 0 },
+                    );
+                }
+                off += chunk;
+            }
+            return Ok(());
+        }
         if m == 1 {
             unsafe {
                 launch_nvfp4_gemv_nt(

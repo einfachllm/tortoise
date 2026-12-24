@@ -1639,11 +1639,11 @@ fn run_scheduler_loop(
         }
 
         let b_cnt = active_idxs.len();
-        // With unique-expert grouped W1, high-occupancy sparse FC2, Q2/BF16 LM-head (chunk<=8),
-        // and CUDA-graphed batched DSA indexer:
-        // - B=1..2: MTP-2 (T=3..6, hits small-M FP8 + single-pass Q2 LM-head)
-        // - B=3..4: MTP-1 (T=6..8, hits small-M FP8 + single-pass Q2 LM-head + 1 draft step; best C4 & staggered C4)
-        // - B=5..10: MTP-2 (T<=30, beats plain B=8 by +21 tok/s on RigMark C8 concurrency)
+        // With single-pass TC Q2/BF16 LM-head (M<=32), W4A16 NVFP4 MMA (M<=32),
+        // widened grouped W1, high-occupancy sparse FC2, and CUDA-graphed batched DSA indexer:
+        // - B=1..2: MTP-2 (T=3..6)
+        // - B=3..4: MTP-2 (T=9..12, single-pass TC Q2 LM-head + W4A16 MMA; +15-25% C4 throughput)
+        // - B=5..10: MTP-2 (T<=30, beats plain B=8 on C8 concurrency)
         // Override with NEMO_MTP_K_B4 / NEMO_MTP_K_B8 for sweeps.
         static K_B4_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         static K_B8_CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1651,7 +1651,7 @@ fn run_scheduler_loop(
             std::env::var("NEMO_MTP_K_B4")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(1)
+                .unwrap_or(2)
         });
         let k_b8_cap = *K_B8_CAP.get_or_init(|| {
             std::env::var("NEMO_MTP_K_B8")
@@ -1790,13 +1790,16 @@ fn run_scheduler_loop(
                 flat_tokens.extend_from_slice(&drafts[b]);
             }
 
+            let all_greedy = active_idxs
+                .iter()
+                .all(|&si| slots[si].req.as_ref().map(|r| r.temperature <= GREEDY_TEMP).unwrap_or(true));
             let verify_res = {
                 let mut cache_refs: Vec<&mut NemoSessionCache> = Vec::with_capacity(b_cnt);
                 for &si in &active_idxs {
                     let ptr = &mut slots[si].cache as *mut NemoSessionCache;
                     cache_refs.push(unsafe { &mut *ptr });
                 }
-                model.forward_batched_slots(&cublas, &mut cache_refs, &ws, step_t, &flat_tokens, true)
+                model.forward_batched_slots_ex(&cublas, &mut cache_refs, &ws, step_t, &flat_tokens, true, all_greedy)
             };
 
             let verified = match verify_res.and_then(|mut v| {
@@ -1941,13 +1944,16 @@ fn run_scheduler_loop(
                 }
             }
             // Plain batched T=1 per active slot (B tokens in 1 forward pass!)
+            let all_greedy = active_idxs
+                .iter()
+                .all(|&si| slots[si].req.as_ref().map(|r| r.temperature <= GREEDY_TEMP).unwrap_or(true));
             let step_res = {
                 let mut cache_refs: Vec<&mut NemoSessionCache> = Vec::with_capacity(b_cnt);
                 for &si in &active_idxs {
                     let ptr = &mut slots[si].cache as *mut NemoSessionCache;
                     cache_refs.push(unsafe { &mut *ptr });
                 }
-                model.forward_batched_slots(&cublas, &mut cache_refs, &ws, 1, &start_toks, false)
+                model.forward_batched_slots_ex(&cublas, &mut cache_refs, &ws, 1, &start_toks, false, all_greedy)
             };
             let next_toks = match step_res.and_then(|mut v| {
                 apply_sampling(&model, &ws, &slots, &active_idxs, 1, &mut v)?;

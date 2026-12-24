@@ -212,12 +212,15 @@ pub struct Nvfp4Weight {
     pub scale_fp8: DeviceBuf,
     pub scale_fp8_swz: DeviceBuf,
     pub row_scale: DeviceBuf,
+    /// Optional W4A16 MMA-repacked weights & scales (`launch_muse_nvfp4_mma_gemm`, `M <= 64`).
+    pub wm: Option<DeviceBuf>,
+    pub sm: Option<DeviceBuf>,
     pub n: i32,
     pub k: i32,
 }
 
 impl Nvfp4Weight {
-    /// Concatenate multiple row-major NVFP4 weights `[N_i, K]` along rows (all `N_i % 128 == 0` so swizzled scales concat directly!).
+    /// Concatenate multiple row-major NVFP4 weights `[N_i, K]` along rows (all `N_i % 128 == 0` so swizzled & MMA scales concat directly!).
     pub fn concat_rows(parts: &[&Nvfp4Weight]) -> Result<Self> {
         if parts.is_empty() {
             bail!("Nvfp4Weight::concat_rows: empty slice");
@@ -225,6 +228,11 @@ impl Nvfp4Weight {
         let k = parts[0].k;
         let k_half = (k as usize) / 2;
         let k_blks = (k as usize) / 16;
+        let all_mma = parts.iter().all(|p| p.wm.is_some() && p.sm.is_some());
+        let any_mma = parts.iter().any(|p| p.wm.is_some() || p.sm.is_some());
+        if any_mma && !all_mma {
+            bail!("Nvfp4Weight::concat_rows: cannot mix MMA-repacked and legacy NVFP4 weights");
+        }
         let mut total_n = 0i32;
         let mut total_swz = 0usize;
         for p in parts {
@@ -237,10 +245,34 @@ impl Nvfp4Weight {
             total_n += p.n;
             total_swz += p.scale_fp8_swz.len_bytes();
         }
+        let row_scale = DeviceBuf::alloc((total_n as usize) * 4)?;
+        if all_mma {
+            let wm = DeviceBuf::alloc((total_n as usize) * k_half)?;
+            let sm = DeviceBuf::alloc((total_n as usize) * k_blks)?;
+            let mut row_off = 0usize;
+            for p in parts {
+                let n_rows = p.n as usize;
+                unsafe {
+                    p.wm.as_ref().unwrap().copy_to_raw_device(wm.as_mut_u8_ptr().add(row_off * k_half) as *mut std::ffi::c_void, n_rows * k_half)?;
+                    p.sm.as_ref().unwrap().copy_to_raw_device(sm.as_mut_u8_ptr().add(row_off * k_blks) as *mut std::ffi::c_void, n_rows * k_blks)?;
+                    p.row_scale.copy_to_raw_device(row_scale.as_mut_u8_ptr().add(row_off * 4) as *mut std::ffi::c_void, n_rows * 4)?;
+                }
+                row_off += n_rows;
+            }
+            return Ok(Self {
+                data: DeviceBuf::alloc(16)?,
+                scale_fp8: DeviceBuf::alloc(16)?,
+                scale_fp8_swz: DeviceBuf::alloc(16)?,
+                row_scale,
+                wm: Some(wm),
+                sm: Some(sm),
+                n: total_n,
+                k,
+            });
+        }
         let data = DeviceBuf::alloc((total_n as usize) * k_half)?;
         let scale_fp8 = DeviceBuf::alloc((total_n as usize) * k_blks)?;
         let scale_fp8_swz = DeviceBuf::alloc(total_swz)?;
-        let row_scale = DeviceBuf::alloc((total_n as usize) * 4)?;
         let mut row_off = 0usize;
         let mut swz_off = 0usize;
         for p in parts {
@@ -260,6 +292,8 @@ impl Nvfp4Weight {
             scale_fp8,
             scale_fp8_swz,
             row_scale,
+            wm: None,
+            sm: None,
             n: total_n,
             k,
         })
@@ -588,7 +622,7 @@ impl ShardedSafeTensors {
                 k,
             );
         }
-        let (mx_data, mx_scale) = if (k & 31) == 0 && (n & 15) == 0 && n <= 16384 {
+        let (mx_data, mx_scale) = if (k & 31) == 0 && (n & 15) == 0 && n < 8192 && k < 8192 {
             let num_k_tiles = ((k as usize / 32) + 3) / 4;
             let sc_bytes = ((n as usize + 127) / 128) * num_k_tiles * 512;
             let mxd = DeviceBuf::alloc((n as usize) * (k as usize))?;
@@ -639,7 +673,62 @@ impl ShardedSafeTensors {
             launch_swizzle_fp8_scales(scale_fp8.as_u8_ptr(), scale_fp8_swz.as_mut_u8_ptr(), n, k / 16);
         }
         crate::cuda::sync()?;
-        Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, n, k })
+        Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, wm: None, sm: None, n, k })
+    }
+
+    /// Upload NVFP4 weight repacked for W4A16 MMA (`launch_muse_nvfp4_mma_gemm`, `M <= 64`) when
+    /// `N % 32 == 0 && K % 128 == 0`, dropping unused `data`, `scale_fp8`, and `scale_fp8_swz`
+    /// (~160-250 MiB VRAM saved on NemoChonk Dual layers + zero FP4 activation quantization!).
+    pub fn upload_device_nvfp4_mma(&self, name: &str) -> Result<Nvfp4Weight> {
+        let (bytes, meta) = self.get_bytes(name)?;
+        if meta.dtype != "BF16" || meta.shape.len() != 2 || meta.shape[1] % 16 != 0 {
+            bail!(
+                "upload_device_nvfp4_mma expects 2D BF16 tensor with K%16==0, got {} {:?} for {}",
+                meta.dtype,
+                meta.shape,
+                name
+            );
+        }
+        let n = dim_to_i32(meta.shape[0], name)?;
+        let k = dim_to_i32(meta.shape[1], name)?;
+        if (n & 31) != 0 || (k & 127) != 0 {
+            return self.upload_device_nvfp4(name);
+        }
+        let tmp_bf16 = DeviceBuf::from_bytes(bytes)?;
+        let tmp_data = DeviceBuf::alloc((n as usize) * (k as usize / 2))?;
+        let tmp_sc = DeviceBuf::alloc((n as usize) * (k as usize / 16))?;
+        let row_scale = DeviceBuf::alloc((n as usize) * 4)?;
+        let wm = DeviceBuf::alloc((n as usize) * (k as usize / 2))?;
+        let sm = DeviceBuf::alloc((n as usize) * (k as usize / 16))?;
+        unsafe {
+            launch_quantize_bf16_to_nvfp4_group16(
+                tmp_bf16.as_ptr(),
+                tmp_data.as_mut_u8_ptr(),
+                tmp_sc.as_mut_u8_ptr(),
+                row_scale.as_mut_f32_ptr(),
+                n,
+                k,
+            );
+            crate::cuda::launch_muse_repack_mma(
+                tmp_data.as_u8_ptr(),
+                tmp_sc.as_u8_ptr(),
+                wm.as_mut_u8_ptr(),
+                sm.as_mut_u8_ptr(),
+                n,
+                k,
+            );
+        }
+        crate::cuda::sync()?;
+        Ok(Nvfp4Weight {
+            data: DeviceBuf::alloc(16)?,
+            scale_fp8: DeviceBuf::alloc(16)?,
+            scale_fp8_swz: DeviceBuf::alloc(16)?,
+            row_scale,
+            wm: Some(wm),
+            sm: Some(sm),
+            n,
+            k,
+        })
     }
 
     pub fn upload_device_linear(&self, name: &str, dtype: LinearDtype) -> Result<LinearWeight> {
@@ -672,7 +761,7 @@ impl ShardedSafeTensors {
             }
             LinearDtype::Dual => {
                 let fp8 = self.upload_device_fp8(name)?;
-                let nvfp4 = self.upload_device_nvfp4(name)?;
+                let nvfp4 = self.upload_device_nvfp4_mma(name)?;
                 Ok(LinearWeight::Dual { fp8, nvfp4 })
             }
         }
@@ -721,6 +810,8 @@ impl ShardedSafeTensors {
                     scale_fp8,
                     scale_fp8_swz,
                     row_scale,
+                    wm: None,
+                    sm: None,
                     n,
                     k,
                 }))

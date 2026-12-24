@@ -161,7 +161,7 @@ impl MuseLinear {
         let w = if keep_orig {
             w
         } else {
-            Nvfp4Weight { data: DeviceBuf::alloc(256)?, scale_fp8: DeviceBuf::alloc(256)?, scale_fp8_swz: DeviceBuf::alloc(256)?, row_scale: w.row_scale, n: w.n, k: w.k }
+            Nvfp4Weight { data: DeviceBuf::alloc(256)?, scale_fp8: DeviceBuf::alloc(256)?, scale_fp8_swz: DeviceBuf::alloc(256)?, row_scale: w.row_scale, wm: None, sm: None, n: w.n, k: w.k }
         };
         Ok(Self { w, wm, sm, fp8_w, fp8_sc })
     }
@@ -439,7 +439,7 @@ pub fn load_nvfp4_concat(st: &ShardedSafeTensors, prefixes: &[String], swizzle: 
     } else {
         DeviceBuf::alloc(256)?
     };
-    Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, n: total_n as i32, k: k as i32 })
+    Ok(Nvfp4Weight { data, scale_fp8, scale_fp8_swz, row_scale, wm: None, sm: None, n: total_n as i32, k: k as i32 })
 }
 
 impl MuseModel {
