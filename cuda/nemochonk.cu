@@ -1510,15 +1510,38 @@ __global__ void __launch_bounds__(128, 7) nemo_mxfp4_moe_w1_relu2_grouped_k768_k
             #pragma unroll
             for (int i = 0; i < 3; ++i) {
                 int b = slane + i * 8; int off = b << 5;
-                uint4 w = __ldg(&w_row4[b]); uint8_t sc = __ldg(&s_row[b]);
-                a[0] += nemo_dot_mxfp4_block32(w, s_x[0] + off, sc);
-                if (m_cur > 1) a[1] += nemo_dot_mxfp4_block32(w, s_x[1] + off, sc);
-                if (m_cur > 2) a[2] += nemo_dot_mxfp4_block32(w, s_x[2] + off, sc);
-                if (m_cur > 3) a[3] += nemo_dot_mxfp4_block32(w, s_x[3] + off, sc);
-                if (m_cur > 4) a[4] += nemo_dot_mxfp4_block32(w, s_x[4] + off, sc);
-                if (m_cur > 5) a[5] += nemo_dot_mxfp4_block32(w, s_x[5] + off, sc);
-                if (m_cur > 6) a[6] += nemo_dot_mxfp4_block32(w, s_x[6] + off, sc);
-                if (m_cur > 7) a[7] += nemo_dot_mxfp4_block32(w, s_x[7] + off, sc);
+                uint4 w16 = __ldg(&w_row4[b]);
+                float sc = decode_ue8m0(__ldg(&s_row[b]));
+                if (sc == 0.0f) continue;
+                const uint32_t wwords[4] = { w16.x, w16.y, w16.z, w16.w };
+                float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    uint32_t ww = wwords[g];
+                    float2 wf0 = nemo_fp4x2_to_float2((uint8_t)(ww));
+                    float2 wf1 = nemo_fp4x2_to_float2((uint8_t)(ww >> 8));
+                    float2 wf2 = nemo_fp4x2_to_float2((uint8_t)(ww >> 16));
+                    float2 wf3 = nemo_fp4x2_to_float2((uint8_t)(ww >> 24));
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        if (m < m_cur) {
+                            uint4 xv = reinterpret_cast<const uint4*>(s_x[m] + off)[g];
+                            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                            float2 xf0 = __bfloat1622float2(xb[0]);
+                            float2 xf1 = __bfloat1622float2(xb[1]);
+                            float2 xf2 = __bfloat1622float2(xb[2]);
+                            float2 xf3 = __bfloat1622float2(xb[3]);
+                            s[m] = fmaf(xf0.x, wf0.x, s[m]); s[m] = fmaf(xf0.y, wf0.y, s[m]);
+                            s[m] = fmaf(xf1.x, wf1.x, s[m]); s[m] = fmaf(xf1.y, wf1.y, s[m]);
+                            s[m] = fmaf(xf2.x, wf2.x, s[m]); s[m] = fmaf(xf2.y, wf2.y, s[m]);
+                            s[m] = fmaf(xf3.x, wf3.x, s[m]); s[m] = fmaf(xf3.y, wf3.y, s[m]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    if (m < m_cur) a[m] = fmaf(s[m], sc, a[m]);
+                }
             }
             #pragma unroll
             for (int m = 0; m < 8; ++m) {
@@ -2242,8 +2265,25 @@ __global__ void nemo_dequant_mxfp4_col_to_bf16_kernel(
 
 // ReLU^2-activation-sparse FC2 (w2_col) for decode & verify (N=768, K=4096):
 // Skips ~82% of neurons where h_mid[ts, k] == 0.0f!
+__device__ __forceinline__ uint16_t nemo_ld_cs_u16(const uint16_t* p) {
+    uint16_t v;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t nemo_ld_cs_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+// 4x-ILP ReLU^2-activation-sparse FC2 (w2_col, D_TILE=256, N=768, K=4096):
 // Grid = (3 * split_k, T * TOPK), Block = 128 (4 warps).
-// Each warp owns 256 outputs (8 outputs/lane = 1 coalesced 128B uint32_t load per active k).
+// Each warp owns 256 outputs (8 outputs/lane = 1 coalesced 128B ld.global.cs.u32 load per active k).
+// Unrolls while(mask) by 4 to issue 4 independent 128B streaming loads before unpack/FMA.
+// When DETERMINISTIC_SLOTS=true, writes directly to [T, TOPK * split_k, 768] with zero atomics
+// and zero cudaMemsetAsync, followed by fused deterministic reduction + RMSNorm.
+template<bool DETERMINISTIC_SLOTS>
 __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_sparse_k4096_kernel(
     const __nv_bfloat16* __restrict__ h_mid,      // [T, TOPK, 4096]
     const int32_t* __restrict__ topk_ids,         // [T, TOPK]
@@ -2251,15 +2291,12 @@ __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_sparse_k4096_ker
     const int32_t* __restrict__ sorted_ts,        // optional [T*TOPK] expert-grouped CTA order for L2 locality
     const uint8_t* __restrict__ w2_col_fp4,       // [E, 4096, 384]
     const uint8_t* __restrict__ w2_col_scale,     // [E, 128, 768]
-    float* __restrict__ accum_f32,                // [T, 768]
+    float* __restrict__ accum_f32,                // [T, 768] or [T, TOPK * split_k, 768]
     int T, int TOPK, int split_k
 ) {
     int ts = sorted_ts ? sorted_ts[blockIdx.y] : (int)blockIdx.y;
     int t = ts / TOPK;
     if (t >= T) return;
-
-    int e = topk_ids[ts];
-    if (e < 0) return;
 
     int bx = blockIdx.x;
     int nt = bx % 3;
@@ -2267,6 +2304,16 @@ __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_sparse_k4096_ker
     int n_base = nt << 8; // 0, 256, 512
 
     int tid = threadIdx.x;
+    int e = topk_ids[ts];
+    if (e < 0) {
+        if constexpr (DETERMINISTIC_SLOTS) {
+            float* dst = accum_f32 + ((int64_t)ts * split_k + sk) * 768 + n_base;
+            dst[tid] = 0.0f;
+            dst[tid + 128] = 0.0f;
+        }
+        return;
+    }
+
     int wid = tid >> 5;
     int lane = tid & 31;
 
@@ -2290,18 +2337,69 @@ __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_sparse_k4096_ker
         float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
         int k_base = k_grp << 5;
         while (mask) {
-            int j = __ffs(mask) - 1;
-            mask &= (mask - 1u);
-            float hk = __shfl_sync(0xFFFFFFFFu, hv, j);
-            uint32_t w8 = __ldg(w_e + (int64_t)(k_base + j) * 96);
-            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w8));
-            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 8));
-            float2 f2 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 16));
-            float2 f3 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 24));
-            g0 = fmaf(hk, f0.x, g0); g1 = fmaf(hk, f0.y, g1);
-            g2 = fmaf(hk, f1.x, g2); g3 = fmaf(hk, f1.y, g3);
-            g4 = fmaf(hk, f2.x, g4); g5 = fmaf(hk, f2.y, g5);
-            g6 = fmaf(hk, f3.x, g6); g7 = fmaf(hk, f3.y, g7);
+            int j0 = __ffs(mask) - 1; mask &= (mask - 1u);
+            uint32_t w0 = nemo_ld_cs_u32(w_e + (int64_t)(k_base + j0) * 96);
+            float hk0 = __shfl_sync(0xFFFFFFFFu, hv, j0);
+
+            int j1 = -1, j2 = -1, j3 = -1;
+            uint32_t w1 = 0u, w2 = 0u, w3 = 0u;
+            float hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
+            if (mask) {
+                j1 = __ffs(mask) - 1; mask &= (mask - 1u);
+                w1 = nemo_ld_cs_u32(w_e + (int64_t)(k_base + j1) * 96);
+                hk1 = __shfl_sync(0xFFFFFFFFu, hv, j1);
+            }
+            if (mask) {
+                j2 = __ffs(mask) - 1; mask &= (mask - 1u);
+                w2 = nemo_ld_cs_u32(w_e + (int64_t)(k_base + j2) * 96);
+                hk2 = __shfl_sync(0xFFFFFFFFu, hv, j2);
+            }
+            if (mask) {
+                j3 = __ffs(mask) - 1; mask &= (mask - 1u);
+                w3 = nemo_ld_cs_u32(w_e + (int64_t)(k_base + j3) * 96);
+                hk3 = __shfl_sync(0xFFFFFFFFu, hv, j3);
+            }
+
+            {
+                float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w0));
+                float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w0 >> 8));
+                float2 f2 = nemo_fp4x2_to_float2((uint8_t)(w0 >> 16));
+                float2 f3 = nemo_fp4x2_to_float2((uint8_t)(w0 >> 24));
+                g0 = fmaf(hk0, f0.x, g0); g1 = fmaf(hk0, f0.y, g1);
+                g2 = fmaf(hk0, f1.x, g2); g3 = fmaf(hk0, f1.y, g3);
+                g4 = fmaf(hk0, f2.x, g4); g5 = fmaf(hk0, f2.y, g5);
+                g6 = fmaf(hk0, f3.x, g6); g7 = fmaf(hk0, f3.y, g7);
+            }
+            if (j1 >= 0) {
+                float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w1));
+                float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w1 >> 8));
+                float2 f2 = nemo_fp4x2_to_float2((uint8_t)(w1 >> 16));
+                float2 f3 = nemo_fp4x2_to_float2((uint8_t)(w1 >> 24));
+                g0 = fmaf(hk1, f0.x, g0); g1 = fmaf(hk1, f0.y, g1);
+                g2 = fmaf(hk1, f1.x, g2); g3 = fmaf(hk1, f1.y, g3);
+                g4 = fmaf(hk1, f2.x, g4); g5 = fmaf(hk1, f2.y, g5);
+                g6 = fmaf(hk1, f3.x, g6); g7 = fmaf(hk1, f3.y, g7);
+            }
+            if (j2 >= 0) {
+                float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w2));
+                float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w2 >> 8));
+                float2 f2 = nemo_fp4x2_to_float2((uint8_t)(w2 >> 16));
+                float2 f3 = nemo_fp4x2_to_float2((uint8_t)(w2 >> 24));
+                g0 = fmaf(hk2, f0.x, g0); g1 = fmaf(hk2, f0.y, g1);
+                g2 = fmaf(hk2, f1.x, g2); g3 = fmaf(hk2, f1.y, g3);
+                g4 = fmaf(hk2, f2.x, g4); g5 = fmaf(hk2, f2.y, g5);
+                g6 = fmaf(hk2, f3.x, g6); g7 = fmaf(hk2, f3.y, g7);
+            }
+            if (j3 >= 0) {
+                float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w3));
+                float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w3 >> 8));
+                float2 f2 = nemo_fp4x2_to_float2((uint8_t)(w3 >> 16));
+                float2 f3 = nemo_fp4x2_to_float2((uint8_t)(w3 >> 24));
+                g0 = fmaf(hk3, f0.x, g0); g1 = fmaf(hk3, f0.y, g1);
+                g2 = fmaf(hk3, f1.x, g2); g3 = fmaf(hk3, f1.y, g3);
+                g4 = fmaf(hk3, f2.x, g4); g5 = fmaf(hk3, f2.y, g5);
+                g6 = fmaf(hk3, f3.x, g6); g7 = fmaf(hk3, f3.y, g7);
+            }
         }
 
         uint2 sc8 = __ldg(s_e + (int64_t)k_grp * 96);
@@ -2324,20 +2422,75 @@ __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_sparse_k4096_ker
     __syncthreads();
 
     float rw = topk_weights[ts];
-    #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        int o = tid + i * 128;
-        float sum = s_red[0][o] + s_red[1][o] + s_red[2][o] + s_red[3][o];
-        if (sum != 0.0f) {
-            atomicAdd(&accum_f32[(int64_t)t * 768 + n_base + o], rw * sum);
+    if constexpr (DETERMINISTIC_SLOTS) {
+        float* dst = accum_f32 + ((int64_t)ts * split_k + sk) * 768 + n_base;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int o = tid + i * 128;
+            float sum = s_red[0][o] + s_red[1][o] + s_red[2][o] + s_red[3][o];
+            dst[o] = rw * sum;
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int o = tid + i * 128;
+            float sum = s_red[0][o] + s_red[1][o] + s_red[2][o] + s_red[3][o];
+            if (sum != 0.0f) {
+                atomicAdd(&accum_f32[(int64_t)t * 768 + n_base + o], rw * sum);
+            }
         }
     }
 }
 
-// Unique-expert ReLU^2-activation-sparse FC2 (w2_col) for grouped decode (T >= 6, N=768, K=4096):
+// Deterministic per-slot reduction + optional RMSNorm for N=768 (3 elements/thread, 256 threads/CTA).
+// Sums partial slots [T, num_slots, 768] in fixed 0..num_slots-1 order with zero atomicAdd contention.
+__global__ void __launch_bounds__(256, 4) nemo_f32_slots_reduce_rmsnorm_bf16_kernel(
+    const float* __restrict__ src,         // [T, num_slots, 768] FP32
+    const __nv_bfloat16* __restrict__ w,   // optional [768] BF16 (nullptr -> plain FP32->BF16)
+    __nv_bfloat16* __restrict__ dst,       // [T, 768] BF16
+    int T, int num_slots, float eps
+) {
+    int row = blockIdx.x;
+    if (row >= T) return;
+    int tid = threadIdx.x; // 0..255
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    const float* base = src + (int64_t)row * num_slots * 768;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
+    for (int s = 0; s < num_slots; ++s) {
+        const float* p = base + (int64_t)s * 768;
+        v0 += p[tid];
+        v1 += p[tid + 256];
+        v2 += p[tid + 512];
+    }
+    __nv_bfloat16* d_out = dst + (int64_t)row * 768;
+    if (w == nullptr) {
+        d_out[tid]       = __float2bfloat16(v0);
+        d_out[tid + 256] = __float2bfloat16(v1);
+        d_out[tid + 512] = __float2bfloat16(v2);
+        return;
+    }
+    float sum_sq = fmaf(v0, v0, fmaf(v1, v1, v2 * v2));
+    sum_sq = warp_reduce_sum(sum_sq);
+    __shared__ float s_w[8];
+    if (lane == 0) s_w[wid] = sum_sq;
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < 8) ? s_w[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) s_w[0] = rsqrtf(tot / 768.0f + eps);
+    }
+    __syncthreads();
+    float inv = s_w[0];
+    d_out[tid]       = __float2bfloat16(v0 * inv * __bfloat162float(w[tid]));
+    d_out[tid + 256] = __float2bfloat16(v1 * inv * __bfloat162float(w[tid + 256]));
+    d_out[tid + 512] = __float2bfloat16(v2 * inv * __bfloat162float(w[tid + 512]));
+}
+
+// 4x-ILP Persistent Unique-expert ReLU^2-activation-sparse FC2 (w2_col, D_TILE=128, N=768, K=4096):
 // Processes tokens sharing expert e in pairs so w2_col_fp4/scale load once for union(mask0, mask1).
-// Grid = (3, T * TOPK), Block = 128 (4 warps).
-__global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_unique_sparse_k4096_kernel(
+// Persistent 1D grid eliminates wave tails and skips duplicate sort_idx slots in 2 cycles.
+__global__ void __launch_bounds__(128, 8) nemo_mxfp4_moe_w2_col_unique_sparse_k4096_kernel(
     const __nv_bfloat16* __restrict__ h_mid,
     const int32_t* __restrict__ topk_ids,
     const float* __restrict__ topk_weights,
@@ -2349,165 +2502,219 @@ __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_unique_sparse_k4
     float* __restrict__ accum_f32,
     int T, int TOPK
 ) {
-    int sort_idx = blockIdx.y;
-    int total_slots = T * TOPK;
-    if (sort_idx >= total_slots) return;
-    int ts_first = sorted_ts[sort_idx];
-    int e = topk_ids[ts_first];
-    if (e < 0) return;
-    int start = expert_offsets[e];
-    if (sort_idx != start) return;
-    int cnt = expert_counts[e];
-    if (cnt <= 0) return;
-
-    int nt = blockIdx.x;
-    int n_base = nt << 8;
     int tid = threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
-    int o_lane = lane << 3;
+    int o_lane = lane << 2;
 
-    const uint32_t* w_e = reinterpret_cast<const uint32_t*>(w2_col_fp4 + (size_t)e * (4096 * 384)) + (nt << 5) + lane;
-    const uint2* s_e = reinterpret_cast<const uint2*>(w2_col_scale + (size_t)e * (128 * 768)) + (nt << 5) + lane;
+    int total_slots = T * TOPK;
+    int total_tasks = total_slots * 6;
 
-    __shared__ float s_red[4][256];
+    __shared__ float s_red[4][128];
 
-    for (int base = 0; base < cnt; base += 2) {
-        if (base + 1 == cnt) {
-            int ts0 = sorted_ts[start + base];
-            const __nv_bfloat16* h_row0 = h_mid + (int64_t)ts0 * 4096;
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int task = blockIdx.x; task < total_tasks; task += gridDim.x) {
+        int sort_idx = task / 6;
+        int nt = task - sort_idx * 6;
 
-            for (int k_grp = wid; k_grp < 128; k_grp += 4) {
-                float hv = __bfloat162float(__ldg(h_row0 + (k_grp << 5) + lane));
-                uint32_t mask = __ballot_sync(0xFFFFFFFFu, hv != 0.0f);
-                if (mask == 0u) continue;
-                float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-                float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
-                int k_base = k_grp << 5;
-                while (mask) {
-                    int j = __ffs(mask) - 1;
-                    mask &= (mask - 1u);
-                    float hk = __shfl_sync(0xFFFFFFFFu, hv, j);
-                    uint32_t w8 = __ldg(w_e + (int64_t)(k_base + j) * 96);
-                    float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w8));
-                    float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 8));
-                    float2 f2 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 16));
-                    float2 f3 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 24));
-                    g0 = fmaf(hk, f0.x, g0); g1 = fmaf(hk, f0.y, g1);
-                    g2 = fmaf(hk, f1.x, g2); g3 = fmaf(hk, f1.y, g3);
-                    g4 = fmaf(hk, f2.x, g4); g5 = fmaf(hk, f2.y, g5);
-                    g6 = fmaf(hk, f3.x, g6); g7 = fmaf(hk, f3.y, g7);
+        int ts_first = sorted_ts[sort_idx];
+        int e = topk_ids[ts_first];
+        if (e < 0) continue;
+        int start = expert_offsets[e];
+        if (sort_idx != start) continue;
+        int cnt = expert_counts[e];
+        if (cnt <= 0) continue;
+
+        int n_base = nt << 7;
+        const uint16_t* w_e = reinterpret_cast<const uint16_t*>(w2_col_fp4 + (size_t)e * (4096 * 384)) + (nt << 5) + lane;
+        const uint32_t* s_e = reinterpret_cast<const uint32_t*>(w2_col_scale + (size_t)e * (128 * 768)) + (nt << 5) + lane;
+
+        for (int base = 0; base < cnt; base += 2) {
+            if (base + 1 == cnt) {
+                int ts0 = sorted_ts[start + base];
+                const __nv_bfloat16* h_row0 = h_mid + (int64_t)ts0 * 4096;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+                for (int k_grp = wid; k_grp < 128; k_grp += 4) {
+                    float hv = __bfloat162float(__ldg(h_row0 + (k_grp << 5) + lane));
+                    uint32_t mask = __ballot_sync(0xFFFFFFFFu, hv != 0.0f);
+                    if (mask == 0u) continue;
+                    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+                    int k_base = k_grp << 5;
+                    while (mask) {
+                        int j0 = __ffs(mask) - 1; mask &= (mask - 1u);
+                        uint16_t w0 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j0) * 192);
+                        float hk0 = __shfl_sync(0xFFFFFFFFu, hv, j0);
+
+                        int j1 = -1, j2 = -1, j3 = -1;
+                        uint16_t w1 = 0u, w2 = 0u, w3 = 0u;
+                        float hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
+                        if (mask) {
+                            j1 = __ffs(mask) - 1; mask &= (mask - 1u);
+                            w1 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j1) * 192);
+                            hk1 = __shfl_sync(0xFFFFFFFFu, hv, j1);
+                        }
+                        if (mask) {
+                            j2 = __ffs(mask) - 1; mask &= (mask - 1u);
+                            w2 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j2) * 192);
+                            hk2 = __shfl_sync(0xFFFFFFFFu, hv, j2);
+                        }
+                        if (mask) {
+                            j3 = __ffs(mask) - 1; mask &= (mask - 1u);
+                            w3 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j3) * 192);
+                            hk3 = __shfl_sync(0xFFFFFFFFu, hv, j3);
+                        }
+
+                        {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w0));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w0 >> 8));
+                            g0 = fmaf(hk0, f0.x, g0); g1 = fmaf(hk0, f0.y, g1);
+                            g2 = fmaf(hk0, f1.x, g2); g3 = fmaf(hk0, f1.y, g3);
+                        }
+                        if (j1 >= 0) {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w1));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w1 >> 8));
+                            g0 = fmaf(hk1, f0.x, g0); g1 = fmaf(hk1, f0.y, g1);
+                            g2 = fmaf(hk1, f1.x, g2); g3 = fmaf(hk1, f1.y, g3);
+                        }
+                        if (j2 >= 0) {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w2));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w2 >> 8));
+                            g0 = fmaf(hk2, f0.x, g0); g1 = fmaf(hk2, f0.y, g1);
+                            g2 = fmaf(hk2, f1.x, g2); g3 = fmaf(hk2, f1.y, g3);
+                        }
+                        if (j3 >= 0) {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w3));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w3 >> 8));
+                            g0 = fmaf(hk3, f0.x, g0); g1 = fmaf(hk3, f0.y, g1);
+                            g2 = fmaf(hk3, f1.x, g2); g3 = fmaf(hk3, f1.y, g3);
+                        }
+                    }
+                    uint32_t sc4 = nemo_ld_cs_u32(s_e + (int64_t)k_grp * 192);
+                    a0 = fmaf(g0, decode_ue8m0((uint8_t)(sc4)),       a0);
+                    a1 = fmaf(g1, decode_ue8m0((uint8_t)(sc4 >> 8)),  a1);
+                    a2 = fmaf(g2, decode_ue8m0((uint8_t)(sc4 >> 16)), a2);
+                    a3 = fmaf(g3, decode_ue8m0((uint8_t)(sc4 >> 24)), a3);
                 }
-                uint2 sc8 = __ldg(s_e + (int64_t)k_grp * 96);
-                a0 = fmaf(g0, decode_ue8m0((uint8_t)(sc8.x)),       a0);
-                a1 = fmaf(g1, decode_ue8m0((uint8_t)(sc8.x >> 8)),  a1);
-                a2 = fmaf(g2, decode_ue8m0((uint8_t)(sc8.x >> 16)), a2);
-                a3 = fmaf(g3, decode_ue8m0((uint8_t)(sc8.x >> 24)), a3);
-                a4 = fmaf(g4, decode_ue8m0((uint8_t)(sc8.y)),       a4);
-                a5 = fmaf(g5, decode_ue8m0((uint8_t)(sc8.y >> 8)),  a5);
-                a6 = fmaf(g6, decode_ue8m0((uint8_t)(sc8.y >> 16)), a6);
-                a7 = fmaf(g7, decode_ue8m0((uint8_t)(sc8.y >> 24)), a7);
-            }
-            s_red[wid][o_lane + 0] = a0; s_red[wid][o_lane + 1] = a1;
-            s_red[wid][o_lane + 2] = a2; s_red[wid][o_lane + 3] = a3;
-            s_red[wid][o_lane + 4] = a4; s_red[wid][o_lane + 5] = a5;
-            s_red[wid][o_lane + 6] = a6; s_red[wid][o_lane + 7] = a7;
-            __syncthreads();
-            float rw0 = topk_weights[ts0];
-            int t0 = ts0 / TOPK;
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                int o = tid + i * 128;
-                float sum = s_red[0][o] + s_red[1][o] + s_red[2][o] + s_red[3][o];
-                if (sum != 0.0f) atomicAdd(&accum_f32[(int64_t)t0 * 768 + n_base + o], rw0 * sum);
-            }
-        } else {
-            int ts0 = sorted_ts[start + base];
-            int ts1 = sorted_ts[start + base + 1];
-            const __nv_bfloat16* h_row0 = h_mid + (int64_t)ts0 * 4096;
-            const __nv_bfloat16* h_row1 = h_mid + (int64_t)ts1 * 4096;
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-            float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+                s_red[wid][o_lane + 0] = a0;
+                s_red[wid][o_lane + 1] = a1;
+                s_red[wid][o_lane + 2] = a2;
+                s_red[wid][o_lane + 3] = a3;
+                __syncthreads();
+                float rw0 = topk_weights[ts0];
+                int t0 = ts0 / TOPK;
+                float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+                if (sum != 0.0f) atomicAdd(&accum_f32[(int64_t)t0 * 768 + n_base + tid], rw0 * sum);
+                __syncthreads();
+            } else {
+                int ts0 = sorted_ts[start + base];
+                int ts1 = sorted_ts[start + base + 1];
+                const __nv_bfloat16* h_row0 = h_mid + (int64_t)ts0 * 4096;
+                const __nv_bfloat16* h_row1 = h_mid + (int64_t)ts1 * 4096;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
 
-            for (int k_grp = wid; k_grp < 128; k_grp += 4) {
-                float hv0 = __bfloat162float(__ldg(h_row0 + (k_grp << 5) + lane));
-                float hv1 = __bfloat162float(__ldg(h_row1 + (k_grp << 5) + lane));
-                uint32_t mask = __ballot_sync(0xFFFFFFFFu, (hv0 != 0.0f) | (hv1 != 0.0f));
-                if (mask == 0u) continue;
-                float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-                float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
-                float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-                float p4 = 0.0f, p5 = 0.0f, p6 = 0.0f, p7 = 0.0f;
-                int k_base = k_grp << 5;
-                while (mask) {
-                    int j = __ffs(mask) - 1;
-                    mask &= (mask - 1u);
-                    float hk0 = __shfl_sync(0xFFFFFFFFu, hv0, j);
-                    float hk1 = __shfl_sync(0xFFFFFFFFu, hv1, j);
-                    uint32_t w8 = __ldg(w_e + (int64_t)(k_base + j) * 96);
-                    float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w8));
-                    float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 8));
-                    float2 f2 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 16));
-                    float2 f3 = nemo_fp4x2_to_float2((uint8_t)(w8 >> 24));
-                    g0 = fmaf(hk0, f0.x, g0); g1 = fmaf(hk0, f0.y, g1);
-                    g2 = fmaf(hk0, f1.x, g2); g3 = fmaf(hk0, f1.y, g3);
-                    g4 = fmaf(hk0, f2.x, g4); g5 = fmaf(hk0, f2.y, g5);
-                    g6 = fmaf(hk0, f3.x, g6); g7 = fmaf(hk0, f3.y, g7);
-                    p0 = fmaf(hk1, f0.x, p0); p1 = fmaf(hk1, f0.y, p1);
-                    p2 = fmaf(hk1, f1.x, p2); p3 = fmaf(hk1, f1.y, p3);
-                    p4 = fmaf(hk1, f2.x, p4); p5 = fmaf(hk1, f2.y, p5);
-                    p6 = fmaf(hk1, f3.x, p6); p7 = fmaf(hk1, f3.y, p7);
+                for (int k_grp = wid; k_grp < 128; k_grp += 4) {
+                    float hv0 = __bfloat162float(__ldg(h_row0 + (k_grp << 5) + lane));
+                    float hv1 = __bfloat162float(__ldg(h_row1 + (k_grp << 5) + lane));
+                    uint32_t mask = __ballot_sync(0xFFFFFFFFu, (hv0 != 0.0f) | (hv1 != 0.0f));
+                    if (mask == 0u) continue;
+                    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+                    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                    int k_base = k_grp << 5;
+                    while (mask) {
+                        int j0 = __ffs(mask) - 1; mask &= (mask - 1u);
+                        uint16_t w0 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j0) * 192);
+                        float hk00 = __shfl_sync(0xFFFFFFFFu, hv0, j0);
+                        float hk10 = __shfl_sync(0xFFFFFFFFu, hv1, j0);
+
+                        int j1 = -1, j2 = -1, j3 = -1;
+                        uint16_t w1 = 0u, w2 = 0u, w3 = 0u;
+                        float hk01 = 0.0f, hk11 = 0.0f;
+                        float hk02 = 0.0f, hk12 = 0.0f;
+                        float hk03 = 0.0f, hk13 = 0.0f;
+                        if (mask) {
+                            j1 = __ffs(mask) - 1; mask &= (mask - 1u);
+                            w1 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j1) * 192);
+                            hk01 = __shfl_sync(0xFFFFFFFFu, hv0, j1);
+                            hk11 = __shfl_sync(0xFFFFFFFFu, hv1, j1);
+                        }
+                        if (mask) {
+                            j2 = __ffs(mask) - 1; mask &= (mask - 1u);
+                            w2 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j2) * 192);
+                            hk02 = __shfl_sync(0xFFFFFFFFu, hv0, j2);
+                            hk12 = __shfl_sync(0xFFFFFFFFu, hv1, j2);
+                        }
+                        if (mask) {
+                            j3 = __ffs(mask) - 1; mask &= (mask - 1u);
+                            w3 = nemo_ld_cs_u16(w_e + (int64_t)(k_base + j3) * 192);
+                            hk03 = __shfl_sync(0xFFFFFFFFu, hv0, j3);
+                            hk13 = __shfl_sync(0xFFFFFFFFu, hv1, j3);
+                        }
+
+                        {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w0));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w0 >> 8));
+                            g0 = fmaf(hk00, f0.x, g0); g1 = fmaf(hk00, f0.y, g1);
+                            g2 = fmaf(hk00, f1.x, g2); g3 = fmaf(hk00, f1.y, g3);
+                            p0 = fmaf(hk10, f0.x, p0); p1 = fmaf(hk10, f0.y, p1);
+                            p2 = fmaf(hk10, f1.x, p2); p3 = fmaf(hk10, f1.y, p3);
+                        }
+                        if (j1 >= 0) {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w1));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w1 >> 8));
+                            g0 = fmaf(hk01, f0.x, g0); g1 = fmaf(hk01, f0.y, g1);
+                            g2 = fmaf(hk01, f1.x, g2); g3 = fmaf(hk01, f1.y, g3);
+                            p0 = fmaf(hk11, f0.x, p0); p1 = fmaf(hk11, f0.y, p1);
+                            p2 = fmaf(hk11, f1.x, p2); p3 = fmaf(hk11, f1.y, p3);
+                        }
+                        if (j2 >= 0) {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w2));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w2 >> 8));
+                            g0 = fmaf(hk02, f0.x, g0); g1 = fmaf(hk02, f0.y, g1);
+                            g2 = fmaf(hk02, f1.x, g2); g3 = fmaf(hk02, f1.y, g3);
+                            p0 = fmaf(hk12, f0.x, p0); p1 = fmaf(hk12, f0.y, p1);
+                            p2 = fmaf(hk12, f1.x, p2); p3 = fmaf(hk12, f1.y, p3);
+                        }
+                        if (j3 >= 0) {
+                            float2 f0 = nemo_fp4x2_to_float2((uint8_t)(w3));
+                            float2 f1 = nemo_fp4x2_to_float2((uint8_t)(w3 >> 8));
+                            g0 = fmaf(hk03, f0.x, g0); g1 = fmaf(hk03, f0.y, g1);
+                            g2 = fmaf(hk03, f1.x, g2); g3 = fmaf(hk03, f1.y, g3);
+                            p0 = fmaf(hk13, f0.x, p0); p1 = fmaf(hk13, f0.y, p1);
+                            p2 = fmaf(hk13, f1.x, p2); p3 = fmaf(hk13, f1.y, p3);
+                        }
+                    }
+                    uint32_t sc4 = nemo_ld_cs_u32(s_e + (int64_t)k_grp * 192);
+                    float sf0 = decode_ue8m0((uint8_t)(sc4));
+                    float sf1 = decode_ue8m0((uint8_t)(sc4 >> 8));
+                    float sf2 = decode_ue8m0((uint8_t)(sc4 >> 16));
+                    float sf3 = decode_ue8m0((uint8_t)(sc4 >> 24));
+                    a0 = fmaf(g0, sf0, a0); a1 = fmaf(g1, sf1, a1);
+                    a2 = fmaf(g2, sf2, a2); a3 = fmaf(g3, sf3, a3);
+                    b0 = fmaf(p0, sf0, b0); b1 = fmaf(p1, sf1, b1);
+                    b2 = fmaf(p2, sf2, b2); b3 = fmaf(p3, sf3, b3);
                 }
-                uint2 sc8 = __ldg(s_e + (int64_t)k_grp * 96);
-                float sf0 = decode_ue8m0((uint8_t)(sc8.x));
-                float sf1 = decode_ue8m0((uint8_t)(sc8.x >> 8));
-                float sf2 = decode_ue8m0((uint8_t)(sc8.x >> 16));
-                float sf3 = decode_ue8m0((uint8_t)(sc8.x >> 24));
-                float sf4 = decode_ue8m0((uint8_t)(sc8.y));
-                float sf5 = decode_ue8m0((uint8_t)(sc8.y >> 8));
-                float sf6 = decode_ue8m0((uint8_t)(sc8.y >> 16));
-                float sf7 = decode_ue8m0((uint8_t)(sc8.y >> 24));
-                a0 = fmaf(g0, sf0, a0); a1 = fmaf(g1, sf1, a1);
-                a2 = fmaf(g2, sf2, a2); a3 = fmaf(g3, sf3, a3);
-                a4 = fmaf(g4, sf4, a4); a5 = fmaf(g5, sf5, a5);
-                a6 = fmaf(g6, sf6, a6); a7 = fmaf(g7, sf7, a7);
-                b0 = fmaf(p0, sf0, b0); b1 = fmaf(p1, sf1, b1);
-                b2 = fmaf(p2, sf2, b2); b3 = fmaf(p3, sf3, b3);
-                b4 = fmaf(p4, sf4, b4); b5 = fmaf(p5, sf5, b5);
-                b6 = fmaf(p6, sf6, b6); b7 = fmaf(p7, sf7, b7);
+                s_red[wid][o_lane + 0] = a0;
+                s_red[wid][o_lane + 1] = a1;
+                s_red[wid][o_lane + 2] = a2;
+                s_red[wid][o_lane + 3] = a3;
+                __syncthreads();
+                float rw0 = topk_weights[ts0];
+                int t0 = ts0 / TOPK;
+                float sum0 = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+                if (sum0 != 0.0f) atomicAdd(&accum_f32[(int64_t)t0 * 768 + n_base + tid], rw0 * sum0);
+                __syncthreads();
+                s_red[wid][o_lane + 0] = b0;
+                s_red[wid][o_lane + 1] = b1;
+                s_red[wid][o_lane + 2] = b2;
+                s_red[wid][o_lane + 3] = b3;
+                __syncthreads();
+                float rw1 = topk_weights[ts1];
+                int t1 = ts1 / TOPK;
+                float sum1 = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+                if (sum1 != 0.0f) atomicAdd(&accum_f32[(int64_t)t1 * 768 + n_base + tid], rw1 * sum1);
+                __syncthreads();
             }
-            s_red[wid][o_lane + 0] = a0; s_red[wid][o_lane + 1] = a1;
-            s_red[wid][o_lane + 2] = a2; s_red[wid][o_lane + 3] = a3;
-            s_red[wid][o_lane + 4] = a4; s_red[wid][o_lane + 5] = a5;
-            s_red[wid][o_lane + 6] = a6; s_red[wid][o_lane + 7] = a7;
-            __syncthreads();
-            float rw0 = topk_weights[ts0];
-            int t0 = ts0 / TOPK;
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                int o = tid + i * 128;
-                float sum = s_red[0][o] + s_red[1][o] + s_red[2][o] + s_red[3][o];
-                if (sum != 0.0f) atomicAdd(&accum_f32[(int64_t)t0 * 768 + n_base + o], rw0 * sum);
-            }
-            __syncthreads();
-            s_red[wid][o_lane + 0] = b0; s_red[wid][o_lane + 1] = b1;
-            s_red[wid][o_lane + 2] = b2; s_red[wid][o_lane + 3] = b3;
-            s_red[wid][o_lane + 4] = b4; s_red[wid][o_lane + 5] = b5;
-            s_red[wid][o_lane + 6] = b6; s_red[wid][o_lane + 7] = b7;
-            __syncthreads();
-            float rw1 = topk_weights[ts1];
-            int t1 = ts1 / TOPK;
-            #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                int o = tid + i * 128;
-                float sum = s_red[0][o] + s_red[1][o] + s_red[2][o] + s_red[3][o];
-                if (sum != 0.0f) atomicAdd(&accum_f32[(int64_t)t1 * 768 + n_base + o], rw1 * sum);
-            }
-            if (base + 2 < cnt) __syncthreads();
         }
     }
 }
@@ -8323,13 +8530,30 @@ void launch_nemo_gdp_decay_beta_proj_fused(
     int N = H * (1 + NH);
     int blocks = (N + 3) / 4;
     cudaStream_t st = tortoise_get_stream();
+#define LAUNCH_DB_PROJ(TV) \
+    nemo_gdp_decay_beta_proj_fused_kernel<TV><<<blocks, 128, 0, st>>>( \
+        (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (const __nv_bfloat16*)a_log, \
+        (const __nv_bfloat16*)dt_bias, g_out, beta_out, H, NH, K)
     switch (T) {
-        case 1: nemo_gdp_decay_beta_proj_fused_kernel<1><<<blocks, 128, 0, st>>>((const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias, g_out, beta_out, H, NH, K); break;
-        case 2: nemo_gdp_decay_beta_proj_fused_kernel<2><<<blocks, 128, 0, st>>>((const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias, g_out, beta_out, H, NH, K); break;
-        case 3: nemo_gdp_decay_beta_proj_fused_kernel<3><<<blocks, 128, 0, st>>>((const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias, g_out, beta_out, H, NH, K); break;
-        case 4: nemo_gdp_decay_beta_proj_fused_kernel<4><<<blocks, 128, 0, st>>>((const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (const __nv_bfloat16*)a_log, (const __nv_bfloat16*)dt_bias, g_out, beta_out, H, NH, K); break;
+        case  1: LAUNCH_DB_PROJ(1); break;
+        case  2: LAUNCH_DB_PROJ(2); break;
+        case  3: LAUNCH_DB_PROJ(3); break;
+        case  4: LAUNCH_DB_PROJ(4); break;
+        case  5: LAUNCH_DB_PROJ(5); break;
+        case  6: LAUNCH_DB_PROJ(6); break;
+        case  7: LAUNCH_DB_PROJ(7); break;
+        case  8: LAUNCH_DB_PROJ(8); break;
+        case  9: LAUNCH_DB_PROJ(9); break;
+        case 10: LAUNCH_DB_PROJ(10); break;
+        case 11: LAUNCH_DB_PROJ(11); break;
+        case 12: LAUNCH_DB_PROJ(12); break;
+        case 13: LAUNCH_DB_PROJ(13); break;
+        case 14: LAUNCH_DB_PROJ(14); break;
+        case 15: LAUNCH_DB_PROJ(15); break;
+        case 16: LAUNCH_DB_PROJ(16); break;
         default: break;
     }
+#undef LAUNCH_DB_PROJ
 }
 
 void launch_nemo_mtp_norm_concat_bf16(
@@ -8960,19 +9184,28 @@ void launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
     const void* norm_w, float eps
 ) {
     cudaStream_t st = tortoise_get_stream();
-    cudaMemsetAsync(accum_f32_scratch, 0, (size_t)T * N * sizeof(float), st);
     int split_k = (T <= 2) ? 2 : 1;
     dim3 grid(3 * split_k, T * TOPK);
-    nemo_mxfp4_moe_w2_col_sparse_k4096_kernel<<<grid, 128, 0, st>>>(
-        (const __nv_bfloat16*)h_mid, topk_ids, topk_weights, sorted_ts,
-        w2_col_fp4, w2_col_scale, accum_f32_scratch, T, TOPK, split_k);
-    if (norm_w != nullptr) {
-        nemo_f32_rmsnorm_bf16_kernel<<<T, 256, 0, st>>>(
-            accum_f32_scratch, (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out_latent, T, N, eps);
+    if (T <= 64 && N == 768) {
+        nemo_mxfp4_moe_w2_col_sparse_k4096_kernel<true><<<grid, 128, 0, st>>>(
+            (const __nv_bfloat16*)h_mid, topk_ids, topk_weights, sorted_ts,
+            w2_col_fp4, w2_col_scale, accum_f32_scratch, T, TOPK, split_k);
+        nemo_f32_slots_reduce_rmsnorm_bf16_kernel<<<T, 256, 0, st>>>(
+            accum_f32_scratch, (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out_latent,
+            T, TOPK * split_k, eps);
     } else {
-        int tot = T * N;
-        nemo_f32_to_bf16_kernel<<<(tot + 255) / 256, 256, 0, st>>>(
-            accum_f32_scratch, (__nv_bfloat16*)out_latent, tot);
+        cudaMemsetAsync(accum_f32_scratch, 0, (size_t)T * N * sizeof(float), st);
+        nemo_mxfp4_moe_w2_col_sparse_k4096_kernel<false><<<grid, 128, 0, st>>>(
+            (const __nv_bfloat16*)h_mid, topk_ids, topk_weights, sorted_ts,
+            w2_col_fp4, w2_col_scale, accum_f32_scratch, T, TOPK, split_k);
+        if (norm_w != nullptr) {
+            nemo_f32_rmsnorm_bf16_kernel<<<T, 256, 0, st>>>(
+                accum_f32_scratch, (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out_latent, T, N, eps);
+        } else {
+            int tot = T * N;
+            nemo_f32_to_bf16_kernel<<<(tot + 255) / 256, 256, 0, st>>>(
+                accum_f32_scratch, (__nv_bfloat16*)out_latent, tot);
+        }
     }
 }
 
@@ -8996,7 +9229,9 @@ void launch_nemo_mxfp4_moe_w2_col_unique_sparse_k4096(
 ) {
     cudaStream_t st = tortoise_get_stream();
     cudaMemsetAsync(accum_f32_scratch, 0, (size_t)T * N * sizeof(float), st);
-    dim3 grid(3, T * TOPK);
+    int total_tasks = 6 * T * TOPK;
+    int max_ctas = (T <= 4) ? 96 : 192;
+    int grid = (total_tasks < max_ctas) ? total_tasks : max_ctas;
     nemo_mxfp4_moe_w2_col_unique_sparse_k4096_kernel<<<grid, 128, 0, st>>>(
         (const __nv_bfloat16*)h_mid, topk_ids, topk_weights,
         expert_counts, expert_offsets, sorted_ts,

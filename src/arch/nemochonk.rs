@@ -39,7 +39,7 @@ use crate::cuda::{
     launch_nemo_mxfp4_moe_w1_relu2, launch_nemo_mxfp4_moe_w1_relu2_grouped_k768,
     launch_nemo_mxfp4_moe_w2_accum, launch_nemo_mxfp4_moe_w2_col_sparse_k4096,
     launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted,
-    launch_nemo_mxfp4_moe_w2_col_unique_sparse_k4096, launch_nemo_mxfp4_moe_w2_unique_k4096,
+    launch_nemo_mxfp4_moe_w2_unique_k4096,
     launch_nemo_mxfp4_to_mxfp8_swizzle, launch_nemo_restore_gdp_hist, launch_nemo_rmsnorm_gated,
     launch_nemo_rmsnorm_gated_to_mxfp8_swizzle, launch_nemo_scaled_clamped_relu2_to_fp8_rowwise,
     launch_nemo_scatter_add_weighted_f32, launch_nemo_scatter_rows_bf16,
@@ -572,8 +572,8 @@ impl NemoChonkWeights {
     }
 }
 
-/// Maximum tokens per speculative verify step (`1` anchor + up to `7` drafts).
-pub const NEMO_MAX_VERIFY_T: usize = 8;
+/// Maximum tokens per speculative verify step (`1` anchor + up to `15` drafts).
+pub const NEMO_MAX_VERIFY_T: usize = 16;
 
 /// Maximum concurrent resident session slots for NemoChonk-Nano-95B (tiered KV slots;
 /// `4 x 1M` primary + up to `8 x 256K` secondary fits the 128 GB Spark budget).
@@ -588,7 +588,7 @@ fn nemo_moe_group_min_t() -> usize {
         std::env::var("NEMO_MOE_GROUP_MIN_T")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(6)
+            .unwrap_or(3)
     })
 }
 
@@ -1479,7 +1479,7 @@ impl NemoChonkModel {
                             );
                         }
                     }
-                    let use_fused_db_proj = t <= 4 && (d & 7) == 0;
+                    let use_fused_db_proj = t <= 16 && (d & 7) == 0;
                     if !use_fused_db_proj {
                         cublas.linear_bf16_nt(ti, h_gdp * (1 + nh), d, ws.normed.as_ptr(), g.w_decay_beta.as_ptr(), ws.gdp_decay_beta_bf16.as_mut_ptr(), false)?;
                     }
@@ -1977,7 +1977,7 @@ impl NemoChonkModel {
                                     ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, clamp_scale,
                                 );
                                 if self.weights.w2_is_col {
-                                    // High-occupancy single-token sparse FC2 with expert-sorted CTA order for L2 locality.
+                                    // 4x-ILP single-token sparse FC2 (D_TILE=256, 128B streaming loads) with expert-sorted CTA order for L2 locality.
                                     launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
                                         ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
                                         ws.moe_sorted_ts.as_i32_ptr(),
@@ -3208,7 +3208,7 @@ impl NemoChonkModel {
                         let v_dim = h_gdp * nh * dv;
                         let o_dim = h_gdp * dv;
                         cublas.linear_weight_nt(ti, &g.w_qkvz, ws.normed.as_ptr(), ws.gdp_qkvz.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                        let use_fused_db_proj = t_tot <= 4 && (d & 7) == 0;
+                        let use_fused_db_proj = t_tot <= 16 && (d & 7) == 0;
                         if !use_fused_db_proj {
                             cublas.linear_bf16_nt(ti, h_gdp * (1 + nh), d, ws.normed.as_ptr(), g.w_decay_beta.as_ptr(), ws.gdp_decay_beta_bf16.as_mut_ptr(), false)?;
                         }
@@ -3469,7 +3469,7 @@ impl NemoChonkModel {
                                 );
                                 let lt_w2 = if let Some(tw1) = lt_w1 { let _ = crate::cuda::sync(); t_moe_w1 += tw1.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
                                 if self.weights.w2_is_col {
-                                    // High-occupancy single-token sparse FC2 with expert-sorted CTA order for L2 locality.
+                                    // 4x-ILP single-token sparse FC2 (D_TILE=256, 128B streaming loads) with expert-sorted CTA order for L2 locality.
                                     launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
                                         ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
                                         ws.moe_sorted_ts.as_i32_ptr(),
@@ -3606,7 +3606,7 @@ impl NemoChonkModel {
 
         let profile_dec = std::env::var("NEMO_PROFILE").as_deref() == Ok("1");
         let use_graph = !profile_dec
-            && step_t <= 4
+            && step_t <= NEMO_MAX_VERIFY_T
             && std::env::var("NEMO_NO_GRAPH").as_deref() != Ok("1");
         if use_graph {
             let key = (b_cnt, step_t, save_gdp_hist, kv_fp8, any_topk, greedy_only);
@@ -3834,10 +3834,8 @@ impl NemoChonkModel {
                         ws.moe_mid.as_mut_ptr(), bi, topk, e_hid, clamp_scale,
                     );
                     if self.weights.w2_is_col {
-                        launch_nemo_mxfp4_moe_w2_col_unique_sparse_k4096(
+                        launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
                             ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
-                            ws.moe_expert_counts.as_i32_ptr(),
-                            ws.moe_expert_offsets.as_i32_ptr(),
                             ws.moe_sorted_ts.as_i32_ptr(),
                             mtp.experts_w2.data.as_u8_ptr(), mtp.experts_w2.scale_ue8m0.as_u8_ptr(),
                             ws.moe_latent_norm.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
@@ -3983,7 +3981,7 @@ impl NemoChonkModel {
         Ok(drafts)
     }
 
-    /// Run `tokens` (`1 <= T <= 8`) through all 72 sublayers, computing greedy argmax
+    /// Run `tokens` (`1 <= T <= NEMO_MAX_VERIFY_T`) through all 72 sublayers, computing greedy argmax
     /// AND saving each position's post-norm hidden state into `ws.verify_hidden[0..T]`.
     pub fn forward_verify_batch(
         &self,
@@ -3993,8 +3991,8 @@ impl NemoChonkModel {
         tokens: &[i32],
     ) -> Result<Vec<i32>> {
         let t = tokens.len();
-        if t == 0 || t > 8 {
-            bail!("forward_verify_batch: expected 1..=8 tokens, got {}", t);
+        if t == 0 || t > NEMO_MAX_VERIFY_T {
+            bail!("forward_verify_batch: expected 1..={} tokens, got {}", NEMO_MAX_VERIFY_T, t);
         }
         self.forward_chunk_internal(cublas, cache, ws, tokens, false, true)?;
         let cfg = &self.weights.config;
@@ -5630,6 +5628,41 @@ mod tests {
                 assert_eq!(h_arg_ref, planted, "D2 ref failed m={m}");
                 assert_eq!(arg_y_mma, planted, "D2 mma_y failed m={m}");
                 assert_eq!(h_arg_mma, planted, "D2 mma_arg failed m={m}");
+            }
+
+            // Flat/near-tie distribution test: forces need_full[m] == 1 in top-64 margin check
+            // and verifies the zero-sync GPU fallback (rows 64..1023) matches full-1024 argmax
+            // across M = 1 (parts=48), M = 3 (parts=24), M = 32 (max scratch boundary).
+            for &m in &[1usize, 3, 32] {
+                let x_flat: Vec<bf16> = (0..m * k).map(|_| bf16::from_f32(next_f32() * 0.25)).collect();
+                let dx = DeviceBuf::from_bytes(unsafe {
+                    std::slice::from_raw_parts(x_flat.as_ptr() as *const u8, x_flat.len() * 2)
+                }).unwrap();
+                let dy_mma = DeviceBuf::alloc(m * n * 4).unwrap();
+                let d_arg_ref = DeviceBuf::alloc(m * 4).unwrap();
+                let d_arg_top64 = DeviceBuf::alloc(m * 4).unwrap();
+                unsafe {
+                    launch_q2_bf16_lmhead_rescore_k3072_mma(
+                        dx.as_ptr(), d_q2.as_u8_ptr(), d_q2_sc.as_ptr(), dw_bf16.as_ptr(),
+                        d_cand.as_mut_i32_ptr(), dy_mma.as_mut_f32_ptr(), m as i32, n as i32,
+                    );
+                    launch_argmax_batched_f32(dy_mma.as_f32_ptr(), d_arg_ref.as_mut_i32_ptr(), m as i32, n as i32);
+                    launch_q2_bf16_lmhead_argmax_k3072_mma(
+                        dx.as_ptr(), d_q2.as_u8_ptr(), d_q2_sc.as_ptr(), dw_bf16.as_ptr(),
+                        d_cand.as_mut_i32_ptr(), d_arg_top64.as_mut_i32_ptr(), m as i32, n as i32,
+                    );
+                }
+                crate::cuda::sync().unwrap();
+                let mut h_arg_ref = vec![0i32; m];
+                let mut h_arg_top64 = vec![0i32; m];
+                d_arg_ref.copy_to_host_slice(&mut h_arg_ref).unwrap();
+                d_arg_top64.copy_to_host_slice(&mut h_arg_top64).unwrap();
+                let mut h_cand_full = vec![0i32; 70000];
+                d_cand.copy_to_host_slice(&mut h_cand_full).unwrap();
+                let triggered: usize = h_cand_full[69696..69696 + m].iter().filter(|&&v| v != 0).count();
+                eprintln!("D2_Q2_FALLBACK m={m:2} triggered={triggered}/{m} ref={:?} top64={:?}", &h_arg_ref[..m.min(4)], &h_arg_top64[..m.min(4)]);
+                assert!(triggered > 0, "D2 flat distribution must exercise need_full fallback (m={m})");
+                assert_eq!(h_arg_top64, h_arg_ref, "D2 top64 fallback argmax mismatch at m={m}");
             }
         }
 

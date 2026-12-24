@@ -785,7 +785,7 @@ fn run_scheduler_loop(
     let d_bytes = model.config().dim * 2;
     let use_mtp_cfg = model.weights.mtp.is_some() && mtp_k > 0;
     let use_suffix = std::env::var("NEMO_NO_SUFFIX").map(|v| v != "1").unwrap_or(true);
-    let env_mtp_k = mtp_k.clamp(1, 3);
+    let env_mtp_k = mtp_k.clamp(1, 7);
     tracing::info!(
         "NemoChonk speculative decoding: {}{}",
         nemo_mtp_label(if use_mtp_cfg { mtp_k } else { 0 }),
@@ -1677,20 +1677,41 @@ fn run_scheduler_loop(
             3..=4 => env_mtp_k.min(k_b4_cap),
             _ => env_mtp_k.min(k_b8_cap),
         };
-        // Adaptive MTP-2/3 for B=1: with top-64K draft shortlist, MTP-3 only adds ~1.8 ms/step
-        // and beats MTP-2 whenever per-token acceptance rate p >= 0.70 (code/structured/reasoning runs).
-        // Uses k-invariant Bernoulli trial ratio E[accepted]/E[accepted + (accepted < k)] == p.
+        // Adaptive MTP-2..7 for B=1: with graphed step_t=3..8 and top-64 Q2 LM-head rescore,
+        // dynamically scale draft depth K in {2, 3, 5, 7} driven by k-invariant Bernoulli trial EMA
+        // p_hat = E[accepted] / E[accepted + (accepted < k)] == p.
+        // Skips K=4 (step_t=5) because step_t=4 (21.88 ms) beats step_t=5 (25.07 ms) until p >= 0.80,
+        // where K=5 (step_t=6, 26.12 ms) already dominates K=4.
         if adaptive_mtp3 && b_cnt == 1 && env_mtp_k == 2 {
             let p_hat = slots[active_idxs[0]]
                 .req
                 .as_ref()
                 .map(|r| r.mtp_acc_num / r.mtp_acc_den.max(1e-6))
                 .unwrap_or(0.65);
-            if p_hat >= 0.70 {
-                target_k = 3;
-            }
+            target_k = if p_hat >= 0.85 {
+                7
+            } else if p_hat >= 0.80 {
+                5
+            } else if p_hat >= 0.55 {
+                3
+            } else {
+                2
+            };
         }
-        let max_k_for_b = target_k.min(max_step_for_b.saturating_sub(1));
+        let min_rem_tokens = active_idxs
+            .iter()
+            .map(|&i| {
+                let s = &slots[i];
+                let r = s.req.as_ref().unwrap();
+                r.max_new
+                    .saturating_sub(r.gen_count)
+                    .min(s.cache.max_ctx.saturating_sub(s.cache.seq_len + 2))
+            })
+            .min()
+            .unwrap_or(0);
+        let max_k_for_b = target_k
+            .min(max_step_for_b.saturating_sub(1))
+            .min(min_rem_tokens);
         let can_mtp = use_mtp_cfg
             && max_k_for_b > 0
             && active_idxs.iter().all(|&i| {
@@ -1708,7 +1729,7 @@ fn run_scheduler_loop(
             .collect();
 
         // Zero-GPU-cost CPU Suffix Automaton front-end drafter (code/JSON/tool/multi-turn edits):
-        // proposes up to 7 exact continuation tokens in <0.05 ms and falls back to native MTP-2.
+        // proposes up to 15 exact continuation tokens (step_t=16) in <0.05 ms and falls back to native MTP.
         let suffix_drafts: Option<Vec<Vec<i32>>> = if use_suffix
             && active_idxs.iter().all(|&i| {
                 let s = &slots[i];
@@ -2961,7 +2982,19 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp
             slots.push(c);
         }
         cuda::sync()?;
-        for &(b, step_t, steps) in &[(4usize, 1usize, 15usize), (8, 1, 15), (4, 3, 10), (8, 3, 10)] {
+        let mut cases: Vec<(usize, usize, usize)> = vec![
+            (1, 1, 20),
+            (1, 3, 15),
+            (1, 4, 15),
+            (1, 5, 15),
+            (1, 6, 15),
+            (1, 8, 15),
+        ];
+        if NEMO_MAX_VERIFY_T >= 16 {
+            cases.push((1, 16, 10));
+        }
+        cases.extend_from_slice(&[(4, 1, 15), (8, 1, 15), (4, 3, 10), (8, 3, 10)]);
+        for &(b, step_t, steps) in &cases {
             for s in slots.iter_mut().take(b) { s.seq_len = 64; }
             let toks: Vec<i32> = (0..(b * step_t)).map(|i| 1050 + (i as i32) * 373).collect();
             for _ in 0..3 {
@@ -2977,9 +3010,31 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp
             cuda::sync()?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
             println!(
-                "DIVERSE_DECODE B={} step_t={} T={:2} | {:6.2} ms/step",
+                "DIVERSE_DECODE B={} step_t={:2} T={:2} | {:6.2} ms/step",
                 b, step_t, b * step_t, ms
             );
+        }
+        if inner.model.weights.mtp.is_some() {
+            for &(b, k, steps) in &[(1usize, 2usize, 20usize), (1, 3, 20), (1, 5, 15), (4, 2, 15), (8, 2, 15)] {
+                for s in slots.iter_mut().take(b) { s.seq_len = 64; s.mtp_seq_len = 64; }
+                let start_toks: Vec<i32> = (0..b).map(|i| 1050 + (i as i32) * 373).collect();
+                for _ in 0..3 {
+                    let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                    let _ = inner.model.draft_mtp_batched(&inner.cublas, &mut refs, &inner.ws, &start_toks, k)?;
+                }
+                cuda::sync()?;
+                let t0 = Instant::now();
+                for _ in 0..steps {
+                    let mut refs: Vec<&mut NemoSessionCache> = slots.iter_mut().take(b).collect();
+                    let _ = inner.model.draft_mtp_batched(&inner.cublas, &mut refs, &inner.ws, &start_toks, k)?;
+                }
+                cuda::sync()?;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+                println!(
+                    "DIVERSE_DRAFT  B={} k={}       | {:6.2} ms/step",
+                    b, k, ms
+                );
+            }
         }
         return Ok(());
     }

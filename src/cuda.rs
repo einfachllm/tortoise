@@ -1647,7 +1647,7 @@ impl CublasHandle {
         a: *const c_void, argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
     ) -> Result<()> {
         if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } = w {
-            if *k == 3072 && (1..=32).contains(&m) {
+            if *k == 3072 && (1..=32).contains(&m) && scratch_bf16.len_bytes() >= 300 * 1024 {
                 let n_eff = match n_limit {
                     Some(nl) if nl >= 1024 && nl < *n => nl,
                     _ => *n,

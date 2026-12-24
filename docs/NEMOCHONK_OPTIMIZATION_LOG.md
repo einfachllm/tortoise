@@ -153,3 +153,53 @@ Measured with `NEMO_BENCH_SUITE=1`, `compute-sanitizer --tool memcheck`, `cargo 
 
 1. **`P2-2` — Fused 1-Launch GDP WY (`grid=(24, 2)`, `72 KiB` dynamic SMEM — reverted):** Passed `test_phase2_kernels_parity` cleanly, but regressed `gdp_rec` at `T=8192` from `332.7 ms` to `576.1 ms` (`+243.4 ms`) because `72 KiB` SMEM limited occupancy to 1 CTA/SM (4 warps/SM) and both `dv_half=0,1` CTAs duplicated `prep` and `P=Q K^T` 2× while serializing 512 chunks. Reverted immediately to the faster 3-stage L2-resident WY (`MAX_SUB_T=192`).
 2. **`P2-1` with `WARP_M_TILES=4` (`256t`) & non-persistent `g_max_tiles=656` (replaced):** Spilled registers and launched 650K+ empty CTAs/layer (`moe_rt` regressed to `1,742 ms`). Replaced with `BM=128, BN=128, 512t` (`WARP_M_TILES=2`, 0 spills) + persistent `grid.y=48` + `W_STRIDE=48`, dropping `moe_rt` to `618 ms`.
+
+---
+
+## 5. Track A Lossless Decode Optimizations (on top of `v0.1.32` / `57c1a22`)
+
+Measured with `NEMO_PROFILE_DECODE=1` (true diverse-token verify, avoiding `vec![1000i32; b * step_t]` L2 distortion), `NEMO_BENCH_SUITE=1`, `compute-sanitizer --tool memcheck` (0 errors), `cargo test --release` (80/80), and live SparkModelBench (`fidelity`, `decode`, `c4`, `concurrency`):
+
+### End-to-End Benchmark Summary (`v0.1.32` → Track A)
+
+| Benchmark | `v0.1.32` (`57c1a22`) | Track A | Delta |
+| :--- | ---: | ---: | ---: |
+| **Live `B=1` Decode (Code)** | `74.2 tok/s` (`72.8–78.4`) | **`76.8 tok/s`** (`74.5–79.2`, 5/5 gates) | **+3.5%** (`+2.6 tok/s`) |
+| **Live `B=1` Decode (Prose)** | `66.5 tok/s` | **`70.0 tok/s`** (`68.6–71.9`, 5/5 gates) | **+5.3%** (`+3.5 tok/s`) |
+| **Live `B=1` Decode (JSON / Structured)** | `103.6 tok/s` (`101.7–106.0`) | **`112.7 tok/s`** (`106.5–115.5`, 5/5 gates) | **+8.8%** (`+9.1 tok/s`) |
+| **Live `C8` Concurrency** | `228.7 tok/s` (`228.4–236.5`) | **`239.0 tok/s`** (`237.6–239.4`, 32.6 tok/s/stream) | **+4.5%** (`+10.3 tok/s`) |
+| **Live `C4` (4×15.5K+400)** | `26.66 s` median | **`26.37 s` median** (`26.22–27.27 s`, 3/3 complete) | **+1.1%** (`-0.29 s`) |
+| **Diverse `B=1 step_t=1`** | `16.26 ms/step` | **`15.64 ms/step`** | **+4.0%** (`-0.62 ms`) |
+| **Diverse `B=1 step_t=4`** | `25.28 ms/step` | **`21.88 ms/step`** | **+15.5%** (`-3.40 ms`) |
+| **Diverse `B=1 step_t=5`** | `28.41 ms/step` | **`25.07 ms/step`** | **+13.3%** (`-3.34 ms`) |
+| **Diverse `B=1 step_t=6`** | `29.44 ms/step` | **`26.12 ms/step`** | **+12.7%** (`-3.32 ms`) |
+| **Diverse `B=1 step_t=8`** | `32.00 ms/step` | **`29.01 ms/step`** | **+10.3%** (`-2.99 ms`) |
+| **Diverse `B=1 step_t=16`** | N/A (`NEMO_MAX_VERIFY_T=8`) | **`40.10 ms/step`** (graphed) | **2.51 ms/tok** |
+| **Diverse `DRAFT B=8 k=2`** | `3.22 ms/step` | **`2.62 ms/step`** | **+22.9%** (`-0.60 ms`) |
+| **Decode Plain `B=8` / `B=10`** | `24.10 ms` / — | **`22.43 ms`** (`356.7 agg`) / **`24.89 ms`** (`401.7 agg`) | **+7.4%** (`B=8`) |
+| **Decode MTP-2 `B=1` / `B=4` / `B=8`** | `21.53` / `28.34` / `41.31 ms` | **`20.15`** / **`27.68`** / **`39.87 ms`** | **+6.8% / +2.4% / +3.6%** |
+| **Prefill `T=512` / `T=8192`** | `211.89` / `1,562.85 ms` | **`201.93 ms`** (`2,536`) / **`1,548.05 ms`** (`5,292 tok/s`) | **+4.9% / +1.0%** |
+
+### Quality & Safety Verification (Track A)
+
+- **SparkModelBench Fidelity (52,384 tokens):** **`0.99737` NLL (`ppl 2.7111`)**, `short 1.45366`, `32K 0.64814`, `0` non-finite (`<= 0.999` lossless gate passed).
+- **`CHECK_PREFILL_4096_ARGMAX`:** `2599` (exact match).
+- **`CHECK_GREEDY_MTP2_MATCH`:** `true` (`mtp_avg=1.88`, exact 32-token greedy match between `mtp=0` and `mtp=2`).
+- **`CHECK_BATCHED_PREFILL_PARITY`:** `true` (`min_cos=0.999569`, exact argmax `[1049, 28830, 1050]` across all 3 mixed-length slots).
+- **`compute-sanitizer --tool memcheck`:** `0 errors` across `test_phase3a_decode_parity` (including forced `need_full[m]==1` fallback at `M=1,3,32`), `test_gdp_replay_hist_parity`, and `test_mxf8f4_moe_parity`.
+- **`cargo test --release`:** 80/80 unit tests pass (`D1_MOE_W1_GROUPED bitwise_diffs=0/1187840`, `D2_Q2_MMA` exact argmax at `m=1,3,12,24`, `D2_Q2_FALLBACK` exact argmax at `m=1,3,32`).
+
+### Implemented Track A Optimizations
+
+1. **Diverse-Token Decode Benchmark (`src/nemochonk_api.rs`):** Extended `NEMO_PROFILE_DECODE` with diverse-token `B=1` `step_t=1,3,4,5,6,8,16` and `draft_mtp_batched` (`B=1,4,8`, `k=2,3,5`) timings to avoid `vec![1000i32; b * step_t]` L2-cache distortion.
+2. **4×-ILP Deterministic Streaming ReLU²-Sparse MoE FC2 (`cuda/nemochonk.cu`, `src/arch/nemochonk.rs`):** Unrolled `while (mask)` in `nemo_mxfp4_moe_w2_col_sparse_k4096_kernel` to issue up to 4 independent 128B `ld.global.cs.u32` loads before FP4 unpack/FMA (`D_TILE=256`, expert-sorted CTA ordering), and replaced `cudaMemsetAsync` + 10-way FP32 `atomicAdd` with deterministic per-slot writes `[T, TOPK*split_k, 768]` + fused `nemo_f32_slots_reduce_rmsnorm_bf16_kernel` for `T <= 64` (ensuring `CHECK_GREEDY_MTP2_MATCH=true`).
+3. **Unpack-Once Grouped MoE W1 + `NEMO_MOE_GROUP_MIN_T=3` (`cuda/nemochonk.cu`, `src/arch/nemochonk.rs`):** Hoisted E2M1 FP4→FP32 nibble unpacking outside the `m = 0..m_cur` loop in `nemo_mxfp4_moe_w1_relu2_grouped_k768_kernel` (`0/1,187,840` bitwise diffs, 0 register spills) and lowered default `NEMO_MOE_GROUP_MIN_T` from `6` to `3`.
+4. **CUDA Graphs for `step_t=5..16` + Widened `use_fused_db_proj` (`src/arch/nemochonk.rs`, `cuda/nemochonk.cu`):** Raised `NEMO_MAX_VERIFY_T` from `8` to `16` (including `forward_verify_batch`), removed the `step_t <= 4` graph cap so `step_t=1..16` capture/replay CUDA Graphs, and widened `nemo_gdp_decay_beta_proj_fused_kernel` to `T = 1..16`.
+5. **O(1) Top-64 Q2 LM-Head & Draft-Head Exact Rescore (`cuda/kernels.cu`, `src/cuda.rs`):** Stored Q2 scores alongside `cand_ids`, added 512-thread SMEM bitonic sort (`q2_lmhead_select_top64_kernel`) + 104-row (`64 + 40` control) BF16 rescore (`48` CTAs at `M=1`) with unbiased absolute-error margin safety check (`bv > q2_65th + 1.25 * max_abs_err + 0.25`), 300 KiB scratch-size guard, and zero-sync CUDA-Graph-safe fallback on the remaining 960 candidates (verified with forced flat-distribution `need_full[m]==1` unit test + `memcheck`).
+6. **Adaptive MTP Depth `K ∈ {2, 3, 5, 7}` + `K = 15` (`step_t = 16`) Suffix Big-Jump (`src/nemochonk_api.rs`):** Raised `B=1` adaptive MTP depth to `{2, 3, 5, 7}` (`p_hat` thresholds `0.55 / 0.80 / 0.85`, skipping the dominated `K=4` cliff) driven by the `k`-invariant Bernoulli trial EMA `p_hat`, clamped `max_k_for_b` to remaining `max_new - gen_count`, and unlocked `SuffixAutomaton` proposals up to `K = 15` (`step_t = 16`).
+7. **P2 Router GEMV Tuning (`cuda/kernels.cu`):** Added 4-warp specialization (`64 < N <= 768`) + `ld.global.cs.v4.u32` streaming weight loads in `bf16_gemv_nt_kernel` for NemoChonk's `N=512` MoE router.
+
+### Track A Rejected / Reverted Experiments
+
+1. **`D_TILE = 128` (`uint16_t` 64B loads) + `w2_col_unique_sparse` in `forward_batched_slots_ex` (reverted to `D_TILE = 256` `uint32_t` 4×-ILP `w2_col_sparse_k4096_sorted`):** `D_TILE=128` doubled `h_mid`/scale loads and halved coalesced load width from 128B to 64B, while `unique_sparse` `union(mask0, mask1)` at 87% ReLU² sparsity saved only ~6.5% weight loads while doubling FMAs and halving occupancy, regressing `B=8 step_t=3` from `50.16 ms` to `71.85 ms` (`+21.7 ms`). Reverting to `D_TILE=256` 4×-ILP `w2_col_sparse_k4096_sorted` turned it into a net win across every config.
+2. **3-warp `K=768` specialization in `muse_nvfp4_gemv_m1_kernel` (`cuda/muse.cu` — reverted):** Measured slightly slower on `B=1` (`15.67` vs `15.53 ms` with 4 warps) and changed the FP32 reduction order between `M=1` and `M=3`; reverted so `cuda/muse.cu` remains completely untouched.
