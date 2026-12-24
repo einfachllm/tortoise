@@ -2294,7 +2294,7 @@ __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_sparse_k4096_ker
     const uint8_t* __restrict__ w2_col_fp4,       // [E, 4096, 384]
     const uint8_t* __restrict__ w2_col_scale,     // [E, 128, 768]
     float* __restrict__ accum_f32,                // [T, 768] or [T, TOPK * split_k, 768]
-    int T, int TOPK, int split_k
+    int T, int TOPK, int split_k, float act_thresh
 ) {
     int ts = sorted_ts ? sorted_ts[blockIdx.y] : (int)blockIdx.y;
     int t = ts / TOPK;
@@ -2332,7 +2332,7 @@ __global__ void __launch_bounds__(128, 6) nemo_mxfp4_moe_w2_col_sparse_k4096_ker
 
     for (int k_grp = grp_start + wid; k_grp < grp_end; k_grp += 4) {
         float hv = __bfloat162float(__ldg(h_row + (k_grp << 5) + lane));
-        uint32_t mask = __ballot_sync(0xFFFFFFFFu, hv != 0.0f);
+        uint32_t mask = __ballot_sync(0xFFFFFFFFu, hv > act_thresh);
         if (mask == 0u) continue;
 
         float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
@@ -9205,12 +9205,17 @@ void launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
     const void* norm_w, float eps
 ) {
     cudaStream_t st = tortoise_get_stream();
+    static float act_thresh = -1.0f;
+    if (act_thresh < 0.0f) {
+        const char* env = std::getenv("NEMO_MOE_W2_THRESH");
+        act_thresh = (env && env[0]) ? strtof(env, nullptr) : 0.05f;
+    }
     int split_k = (T <= 2) ? 2 : 1;
     dim3 grid(3 * split_k, T * TOPK);
     if (T <= 64 && N == 768) {
         nemo_mxfp4_moe_w2_col_sparse_k4096_kernel<true><<<grid, 128, 0, st>>>(
             (const __nv_bfloat16*)h_mid, topk_ids, topk_weights, sorted_ts,
-            w2_col_fp4, w2_col_scale, accum_f32_scratch, T, TOPK, split_k);
+            w2_col_fp4, w2_col_scale, accum_f32_scratch, T, TOPK, split_k, act_thresh);
         nemo_f32_slots_reduce_rmsnorm_bf16_kernel<<<T, 256, 0, st>>>(
             accum_f32_scratch, (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out_latent,
             T, TOPK * split_k, eps);
@@ -9218,7 +9223,7 @@ void launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
         cudaMemsetAsync(accum_f32_scratch, 0, (size_t)T * N * sizeof(float), st);
         nemo_mxfp4_moe_w2_col_sparse_k4096_kernel<false><<<grid, 128, 0, st>>>(
             (const __nv_bfloat16*)h_mid, topk_ids, topk_weights, sorted_ts,
-            w2_col_fp4, w2_col_scale, accum_f32_scratch, T, TOPK, split_k);
+            w2_col_fp4, w2_col_scale, accum_f32_scratch, T, TOPK, split_k, act_thresh);
         if (norm_w != nullptr) {
             nemo_f32_rmsnorm_bf16_kernel<<<T, 256, 0, st>>>(
                 accum_f32_scratch, (const __nv_bfloat16*)norm_w, (__nv_bfloat16*)out_latent, T, N, eps);
