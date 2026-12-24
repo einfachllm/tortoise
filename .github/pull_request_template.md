@@ -2,11 +2,11 @@
 
 <!-- What does this PR change and why? For perf PRs, include the bottleneck/profiler breakdown. -->
 
-## Originality
+## Sources
 
-<!-- List any papers, docs or projects that inspired this change, and what you did differently. Write "none" if not applicable. -->
+<!-- Link any repo, engine, paper or post this change takes a technique or code from, and say what you changed. Write "none" if not applicable. -->
 
-- [ ] This is my own work, not code or a technique simply copied from another repo or engine; sources of ideas are credited above
+- [ ] Every technique or piece of code taken from elsewhere is referenced above, and reused code keeps its license notices
 
 ## Verification
 

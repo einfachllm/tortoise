@@ -47,11 +47,11 @@ Every change must preserve numerical accuracy and stability:
 
 Before writing a kernel optimization, read [`docs/OPTIMIZATION_PLAYBOOK.md`](docs/OPTIMIZATION_PLAYBOOK.md) (especially §1 on roofline measurement and benchmark hygiene) and check its [negative results (§15)](docs/OPTIMIZATION_PLAYBOOK.md#15-negative-results-index) to avoid repeating approaches that already lost end-to-end.
 
-**Do your own engineering:** don't just copy techniques from other repositories or inference engines.
-- Start from a bottleneck you measured in Tortoise, and design the change for our kernels, models and hardware.
-- Don't paste or lightly rewrite code from other engines, including through an AI agent.
-- Learning from papers, vendor documentation and public ideas is fine. Credit the source in the PR, and explain what you changed and why it fits Tortoise.
-- "Engine X does this" is not a reason to merge. You must be able to explain how the change works and show the gain with our benchmark method.
+**Credit your sources:** don't copy techniques from other repositories or inference engines without giving a reference.
+- If a technique comes from another engine, repo, paper or blog post, link the source in the PR and in a short comment next to the code.
+- Say what you took and what you changed for Tortoise.
+- If you reuse actual code, its license must be compatible with Apache 2.0, and its copyright and license notices must be kept.
+- Show the gain on Tortoise with our benchmark method. "Engine X does this" is not enough on its own.
 
 **Use the shared method:** follow [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md) for the exact setup, commands and report template, so results from different contributors are comparable.
 
@@ -94,7 +94,7 @@ Per [`AGENTS.md`](AGENTS.md):
 AI agents and automated optimization loops are welcome as long as they follow the same engineering bar as human contributors:
 
 - **Locked evaluator:** Never modify benchmark scripts, selftest tolerances, or quality gates to make a change appear faster or pass parity.
-- **No copied engines:** Don't point an agent at another engine's source to port its kernels. The originality rules in §4 apply to agents too.
+- **Credit sources:** If an agent takes a technique or code from another engine or repo, the PR must reference it. The rules in §4 apply to agents too.
 - **One hypothesis per commit/PR:** Keep each optimization isolated so gains and regressions can be attributed and bisected cleanly.
 - **Measure → Gate → Keep/Revert:** Every iteration must pass build, CUDA safety, and parity gates *and* beat the baseline beyond noise on a fresh uninstrumented `--release` process before being kept.
 - **Mandatory logs:** Record winning changes in [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md) and notable rejected experiments in [playbook §15](docs/OPTIMIZATION_PLAYBOOK.md#15-negative-results-index) so future loops do not repeat dead ends.
