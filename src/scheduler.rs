@@ -1355,10 +1355,12 @@ pub fn spawn_scheduler(
                     let a = &mut active[0];
                     let slot = &mut slots[a.slot_idx];
                     let sam_min_match = if a.use_dflash { 6 } else if a.use_mtp { 5 } else { 3 };
-                    let sam_proposal = if use_suffix && a.temperature <= 1e-5 && a.presence_penalty.abs() <= 1e-6 {
-                        slot.sam.draft(sam_min_match, 15).map(|(mlen, mut toks)| {
-                            // Stay on fast Q2 LM-head (T<=8) for medium matches (6..7); unlock T=16 for long copy/edit spans (mlen>=8)!
-                            if a.use_dflash && mlen < 8 && toks.len() > 7 {
+                    let is_sampled = a.temperature > 1e-5 || a.presence_penalty.abs() > 1e-6;
+                    let sam_max_draft = if is_sampled { DFLASH_BLOCK_SIZE - 1 } else { 15 };
+                    let sam_proposal = if use_suffix {
+                        slot.sam.draft(sam_min_match, sam_max_draft).map(|(mlen, mut toks)| {
+                            // Stay on fast Q2 LM-head (T<=8) for medium matches (6..7); unlock T=16 for long greedy copy/edit spans (mlen>=8)!
+                            if (is_sampled || (a.use_dflash && mlen < 8)) && toks.len() > 7 {
                                 toks.truncate(7);
                             }
                             (mlen, toks)
@@ -1372,22 +1374,44 @@ pub fn spawn_scheduler(
                         draft_blk.push(a.next_tok);
                         draft_blk.extend_from_slice(&sam_toks);
                         let k_draft = sam_toks.len();
-                        let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), a.use_dflash) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                error!("Suffix verify error: {:?}", e);
-                                slot.busy = false;
-                                let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
-                                active.clear();
-                                continue;
+                        let (k, bonus, old_ple_prev) = if is_sampled {
+                            match model.verify_block_k_stochastic(
+                                &mut workspace,
+                                &mut slot.cache,
+                                &draft_blk,
+                                a.temperature,
+                                a.top_p,
+                                a.presence_penalty,
+                                Some(&a.seen_tokens),
+                                a.use_dflash,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    error!("Suffix stochastic verify error: {:?}", e);
+                                    slot.busy = false;
+                                    let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                    active.clear();
+                                    continue;
+                                }
                             }
+                        } else {
+                            let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), a.use_dflash) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    error!("Suffix verify error: {:?}", e);
+                                    slot.busy = false;
+                                    let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                    active.clear();
+                                    continue;
+                                }
+                            };
+                            let mut k = 0usize;
+                            while k < k_draft && verified[k] == draft_blk[k + 1] {
+                                k += 1;
+                            }
+                            (k, verified[k], old_ple_prev)
                         };
-                        let mut k = 0usize;
-                        while k < k_draft && verified[k] == draft_blk[k + 1] {
-                            k += 1;
-                        }
                         let n_accept = k + 1;
-                        let bonus = verified[k];
                         a.sam_steps += 1;
                         a.sam_acc_total += n_accept;
                         telemetry.record_decode_tokens(n_accept);
@@ -1414,6 +1438,7 @@ pub fn spawn_scheduler(
                             let tok = draft_blk[idx + 1];
                             acc_toks.push(tok);
                             slot.sam.push(tok);
+                            if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(tok); }
                             a.output_tokens += 1;
                             let _ = a.token_tx.send(JobEvent::Token(tok));
                             let is_eos = is_eos_token(tok, a.ignore_eos);
@@ -1427,6 +1452,7 @@ pub fn spawn_scheduler(
                         if !done {
                             acc_toks.push(bonus);
                             slot.sam.push(bonus);
+                            if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(bonus); }
                             a.output_tokens += 1;
                             a.next_tok = bonus;
                             let _ = a.token_tx.send(JobEvent::Token(bonus));
@@ -1790,10 +1816,37 @@ pub fn spawn_scheduler(
                                 0
                             }
                         });
-                    let (blk_sz, drafts) = if b == 2 {
+                    // Mixed per-slot Suffix Automaton + DFlash2 drafting for B=2..8:
+                    // Any slot with a strong SAM match (>= 6 tokens) gets a zero-GPU-cost SAM proposal;
+                    // if ALL slots hit SAM, skip DFlash2 draft entirely!
+                    let sam_hits: Vec<Option<Vec<i32>>> = if use_suffix && blk_sz >= 2 {
+                        active.iter().map(|a| {
+                            slots[a.slot_idx].sam.draft(6, blk_sz - 1).map(|(_mlen, toks)| toks)
+                        }).collect()
+                    } else {
+                        vec![None; b]
+                    };
+                    let all_sam = use_suffix && sam_hits.iter().all(|h| h.is_some());
+                    let (blk_sz, drafts) = if all_sam {
+                        let v: Vec<Vec<i32>> = (0..b).map(|i| {
+                            let toks = sam_hits[i].as_ref().unwrap();
+                            let mut row = Vec::with_capacity(1 + toks.len());
+                            row.push(anchor_toks[i]);
+                            row.extend_from_slice(toks);
+                            row
+                        }).collect();
+                        (blk_sz, v)
+                    } else if b == 2 {
                         let mut v = Vec::with_capacity(2);
                         let mut ok = true;
                         for (i, a) in active.iter().enumerate() {
+                            if let Some(ref toks) = sam_hits[i] {
+                                let mut row = Vec::with_capacity(1 + toks.len());
+                                row.push(anchor_toks[i]);
+                                row.extend_from_slice(toks);
+                                v.push(row);
+                                continue;
+                            }
                             let dc = slots[a.slot_idx].df_cache.as_ref().unwrap();
                             match df.draft_block(&model, workspace.dequant_scratch(), dws, dc, a.next_tok, start_positions[i], blk_sz, Some(a.slot_idx)) {
                                 Ok(blk) => v.push(blk),
@@ -1817,7 +1870,7 @@ pub fn spawn_scheduler(
                             .iter()
                             .map(|&idx| slots[idx].df_cache.as_ref().unwrap())
                             .collect();
-                        if adapt_mode > 0 {
+                        let (eff_blk, mut d) = if adapt_mode > 0 {
                             match df.draft_batch_adaptive(
                                 &model, workspace.dequant_scratch(), dws, &df_cache_refs,
                                 &slot_indices, &anchor_toks, &start_positions, blk_sz, df_trim_thresh,
@@ -1865,7 +1918,18 @@ pub fn spawn_scheduler(
                                     continue;
                                 }
                             }
+                        };
+                        for i in 0..b {
+                            if let Some(ref toks) = sam_hits[i] {
+                                if 1 + toks.len() >= d[i].len() {
+                                    let mut row = Vec::with_capacity(1 + toks.len());
+                                    row.push(anchor_toks[i]);
+                                    row.extend_from_slice(toks);
+                                    d[i] = row;
+                                }
+                            }
                         }
+                        (eff_blk, d)
                     };
 
                     let mut cache_ptrs: Vec<*mut EngineCache> = slot_indices

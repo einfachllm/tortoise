@@ -7390,17 +7390,19 @@ __device__ __forceinline__ void q2_top2_insert(
     }
 }
 
-template<int M_TILES, bool WRITE_Y>
-__global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_mma_kernel(
-    const __nv_bfloat16* __restrict__ x,      // [M, 3072]
-    const uint8_t* __restrict__ W_q2,         // [N, 768]
-    const __nv_bfloat16* __restrict__ W_sc,   // [N, 48]
+template<int M_TILES, int K, bool WRITE_Y>
+__global__ void __launch_bounds__(256, 2) q2_lmhead_screen_mma_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K]
+    const uint8_t* __restrict__ W_q2,         // [N, K/4]
+    const __nv_bfloat16* __restrict__ W_sc,   // [N, K/64]
     float* __restrict__ y,                    // [M, N] (used only if WRITE_Y)
     int32_t* __restrict__ cand_ids,           // [M, 1024]
     int M, int N,
     float* __restrict__ cand_vals = nullptr   // optional [M, 1024] Q2 scores
 ) {
     constexpr int M_MAX = M_TILES * 16;
+    constexpr int Q2_ROW_BYTES = K >> 2;
+    constexpr int Q2_GROUPS = K >> 6;
     constexpr int WARPS = 8;
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -7428,16 +7430,16 @@ __global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_mma_kernel(
         int m1 = m0 + 8;
         r_valid[mt][0] = (m0 < M);
         r_valid[mt][1] = (m1 < M);
-        x_u32[mt][0] = reinterpret_cast<const uint32_t*>(x + (size_t)(r_valid[mt][0] ? m0 : 0) * 3072);
-        x_u32[mt][1] = reinterpret_cast<const uint32_t*>(x + (size_t)(r_valid[mt][1] ? m1 : 0) * 3072);
+        x_u32[mt][0] = reinterpret_cast<const uint32_t*>(x + (size_t)(r_valid[mt][0] ? m0 : 0) * K);
+        x_u32[mt][1] = reinterpret_cast<const uint32_t*>(x + (size_t)(r_valid[mt][1] ? m1 : 0) * K);
     }
 
     const int stride = 512 * WARPS * 8; // 32768
     for (int r0 = (blockIdx.x * WARPS + wid) * 8; r0 < N; r0 += stride) {
         int row = r0 + groupID;
         bool row_ok = (row < N);
-        const uint4* w_row = row_ok ? reinterpret_cast<const uint4*>(W_q2 + (size_t)row * 768) : nullptr;
-        const __nv_bfloat16* sc_row = row_ok ? (W_sc + (size_t)row * 48) : nullptr;
+        const uint4* w_row = row_ok ? reinterpret_cast<const uint4*>(W_q2 + (size_t)row * Q2_ROW_BYTES) : nullptr;
+        const __nv_bfloat16* sc_row = row_ok ? (W_sc + (size_t)row * Q2_GROUPS) : nullptr;
 
         float acc[M_TILES][4];
         #pragma unroll
@@ -7445,7 +7447,7 @@ __global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_mma_kernel(
             acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
 
         #pragma unroll 1
-        for (int g4 = 0; g4 < 48; g4 += 4) {
+        for (int g4 = 0; g4 < Q2_GROUPS; g4 += 4) {
             // Coalesced 64B streaming load of 4 consecutive Q2 groups per row (tid_g 0..3 -> g4..g4+3),
             // using ld.global.cs so 200 MB W_q2 doesn't evict x from L1!
             uint4 w16_mine = make_uint4(0, 0, 0, 0);
@@ -7631,9 +7633,10 @@ __global__ void q2_lmhead_select_top64_kernel(
 // Exact BF16 rescore of Top-64 Q2 candidates + 40 control tokens (104 rows = 10.2x less DRAM!).
 // Grid = (parts, M) with 64 threads (2 warps/CTA); parts=48 at M=1 saturates all 48 GB10 SMs.
 // Also tracks max |bf16_score - q2_score| across top-64 for exact margin safety check.
-__global__ void bf16_lmhead_rescore_top64_part_argmax_k3072_kernel(
-    const __nv_bfloat16* __restrict__ x,          // [M, 3072]
-    const __nv_bfloat16* __restrict__ W_bf16,     // [N, 3072]
+template<int K, int CTRL_START>
+__global__ void bf16_lmhead_rescore_top64_part_argmax_kernel(
+    const __nv_bfloat16* __restrict__ x,          // [M, K]
+    const __nv_bfloat16* __restrict__ W_bf16,     // [N, K]
     const int32_t* __restrict__ top64_ids,        // [M, 64]
     const float* __restrict__ top64_vals,         // [M, 64]
     float* __restrict__ part_vals,                // [M, parts]
@@ -7642,23 +7645,23 @@ __global__ void bf16_lmhead_rescore_top64_part_argmax_k3072_kernel(
     int M, int N, int parts
 ) {
     constexpr int NUM_TOP = 64;
-    constexpr int TOTAL = 104; // 64 top screened + 40 control tokens (0..39)
-    constexpr int K_VEC = 3072 >> 3; // 384 uint4s
+    constexpr int TOTAL = 104; // 64 top screened + 40 control tokens
+    constexpr int K_VEC = K >> 3;
     int part = blockIdx.x;
     int m = blockIdx.y;
     if (m >= M) return;
     int wid = threadIdx.x >> 5; // 0..1
     int lane = threadIdx.x & 31;
 
-    const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * 3072);
+    const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * K);
     float best_v = -1e30f;
     int32_t best_id = 0;
     float max_err = 0.0f;
 
     for (int cidx = part * 2 + wid; cidx < TOTAL; cidx += parts * 2) {
-        int32_t row = (cidx < NUM_TOP) ? top64_ids[(size_t)m * NUM_TOP + cidx] : (cidx - NUM_TOP);
+        int32_t row = (cidx < NUM_TOP) ? top64_ids[(size_t)m * NUM_TOP + cidx] : (CTRL_START + (cidx - NUM_TOP));
         if (row < 0 || row >= N) continue;
-        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * 3072);
+        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * K);
         float acc = 0.0f;
         #pragma unroll
         for (int c = lane; c < K_VEC; c += 32) {
@@ -7747,9 +7750,10 @@ __global__ void bf16_lmhead_rescore_top64_final_kernel(
 
 // Zero-sync CUDA-Graph-safe fallback: exits in ~2 us when need_full[m] == 0.
 // When triggered, rescores remaining 960 candidates (cand_ids[m, 64..1023]) in exact BF16.
-__global__ void bf16_lmhead_rescore_fallback_part_k3072_kernel(
-    const __nv_bfloat16* __restrict__ x,      // [M, 3072]
-    const __nv_bfloat16* __restrict__ W_bf16, // [N, 3072]
+template<int K>
+__global__ void bf16_lmhead_rescore_fallback_part_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K]
+    const __nv_bfloat16* __restrict__ W_bf16, // [N, K]
     const int32_t* __restrict__ cand_ids,     // [M, 1024]
     const int32_t* __restrict__ need_full,    // [M]
     float* __restrict__ fb_part_vals,         // [M, 16]
@@ -7758,19 +7762,19 @@ __global__ void bf16_lmhead_rescore_fallback_part_k3072_kernel(
 ) {
     int m = blockIdx.y;
     if (m >= M || !need_full[m]) return;
-    constexpr int K_VEC = 3072 >> 3;
+    constexpr int K_VEC = K >> 3;
     int part = blockIdx.x; // 0..15
     int wid = threadIdx.x >> 5; // 0..7
     int lane = threadIdx.x & 31;
 
-    const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * 3072);
+    const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * K);
     float best_v = -1e30f;
     int32_t best_id = 0;
 
     for (int cidx = 64 + part * 8 + wid; cidx < 1024; cidx += 16 * 8) {
         int32_t row = cand_ids[(size_t)m * 1024 + cidx];
         if (row < 0 || row >= N) continue;
-        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * 3072);
+        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * K);
         float acc = 0.0f;
         #pragma unroll
         for (int c = lane; c < K_VEC; c += 32) {
@@ -7951,9 +7955,9 @@ void launch_q2_bf16_lmhead_rescore_k3072_mma(
         }
 #undef LAUNCH_Q2_RT_Y
     } else if (M <= 16) {
-        q2_lmhead_screen_k3072_mma_kernel<1, true><<<512, 256, 0, g_stream>>>(x, W_q2, sc, y_f32, cand_ids_scratch, M, N);
+        q2_lmhead_screen_mma_kernel<1, 3072, true><<<512, 256, 0, g_stream>>>(x, W_q2, sc, y_f32, cand_ids_scratch, M, N);
     } else {
-        q2_lmhead_screen_k3072_mma_kernel<2, true><<<512, 256, 0, g_stream>>>(x, W_q2, sc, y_f32, cand_ids_scratch, M, N);
+        q2_lmhead_screen_mma_kernel<2, 3072, true><<<512, 256, 0, g_stream>>>(x, W_q2, sc, y_f32, cand_ids_scratch, M, N);
     }
     for (int off = 0; off < M; off += 4) {
         int chunk = (M - off < 4) ? (M - off) : 4;
@@ -7973,24 +7977,13 @@ void launch_q2_bf16_lmhead_rescore_k3072_mma(
     }
 }
 
-void launch_q2_bf16_lmhead_argmax_k3072_mma(
-    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+} // extern "C"
+
+template<int K, int CTRL_START>
+static void launch_q2_bf16_lmhead_argmax_mma_impl(
+    const __nv_bfloat16* x, const uint8_t* W_q2, const __nv_bfloat16* sc, const __nv_bfloat16* wb,
     int32_t* cand_ids_scratch, int32_t* argmax_out, int M, int N
 ) {
-    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
-    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
-    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
-    // Scratch layout inside cand_ids_scratch (fits in <300 KiB for M <= 32):
-    // [0..32768):        cand_ids[M, 1024]
-    // [32768..65536):    cand_vals[M, 1024]
-    // [65536..67584):    top64_ids[M, 64]
-    // [67584..69632):    top64_vals[M, 64]
-    // [69632..69664):    q2_65th[M]
-    // [69664..69696):    best_vals[M]
-    // [69696..69728):    need_full[M]
-    // [70000..71536):    part_vals[M, 48]
-    // [71536..73072):    part_ids[M, 48]
-    // [73072..74608):    part_max_err[M, 48]
     float* cand_vals     = reinterpret_cast<float*>(cand_ids_scratch + 32768);
     int32_t* top64_ids   = cand_ids_scratch + 65536;
     float* top64_vals    = reinterpret_cast<float*>(cand_ids_scratch + 67584);
@@ -8001,67 +7994,104 @@ void launch_q2_bf16_lmhead_argmax_k3072_mma(
     int32_t* part_ids    = cand_ids_scratch + 71536;
     float* part_max_err  = reinterpret_cast<float*>(cand_ids_scratch + 73072);
 
-    if (M <= 4) {
+    for (int off = 0; off < M; off += 32) {
+        int chunk = (M - off < 32) ? (M - off) : 32;
+        const __nv_bfloat16* xp = x + (size_t)off * K;
+        int32_t* ap = argmax_out + off;
+
+        if constexpr (K == 3072) {
+            if (chunk <= 4) {
 #define LAUNCH_Q2_RT_NOY(MV, ROWS) \
-        q2_lmhead_screen_k3072_rt_kernel<MV, ROWS, false><<<512, 256, (MV) * 32 * 48 * (int)sizeof(__nv_bfloat162), g_stream>>>( \
-            x, W_q2, sc, nullptr, cand_ids_scratch, N, cand_vals)
-        switch (M) {
-            case 1: LAUNCH_Q2_RT_NOY(1, 2); break;
-            case 2: LAUNCH_Q2_RT_NOY(2, 4); break;
-            case 3: LAUNCH_Q2_RT_NOY(3, 4); break;
-            case 4: LAUNCH_Q2_RT_NOY(4, 4); break;
-            default: break;
-        }
+                q2_lmhead_screen_k3072_rt_kernel<MV, ROWS, false><<<512, 256, (MV) * 32 * 48 * (int)sizeof(__nv_bfloat162), g_stream>>>( \
+                    xp, W_q2, sc, nullptr, cand_ids_scratch, N, cand_vals)
+                switch (chunk) {
+                    case 1: LAUNCH_Q2_RT_NOY(1, 2); break;
+                    case 2: LAUNCH_Q2_RT_NOY(2, 4); break;
+                    case 3: LAUNCH_Q2_RT_NOY(3, 4); break;
+                    case 4: LAUNCH_Q2_RT_NOY(4, 4); break;
+                    default: break;
+                }
 #undef LAUNCH_Q2_RT_NOY
-    } else if (M <= 16) {
-        q2_lmhead_screen_k3072_mma_kernel<1, false><<<512, 256, 0, g_stream>>>(x, W_q2, sc, nullptr, cand_ids_scratch, M, N, cand_vals);
-    } else {
-        q2_lmhead_screen_k3072_mma_kernel<2, false><<<512, 256, 0, g_stream>>>(x, W_q2, sc, nullptr, cand_ids_scratch, M, N, cand_vals);
+            } else if (chunk <= 16) {
+                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            } else {
+                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            }
+        } else {
+            if (chunk <= 16) {
+                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            } else {
+                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            }
+        }
+        q2_lmhead_select_top64_kernel<<<chunk, 512, 0, g_stream>>>(
+            cand_ids_scratch, cand_vals, top64_ids, top64_vals, q2_65th, chunk
+        );
+        int parts = (chunk == 1) ? 48 : ((chunk <= 3) ? 24 : 16);
+        dim3 g_top64(parts, chunk);
+        bf16_lmhead_rescore_top64_part_argmax_kernel<K, CTRL_START><<<g_top64, 64, 0, g_stream>>>(
+            xp, wb, top64_ids, top64_vals, part_vals, part_ids, part_max_err, chunk, N, parts
+        );
+        bf16_lmhead_rescore_top64_final_kernel<<<1, 32, 0, g_stream>>>(
+            part_vals, part_ids, part_max_err, q2_65th, ap, best_vals, need_full, chunk, parts
+        );
+        dim3 g_fb(16, chunk);
+        bf16_lmhead_rescore_fallback_part_kernel<K><<<g_fb, 256, 0, g_stream>>>(
+            xp, wb, cand_ids_scratch, need_full, part_vals, part_ids, chunk, N
+        );
+        bf16_lmhead_rescore_fallback_final_kernel<<<1, 32, 0, g_stream>>>(
+            part_vals, part_ids, best_vals, need_full, ap, chunk
+        );
     }
-    q2_lmhead_select_top64_kernel<<<M, 512, 0, g_stream>>>(
-        cand_ids_scratch, cand_vals, top64_ids, top64_vals, q2_65th, M
-    );
-    int parts = (M == 1) ? 48 : ((M <= 3) ? 24 : 16);
-    dim3 g_top64(parts, M);
-    bf16_lmhead_rescore_top64_part_argmax_k3072_kernel<<<g_top64, 64, 0, g_stream>>>(
-        x, wb, top64_ids, top64_vals, part_vals, part_ids, part_max_err, M, N, parts
-    );
-    bf16_lmhead_rescore_top64_final_kernel<<<1, 32, 0, g_stream>>>(
-        part_vals, part_ids, part_max_err, q2_65th, argmax_out, best_vals, need_full, M, parts
-    );
-    // Zero-sync CUDA-Graph-safe fallback (early-returns in ~2 us when margin check passes)
-    dim3 g_fb(16, M);
-    bf16_lmhead_rescore_fallback_part_k3072_kernel<<<g_fb, 256, 0, g_stream>>>(
-        x, wb, cand_ids_scratch, need_full, part_vals, part_ids, M, N
-    );
-    bf16_lmhead_rescore_fallback_final_kernel<<<1, 32, 0, g_stream>>>(
-        part_vals, part_ids, best_vals, need_full, argmax_out, M
-    );
+}
+
+extern "C" void launch_q2_bf16_lmhead_argmax_mma(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, int32_t* argmax_out, int M, int N, int K
+) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
+    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
+    if (K == 2048) {
+        launch_q2_bf16_lmhead_argmax_mma_impl<2048, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N);
+    } else if (K == 2560) {
+        launch_q2_bf16_lmhead_argmax_mma_impl<2560, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N);
+    } else if (K == 3072) {
+        launch_q2_bf16_lmhead_argmax_mma_impl<3072, 0>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N);
+    }
+}
+
+extern "C" void launch_q2_bf16_lmhead_argmax_k3072_mma(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, int32_t* argmax_out, int M, int N
+) {
+    launch_q2_bf16_lmhead_argmax_mma(x_bf16, W_q2, W_scale_bf16, W_bf16, cand_ids_scratch, argmax_out, M, N, 3072);
 }
 
 // Fast sampled decode LM-head: rescores top-64 Q2-screened candidates + 40 control tokens (104 rows total,
-// 10x fewer BF16 reads than full 1064-row rescore, ZERO [M, 262144] FP32 logits traffic!).
+// 10x fewer BF16 reads than full 1064-row rescore, ZERO [M, vocab] FP32 logits traffic!).
 // Grid: (13, M), Block: 256 (8 warps/block -> 104 warps/row = 1 warp per candidate).
-__global__ void bf16_lmhead_rescore_top104_k3072_kernel(
-    const __nv_bfloat16* __restrict__ x,      // [M, 3072]
-    const __nv_bfloat16* __restrict__ W_bf16, // [N, 3072]
+template<int K, int CTRL_START>
+__global__ void bf16_lmhead_rescore_top104_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K]
+    const __nv_bfloat16* __restrict__ W_bf16, // [N, K]
     const int32_t* __restrict__ top64_ids,    // [M, 64]
     int32_t* __restrict__ out_ids,            // [M, 104]
     float* __restrict__ out_vals,             // [M, 104]
     int M, int N
 ) {
-    constexpr int K_VEC = 3072 >> 3; // 384 uint4s
+    constexpr int K_VEC = K >> 3;
     int m = blockIdx.y;
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int cidx = blockIdx.x * 8 + wid; // 0..103
     if (m >= M || cidx >= 104) return;
 
-    int32_t row = (cidx < 64) ? top64_ids[m * 64 + cidx] : (cidx - 64);
+    int32_t row = (cidx < 64) ? top64_ids[m * 64 + cidx] : (CTRL_START + (cidx - 64));
     float acc = -1e30f;
     if (row >= 0 && row < N) {
-        const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * 3072);
-        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * 3072);
+        const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * K);
+        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * K);
         acc = 0.0f;
         #pragma unroll
         for (int c = lane; c < K_VEC; c += 32) {
@@ -8147,22 +8177,12 @@ __global__ void bf16_lmhead_select_topk20_from_104_kernel(
     }
 }
 
-void launch_q2_bf16_lmhead_topk20_k3072_mma(
-    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+template<int K, int CTRL_START>
+static void launch_q2_bf16_lmhead_topk20_mma_impl(
+    const __nv_bfloat16* x, const uint8_t* W_q2, const __nv_bfloat16* sc, const __nv_bfloat16* wb,
     int32_t* cand_ids_scratch, int32_t* sample_ids_out, float* sample_vals_out, int32_t* argmax_out,
     int M, int N
 ) {
-    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
-    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
-    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
-    // Scratch layout (fits in <312 KiB for M <= 32):
-    // [0..32768):        cand_ids[M, 1024]
-    // [32768..65536):    cand_vals[M, 1024]
-    // [65536..67584):    top64_ids[M, 64]
-    // [67584..69632):    top64_vals[M, 64]
-    // [69632..69664):    q2_65th[M]
-    // [70000..73328):    out104_ids[M, 104]
-    // [73328..76656):    out104_vals[M, 104]
     float* cand_vals     = reinterpret_cast<float*>(cand_ids_scratch + 32768);
     int32_t* top64_ids   = cand_ids_scratch + 65536;
     float* top64_vals    = reinterpret_cast<float*>(cand_ids_scratch + 67584);
@@ -8170,33 +8190,213 @@ void launch_q2_bf16_lmhead_topk20_k3072_mma(
     int32_t* out104_ids  = cand_ids_scratch + 70000;
     float* out104_vals   = reinterpret_cast<float*>(cand_ids_scratch + 73328);
 
-    if (M <= 4) {
+    for (int off = 0; off < M; off += 32) {
+        int chunk = (M - off < 32) ? (M - off) : 32;
+        const __nv_bfloat16* xp = x + (size_t)off * K;
+        int32_t* sids = sample_ids_out + (size_t)off * 20;
+        float* svals = sample_vals_out + (size_t)off * 20;
+        int32_t* ap = argmax_out + off;
+
+        if constexpr (K == 3072) {
+            if (chunk <= 4) {
 #define LAUNCH_Q2_RT_NOY_SAMP(MV, ROWS) \
-        q2_lmhead_screen_k3072_rt_kernel<MV, ROWS, false><<<512, 256, (MV) * 32 * 48 * (int)sizeof(__nv_bfloat162), g_stream>>>( \
-            x, W_q2, sc, nullptr, cand_ids_scratch, N, cand_vals)
-        switch (M) {
-            case 1: LAUNCH_Q2_RT_NOY_SAMP(1, 2); break;
-            case 2: LAUNCH_Q2_RT_NOY_SAMP(2, 4); break;
-            case 3: LAUNCH_Q2_RT_NOY_SAMP(3, 4); break;
-            case 4: LAUNCH_Q2_RT_NOY_SAMP(4, 4); break;
-            default: break;
-        }
+                q2_lmhead_screen_k3072_rt_kernel<MV, ROWS, false><<<512, 256, (MV) * 32 * 48 * (int)sizeof(__nv_bfloat162), g_stream>>>( \
+                    xp, W_q2, sc, nullptr, cand_ids_scratch, N, cand_vals)
+                switch (chunk) {
+                    case 1: LAUNCH_Q2_RT_NOY_SAMP(1, 2); break;
+                    case 2: LAUNCH_Q2_RT_NOY_SAMP(2, 4); break;
+                    case 3: LAUNCH_Q2_RT_NOY_SAMP(3, 4); break;
+                    case 4: LAUNCH_Q2_RT_NOY_SAMP(4, 4); break;
+                    default: break;
+                }
 #undef LAUNCH_Q2_RT_NOY_SAMP
-    } else if (M <= 16) {
-        q2_lmhead_screen_k3072_mma_kernel<1, false><<<512, 256, 0, g_stream>>>(x, W_q2, sc, nullptr, cand_ids_scratch, M, N, cand_vals);
-    } else {
-        q2_lmhead_screen_k3072_mma_kernel<2, false><<<512, 256, 0, g_stream>>>(x, W_q2, sc, nullptr, cand_ids_scratch, M, N, cand_vals);
+            } else if (chunk <= 16) {
+                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            } else {
+                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            }
+        } else {
+            if (chunk <= 16) {
+                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            } else {
+                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+            }
+        }
+        q2_lmhead_select_top64_kernel<<<chunk, 512, 0, g_stream>>>(
+            cand_ids_scratch, cand_vals, top64_ids, top64_vals, q2_65th, chunk
+        );
+        dim3 g104(13, chunk);
+        bf16_lmhead_rescore_top104_kernel<K, CTRL_START><<<g104, 256, 0, g_stream>>>(
+            xp, wb, top64_ids, out104_ids, out104_vals, chunk, N
+        );
+        bf16_lmhead_select_topk20_from_104_kernel<<<chunk, 128, 0, g_stream>>>(
+            out104_ids, out104_vals, sids, svals, ap, chunk
+        );
     }
-    q2_lmhead_select_top64_kernel<<<M, 512, 0, g_stream>>>(
-        cand_ids_scratch, cand_vals, top64_ids, top64_vals, q2_65th, M
-    );
-    dim3 g104(13, M);
-    bf16_lmhead_rescore_top104_k3072_kernel<<<g104, 256, 0, g_stream>>>(
-        x, wb, top64_ids, out104_ids, out104_vals, M, N
-    );
-    bf16_lmhead_select_topk20_from_104_kernel<<<M, 128, 0, g_stream>>>(
-        out104_ids, out104_vals, sample_ids_out, sample_vals_out, argmax_out, M
-    );
+}
+
+extern "C" void launch_q2_bf16_lmhead_topk20_mma(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, int32_t* sample_ids_out, float* sample_vals_out, int32_t* argmax_out,
+    int M, int N, int K
+) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
+    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
+    if (K == 2048) {
+        launch_q2_bf16_lmhead_topk20_mma_impl<2048, 248044>(x, W_q2, sc, wb, cand_ids_scratch, sample_ids_out, sample_vals_out, argmax_out, M, N);
+    } else if (K == 2560) {
+        launch_q2_bf16_lmhead_topk20_mma_impl<2560, 248044>(x, W_q2, sc, wb, cand_ids_scratch, sample_ids_out, sample_vals_out, argmax_out, M, N);
+    } else if (K == 3072) {
+        launch_q2_bf16_lmhead_topk20_mma_impl<3072, 0>(x, W_q2, sc, wb, cand_ids_scratch, sample_ids_out, sample_vals_out, argmax_out, M, N);
+    }
+}
+
+extern "C" void launch_q2_bf16_lmhead_topk20_k3072_mma(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, int32_t* sample_ids_out, float* sample_vals_out, int32_t* argmax_out,
+    int M, int N
+) {
+    launch_q2_bf16_lmhead_topk20_mma(x_bf16, W_q2, W_scale_bf16, W_bf16, cand_ids_scratch, sample_ids_out, sample_vals_out, argmax_out, M, N, 3072);
+}
+
+// Fast DFlash2 draft LM-head: Q2 screen over hot_vocab -> BF16 rescore top-64 -> exact top-16 (0 unary_logits traffic!).
+template<int K>
+__global__ void bf16_lmhead_rescore_top64_only_kernel(
+    const __nv_bfloat16* __restrict__ x,      // [M, K]
+    const __nv_bfloat16* __restrict__ W_bf16, // [N, K]
+    const int32_t* __restrict__ top64_ids,    // [M, 64]
+    float* __restrict__ out_vals,             // [M, 64]
+    int M, int N
+) {
+    constexpr int K_VEC = K >> 3;
+    int m = blockIdx.y;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int cidx = blockIdx.x * 8 + wid; // 0..63
+    if (m >= M || cidx >= 64) return;
+
+    int32_t row = top64_ids[m * 64 + cidx];
+    float acc = -1e30f;
+    if (row >= 0 && row < N) {
+        const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * K);
+        const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * K);
+        acc = 0.0f;
+        #pragma unroll
+        for (int c = lane; c < K_VEC; c += 32) {
+            uint4 wv = __ldg(&w_vec[c]);
+            uint4 xv = __ldg(&x_vec[c]);
+            const uint2* w2 = reinterpret_cast<const uint2*>(&wv);
+            const uint2* x2 = reinterpret_cast<const uint2*>(&xv);
+            float wf0, wf1, wf2, wf3, xf0, xf1, xf2, xf3;
+            unpack_bf16_u2(w2[0], wf0, wf1, wf2, wf3);
+            unpack_bf16_u2(x2[0], xf0, xf1, xf2, xf3);
+            acc = fmaf(wf0, xf0, fmaf(wf1, xf1, fmaf(wf2, xf2, fmaf(wf3, xf3, acc))));
+            unpack_bf16_u2(w2[1], wf0, wf1, wf2, wf3);
+            unpack_bf16_u2(x2[1], xf0, xf1, xf2, xf3);
+            acc = fmaf(wf0, xf0, fmaf(wf1, xf1, fmaf(wf2, xf2, fmaf(wf3, xf3, acc))));
+        }
+        acc = warp_reduce_sum(acc);
+    }
+    if (lane == 0) {
+        out_vals[m * 64 + cidx] = acc;
+    }
+}
+
+__global__ void bf16_lmhead_select_topk16_from_64_kernel(
+    const int32_t* __restrict__ in_ids,   // [M, 64]
+    const float* __restrict__ in_vals,    // [M, 64]
+    int32_t* __restrict__ topk16_ids,     // [M, 16]
+    float* __restrict__ topk16_vals,      // [M, 16]
+    int M
+) {
+    int m = blockIdx.x;
+    int tid = threadIdx.x;
+    if (m >= M) return;
+
+    __shared__ int32_t s_id[64];
+    __shared__ float s_val[64];
+    if (tid < 64) {
+        s_id[tid] = in_ids[m * 64 + tid];
+        s_val[tid] = in_vals[m * 64 + tid];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        for (int k = 0; k < 16; ++k) {
+            int best_j = k;
+            float best_v = s_val[k];
+            int32_t best_id = s_id[k];
+            for (int j = k + 1; j < 64; ++j) {
+                float v = s_val[j];
+                int32_t id = s_id[j];
+                if (v > best_v || (v == best_v && id < best_id)) {
+                    best_v = v;
+                    best_id = id;
+                    best_j = j;
+                }
+            }
+            if (best_j != k) {
+                s_val[best_j] = s_val[k];
+                s_id[best_j] = s_id[k];
+                s_val[k] = best_v;
+                s_id[k] = best_id;
+            }
+            topk16_ids[m * 16 + k] = best_id;
+            topk16_vals[m * 16 + k] = best_v;
+        }
+    }
+}
+
+template<int K>
+static void launch_q2_bf16_lmhead_topk16_mma_impl(
+    const __nv_bfloat16* x, const uint8_t* W_q2, const __nv_bfloat16* sc, const __nv_bfloat16* wb,
+    int32_t* cand_ids_scratch, int32_t* topk16_ids_out, float* topk16_vals_out, int M, int N
+) {
+    float* cand_vals     = reinterpret_cast<float*>(cand_ids_scratch + 32768);
+    int32_t* top64_ids   = cand_ids_scratch + 65536;
+    float* top64_vals    = reinterpret_cast<float*>(cand_ids_scratch + 67584);
+    float* q2_65th       = reinterpret_cast<float*>(cand_ids_scratch + 69632);
+    float* out64_vals    = reinterpret_cast<float*>(cand_ids_scratch + 70000);
+
+    for (int off = 0; off < M; off += 32) {
+        int chunk = (M - off < 32) ? (M - off) : 32;
+        const __nv_bfloat16* xp = x + (size_t)off * K;
+        int32_t* oids = topk16_ids_out + (size_t)off * 16;
+        float* ovals = topk16_vals_out + (size_t)off * 16;
+
+        if (chunk <= 16) {
+            q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+        } else {
+            q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+        }
+        q2_lmhead_select_top64_kernel<<<chunk, 512, 0, g_stream>>>(
+            cand_ids_scratch, cand_vals, top64_ids, top64_vals, q2_65th, chunk
+        );
+        dim3 g64(8, chunk);
+        bf16_lmhead_rescore_top64_only_kernel<K><<<g64, 256, 0, g_stream>>>(
+            xp, wb, top64_ids, out64_vals, chunk, N
+        );
+        bf16_lmhead_select_topk16_from_64_kernel<<<chunk, 64, 0, g_stream>>>(
+            top64_ids, out64_vals, oids, ovals, chunk
+        );
+    }
+}
+
+extern "C" {
+
+void launch_q2_bf16_lmhead_topk16_mma(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, int32_t* topk16_ids_out, float* topk16_vals_out, int M, int N, int K
+) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
+    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
+    if (K == 2048) {
+        launch_q2_bf16_lmhead_topk16_mma_impl<2048>(x, W_q2, sc, wb, cand_ids_scratch, topk16_ids_out, topk16_vals_out, M, N);
+    } else if (K == 2560) {
+        launch_q2_bf16_lmhead_topk16_mma_impl<2560>(x, W_q2, sc, wb, cand_ids_scratch, topk16_ids_out, topk16_vals_out, M, N);
+    }
 }
 
 void launch_quantize_bf16_to_nvfp4_group16(const void* src_bf16, uint8_t* dst_fp4, uint8_t* dst_scale_fp8, float* dst_row_scale, int N, int K) {

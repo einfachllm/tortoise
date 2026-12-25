@@ -179,6 +179,19 @@ pub struct DFlash2LayerWeights {
     pub down_proj: Fp8Weight,      // [2048, 6144] fp8
 }
 
+pub enum DraftLmHead {
+    /// Shares `target.lm_head()` Q2+BF16 buffers directly with `N = hot_vocab` (0 extra VRAM!).
+    SharedTargetQ2,
+    /// Standalone `[hot_vocab, H]` Q2 screen + BF16 rescore (4x less DRAM than FP8, 0 unary_logits traffic!).
+    Q2Bf16 {
+        q2_data: DeviceBuf,
+        q2_scale: DeviceBuf,
+        bf16_data: DeviceBuf,
+    },
+    /// Legacy FP8 `[hot_vocab, H]` draft LM head (fallback or `TORTOISE_DFLASH_HEAD_FP8=1`).
+    Fp8(Fp8Weight),
+}
+
 pub struct DFlash2Model {
     pub config: DFlash2Config,
     pub fc: Fp8Weight,              // [H, 5*H] fp8
@@ -188,7 +201,7 @@ pub struct DFlash2Model {
     pub selector_h_proj: DeviceBuf, // [256, H] bf16
     pub pred_cb: DeviceBuf,         // [VOCAB_SIZE, 256] bf16 (GPU-resident!)
     pub succ_cb: DeviceBuf,         // [hot_vocab, 256] bf16 (GPU-resident!)
-    pub draft_lm_head: Fp8Weight,   // [hot_vocab, H] fp8
+    pub draft_lm_head: DraftLmHead,
     pub hot_vocab: usize,
 }
 
@@ -322,6 +335,46 @@ impl DFlash2Workspace {
     }
 }
 
+fn build_hot_vocab_draft_head(target_head: &LinearWeight, hot_vocab: usize, h: usize) -> Result<DraftLmHead> {
+    let force_fp8 = std::env::var("TORTOISE_DFLASH_HEAD_FP8").as_deref() == Ok("1");
+    if !force_fp8 && matches!(h, 2048 | 2560) {
+        if let LinearWeight::Q2Bf16 { n, k, .. } = target_head {
+            if *k as usize == h && hot_vocab <= *n as usize {
+                return Ok(DraftLmHead::SharedTargetQ2);
+            }
+        }
+        let n = hot_vocab as i32;
+        let k = h as i32;
+        let bf16_data = DeviceBuf::alloc(hot_vocab * h * 2)?;
+        match target_head {
+            LinearWeight::Q2Bf16 { bf16_data: src, .. } | LinearWeight::Bf16 { data: src, .. } => {
+                bf16_data.copy_from_raw_device(src.as_ptr(), hot_vocab * h * 2)?;
+            }
+            LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => {
+                unsafe {
+                    launch_dequant_fp8_to_bf16_rowwise(fw.data.as_u8_ptr(), fw.scale.as_f32_ptr(), bf16_data.as_mut_ptr(), n, k);
+                }
+            }
+            LinearWeight::Nvfp4(nw) => {
+                unsafe {
+                    launch_dequant_nvfp4_group16_to_bf16(
+                        nw.data.as_u8_ptr(), nw.scale_fp8.as_u8_ptr(), nw.row_scale.as_f32_ptr(),
+                        bf16_data.as_mut_ptr(), n, k,
+                    );
+                }
+            }
+        }
+        let q2_data = DeviceBuf::alloc(hot_vocab * (h / 4))?;
+        let q2_scale = DeviceBuf::alloc(hot_vocab * (h / 64) * 2)?;
+        unsafe {
+            launch_quantize_bf16_to_q2_group64(bf16_data.as_ptr(), q2_data.as_mut_u8_ptr(), q2_scale.as_mut_ptr(), n, k);
+        }
+        sync()?;
+        return Ok(DraftLmHead::Q2Bf16 { q2_data, q2_scale, bf16_data });
+    }
+    Ok(DraftLmHead::Fp8(build_hot_vocab_fp8_head(target_head, hot_vocab, h)?))
+}
+
 fn build_hot_vocab_fp8_head(target_head: &LinearWeight, hot_vocab: usize, h: usize) -> Result<Fp8Weight> {
     let n = hot_vocab as i32;
     let k = h as i32;
@@ -380,7 +433,7 @@ impl DFlash2Model {
         let pred_cb = st.upload_device("candidate_selector.predecessor_codebook")?;
         let succ_bytes = st.get_bytes("candidate_selector.successor_codebook")?;
         let succ_cb = DeviceBuf::from_bytes(&succ_bytes[..hot_vocab * DFLASH_SELECTOR_RANK * 2])?;
-        let draft_lm_head = build_hot_vocab_fp8_head(target.lm_head(), hot_vocab, config.hidden_size)?;
+        let draft_lm_head = build_hot_vocab_draft_head(target.lm_head(), hot_vocab, config.hidden_size)?;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for l in 0..config.num_hidden_layers {
@@ -404,9 +457,14 @@ impl DFlash2Model {
             });
         }
         sync()?;
+        let head_desc = match &draft_lm_head {
+            DraftLmHead::SharedTargetQ2 => "shared Q2+BF16 head (0 extra VRAM)",
+            DraftLmHead::Q2Bf16 { .. } => "Q2+BF16 head",
+            DraftLmHead::Fp8(_) => "FP8 head",
+        };
         info!(
-            "Loaded DFlash2 drafter ({} FP8 layers + FP8 fc + {}K hot-vocab FP8 head + GPU CandidateSelector, taps={:?})",
-            config.num_hidden_layers, hot_vocab / 1024, config.target_layer_ids
+            "Loaded DFlash2 drafter ({} FP8 layers + FP8 fc + {}K hot-vocab {} + GPU CandidateSelector, taps={:?})",
+            config.num_hidden_layers, hot_vocab / 1024, head_desc, config.target_layer_ids
         );
         Ok(Self { config, fc, hidden_norm, norm, layers, selector_h_proj, pred_cb, succ_cb, draft_lm_head, hot_vocab })
     }
@@ -516,6 +574,64 @@ impl DFlash2Model {
         Ok(())
     }
 
+    fn run_draft_lm_head_topk16(
+        &self,
+        target: &EngineModel,
+        target_deq_scratch: &DeviceBuf,
+        ws: &DFlash2Workspace,
+        prop_h: *const c_void,
+        slots: i32,
+    ) -> Result<()> {
+        let h = self.config.hidden_size as i32;
+        let n = self.hot_vocab as i32;
+        match &self.draft_lm_head {
+            DraftLmHead::SharedTargetQ2 => {
+                if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, .. } = target.lm_head() {
+                    unsafe {
+                        launch_q2_bf16_lmhead_topk16_mma(
+                            prop_h,
+                            q2_data.as_u8_ptr(),
+                            q2_scale.as_ptr(),
+                            bf16_data.as_ptr(),
+                            target_deq_scratch.as_mut_i32_ptr(),
+                            ws.topk_ids.as_mut_i32_ptr(),
+                            ws.topk_vals.as_mut_f32_ptr(),
+                            slots,
+                            n,
+                            h,
+                        );
+                    }
+                    return Ok(());
+                }
+                anyhow::bail!("SharedTargetQ2 requires Q2Bf16 target lm_head");
+            }
+            DraftLmHead::Q2Bf16 { q2_data, q2_scale, bf16_data } => {
+                unsafe {
+                    launch_q2_bf16_lmhead_topk16_mma(
+                        prop_h,
+                        q2_data.as_u8_ptr(),
+                        q2_scale.as_ptr(),
+                        bf16_data.as_ptr(),
+                        target_deq_scratch.as_mut_i32_ptr(),
+                        ws.topk_ids.as_mut_i32_ptr(),
+                        ws.topk_vals.as_mut_f32_ptr(),
+                        slots,
+                        n,
+                        h,
+                    );
+                }
+                Ok(())
+            }
+            DraftLmHead::Fp8(fw) => {
+                target.cublas().linear_fp8_nt(slots, fw, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
+                unsafe {
+                    launch_topk16_f32(ws.unary_logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), slots, n);
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn execute_draft_ops(
         &self,
         target: &EngineModel,
@@ -598,11 +714,8 @@ impl DFlash2Model {
         let prop_h = unsafe { (ws.blk_norm.as_ptr() as *const u8).add(h * 2) as *const c_void };
         let slots = (blk_sz - 1) as i32;
 
-        // Hot-vocab FP8 draft LM head + GPU Top-16 + GPU CandidateSelector!
-        target.cublas().linear_fp8_nt(slots, &self.draft_lm_head, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
-        unsafe {
-            launch_topk16_f32(ws.unary_logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), slots, self.hot_vocab as i32);
-        }
+        // Hot-vocab draft LM head -> GPU Top-16 + GPU CandidateSelector!
+        self.run_draft_lm_head_topk16(target, target_deq_scratch, ws, prop_h, slots)?;
         target.cublas().linear_bf16_nt(slots, DFLASH_SELECTOR_RANK as i32, hi, prop_h, self.selector_h_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
         unsafe {
             launch_dflash_candidate_selector_bf16(
@@ -862,10 +975,7 @@ impl DFlash2Model {
             }
 
             let si = total_slots as i32;
-            target.cublas().linear_fp8_nt(si, &self.draft_lm_head, ws_ref.blk_prop_h.as_ptr(), ws_ref.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
-            unsafe {
-                launch_topk16_f32(ws_ref.unary_logits.as_f32_ptr(), ws_ref.topk_ids.as_mut_i32_ptr(), ws_ref.topk_vals.as_mut_f32_ptr(), si, self.hot_vocab as i32);
-            }
+            self.run_draft_lm_head_topk16(target, target_deq_scratch, ws_ref, ws_ref.blk_prop_h.as_ptr(), si)?;
             target.cublas().linear_bf16_nt(si, DFLASH_SELECTOR_RANK as i32, hi, ws_ref.blk_prop_h.as_ptr(), self.selector_h_proj.as_ptr(), ws_ref.sel_h.as_mut_ptr(), false)?;
 
             for i in 0..b {

@@ -686,9 +686,19 @@ impl Qwen4Model {
         let lm_head = st.upload_device_linear("lm_head.weight", lm_head_dtype)?;
 
         let load_hc = |prefix: &str, has_inject: bool| -> Result<HyperConnWeights> {
+            let md_name = format!("{}.input_mix_weight_down.weight", prefix);
+            let mix_down = if matches!(hc_dtype, LinearDtype::Dual) {
+                // Fused `launch_hc_mix_down_silu_inject_nvfp4*` reads raw `data`/`scale_fp8` (not MMA-repacked `wm`/`sm`).
+                LinearWeight::Dual {
+                    fp8: st.upload_device_fp8(&md_name)?,
+                    nvfp4: st.upload_device_nvfp4(&md_name)?,
+                }
+            } else {
+                st.upload_device_linear(&md_name, hc_dtype)?
+            };
             Ok(HyperConnWeights {
                 hc_norm: st.upload_device_bf16(&format!("{}.hc_norm.weight", prefix))?,
-                mix_down: st.upload_device_linear(&format!("{}.input_mix_weight_down.weight", prefix), hc_dtype)?,
+                mix_down,
                 mix_up: st.upload_device_linear(&format!("{}.input_mix_weight_up.weight", prefix), hc_dtype)?,
                 block_inject: if has_inject {
                     Some(st.upload_device_bf16(&format!("{}.block_inject_weight.weight", prefix))?)
@@ -2633,6 +2643,14 @@ impl Qwen4Model {
     /// Logits:
     /// - `seg_logits = None`, `compute_logits`: last row (or all 8 rows for DFlash verify) as before.
     /// - `seg_logits = Some(idx)`: last row of each listed segment -> `ws.verify_logits[i]`.
+    #[inline]
+    fn has_q2_fast_lm_head(&self, ws: &Workspace) -> bool {
+        matches!(
+            &self.lm_head,
+            LinearWeight::Q2Bf16 { k, .. } if matches!(*k, 2048 | 2560) && ws.dequant_scratch.len_bytes() >= 320 * 1024
+        )
+    }
+
     fn execute_forward_ops_segs(
         &self, ws: &Workspace, segs: &[PrefillSeg], t: usize,
         compute_logits: bool, seg_logits: Option<&[usize]>,
@@ -3036,8 +3054,22 @@ impl Qwen4Model {
         } else if compute_logits {
             self.run_hc_pre(ws, &self.final_hc_mixer, t)?;
             if record_rollback && t <= MAX_BATCH_VERIFY_T {
-                // Compute logits for ALL t speculative block tokens in ONE batched launch!
-                self.cublas.linear_weight_nt(t as i32, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+                if self.has_q2_fast_lm_head(ws) {
+                    // Zero-logits-buffer Q2 screen -> exact BF16 rescore -> top-20 + argmax in ONE pass!
+                    self.cublas.linear_lmhead_topk20_nt(
+                        t as i32,
+                        &self.lm_head,
+                        ws.block_in.as_ptr(),
+                        ws.topk20_ids_dev.as_mut_i32_ptr(),
+                        ws.topk20_vals_dev.as_mut_f32_ptr(),
+                        ws.verify_argmax.as_mut_i32_ptr(),
+                        ws.verify_logits.as_mut_ptr(),
+                        &ws.dequant_scratch,
+                    )?;
+                } else {
+                    // Compute logits for ALL t speculative block tokens in ONE batched launch!
+                    self.cublas.linear_weight_nt(t as i32, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+                }
             } else {
                 let last_h = unsafe { (ws.block_in.as_ptr() as *const u8).add((t - 1) * h * 2) as *const c_void };
                 self.cublas.linear_weight_nt(1, &self.lm_head, last_h, ws.logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
@@ -3374,8 +3406,10 @@ impl Qwen4Model {
         let all_greedy = temps.iter().all(|&temp| temp <= 1e-5);
         let mut out = Vec::with_capacity(b);
         if all_greedy {
-            unsafe {
-                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), t as i32, VOCAB_SIZE as i32);
+            if !self.has_q2_fast_lm_head(ws) {
+                unsafe {
+                    launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), t as i32, VOCAB_SIZE as i32);
+                }
             }
             let mut verified = vec![0i32; t];
             let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, t * 4) };
@@ -3388,14 +3422,16 @@ impl Qwen4Model {
                 }
             }
         } else {
-            unsafe {
-                launch_topk20_batched_f32(
-                    ws.verify_logits.as_f32_ptr(),
-                    ws.topk20_ids_dev.as_mut_i32_ptr(),
-                    ws.topk20_vals_dev.as_mut_f32_ptr(),
-                    t as i32,
-                    VOCAB_SIZE as i32,
-                );
+            if !self.has_q2_fast_lm_head(ws) {
+                unsafe {
+                    launch_topk20_batched_f32(
+                        ws.verify_logits.as_f32_ptr(),
+                        ws.topk20_ids_dev.as_mut_i32_ptr(),
+                        ws.topk20_vals_dev.as_mut_f32_ptr(),
+                        t as i32,
+                        VOCAB_SIZE as i32,
+                    );
+                }
             }
             let mut ids = vec![0i32; t * 20];
             let mut vals = vec![0.0f32; t * 20];
@@ -3730,8 +3766,10 @@ impl Qwen4Model {
             && presence_penalties.iter().all(|&pp| pp.abs() <= 1e-6);
         let mut out = Vec::with_capacity(b);
         if all_greedy {
-            unsafe {
-                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), active_t as i32, VOCAB_SIZE as i32);
+            if !self.has_q2_fast_lm_head(ws) {
+                unsafe {
+                    launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), active_t as i32, VOCAB_SIZE as i32);
+                }
             }
             let mut verified = vec![0i32; active_t];
             let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, active_t * 4) };
@@ -3746,14 +3784,16 @@ impl Qwen4Model {
                 out.push((k + 1, verified[base + k]));
             }
         } else {
-            unsafe {
-                launch_topk20_batched_f32(
-                    ws.verify_logits.as_f32_ptr(),
-                    ws.topk20_ids_dev.as_mut_i32_ptr(),
-                    ws.topk20_vals_dev.as_mut_f32_ptr(),
-                    active_t as i32,
-                    VOCAB_SIZE as i32,
-                );
+            if !self.has_q2_fast_lm_head(ws) {
+                unsafe {
+                    launch_topk20_batched_f32(
+                        ws.verify_logits.as_f32_ptr(),
+                        ws.topk20_ids_dev.as_mut_i32_ptr(),
+                        ws.topk20_vals_dev.as_mut_f32_ptr(),
+                        active_t as i32,
+                        VOCAB_SIZE as i32,
+                    );
+                }
             }
             let mut ids = vec![0i32; active_t * 20];
             let mut vals = vec![0.0f32; active_t * 20];
@@ -4136,8 +4176,10 @@ impl Qwen4Model {
                         }
                     }
                     self.execute_forward_ops(ws, cache, k_blk, 0, ws.d_pos.as_i32_ptr(), true, record_taps, true)?;
-                    unsafe {
-                        launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+                    if !self.has_q2_fast_lm_head(ws) {
+                        unsafe {
+                            launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+                        }
                     }
                     Ok(())
                 })();
@@ -4164,8 +4206,10 @@ impl Qwen4Model {
                     }
                 }
                 self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, record_taps, true)?;
-                unsafe {
-                    launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+                if !self.has_q2_fast_lm_head(ws) {
+                    unsafe {
+                        launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+                    }
                 }
             }
         } else {
@@ -4178,8 +4222,10 @@ impl Qwen4Model {
                 }
             }
             self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, record_taps, true)?;
-            unsafe {
-                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+            if !self.has_q2_fast_lm_head(ws) {
+                unsafe {
+                    launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), k_blk as i32, VOCAB_SIZE as i32);
+                }
             }
         }
 
@@ -4276,8 +4322,10 @@ impl Qwen4Model {
         self.execute_forward_ops(ws, cache, DFLASH_BLOCK_SIZE, start_pos, std::ptr::null(), true, true, true)?;
 
         // 4. Batched argmax over all 8 positions
-        unsafe {
-            launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), DFLASH_BLOCK_SIZE as i32, VOCAB_SIZE as i32);
+        if !self.has_q2_fast_lm_head(ws) {
+            unsafe {
+                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), DFLASH_BLOCK_SIZE as i32, VOCAB_SIZE as i32);
+            }
         }
         let mut verified = [0i32; DFLASH_BLOCK_SIZE];
         let v_bytes = unsafe { std::slice::from_raw_parts_mut(verified.as_mut_ptr() as *mut u8, DFLASH_BLOCK_SIZE * 4) };
@@ -4327,14 +4375,16 @@ impl Qwen4Model {
 
         self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, record_taps, true)?;
 
-        unsafe {
-            launch_topk20_batched_f32(
-                ws.verify_logits.as_f32_ptr(),
-                ws.topk20_ids_dev.as_mut_i32_ptr(),
-                ws.topk20_vals_dev.as_mut_f32_ptr(),
-                k_blk as i32,
-                VOCAB_SIZE as i32,
-            );
+        if !self.has_q2_fast_lm_head(ws) {
+            unsafe {
+                launch_topk20_batched_f32(
+                    ws.verify_logits.as_f32_ptr(),
+                    ws.topk20_ids_dev.as_mut_i32_ptr(),
+                    ws.topk20_vals_dev.as_mut_f32_ptr(),
+                    k_blk as i32,
+                    VOCAB_SIZE as i32,
+                );
+            }
         }
         let mut ids = vec![0i32; k_blk * 20];
         let mut vals = vec![0.0f32; k_blk * 20];
@@ -4660,7 +4710,20 @@ impl Qwen4Model {
         }
 
         self.run_hc_pre(ws, &self.final_hc_mixer, b)?;
-        self.cublas.linear_weight_nt(bi, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+        if self.has_q2_fast_lm_head(ws) {
+            self.cublas.linear_lmhead_topk20_nt(
+                bi,
+                &self.lm_head,
+                ws.block_in.as_ptr(),
+                ws.topk20_ids_dev.as_mut_i32_ptr(),
+                ws.topk20_vals_dev.as_mut_f32_ptr(),
+                ws.verify_argmax.as_mut_i32_ptr(),
+                ws.verify_logits.as_mut_ptr(),
+                &ws.dequant_scratch,
+            )?;
+        } else {
+            self.cublas.linear_weight_nt(bi, &self.lm_head, ws.block_in.as_ptr(), ws.verify_logits.as_mut_ptr(), true, &ws.dequant_scratch)?;
+        }
         Ok(())
     }
 
@@ -4743,8 +4806,10 @@ impl Qwen4Model {
     }
 
     pub fn sample_batch_greedy(&self, ws: &Workspace, b: usize) -> Result<Vec<i32>> {
-        unsafe {
-            launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), b as i32, VOCAB_SIZE as i32);
+        if !self.has_q2_fast_lm_head(ws) {
+            unsafe {
+                launch_argmax_batched_f32(ws.verify_logits.as_f32_ptr(), ws.verify_argmax.as_mut_i32_ptr(), b as i32, VOCAB_SIZE as i32);
+            }
         }
         let mut out = vec![0i32; b];
         let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, b * 4) };
@@ -4761,14 +4826,16 @@ impl Qwen4Model {
         seen_tokens: &[&std::collections::HashSet<i32>],
     ) -> Result<Vec<i32>> {
         let b = temps.len();
-        unsafe {
-            launch_topk20_batched_f32(
-                ws.verify_logits.as_f32_ptr(),
-                ws.topk20_ids_dev.as_mut_i32_ptr(),
-                ws.topk20_vals_dev.as_mut_f32_ptr(),
-                b as i32,
-                VOCAB_SIZE as i32,
-            );
+        if !self.has_q2_fast_lm_head(ws) {
+            unsafe {
+                launch_topk20_batched_f32(
+                    ws.verify_logits.as_f32_ptr(),
+                    ws.topk20_ids_dev.as_mut_i32_ptr(),
+                    ws.topk20_vals_dev.as_mut_f32_ptr(),
+                    b as i32,
+                    VOCAB_SIZE as i32,
+                );
+            }
         }
         let mut ids = vec![0i32; b * 20];
         let mut vals = vec![0.0f32; b * 20];

@@ -104,8 +104,8 @@ pub struct ServeArgs {
     /// Precision for dense projections (attention, GDN, PLE, shared expert): nvfp4, fp8, bf16, outer12, or dual (NVFP4 decode M<=8 + FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
     pub dense_dtype: String,
-    /// Precision for lm_head projection: nvfp4, fp8, bf16, or q2bf16 (2-bit screen + exact BF16 rescore).
-    #[arg(long, default_value = "nvfp4")]
+    /// Precision for lm_head projection: q2bf16 (default: 2-bit screen + exact BF16 rescore), nvfp4, fp8, or bf16.
+    #[arg(long, default_value = "q2bf16")]
     pub lm_head_dtype: String,
     /// Precision for Hyper-Connection projections (mix_down, mix_up): nvfp4, fp8, bf16, or dual (NVFP4 mix_down + FP8 mix_up decode, FP8 prefill).
     #[arg(long, default_value = "nvfp4")]

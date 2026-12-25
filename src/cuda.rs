@@ -908,14 +908,28 @@ extern "C" {
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, y_f32: *mut f32, m: i32, n: i32,
     );
+    pub fn launch_q2_bf16_lmhead_argmax_mma(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, argmax_out: *mut i32, m: i32, n: i32, k: i32,
+    );
     pub fn launch_q2_bf16_lmhead_argmax_k3072_mma(
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, argmax_out: *mut i32, m: i32, n: i32,
+    );
+    pub fn launch_q2_bf16_lmhead_topk20_mma(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, sample_ids_out: *mut i32, sample_vals_out: *mut f32, argmax_out: *mut i32,
+        m: i32, n: i32, k: i32,
     );
     pub fn launch_q2_bf16_lmhead_topk20_k3072_mma(
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, sample_ids_out: *mut i32, sample_vals_out: *mut f32, argmax_out: *mut i32,
         m: i32, n: i32,
+    );
+    pub fn launch_q2_bf16_lmhead_topk16_mma(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, topk16_ids_out: *mut i32, topk16_vals_out: *mut f32,
+        m: i32, n: i32, k: i32,
     );
     pub fn launch_nemo_add_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, n: i64);
     pub fn launch_nemo_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64);
@@ -1685,9 +1699,9 @@ impl CublasHandle {
         argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
     ) -> Result<bool> {
         if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } = w {
-            if *k == 3072 && (1..=32).contains(&m) && scratch_bf16.len_bytes() >= 320 * 1024 {
+            if matches!(*k, 2048 | 2560 | 3072) && m >= 1 && scratch_bf16.len_bytes() >= 320 * 1024 {
                 unsafe {
-                    launch_q2_bf16_lmhead_topk20_k3072_mma(
+                    launch_q2_bf16_lmhead_topk20_mma(
                         a,
                         q2_data.as_u8_ptr(),
                         q2_scale.as_ptr(),
@@ -1698,6 +1712,7 @@ impl CublasHandle {
                         argmax_out,
                         m,
                         *n,
+                        *k,
                     );
                 }
                 return Ok(true);
@@ -1729,13 +1744,13 @@ impl CublasHandle {
         a: *const c_void, argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
     ) -> Result<()> {
         if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } = w {
-            if *k == 3072 && (1..=32).contains(&m) && scratch_bf16.len_bytes() >= 300 * 1024 {
+            if matches!(*k, 2048 | 2560 | 3072) && m >= 1 && scratch_bf16.len_bytes() >= 300 * 1024 {
                 let n_eff = match n_limit {
                     Some(nl) if nl >= 1024 && nl < *n => nl,
                     _ => *n,
                 };
                 unsafe {
-                    launch_q2_bf16_lmhead_argmax_k3072_mma(
+                    launch_q2_bf16_lmhead_argmax_mma(
                         a,
                         q2_data.as_u8_ptr(),
                         q2_scale.as_ptr(),
@@ -1744,6 +1759,7 @@ impl CublasHandle {
                         argmax_out,
                         m,
                         n_eff,
+                        *k,
                     );
                 }
                 return Ok(());
@@ -1833,12 +1849,20 @@ impl CublasHandle {
                 }
             }
         }
-        if m <= 8 {
-            unsafe {
-                launch_nvfp4_gemm_small_m_nt(
-                    a, w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
-                    c, m, w.n, w.k, if out_f32 { 1 } else { 0 },
-                );
+        if m <= 8 || (out_f32 && (w.n as usize) * (w.k as usize) * 2 > scratch_bf16.len_bytes()) {
+            let mut off = 0i32;
+            let out_elem_bytes = if out_f32 { 4usize } else { 2usize };
+            while off < m {
+                let chunk = (m - off).min(8);
+                let a_ptr = unsafe { (a as *const u8).add((off as usize) * (w.k as usize) * 2) as *const c_void };
+                let c_ptr = unsafe { (c as *mut u8).add((off as usize) * (w.n as usize) * out_elem_bytes) as *mut c_void };
+                unsafe {
+                    launch_nvfp4_gemm_small_m_nt(
+                        a_ptr, w.data.as_u8_ptr(), w.scale_fp8.as_u8_ptr(), w.row_scale.as_f32_ptr(),
+                        c_ptr, chunk, w.n, w.k, if out_f32 { 1 } else { 0 },
+                    );
+                }
+                off += chunk;
             }
             return Ok(());
         }
