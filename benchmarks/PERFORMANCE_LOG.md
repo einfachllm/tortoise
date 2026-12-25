@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-25 | `v0.1.35` (Qwen4 zero-logits `Q2Bf16` target & shared DFlash2 draft LM-heads, mixed Suffix/DFlash2 batching, Dual HC & NVFP4 fixes) | `v0.1.35` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **132.4 code / 86.0 prose / 209.0 struct** *(15/15 gates; `0.9297` NLL, `2.53` PPL, `0` non-finite)* | **252.2 agg** *(C4 **179.4**, C2 **147.7**, C1 110.0)* | — | — | — |
 | 2026-12-25 | `v0.1.34` (NemoChonk ReLU²-0.05 sparse FC2, 196K/96K per-step draft head, fused `clamped_relu2` W4A16 MMA, zero-copy GDP z, sampled Q2 top-20 head, 96-CTA WY scan, native FP8 dense DSA, `cp.async` W2_COL) | `v0.1.34` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **82.9 code / 94.7 prose / 112.3 struct** *(15/15 gates; 10/12 RigMark Quality)* | **261.2 agg** *(C4 **183.7**, C2 117.8, C1 76.8; staggered C4 **25.67 s**, gap `1.69 s`, full streams)* | — | — | **0.00–0.01 s** *(8K cold **4,966** [5,324 raw], 32K **4,854**, 65K **4,676**, 131K **4,409**, 262K **3,943** [+13.9%]; replay **20.8M tok/s**)* |
 | 2026-12-22 | `v0.1.31` (NemoChonk sparse MTP attention; Muse batched drafting + 4K rollback) | `v0.1.31` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | unchanged at short context | **Muse 130–131 agg** *(C4 93.3, C2 50.2; mixed prompts, incl. prefill)* | **NemoChonk 50–52** *(25K; 48–53 @ 54K)* | — | **NemoChonk 0.08 s** *(24K follow-up turn)* |
 | 2026-12-21 | `v0.1.30` (NemoChonk zero-score-table Fused FP8 TC DSA Indexer + FP8 K-cache + Selective Dual W4A16 GDP/FFN/MoE + NVFP4 MTP-2) | `perf/nemochonk-v0130` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **74.1 code / 64.9 prose / 82.8 struct** *(15/15 gates; B=1 MTP-2 `22.95 ms`, plain `16.17 ms`)* | **225.2 agg** *(C4 **172.7**, C2 108.7, C1 71.2; staggered C4 **29.73 s**, gap `1.987 s`, full streams)* | — | — | **0.00–0.02 s** *(8K cold **4,199**, 32K **4,134**, 65K **4,008**, 131K **3,818**, 262K **3,462** [+138%]; replay **14.9M tok/s**)* |
@@ -27,6 +28,22 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-25` — `v0.1.35` (Qwen4 Zero-Logits `Q2Bf16` Target & Shared DFlash2 Heads, Mixed Suffix/DFlash2, +9%–16% Multi-Agent)
+
+Measured on 1× NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified LPDDR5X) via **SparkModelBench** (`decode`, `concurrency`, `fidelity` lanes; `--max-context 270336 --max-slots 8 --draft-k 3 --suffix --dense-dtype dual --lm-head-dtype q2bf16 --hc-dtype dual --ple-dtype nf4 --kv-dtype fp8`):
+
+- **Key engine optimizations & fixes:**
+  - **Zero-logits `Q2Bf16` target LM-head (`K ∈ {2048, 2560, 3072}`)** (`launch_q2_bf16_lmhead_topk20_mma` / `argmax_mma`, Qwen4 control tokens `248044..248083`, chunked `M > 32`) wired into `verify_block_k`, `verify_block_k_stochastic`, `verify_batch_dflash`, `verify_batch_mtp1`, and `decode_batch_slots`; `--lm-head-dtype` default aligned to `q2bf16`.
+  - **Shared zero-VRAM `Q2Bf16` DFlash2 `draft_lm_head`** (`launch_q2_bf16_lmhead_topk16_mma`, 4× less weight bandwidth than FP8, zero `unary_logits` DRAM traffic, `0` extra VRAM when sharing `target.lm_head()`).
+  - **Mixed Suffix Automaton + DFlash2 batching** for `B=1` (greedy + sampled via `verify_block_k_stochastic`) and `B=2..8` (skips DFlash2 draft when all active slots hit SAM).
+  - **Bugfixes:** Fixed pre-existing `hc_mix_down_silu_inject_nvfp4_kernel` illegal memory access (`cudaError 700`) under `--hc-dtype dual`, and `linear_nvfp4_nt` panic (`dequant_scratch too small`) under `--lm-head-dtype nvfp4` at `C4`/`C8`.
+- **SparkModelBench (`v0.1.24` → `v0.1.35`):**
+  - **Decode (`B=1`):** **`132.38`** code (+2.9%) · **`86.00`** prose (+5.7%) · **`208.98`** structured (+7.4%) tok/s (`15/15` gates).
+  - **Concurrency:** `C1 109.97` (`115.39` stream) · **`C2 147.65`** (+15.5%) · **`C4 179.37`** (+9.8%) · **`C8 252.24 tok/s`** (+8.9%).
+  - **Fidelity:** **`0.92972`** overall NLL (`1.33073` short / `0.62125` 32K, `2.53` PPL, `0` non-finite).
 
 ---
 
