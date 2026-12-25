@@ -1013,7 +1013,7 @@ pub struct NemoWorkspace {
     pub batch_use_topk: DeviceBuf,   // [8] i32
     // CUDA Graph caches (keyed by shape; 1 warm-up pass then captured replay)
     pub decode_graphs: RefCell<HashMap<(usize, usize, bool, bool, bool, bool), Option<CudaGraphExec>>>,
-    pub mtp_graphs: RefCell<HashMap<(usize, bool, bool), Option<CudaGraphExec>>>,
+    pub mtp_graphs: RefCell<HashMap<(usize, bool, bool, bool), Option<CudaGraphExec>>>,
 }
 
 impl NemoWorkspace {
@@ -3695,7 +3695,7 @@ impl NemoChonkModel {
         let mut seq_starts = vec![0i32; b_cnt];
         let scores_stride = ws.idx_scores_elems / b_cnt.max(1);
 
-        let emit_mtp_step = |any_topk: bool| -> Result<()> {
+        let emit_mtp_step = |any_topk: bool, is_first_step: bool| -> Result<()> {
             unsafe {
                 launch_embed_lookup_bf16(ws.d_token_ids.as_i32_ptr(), self.weights.tok_embeddings.as_ptr(), ws.emb.as_mut_ptr(), bi, d);
                 launch_nemo_mtp_norm_concat_bf16(
@@ -3880,18 +3880,27 @@ impl NemoChonkModel {
                     bi, d, eps,
                 );
             }
-            // Lossless draft-only vocab shortlist (Tekken v15 is frequency-ordered BPE):
-            // default 65536 cuts draft LM-head DRAM by 4x (~1.6 ms/step on B=1, ~3.0 ms/step on B=8)
-            // while covering ~99.5% of tokens; full 262K target verify guarantees 100% lossless output!
-            // Set NEMO_MTP_DRAFT_VOCAB=0 to disable.
-            static DRAFT_VOCAB: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-            let draft_vocab = *DRAFT_VOCAB.get_or_init(|| {
-                std::env::var("NEMO_MTP_DRAFT_VOCAB")
-                    .ok()
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .map(|v| if v >= 1024 { Some(v) } else { None })
-                    .unwrap_or(Some(65536))
+            // Lossless per-step draft-only vocab shortlists (Tekken v15 is frequency-ordered BPE;
+            // control/special tokens 0..999 are always included and 0..39 are always rescored in BF16).
+            // Reuses the existing 2-bit Q2 table; verification always uses the full 262,144-token head.
+            static DRAFT_VOCABS: std::sync::OnceLock<(Option<i32>, Option<i32>)> = std::sync::OnceLock::new();
+            let (vocab_first, vocab_later) = *DRAFT_VOCABS.get_or_init(|| {
+                let parse_opt = |key: &str| -> Option<Option<i32>> {
+                    std::env::var(key)
+                        .ok()
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .map(|v| if v >= 1024 { Some(v) } else { None })
+                };
+                let legacy = parse_opt("NEMO_MTP_DRAFT_VOCAB");
+                let first = parse_opt("NEMO_MTP_DRAFT_VOCAB_FIRST")
+                    .or(legacy)
+                    .unwrap_or(Some(196608));
+                let later = parse_opt("NEMO_MTP_DRAFT_VOCAB_LATER")
+                    .or(legacy)
+                    .unwrap_or(Some(65536));
+                (first, later)
             });
+            let draft_vocab = if is_first_step { vocab_first } else { vocab_later };
             cublas.linear_lmhead_argmax_shortlist_nt(
                 bi,
                 &self.weights.output,
@@ -3909,6 +3918,7 @@ impl NemoChonkModel {
             std::slice::from_raw_parts(cur_toks.as_ptr() as *const u8, b_cnt * 4)
         })?;
         for step in 0..k {
+            let is_first_step = step == 0;
             for b in 0..b_cnt {
                 seq_starts[b] = (caches[b].mtp_seq_len + step).min(caches[b].max_ctx - 1) as i32;
             }
@@ -3926,7 +3936,7 @@ impl NemoChonkModel {
                 })?;
             }
             if use_graph {
-                let key = (b_cnt, kv_fp8, any_topk);
+                let key = (b_cnt, kv_fp8, any_topk, is_first_step);
                 let mut graphs = ws.mtp_graphs.borrow_mut();
                 match graphs.get(&key) {
                     Some(Some(g)) => {
@@ -3934,30 +3944,30 @@ impl NemoChonkModel {
                     }
                     Some(None) => {
                         if CudaGraphExec::begin_capture().is_ok() {
-                            let step_res = emit_mtp_step(any_topk);
+                            let step_res = emit_mtp_step(any_topk, is_first_step);
                             if step_res.is_ok() {
                                 if let Ok(g) = CudaGraphExec::end_capture() {
                                     g.launch()?;
                                     graphs.insert(key, Some(g));
                                 } else {
                                     graphs.remove(&key);
-                                    emit_mtp_step(any_topk)?;
+                                    emit_mtp_step(any_topk, is_first_step)?;
                                 }
                             } else {
                                 let _ = CudaGraphExec::end_capture();
                                 step_res?;
                             }
                         } else {
-                            emit_mtp_step(any_topk)?;
+                            emit_mtp_step(any_topk, is_first_step)?;
                         }
                     }
                     None => {
-                        emit_mtp_step(any_topk)?;
+                        emit_mtp_step(any_topk, is_first_step)?;
                         graphs.insert(key, None);
                     }
                 }
             } else {
-                emit_mtp_step(any_topk)?;
+                emit_mtp_step(any_topk, is_first_step)?;
             }
             // Keep drafted tokens on GPU between steps (zero mid-step CPU syncs!)
             ws.mtp_draft_out.copy_from_raw_device_offset(step * b_cnt * 4, ws.argmax_out.as_ptr(), b_cnt * 4)?;
