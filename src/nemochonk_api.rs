@@ -84,6 +84,8 @@ struct RunningReq {
     next_tok: i32,
     mtp_acc_num: f32,
     mtp_acc_den: f32,
+    mtp_full_streak: u8,
+    mtp_cur_k: usize,
     sam: SuffixAutomaton,
     tx: tokio::sync::mpsc::UnboundedSender<NemoEvent>,
     req_t0: Instant,
@@ -888,6 +890,8 @@ fn run_scheduler_loop(
                     next_tok: 0,
                     mtp_acc_num: 0.65,
                     mtp_acc_den: 1.0,
+                    mtp_full_streak: 0,
+                    mtp_cur_k: 2,
                     sam: SuffixAutomaton::new(16),
                     tx: job.tx,
                     req_t0: now,
@@ -1053,6 +1057,8 @@ fn run_scheduler_loop(
                     next_tok,
                     mtp_acc_num: 0.65,
                     mtp_acc_den: 1.0,
+                    mtp_full_streak: 0,
+                    mtp_cur_k: 2,
                     sam,
                     tx: job.tx,
                     req_t0: now,
@@ -1084,6 +1090,8 @@ fn run_scheduler_loop(
                 next_tok: 0,
                 mtp_acc_num: 0.65,
                     mtp_acc_den: 1.0,
+                mtp_full_streak: 0,
+                mtp_cur_k: 2,
                 sam: SuffixAutomaton::new(65_536),
                 tx: job.tx,
                 req_t0: now,
@@ -1677,52 +1685,97 @@ fn run_scheduler_loop(
             3..=4 => env_mtp_k.min(k_b4_cap),
             _ => env_mtp_k.min(k_b8_cap),
         };
-        // Adaptive MTP depth driven by k-invariant Bernoulli trial EMA:
-        // p_hat = E[accepted] / E[accepted + (accepted < k)] == p.
-        // - B=1: scale K in {2, 3, 5, 7} (skips K=4 where step_t=5 loses to step_t=4 or step_t=6).
-        // - B=2..8: scale K in {1, 2, 3} based on mean batch p_hat (capped by max_step_for_b - 1),
-        //   increasing K to 3 on high-acceptance code/JSON bursts and dropping to K=1 on low-acceptance prose.
+        // Adaptive MTP depth policy (tunable via NEMO_MTP_POLICY: ema80 | fast_ema | streak | hybrid):
+        static MTP_POLICY: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let mtp_policy = *MTP_POLICY.get_or_init(|| {
+            match std::env::var("NEMO_MTP_POLICY").as_deref() {
+                Ok("fast_ema") => 1,
+                Ok("streak") => 2,
+                Ok("hybrid") => 3,
+                _ => 0, // ema80 baseline
+            }
+        });
         if adaptive_mtp3 && env_mtp_k == 2 {
+            let promote_tier = |cur: usize, max_cap: usize| -> usize {
+                let next = match cur {
+                    0 | 1 => 2,
+                    2 => 3,
+                    3 | 4 => 5,
+                    _ => 7,
+                };
+                next.min(max_cap)
+            };
             if b_cnt == 1 {
-                let p_hat = slots[active_idxs[0]]
+                let (p_hat, streak, cur_k) = slots[active_idxs[0]]
                     .req
                     .as_ref()
-                    .map(|r| r.mtp_acc_num / r.mtp_acc_den.max(1e-6))
-                    .unwrap_or(0.65);
-                target_k = if p_hat >= 0.85 {
-                    7
-                } else if p_hat >= 0.80 {
-                    5
-                } else if p_hat >= 0.55 {
-                    3
-                } else {
-                    2
+                    .map(|r| (r.mtp_acc_num / r.mtp_acc_den.max(1e-6), r.mtp_full_streak, r.mtp_cur_k))
+                    .unwrap_or((0.65, 0, 2));
+                target_k = match mtp_policy {
+                    1 => {
+                        // fast_ema (decay 0.55) with slightly earlier promotion
+                        if p_hat >= 0.82 { 7 } else if p_hat >= 0.74 { 5 } else if p_hat >= 0.52 { 3 } else { 2 }
+                    }
+                    2 => {
+                        // streak (AIMD: fast ramp on full accept, fast backoff on miss)
+                        cur_k.clamp(2, 7)
+                    }
+                    3 => {
+                        // hybrid: fast_ema base + immediate 1-tier boost after a 100%-accept step
+                        let base = if p_hat >= 0.84 { 7 } else if p_hat >= 0.76 { 5 } else if p_hat >= 0.54 { 3 } else { 2 };
+                        if streak >= 1 { promote_tier(base, 7) } else { base }
+                    }
+                    _ => {
+                        // ema80 baseline
+                        if p_hat >= 0.85 { 7 } else if p_hat >= 0.80 { 5 } else if p_hat >= 0.55 { 3 } else { 2 }
+                    }
                 };
             } else if b_cnt <= 8 {
                 let mut sum_p = 0.0f32;
+                let mut sum_k = 0usize;
+                let mut all_streak = true;
                 for &si in &active_idxs {
-                    let p_i = slots[si]
+                    let (p_i, st_i, ck_i) = slots[si]
                         .req
                         .as_ref()
-                        .map(|r| r.mtp_acc_num / r.mtp_acc_den.max(1e-6))
-                        .unwrap_or(0.65);
+                        .map(|r| (r.mtp_acc_num / r.mtp_acc_den.max(1e-6), r.mtp_full_streak, r.mtp_cur_k))
+                        .unwrap_or((0.65, 0, 2));
                     sum_p += p_i;
+                    sum_k += ck_i;
+                    all_streak &= st_i >= 1;
                 }
                 let mean_p = sum_p / (b_cnt as f32);
                 let batch_cap = match b_cnt {
                     2..=4 => 7usize,
                     _ => k_b8_cap.max(3),
                 };
-                target_k = if mean_p >= 0.85 {
-                    7.min(batch_cap)
-                } else if mean_p >= 0.80 {
-                    5.min(batch_cap)
-                } else if mean_p >= 0.72 {
-                    3.min(batch_cap)
-                } else if mean_p < 0.35 {
-                    1
-                } else {
-                    2.min(batch_cap)
+                target_k = match mtp_policy {
+                    1 => {
+                        if mean_p >= 0.82 { 7.min(batch_cap) }
+                        else if mean_p >= 0.75 { 5.min(batch_cap) }
+                        else if mean_p >= 0.65 { 3.min(batch_cap) }
+                        else if mean_p < 0.35 { 1 }
+                        else { 2.min(batch_cap) }
+                    }
+                    2 => {
+                        let mean_k = (sum_k + b_cnt / 2) / b_cnt;
+                        mean_k.clamp(1, batch_cap)
+                    }
+                    3 => {
+                        let base = if mean_p >= 0.84 { 7.min(batch_cap) }
+                            else if mean_p >= 0.76 { 5.min(batch_cap) }
+                            else if mean_p >= 0.68 { 3.min(batch_cap) }
+                            else if mean_p < 0.35 { 1 }
+                            else { 2.min(batch_cap) };
+                        if all_streak { promote_tier(base, batch_cap) } else { base }
+                    }
+                    _ => {
+                        if mean_p >= 0.85 { 7.min(batch_cap) }
+                        else if mean_p >= 0.80 { 5.min(batch_cap) }
+                        else if mean_p >= 0.72 { 3.min(batch_cap) }
+                        else if mean_p < 0.35 { 1 }
+                        else { 2.min(batch_cap) }
+                    }
                 };
             }
         }
@@ -1958,8 +2011,42 @@ fn run_scheduler_loop(
                 if used_mtp_b && k > 0 {
                     if let Some(r) = slots[si].req.as_mut() {
                         let trials = (accepted + usize::from(accepted < k)) as f32;
-                        r.mtp_acc_num = 0.80 * r.mtp_acc_num + 0.20 * (accepted as f32);
-                        r.mtp_acc_den = 0.80 * r.mtp_acc_den + 0.20 * trials;
+                        let decay = match mtp_policy {
+                            1 => 0.55f32,
+                            3 => 0.60f32,
+                            _ => 0.80f32,
+                        };
+                        r.mtp_acc_num = decay * r.mtp_acc_num + (1.0 - decay) * (accepted as f32);
+                        r.mtp_acc_den = decay * r.mtp_acc_den + (1.0 - decay) * trials;
+                        if accepted == k {
+                            r.mtp_full_streak = r.mtp_full_streak.saturating_add(1);
+                            // AIMD ramp-up for streak policy: 1 full accept at k<=3, 2 full accepts at k>=5
+                            let need = if r.mtp_cur_k >= 5 { 2 } else { 1 };
+                            if r.mtp_full_streak >= need {
+                                r.mtp_cur_k = match r.mtp_cur_k {
+                                    0 | 1 => 2,
+                                    2 => 3,
+                                    3 | 4 => 5,
+                                    _ => 7,
+                                };
+                                r.mtp_full_streak = 0;
+                            }
+                        } else {
+                            r.mtp_full_streak = 0;
+                            if accepted == 0 {
+                                r.mtp_cur_k = match r.mtp_cur_k {
+                                    7 => 5,
+                                    5 | 6 => 3,
+                                    3 | 4 => 2,
+                                    _ => if b_cnt >= 5 { 1 } else { 2 },
+                                };
+                            } else if accepted <= 1 && r.mtp_cur_k >= 5 {
+                                r.mtp_cur_k = match r.mtp_cur_k {
+                                    7 => 5,
+                                    _ => 3,
+                                };
+                            }
+                        }
                     }
                 }
 

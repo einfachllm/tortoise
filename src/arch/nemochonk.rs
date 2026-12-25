@@ -3897,7 +3897,7 @@ impl NemoChonkModel {
                     .unwrap_or(Some(196608));
                 let later = parse_opt("NEMO_MTP_DRAFT_VOCAB_LATER")
                     .or(legacy)
-                    .unwrap_or(Some(65536));
+                    .unwrap_or(Some(98304));
                 (first, later)
             });
             let draft_vocab = if is_first_step { vocab_first } else { vocab_later };
