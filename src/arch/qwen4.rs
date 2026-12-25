@@ -3955,6 +3955,10 @@ impl Qwen4Model {
         drafts: &[Vec<i32>],
     ) -> Result<()> {
         let b = caches.len();
+        // Match `verify_batch_dflash`: determine uniformity against the actual (possibly trimmed) draft lengths,
+        // NOT the caller's pre-trim max `blk_sz` (otherwise uniform trimmed batches like [2,2,2] would take
+        // the varlen rollback path and read uninitialized `d_batch_row`/`d_batch_len`!).
+        let blk_sz = drafts.first().map(|d| d.len()).unwrap_or(blk_sz);
         let is_varlen = drafts.iter().any(|d| d.len() != blk_sz);
         let max_blk = drafts.iter().map(|d| d.len()).max().unwrap_or(blk_sz);
         let mut any_rollback = false;
