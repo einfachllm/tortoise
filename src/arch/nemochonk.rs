@@ -41,7 +41,8 @@ use crate::cuda::{
     launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted,
     launch_nemo_mxfp4_moe_w2_unique_k4096,
     launch_nemo_mxfp4_to_mxfp8_swizzle, launch_nemo_restore_gdp_hist, launch_nemo_rmsnorm_gated,
-    launch_nemo_rmsnorm_gated_to_mxfp8_swizzle, launch_nemo_scaled_clamped_relu2_to_fp8_rowwise,
+    launch_nemo_rmsnorm_gated_strided, launch_nemo_rmsnorm_gated_to_mxfp8_swizzle,
+    launch_nemo_scaled_clamped_relu2_to_fp8_rowwise,
     launch_nemo_scatter_add_weighted_f32, launch_nemo_scatter_rows_bf16,
     launch_nemo_sigmoid_bias_topk, launch_nemo_split_qkvz_bf16,
     launch_nemo_split_qkvz_conv1d_prefill_scaled,
@@ -3234,7 +3235,7 @@ impl NemoChonkModel {
                             launch_nemo_split_qkvz_conv1d_silu_batched(
                                 ws.gdp_qkvz.as_ptr(),
                                 ws.gdp_q.as_mut_ptr(), ws.gdp_k.as_mut_ptr(),
-                                ws.gdp_v.as_mut_ptr(), ws.gdp_z.as_mut_ptr(),
+                                ws.gdp_v.as_mut_ptr(), std::ptr::null_mut(),
                                 cq_p, ck_p, cv_p, hq_p, hk_p, hv_p,
                                 g.q_conv1d.as_ptr(), g.k_conv1d.as_ptr(), g.v_conv1d.as_ptr(),
                                 bi, sti, q_dim, k_dim, v_dim, o_dim,
@@ -3257,9 +3258,10 @@ impl NemoChonkModel {
                                 ws.gdp_g_f32.as_f32_ptr(), ws.gdp_beta_f32.as_f32_ptr(),
                                 ssm_p, hs_p, ws.gdp_o.as_mut_ptr(), bi, sti, h_gdp, nh,
                             );
-                            launch_nemo_rmsnorm_gated(
-                                ws.gdp_o.as_ptr(), ws.gdp_z.as_ptr(), g.o_norm.as_ptr(),
-                                ws.gdp_o_normed.as_mut_ptr(), ti, h_gdp, dv, per_head_onorm, eps,
+                            launch_nemo_rmsnorm_gated_strided(
+                                ws.gdp_o.as_ptr(), ws.gdp_qkvz.as_ptr(), g.o_norm.as_ptr(),
+                                ws.gdp_o_normed.as_mut_ptr(), ti, h_gdp, dv,
+                                q_dim + k_dim + v_dim + o_dim, q_dim + k_dim + v_dim, per_head_onorm, eps,
                             );
                         }
                         let lt_wo = if let Some(tr) = lt_rec { let _ = crate::cuda::sync(); t_gdp_rec += tr.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
@@ -3398,9 +3400,10 @@ impl NemoChonkModel {
 
                     NemoLayerWeights::DenseFfn(f) => {
                         let hid = cfg.hidden_dim as i32;
-                        cublas.linear_weight_nt(ti, &f.w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                        unsafe {
-                            launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t_tot as i64) * (hid as i64), clamp_scale);
+                        if !cublas.linear_weight_clamped_relu2_nt(ti, &f.w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), clamp_scale, &ws.dequant_scratch)? {
+                            unsafe {
+                                launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t_tot as i64) * (hid as i64), clamp_scale);
+                            }
                         }
                         cublas.linear_weight_nt(ti, &f.w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
                         if let Some(t0) = lt0 { let _ = crate::cuda::sync(); t_dense += t0.elapsed().as_secs_f64() * 1000.0; }
@@ -3411,9 +3414,10 @@ impl NemoChonkModel {
                         let topk = cfg.moe.num_experts_per_tok as i32;
                         let lat = cfg.moe.expert_latent_dim as i32;
                         let e_hid = cfg.moe.expert_hidden_dim as i32;
-                        cublas.linear_weight_nt(ti, &m.shared_w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                        unsafe {
-                            launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t_tot as i64) * (e_hid as i64), clamp_scale);
+                        if !cublas.linear_weight_clamped_relu2_nt(ti, &m.shared_w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), clamp_scale, &ws.dequant_scratch)? {
+                            unsafe {
+                                launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (t_tot as i64) * (e_hid as i64), clamp_scale);
+                            }
                         }
                         cublas.linear_weight_nt(ti, &m.shared_w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
 
@@ -3786,9 +3790,10 @@ impl NemoChonkModel {
                     bi, d, eps,
                 );
             }
-            cublas.linear_weight_nt(bi, &mtp.shared_w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
-            unsafe {
-                launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (b_cnt as i64) * (e_hid as i64), clamp_scale);
+            if !cublas.linear_weight_clamped_relu2_nt(bi, &mtp.shared_w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), clamp_scale, &ws.dequant_scratch)? {
+                unsafe {
+                    launch_nemo_clamped_relu2(ws.ffn_mid.as_ptr(), ws.ffn_mid.as_mut_ptr(), (b_cnt as i64) * (e_hid as i64), clamp_scale);
+                }
             }
             cublas.linear_weight_nt(bi, &mtp.shared_w2, ws.ffn_mid.as_ptr(), ws.sub_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
 

@@ -873,6 +873,10 @@ extern "C" {
         o: *const c_void, z: *const c_void, w: *const c_void, out: *mut c_void,
         t: i32, h: i32, dv: i32, per_head_w: i32, eps: f32,
     );
+    pub fn launch_nemo_rmsnorm_gated_strided(
+        o: *const c_void, z_base: *const c_void, w: *const c_void, out: *mut c_void,
+        t: i32, h: i32, dv: i32, z_row_stride: i32, z_col_off: i32, per_head_w: i32, eps: f32,
+    );
     pub fn launch_nemo_rmsnorm_gated_to_mxfp8_swizzle(
         o: *const c_void, z: *const c_void, w: *const c_void,
         dst_fp8: *mut u8, dst_sc_swz: *mut u8,
@@ -894,6 +898,11 @@ extern "C" {
         a: *const c_void, m: i32, lda: i32,
         wm: *const u8, sm: *const u8, row_scale: *const f32,
         c: *mut c_void, ldc: i32, n: i32, k: i32, out_f32: i32,
+    );
+    pub fn launch_muse_nvfp4_mma_gemm_clamped_relu2(
+        a: *const c_void, m: i32, lda: i32,
+        wm: *const u8, sm: *const u8, row_scale: *const f32,
+        c: *mut c_void, ldc: i32, n: i32, k: i32, clamp_scale: f32,
     );
     pub fn launch_q2_bf16_lmhead_rescore_k3072_mma(
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
@@ -1636,6 +1645,35 @@ impl CublasHandle {
         }
         self.linear_weight_nt(m, w, a, c, false, scratch_bf16)?;
         Ok(None)
+    }
+
+    /// Fused `linear_weight_nt` + `nemo_clamped_relu2` for W4A16 NVFP4 MMA (`M <= 32, N > 1536`).
+    /// Returns `Ok(true)` if fused (caller skips standalone `launch_nemo_clamped_relu2`),
+    /// or `Ok(false)` after running unfused `linear_weight_nt`.
+    pub fn linear_weight_clamped_relu2_nt(
+        &self, m: i32, w: &LinearWeight,
+        a: *const c_void, c: *mut c_void, clamp_scale: f32, scratch_bf16: &DeviceBuf,
+    ) -> Result<bool> {
+        let nv_opt = match w {
+            LinearWeight::Nvfp4(nv) => Some(nv),
+            LinearWeight::Dual { nvfp4, .. } if m <= self.get_dual_nvfp4_max_m() => Some(nvfp4),
+            _ => None,
+        };
+        if let Some(nv) = nv_opt {
+            if (1..=32).contains(&m) && nv.n > 1536 && (nv.n & 31) == 0 && (nv.k & 127) == 0 {
+                if let (Some(ref wm), Some(ref sm)) = (&nv.wm, &nv.sm) {
+                    unsafe {
+                        launch_muse_nvfp4_mma_gemm_clamped_relu2(
+                            a, m, nv.k, wm.as_u8_ptr(), sm.as_u8_ptr(), nv.row_scale.as_f32_ptr(),
+                            c, nv.n, nv.n, nv.k, clamp_scale,
+                        );
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        self.linear_weight_nt(m, w, a, c, false, scratch_bf16)?;
+        Ok(false)
     }
 
     /// Fast sampled LM-head: Q2 screen -> top-64 + 40 control tokens BF16 rescore -> exact top-20 + argmax.

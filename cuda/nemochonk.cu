@@ -5156,6 +5156,36 @@ __global__ void nemo_rmsnorm_gated_kernel(
     out[(int64_t)row * DV + d] = __float2bfloat16(gated * inv_rms * wv);
 }
 
+__global__ void nemo_rmsnorm_gated_strided_kernel(
+    const __nv_bfloat16* __restrict__ o,      // [T, H, DV]
+    const __nv_bfloat16* __restrict__ z_base, // [T, z_row_stride] (e.g. ws.gdp_qkvz)
+    const __nv_bfloat16* __restrict__ w,      // [H * DV] or [DV]
+    __nv_bfloat16* __restrict__ out,          // [T, H, DV]
+    int T, int H, int DV, int z_row_stride, int z_col_off, int per_head_w, float eps
+) {
+    int row = blockIdx.x; // t * H + h
+    int d = threadIdx.x;
+    if (row >= T * H || d >= DV) return;
+    int t = row / H;
+    int h = row - t * H;
+
+    float ov = __bfloat162float(o[(int64_t)row * DV + d]);
+    float zv = __bfloat162float(z_base[(int64_t)t * z_row_stride + z_col_off + h * DV + d]);
+    float gated = ov * (zv * nemo_sigmoidf(zv));
+    float sq = warp_reduce_sum(gated * gated);
+    __shared__ float s_sq[4];
+    if ((d & 31) == 0) s_sq[d >> 5] = sq;
+    __syncthreads();
+    if (d == 0) {
+        float tot = s_sq[0] + ((blockDim.x > 32) ? s_sq[1] : 0.0f);
+        s_sq[0] = rsqrtf(tot / (float)DV + eps);
+    }
+    __syncthreads();
+    float inv_rms = s_sq[0];
+    float wv = __bfloat162float(w[per_head_w ? (h * DV + d) : d]);
+    out[(int64_t)row * DV + d] = __float2bfloat16(gated * inv_rms * wv);
+}
+
 // Add two BF16 buffers: dst[i] = a[i] + b[i]
 __global__ void nemo_add_bf16_kernel(
     const __nv_bfloat16* __restrict__ a,
@@ -9348,6 +9378,16 @@ void launch_nemo_rmsnorm_gated(
         (const __nv_bfloat16*)w, (__nv_bfloat16*)out, T, H, DV, per_head_w, eps);
 }
 
+void launch_nemo_rmsnorm_gated_strided(
+    const void* o, const void* z_base, const void* w, void* out,
+    int T, int H, int DV, int z_row_stride, int z_col_off, int per_head_w, float eps
+) {
+    nemo_rmsnorm_gated_strided_kernel<<<T * H, DV, 0, tortoise_get_stream()>>>(
+        (const __nv_bfloat16*)o, (const __nv_bfloat16*)z_base,
+        (const __nv_bfloat16*)w, (__nv_bfloat16*)out,
+        T, H, DV, z_row_stride, z_col_off, per_head_w, eps);
+}
+
 void launch_nemo_rmsnorm_gated_to_mxfp8_swizzle(
     const void* o, const void* z, const void* w,
     uint8_t* dst_fp8, uint8_t* dst_sc_swz,
@@ -9603,8 +9643,8 @@ void launch_nemo_split_qkvz_conv1d_silu_batched(
     const void* w_q, const void* w_k, const void* w_v,
     int B, int step_t, int q_dim, int k_dim, int v_dim, int z_dim
 ) {
-    int total_dim = q_dim + k_dim + v_dim + z_dim;
-    dim3 grid((total_dim + 255) / 256, B);
+    int work_dim = z ? (q_dim + k_dim + v_dim + z_dim) : (q_dim + k_dim + v_dim);
+    dim3 grid((work_dim + 255) / 256, B);
     nemo_split_qkvz_conv1d_silu_batched_kernel<<<grid, 256, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)qkvz,
         (__nv_bfloat16*)q, (__nv_bfloat16*)k, (__nv_bfloat16*)v, (__nv_bfloat16*)z,

@@ -1617,13 +1617,21 @@ __device__ __forceinline__ uint4 muse_ldcs_u4(const uint4* p) {
     return v;
 }
 
+__device__ __forceinline__ float muse_clamped_relu2(float x, float scale, float inv_scale) {
+    if (x <= 0.0f) return 0.0f;
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * inv_scale));
+    float c = scale * t;
+    return c * c;
+}
+
 // Dedicated M=1 W4A16 GEMV directly on MMA-repacked Wm/Sm (N/8 blocks x 128 threads, 128 B SMEM,
 // 0 extra VRAM, saturates all 48 SMs even for N=768 routed_down_proj and N=3072 projections!).
-template <bool OUT_F32>
+template <bool OUT_F32, bool DO_RELU2 = false>
 __global__ void __launch_bounds__(128, 8) muse_nvfp4_gemv_m1_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint4* __restrict__ Wm, const uint2* __restrict__ Sm, const float* __restrict__ row_scale,
-    void* __restrict__ C, int N, int K
+    void* __restrict__ C, int N, int K, float clamp_scale = 0.0f, float inv_clamp = 0.0f
 ) {
     __shared__ float red[4][8];
     const int b = blockIdx.x >> 2;
@@ -1661,6 +1669,7 @@ __global__ void __launch_bounds__(128, 8) muse_nvfp4_gemv_m1_kernel(
         float v = red[0][r] + red[1][r] + red[2][r] + red[3][r];
         int n = b * 32 + j * 8 + r;
         v *= __ldg(&row_scale[n]);
+        if constexpr (DO_RELU2) v = muse_clamped_relu2(v, clamp_scale, inv_clamp);
         if constexpr (OUT_F32) ((float*)C)[n] = v;
         else ((__nv_bfloat16*)C)[n] = __float2bfloat16(v);
     }
@@ -1874,7 +1883,7 @@ __global__ void __launch_bounds__(128) muse_nvfp4_mma_gemm_m32_smalln_kernel(
 
 // Grid: N/32 blocks x 256 threads (8 warps split K). C[M, N] (+ ldc) = A[M, K] W^T * row_scale.
 // Specialized for M <= 8 (halves SMEM 17.4 -> 9.2 KiB, skips A1 loads & half epilogue) + optional fused softcap.
-template <bool OUT_F32, bool M_LE_8, bool DO_SOFTCAP>
+template <bool OUT_F32, bool M_LE_8, bool DO_SOFTCAP, bool DO_RELU2 = false>
 __global__ void __launch_bounds__(256) muse_nvfp4_mma_gemm_kernel(
     const __nv_bfloat16* __restrict__ A, int M, int lda,
     const uint4* __restrict__ Wm, const uint2* __restrict__ Sm, const float* __restrict__ row_scale,
@@ -1950,6 +1959,7 @@ __global__ void __launch_bounds__(256) muse_nvfp4_mma_gemm_kernel(
         if (m < M) {
             v *= __ldg(&row_scale[n]);
             if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+            if constexpr (DO_RELU2) v = muse_clamped_relu2(v, sc_mult, sc_cap);
             if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
             else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
         }
@@ -1968,6 +1978,7 @@ __global__ void __launch_bounds__(256) muse_nvfp4_mma_gemm_kernel(
             if (m < M) {
                 v *= __ldg(&row_scale[n]);
                 if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+                if constexpr (DO_RELU2) v = muse_clamped_relu2(v, sc_mult, sc_cap);
                 if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
                 else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
             }
@@ -1977,7 +1988,7 @@ __global__ void __launch_bounds__(256) muse_nvfp4_mma_gemm_kernel(
 
 // Single-pass W4A16 NVFP4 MMA GEMM for 17 <= M <= 32: reads Wm/Sm ONCE for up to 32 rows,
 // reusing the 17.4 KiB SMEM reduction buffer in two phases (rows 0..15, then 16..31).
-template <bool OUT_F32, bool DO_SOFTCAP>
+template <bool OUT_F32, bool DO_SOFTCAP, bool DO_RELU2 = false>
 __global__ void __launch_bounds__(256) muse_nvfp4_mma_gemm_m32_kernel(
     const __nv_bfloat16* __restrict__ A, int M, int lda,
     const uint4* __restrict__ Wm, const uint2* __restrict__ Sm, const float* __restrict__ row_scale,
@@ -2051,6 +2062,7 @@ __global__ void __launch_bounds__(256) muse_nvfp4_mma_gemm_m32_kernel(
         int n = b * 32 + j * 8 + 2 * cc + (e & 1);
         v *= __ldg(&row_scale[n]);
         if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+        if constexpr (DO_RELU2) v = muse_clamped_relu2(v, sc_mult, sc_cap);
         if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
         else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
     }
@@ -2076,6 +2088,7 @@ __global__ void __launch_bounds__(256) muse_nvfp4_mma_gemm_m32_kernel(
         if (m < M) {
             v *= __ldg(&row_scale[n]);
             if constexpr (DO_SOFTCAP) v = tanhf(v * inv_cap) * sc_cap;
+            if constexpr (DO_RELU2) v = muse_clamped_relu2(v, sc_mult, sc_cap);
             if constexpr (OUT_F32) ((float*)C)[(size_t)m * ldc + n] = v;
             else ((__nv_bfloat16*)C)[(size_t)m * ldc + n] = __float2bfloat16(v);
         }
@@ -2809,6 +2822,27 @@ void launch_muse_nvfp4_mma_gemm(const void* A, int M, int lda, const uint8_t* Wm
             muse_nvfp4_mma_gemm_m64_kernel<false, false><<<N / 32, 256, 0, st>>>(
                 (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, 0.0f, 0.0f);
         }
+    }
+}
+
+void launch_muse_nvfp4_mma_gemm_clamped_relu2(
+    const void* A, int M, int lda, const uint8_t* Wm, const uint8_t* Sm, const float* row_scale,
+    void* C, int ldc, int N, int K, float clamp_scale
+) {
+    cudaStream_t st = tortoise_get_stream();
+    float inv_clamp = 1.0f / clamp_scale;
+    if (M == 1) {
+        muse_nvfp4_gemv_m1_kernel<false, true><<<N / 8, 128, 0, st>>>(
+            (const __nv_bfloat16*)A, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, N, K, clamp_scale, inv_clamp);
+    } else if (M <= 8) {
+        muse_nvfp4_mma_gemm_kernel<false, true, false, true><<<N / 32, 256, 0, st>>>(
+            (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, clamp_scale, inv_clamp);
+    } else if (M <= 16) {
+        muse_nvfp4_mma_gemm_kernel<false, false, false, true><<<N / 32, 256, 0, st>>>(
+            (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, clamp_scale, inv_clamp);
+    } else {
+        muse_nvfp4_mma_gemm_m32_kernel<false, false, true><<<N / 32, 256, 0, st>>>(
+            (const __nv_bfloat16*)A, M, lda, (const uint4*)Wm, (const uint2*)Sm, row_scale, C, ldc, N, K, clamp_scale, inv_clamp);
     }
 }
 
