@@ -3519,44 +3519,82 @@ __global__ void __launch_bounds__(THREADS, (THREADS >= 512) ? 2 : 3) nemo_mxfp4_
     } else if constexpr (BN == 128) {
         __half* slot_out_f16 = reinterpret_cast<__half*>(slot_out_raw);
         __half (*s_out)[128] = reinterpret_cast<__half (*)[128]>(&s_A[0][0][0]);
-        constexpr int WM_PASSES = BM / 64;
-        for (int p = 0; p < WM_PASSES; ++p) {
-            int wm_lo = p * (64 / (16 * WARP_M_TILES));
-            int wm_hi = wm_lo + (64 / (16 * WARP_M_TILES));
-            if (wm >= wm_lo && wm < wm_hi) {
+        // s_A has 2 * BM * 64 = BM * 128 bytes = (BM/2) rows x 128 FP16s -> always 2 passes for BM in {32,64,128}!
+        constexpr int PASS_ROWS = BM / 2;
+        constexpr int WM_PASSES = 2;
+        constexpr int ROWS_PER_WM = 16 * WARP_M_TILES;
+        if constexpr (PASS_ROWS < ROWS_PER_WM) {
+            // BM=32, WARP_M_TILES=2: 1 M-warp (wm==0) owns 32 rows; split by mi in {0, 1} (16 rows/pass)
+            for (int p = 0; p < WM_PASSES; ++p) {
                 #pragma unroll
-                for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+                for (int sub = 0; sub < 2; ++sub) {
+                    int local_r = sub * 8 + groupID;
+                    int lr = p * PASS_ROWS + local_r;
+                    if (lr < m_cur) {
+                        int ts = sorted_ts[off + m0 + lr];
+                        float w = topk_weights[ts];
+                        int col_base = wn * 32;
+                        #pragma unroll
+                        for (int nj = 0; nj < 4; ++nj) {
+                            *reinterpret_cast<__half2*>(&s_out[local_r][col_base + nj * 8 + tid_g * 2]) =
+                                __floats2half2_rn(acc[p][nj][sub * 2 + 0] * w, acc[p][nj][sub * 2 + 1] * w);
+                        }
+                    }
+                }
+                __syncthreads();
+                constexpr int OUT_VEC = PASS_ROWS * 16;
+                #pragma unroll
+                for (int idx = tid; idx < OUT_VEC; idx += THREADS) {
+                    int local_r = idx >> 4;
+                    int c8 = idx & 15;
+                    int lr = p * PASS_ROWS + local_r;
+                    if (lr < m_cur) {
+                        int ts = sorted_ts[off + m0 + lr];
+                        *reinterpret_cast<uint4*>(slot_out_f16 + (size_t)ts * 768 + n0 + c8 * 8) =
+                            *reinterpret_cast<const uint4*>(&s_out[local_r][c8 * 8]);
+                    }
+                }
+                if (p + 1 < WM_PASSES) __syncthreads();
+            }
+        } else {
+            for (int p = 0; p < WM_PASSES; ++p) {
+                int wm_lo = p * (PASS_ROWS / ROWS_PER_WM);
+                int wm_hi = wm_lo + (PASS_ROWS / ROWS_PER_WM);
+                if (wm >= wm_lo && wm < wm_hi) {
                     #pragma unroll
-                    for (int sub = 0; sub < 2; ++sub) {
-                        int local_r = (wm - wm_lo) * (16 * WARP_M_TILES) + mi * 16 + sub * 8 + groupID;
-                        int lr = p * 64 + local_r;
-                        if (lr < m_cur) {
-                            int ts = sorted_ts[off + m0 + lr];
-                            float w = topk_weights[ts];
-                            int col_base = wn * 32;
-                            #pragma unroll
-                            for (int nj = 0; nj < 4; ++nj) {
-                                *reinterpret_cast<__half2*>(&s_out[local_r][col_base + nj * 8 + tid_g * 2]) =
-                                    __floats2half2_rn(acc[mi][nj][sub * 2 + 0] * w, acc[mi][nj][sub * 2 + 1] * w);
+                    for (int mi = 0; mi < WARP_M_TILES; ++mi) {
+                        #pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            int local_r = (wm - wm_lo) * ROWS_PER_WM + mi * 16 + sub * 8 + groupID;
+                            int lr = p * PASS_ROWS + local_r;
+                            if (lr < m_cur) {
+                                int ts = sorted_ts[off + m0 + lr];
+                                float w = topk_weights[ts];
+                                int col_base = wn * 32;
+                                #pragma unroll
+                                for (int nj = 0; nj < 4; ++nj) {
+                                    *reinterpret_cast<__half2*>(&s_out[local_r][col_base + nj * 8 + tid_g * 2]) =
+                                        __floats2half2_rn(acc[mi][nj][sub * 2 + 0] * w, acc[mi][nj][sub * 2 + 1] * w);
+                                }
                             }
                         }
                     }
                 }
-            }
-            __syncthreads();
-            constexpr int OUT_VEC = 64 * 16;
-            #pragma unroll
-            for (int idx = tid; idx < OUT_VEC; idx += THREADS) {
-                int local_r = idx >> 4;
-                int c8 = idx & 15;
-                int lr = p * 64 + local_r;
-                if (lr < m_cur) {
-                    int ts = sorted_ts[off + m0 + lr];
-                    *reinterpret_cast<uint4*>(slot_out_f16 + (size_t)ts * 768 + n0 + c8 * 8) =
-                        *reinterpret_cast<const uint4*>(&s_out[local_r][c8 * 8]);
+                __syncthreads();
+                constexpr int OUT_VEC = PASS_ROWS * 16;
+                #pragma unroll
+                for (int idx = tid; idx < OUT_VEC; idx += THREADS) {
+                    int local_r = idx >> 4;
+                    int c8 = idx & 15;
+                    int lr = p * PASS_ROWS + local_r;
+                    if (lr < m_cur) {
+                        int ts = sorted_ts[off + m0 + lr];
+                        *reinterpret_cast<uint4*>(slot_out_f16 + (size_t)ts * 768 + n0 + c8 * 8) =
+                            *reinterpret_cast<const uint4*>(&s_out[local_r][c8 * 8]);
+                    }
                 }
+                if (p + 1 < WM_PASSES) __syncthreads();
             }
-            if (p + 1 < WM_PASSES) __syncthreads();
         }
     } else {
         __half* slot_out_f16 = reinterpret_cast<__half*>(slot_out_raw);
@@ -5731,39 +5769,48 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
     int q_pos_max = seq_start + min(t_base + 3, T - 1);
     int n_keys_max = q_pos_max + 1;
 
-    __shared__ __align__(16) __half s_Q[4][16][256]; // 32 KiB (FP16 for 1-inst cvt.rn.f16x2.e4m3x2 K/V!)
-    __shared__ __align__(16) __half s_KV[32][264];   // 16.5 KiB (shared across all 4 queries, +8 pad avoids bank conflicts!)
+    __shared__ __align__(16) uint8_t s_Q_fp8[4][16][256]; // 16 KiB (per-head E4M3FN, 2x smaller!)
+    __shared__ __align__(16) union {
+        uint8_t k_fp8[32][256]; //  8.0 KiB (raw FP8 K, ZERO dequant!)
+        __half  v_f16[32][264]; // 16.5 KiB (1-inst cvt.rn.f16x2.e4m3x2 V, +8 pad)
+    } s_KV;
     __shared__ __align__(16) float s_S0[4][16][32];  // 8 KiB
     __shared__ __align__(16) float s_S1[4][16][32];  // 8 KiB
     __shared__ __align__(16) __half s_P[4][16][32];  // 4 KiB
+    __shared__ float s_q_scale[4][16];
     __shared__ float s_ks[32];
     __shared__ float s_vs[32];
     __shared__ float s_m[4][16];
     __shared__ float s_l[4][16];
     __shared__ float s_alpha[4][16];
 
-    // Load Q for all 4 query tokens (2048 uint4s = 4 uint4s/thread) and convert BF16 -> FP16 once
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int idx = tid + i * 512; // 0..2047
-        int qq = idx >> 9;       // 0..3
-        int sub = idx & 511;     // 0..511 uint4s
-        int tt = t_base + qq;
-        uint4* dst = reinterpret_cast<uint4*>(s_Q[qq]);
-        if (tt < T) {
-            const uint4* src = reinterpret_cast<const uint4*>(q + (int64_t)tt * q_stride);
-            uint4 qv = __ldg(&src[sub]);
-            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&qv);
-            uint4 hv;
-            __half2* hp = reinterpret_cast<__half2*>(&hv);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 f = __bfloat1622float2(bp[j]);
-                hp[j] = __floats2half2_rn(f.x, f.y);
+    // Quantize Q for all 4 query tokens -> per-head E4M3FN (16 warps = 4 queries x 4 warps -> 4 heads/warp!)
+    {
+        if (t_my < T) {
+            const __nv_bfloat16* q_tok = q + (int64_t)t_my * q_stride;
+            for (int h = dw; h < 16; h += 4) {
+                uint4 qv = __ldg(&reinterpret_cast<const uint4*>(q_tok + h * 256)[lane]);
+                const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+                float vals[8];
+                float amax = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 f = __bfloat1622float2(qb[i]);
+                    vals[2 * i] = f.x;
+                    vals[2 * i + 1] = f.y;
+                    amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+                }
+                amax = warp_reduce_max_f32(amax);
+                float qsc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+                float inv_qsc = 1.0f / qsc;
+                reinterpret_cast<uint2*>(&s_Q_fp8[qg][h][0])[lane] = nemo_pack8_fp8_e4m3(vals, inv_qsc);
+                if (lane == 0) s_q_scale[qg][h] = qsc;
             }
-            dst[sub] = hv;
         } else {
-            dst[sub] = make_uint4(0, 0, 0, 0);
+            for (int h = dw; h < 16; h += 4) {
+                reinterpret_cast<uint2*>(&s_Q_fp8[qg][h][0])[lane] = make_uint2(0, 0);
+                if (lane == 0) s_q_scale[qg][h] = 0.0f;
+            }
         }
     }
     if (tid < 64) {
@@ -5785,52 +5832,46 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             s_ks[tid] = ok ? (__ldg(&k_scales[pos]) * scale) : 0.0f;
             s_vs[tid] = ok ? __ldg(&v_scales[pos]) : 0.0f;
         }
-        // 512 chunks of 16 FP8 -> EXACTLY 1 chunk/thread via 1-instruction hardware cvt.rn.f16x2.e4m3x2!
+        // Raw FP8 copy K[32, 256] -> s_KV.k_fp8[32][256] (512 threads = 1 uint4/thread, ZERO dequant!)
         {
             int u = tid >> 4;     // 0..31
             int d_grp = tid & 15; // 0..15
             int pos = j0 + u;
-            uint4* dst = reinterpret_cast<uint4*>(&s_KV[u][d_grp * 16]);
-            if (pos < n_keys_max) {
-                uint4 fp8_16 = __ldg(&reinterpret_cast<const uint4*>(k_cache + (int64_t)pos * 256)[d_grp]);
-                const uint16_t* hp = reinterpret_cast<const uint16_t*>(&fp8_16);
-                uint4 h0, h1;
-                h0.x = nemo_fp8x2_to_f16x2(hp[0]);
-                h0.y = nemo_fp8x2_to_f16x2(hp[1]);
-                h0.z = nemo_fp8x2_to_f16x2(hp[2]);
-                h0.w = nemo_fp8x2_to_f16x2(hp[3]);
-                h1.x = nemo_fp8x2_to_f16x2(hp[4]);
-                h1.y = nemo_fp8x2_to_f16x2(hp[5]);
-                h1.z = nemo_fp8x2_to_f16x2(hp[6]);
-                h1.w = nemo_fp8x2_to_f16x2(hp[7]);
-                dst[0] = h0; dst[1] = h1;
-            } else {
-                uint4 zv = make_uint4(0, 0, 0, 0);
-                dst[0] = zv; dst[1] = zv;
-            }
+            reinterpret_cast<uint4*>(&s_KV.k_fp8[u][d_grp * 16])[0] = (pos < n_keys_max)
+                ? __ldg(&reinterpret_cast<const uint4*>(k_cache + (int64_t)pos * 256)[d_grp])
+                : make_uint4(0, 0, 0, 0);
         }
         __syncthreads();
 
-        // QK^T for all 4 queries in parallel (each Q-group has 4 warps: 2 nt x 2 k_half)
+        // Native FP8 QK^T via ldmatrix.m8n8.x4 + mma.sync.m16n8k32.e4m3 (2x TC throughput!)
         if (t_my < T) {
             int nt = dw & 1;
             int k_half = dw >> 1;
-            int kt0 = k_half * 8;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag;
-            wmma::fill_fragment(c_frag, 0.0f);
+            int k_start = k_half * 128;
+            float s_acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            int q_r = lane & 15;
+            int q_c_off = (lane & 16) ? 16 : 0;
+            int k_r = nt * 16 + ((lane & 16) ? 8 : 0) + (lane & 7);
+            int k_c_off = (lane & 8) ? 16 : 0;
             #pragma unroll
-            for (int kt = 0; kt < 8; ++kt) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
-                wmma::load_matrix_sync(a_frag, &s_Q[qg][0][(kt0 + kt) * 16], 256);
-                wmma::load_matrix_sync(b_frag, &s_KV[nt * 16][(kt0 + kt) * 16], 264);
-                wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+            for (int kt = 0; kt < 4; ++kt) {
+                int k_off = k_start + kt * 32;
+                uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                uint32_t qa = static_cast<uint32_t>(__cvta_generic_to_shared(&s_Q_fp8[qg][q_r][k_off + q_c_off]));
+                uint32_t ka = static_cast<uint32_t>(__cvta_generic_to_shared(&s_KV.k_fp8[k_r][k_off + k_c_off]));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(qa));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(ka));
+                nemo_mma_m16n8k32_e4m3(s_acc[0][0], s_acc[0][1], s_acc[0][2], s_acc[0][3], a0, a1, a2, a3, b0, b1);
+                nemo_mma_m16n8k32_e4m3(s_acc[1][0], s_acc[1][1], s_acc[1][2], s_acc[1][3], a0, a1, a2, a3, b2, b3);
             }
-            if (k_half == 0) {
-                wmma::store_matrix_sync(&s_S0[qg][0][nt * 16], c_frag, 32, wmma::mem_row_major);
-            } else {
-                wmma::store_matrix_sync(&s_S1[qg][0][nt * 16], c_frag, 32, wmma::mem_row_major);
-            }
+            float (*S_dst)[32] = (k_half == 0) ? s_S0[qg] : s_S1[qg];
+            int col0 = nt * 16 + tid_g * 2;
+            *reinterpret_cast<float2*>(&S_dst[groupID][col0])         = make_float2(s_acc[0][0], s_acc[0][1]);
+            *reinterpret_cast<float2*>(&S_dst[groupID + 8][col0])     = make_float2(s_acc[0][2], s_acc[0][3]);
+            *reinterpret_cast<float2*>(&S_dst[groupID][col0 + 8])     = make_float2(s_acc[1][0], s_acc[1][1]);
+            *reinterpret_cast<float2*>(&S_dst[groupID + 8][col0 + 8]) = make_float2(s_acc[1][2], s_acc[1][3]);
         }
         __syncthreads();
 
@@ -5840,13 +5881,14 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             int h = (tid >> 3) & 15;// 0..15
             int slane = tid & 7;    // 0..7
             int qp = seq_start + t_base + qq;
+            float qsc_h = s_q_scale[qq][h];
             float sc[4];
             float m_tile = -FLT_MAX;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 int u = slane + i * 8;
                 int pos = j0 + u;
-                float v = (pos <= qp && (t_base + qq) < T) ? ((s_S0[qq][h][u] + s_S1[qq][h][u]) * s_ks[u]) : -FLT_MAX;
+                float v = (pos <= qp && (t_base + qq) < T) ? ((s_S0[qq][h][u] + s_S1[qq][h][u]) * (s_ks[u] * qsc_h)) : -FLT_MAX;
                 sc[i] = v;
                 m_tile = fmaxf(m_tile, v);
             }
@@ -5875,12 +5917,12 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
             }
         }
 
-        // Load V[32, 256] FP8 -> s_KV[32][256] FP16 via 1-instruction hardware cvt.rn.f16x2.e4m3x2!
+        // Load V[32, 256] FP8 -> s_KV.v_f16[32][256] FP16 via 1-instruction hardware cvt.rn.f16x2.e4m3x2!
         {
             int u = tid >> 4;
             int d_grp = tid & 15;
             int pos = j0 + u;
-            uint4* dst = reinterpret_cast<uint4*>(&s_KV[u][d_grp * 16]);
+            uint4* dst = reinterpret_cast<uint4*>(&s_KV.v_f16[u][d_grp * 16]);
             if (pos < n_keys_max) {
                 uint4 fp8_16 = __ldg(&reinterpret_cast<const uint4*>(v_cache + (int64_t)pos * 256)[d_grp]);
                 const uint16_t* hp = reinterpret_cast<const uint16_t*>(&fp8_16);
@@ -5922,10 +5964,10 @@ __global__ void __launch_bounds__(512, 1) nemo_dsa_mqa_attn_fp8_dense_q4_kernel(
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         int col = d_warp_base + j * 8 + groupID;
-                        uint16_t v0 = *reinterpret_cast<const uint16_t*>(&s_KV[k_off + tid_g * 2 + 0][col]);
-                        uint16_t v1 = *reinterpret_cast<const uint16_t*>(&s_KV[k_off + tid_g * 2 + 1][col]);
-                        uint16_t v2 = *reinterpret_cast<const uint16_t*>(&s_KV[k_off + tid_g * 2 + 8][col]);
-                        uint16_t v3 = *reinterpret_cast<const uint16_t*>(&s_KV[k_off + tid_g * 2 + 9][col]);
+                        uint16_t v0 = *reinterpret_cast<const uint16_t*>(&s_KV.v_f16[k_off + tid_g * 2 + 0][col]);
+                        uint16_t v1 = *reinterpret_cast<const uint16_t*>(&s_KV.v_f16[k_off + tid_g * 2 + 1][col]);
+                        uint16_t v2 = *reinterpret_cast<const uint16_t*>(&s_KV.v_f16[k_off + tid_g * 2 + 8][col]);
+                        uint16_t v3 = *reinterpret_cast<const uint16_t*>(&s_KV.v_f16[k_off + tid_g * 2 + 9][col]);
                         uint32_t b0 = (uint32_t)v0 | ((uint32_t)v1 << 16);
                         uint32_t b1 = (uint32_t)v2 | ((uint32_t)v3 << 16);
                         nemo_mma_m16n8k16_f16(o_acc[j][0], o_acc[j][1], o_acc[j][2], o_acc[j][3],
