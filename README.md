@@ -29,14 +29,12 @@
 
 ## News
 
+- **`v0.1.34`** — Faster `NemoChonk-Nano-95B` decode (**+8%–35%** to `82.9` code · `94.7` prose · `112.3` JSON tok/s), multi-agent (**+8%–9%** to `183.7` C4 · `261.2` C8 tok/s), and 262K prefill (**+14%** to `3,943 tok/s`) with lossless `10/12` RigMark, `24/24` needles, and `0.9967` NLL.
 - **`v0.1.33`** — Faster `NemoChonk-Nano-95B` decode (`76.8` code · `70.0` prose · `112.7` JSON tok/s, `239.0` C8 tok/s, `5,292 tok/s` 8K prefill) via 4×-ILP deterministic sparse MoE FC2, top-64 exact Q2 LM-head rescore, and graphed adaptive MTP-2/3/5/7 (`0.9974` NLL).
 - **`v0.1.32`** — Faster `Muse-Glimmer-1.5-30B` (**+32%** prefill to `4,020 tok/s`, **+57%–101%** multi-agent to `131.1 C4 / 199.5 C8 / 318.6 C16 tok/s`, auto tree verification) and `NemoChonk-Nano-95B` (**+26%** prefill to `5,242 tok/s`, **+27%** JSON decode to `103.6 tok/s`, faster C4/C8, lossless `0.9973` NLL).
 - **`v0.1.31`** — Faster long sessions: `NemoChonk-Nano-95B` decode **+80%** at 54K context, `Muse-Glimmer-1.5-30B` **+17%** C4 / **+29%** C8 and prefix reuse after long replies. Removed `--prefix-max-tokens` (whole conversations are always cached).
 - **`v0.1.30`** — `NemoChonk-Nano-95B` **2.38×** 262K prefill (`3,462 tok/s` cold via zero-score-table Fused FP8 TC DSA Indexer), **+17%** B=1 decode (`74.1/64.9/82.8 tok/s`), and **+9%** concurrency (`172.7` C4 / `225.2` C8 tok/s), keeping lossless `20.0/20` Fidelity (`24/24` needles, `0.9986` NLL).
 - **`v0.1.29`** — `NemoChonk-Nano-95B` **1.5×–3.3×** prefill (`4,152–4,385 tok/s` cold, `0.01 s` replay) & **+72%** concurrency (`158.4` C4 / `206–211.8` C8 tok/s), `62.9/67.5/70.8` B=1 decode, lossless `0.9985` NLL (`24/24` needles), plus `enable_thinking: false` / `ignore_eos` & interleaved C4 chunking.
-- **`v0.1.28`** — Major `NemoChonk-Nano-95B` (prefill **+20–24%** to 2,905 tok/s, decode **+5.1%** B=1 MTP-2) and `Muse-Glimmer-1.5-30B` (prefill **+38.4%** to 2,838 tok/s, faster decode/verify) CUDA kernel speedups.
-- **`v0.1.27`** — NemoChonk configurable prefix-cache token cap (`--prefix-max-tokens`, `prefix_max_tokens` config, `TORTOISE_PREFIX_MAX_TOKENS`; default unlimited).
-- **`v0.1.26`** — `NemoChonk-Nano-95B` unique-expert grouped decode MoE (`C8 122.7 tok/s`, `C10 140.2 tok/s`); MTP-2 retained after MTP-3 re-test.
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
@@ -47,12 +45,12 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | Metric | `Qwen4-35B-A3B` *(default)* | `Qwen3.8-Flash-Next` | `Mistral 5 / NemoChonk-Nano-95B` | `Muse-Glimmer-1.5-30B` |
 | :--- | :--- | :--- | :--- | :--- |
 | **Start time** | **~10–15 s** | **~67–78 s** | **~87 s** | **~24–31 s** |
-| **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **76.8** code · **70.0** prose · **112.7** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
-| **Multi-agent** | **176.6** C4 · **231.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **170.4** C4 · **239.0** C8 tok/s *(10 tiered slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
-| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **5,292 tok/s** *(8K; **3,462 tok/s** @ 262K; 0.01 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
+| **Decode (`B=1`)** | **133.9** code · **84.6** prose · **198.3** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **82.9** code · **94.7** prose · **112.3** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
+| **Multi-agent** | **176.6** C4 · **231.7** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **183.7** C4 · **261.2** C8 tok/s *(10 tiered slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
+| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **5,324 tok/s** *(8K; **3,943 tok/s** @ 262K; 0.01 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
 | **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~69 GiB** base *(~107 GiB w/ 4×1M + 6×256K)* | **~37 GiB** base *(~53 GiB w/ 8×131K)* |
-| **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **10/12** RigMark · `0.9974` NLL (`20/20`) · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
+| **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **10/12** RigMark · `0.9967` NLL (`20/20`) · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
 
 > **Decision Model (`tortoise decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **~13 s** start time, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 

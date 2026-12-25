@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-25 | `v0.1.34` (NemoChonk ReLU²-0.05 sparse FC2, 196K/96K per-step draft head, fused `clamped_relu2` W4A16 MMA, zero-copy GDP z, sampled Q2 top-20 head, 96-CTA WY scan, native FP8 dense DSA, `cp.async` W2_COL) | `v0.1.34` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **82.9 code / 94.7 prose / 112.3 struct** *(15/15 gates; 10/12 RigMark Quality)* | **261.2 agg** *(C4 **183.7**, C2 117.8, C1 76.8; staggered C4 **25.67 s**, gap `1.69 s`, full streams)* | — | — | **0.00–0.01 s** *(8K cold **4,966** [5,324 raw], 32K **4,854**, 65K **4,676**, 131K **4,409**, 262K **3,943** [+13.9%]; replay **20.8M tok/s**)* |
 | 2026-12-22 | `v0.1.31` (NemoChonk sparse MTP attention; Muse batched drafting + 4K rollback) | `v0.1.31` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | unchanged at short context | **Muse 130–131 agg** *(C4 93.3, C2 50.2; mixed prompts, incl. prefill)* | **NemoChonk 50–52** *(25K; 48–53 @ 54K)* | — | **NemoChonk 0.08 s** *(24K follow-up turn)* |
 | 2026-12-21 | `v0.1.30` (NemoChonk zero-score-table Fused FP8 TC DSA Indexer + FP8 K-cache + Selective Dual W4A16 GDP/FFN/MoE + NVFP4 MTP-2) | `perf/nemochonk-v0130` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **74.1 code / 64.9 prose / 82.8 struct** *(15/15 gates; B=1 MTP-2 `22.95 ms`, plain `16.17 ms`)* | **225.2 agg** *(C4 **172.7**, C2 108.7, C1 71.2; staggered C4 **29.73 s**, gap `1.987 s`, full streams)* | — | — | **0.00–0.02 s** *(8K cold **4,199**, 32K **4,134**, 65K **4,008**, 131K **3,818**, 262K **3,462** [+138%]; replay **14.9M tok/s**)* |
 | 2026-12-21 | `v0.1.29` (NemoChonk 1.5–3.3× prefill, +72% concurrency, C4 interleaving & `enable_thinking: false`) | `v0.1.29` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **62.9 code / 55.7–67.5 prose / 70.8 struct** *(15/15 gates; B=1 MTP-2 `28.58 ms`)* | **206.0–211.8 agg** *(C4 **158.4–159.1**, C2 100.0, C1 59.4; staggered C4 **30.13 s**, gap `2.02 s`, full streams)* | — | — | **0.00–0.01 s** *(8K cold **4,152**, 32K **3,809**, 65K **3,177**, 131K **2,337**, 262K **1,454**; replay **14.7–18.4M tok/s**)* |
@@ -26,6 +27,25 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-25` — `v0.1.34` (NemoChonk Decode +8%–35%, C4/C8 +8%–9%, 262K Prefill +14%)
+
+Measured on 1× NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified LPDDR5X) via full 7-lane **SparkModelBench** (`--max-context 1048576 --max-slots 10 --kv-dtype fp8 --mtp 2`, `appliance-nemochonk-v0134.json`):
+
+- **Key engine optimizations:**
+  - **Quadratic ReLU² magnitude pruning (`0.05` default, `NEMO_MOE_W2_THRESH=0` to disable)** in `nemo_mxfp4_moe_w2_col_sparse_k4096_kernel` (`-0.85 ms` B=1 MTP-2, `-1.32 ms` B=8 MTP-2, 32/32 bit-identical greedy parity).
+  - **Per-step MTP draft vocabulary shortlists (`196,608` first draft / `98,304` later drafts)** reusing the existing 2-bit Q2 table with separate CUDA graphs (`NEMO_MTP_DRAFT_VOCAB_FIRST` / `NEMO_MTP_DRAFT_VOCAB_LATER`); full 262,144-token head untouched for verification.
+  - **Fused `clamped_relu2` (`tanh.approx.f32`) in W4A16 NVFP4 GEMV/MMA** (`DenseFfn.w1`, `MoE.shared_w1`, `mtp.shared_w1`) + **zero-copy GDP `z` gating** (`nemo_rmsnorm_gated_strided`).
+  - **Zero-logits-buffer sampled Q2 top-20 LM-head** (`launch_q2_bf16_lmhead_topk20_k3072_mma`, 10× less BF16 rescore traffic on `temperature > 0`) + **mixed per-slot Suffix/MTP batching** & `B=2..8` adaptive MTP.
+  - **Prefill kernels:** 96-CTA `nemo_gdp_wy_state_scan_wmma_kernel`, native FP8 `m16n8k32` `QK^T` + hardware `cvt.rn.f16x2.e4m3x2` in `nemo_dsa_mqa_attn_fp8_dense_q4_kernel`, pipelined `cp.async.cg` `W2_COL=1` loader + `OUT_F16` `slot_out` at `T=4096`.
+- **Full 7-lane SparkModelBench (`v0.1.33` → `v0.1.34`):**
+  - **Decode (`B=1`):** **`82.89`** code (+7.9%) · **`94.72`** prose (+35.3%, range `74.9–101.8`) · **`112.28`** structured tok/s (`15/15` gates).
+  - **Concurrency:** `C1 76.78` (`80.81` stream) · `C2 117.82` · **`C4 183.74`** (+7.8%) · **`C8 261.17 tok/s`** (+9.3%).
+  - **Staggered C4:** **`25.67 s`** median wall, **`1.69 s`** longest visible gap, `Full streams: True`.
+  - **Prefill (cold / replay):** `8K 4,966` (`5,324` raw `NEMO_BENCH_SUITE`) / `0.003 s` · `32K 4,854` / `0.003 s` · `65K 4,676` / `0.005 s` · `131K 4,409` / `0.009 s` · **`262K 3,943 tok/s`** (+13.9% vs `3,462`) / `0.013 s` (`20.8M tok/s`).
+  - **Quality & Fidelity (100% lossless):** **`10/12`** RigMark Quality · **`24/24`** 2-hop needles (`199.4 s`) · **`0.99671`** overall NLL (`1.45372` short / `0.64693` 32K, `0` non-finite).
 
 ---
 
