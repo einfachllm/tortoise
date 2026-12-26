@@ -912,6 +912,11 @@ extern "C" {
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, argmax_out: *mut i32, m: i32, n: i32, k: i32,
     );
+    pub fn launch_q2_bf16_lmhead_argmax_mma_shortlist(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, argmax_out: *mut i32, m: i32, n_vocab: i32, n_screen: i32, k: i32,
+        rare_ids: *const i32, rare_counts: *const i32, max_rare: i32, conf_out: *mut f32,
+    );
     pub fn launch_q2_bf16_lmhead_argmax_k3072_mma(
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, argmax_out: *mut i32, m: i32, n: i32,
@@ -1743,6 +1748,19 @@ impl CublasHandle {
         &self, m: i32, w: &LinearWeight, n_limit: Option<i32>,
         a: *const c_void, argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
     ) -> Result<()> {
+        self.linear_lmhead_argmax_shortlist_rare_nt(
+            m, w, n_limit, a, argmax_out, logits_fallback, scratch_bf16,
+            std::ptr::null(), std::ptr::null(), 0, std::ptr::null_mut(),
+        )
+    }
+
+    /// Greedy LM-head + argmax with shortlist screen plus exact BF16 rescore of per-row
+    /// context rare token IDs (`rare_ids` [M, max_rare], `rare_counts` [M]).
+    pub fn linear_lmhead_argmax_shortlist_rare_nt(
+        &self, m: i32, w: &LinearWeight, n_limit: Option<i32>,
+        a: *const c_void, argmax_out: *mut i32, logits_fallback: *mut c_void, scratch_bf16: &DeviceBuf,
+        rare_ids: *const i32, rare_counts: *const i32, max_rare: i32, conf_out: *mut f32,
+    ) -> Result<()> {
         if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, n, k } = w {
             if matches!(*k, 2048 | 2560 | 3072) && m >= 1 && scratch_bf16.len_bytes() >= 300 * 1024 {
                 let n_eff = match n_limit {
@@ -1750,7 +1768,7 @@ impl CublasHandle {
                     _ => *n,
                 };
                 unsafe {
-                    launch_q2_bf16_lmhead_argmax_mma(
+                    launch_q2_bf16_lmhead_argmax_mma_shortlist(
                         a,
                         q2_data.as_u8_ptr(),
                         q2_scale.as_ptr(),
@@ -1758,8 +1776,13 @@ impl CublasHandle {
                         scratch_bf16.as_mut_i32_ptr(),
                         argmax_out,
                         m,
+                        *n,
                         n_eff,
                         *k,
+                        rare_ids,
+                        rare_counts,
+                        max_rare,
+                        conf_out,
                     );
                 }
                 return Ok(());

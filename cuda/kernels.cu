@@ -1774,7 +1774,7 @@ __global__ void bf16_gemm_small_m_nt_kernel(
     for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
 
     for (int c = lane; c < k_vec; c += 32) {
-        uint4 wv = w_vec[c];
+        uint4 wv = ldcs_u4(&w_vec[c]);
         const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
         float2 wf[4];
         #pragma unroll
@@ -1782,7 +1782,7 @@ __global__ void bf16_gemm_small_m_nt_kernel(
 
         #pragma unroll
         for (int m = 0; m < M_VAL; ++m) {
-            uint4 xv = reinterpret_cast<const uint4*>(x + (size_t)m * K)[c];
+            uint4 xv = __ldg(&reinterpret_cast<const uint4*>(x + (size_t)m * K)[c]);
             const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -1808,6 +1808,7 @@ extern "C" void launch_bf16_gemm_small_m_nt(const void* x_bf16, const void* w_bf
 #define DISPATCH_BF16_SM(M_VAL) \
     if (N <= 8) { bf16_gemm_small_m_nt_kernel<1, M_VAL><<<N, 32, 0, g_stream>>>(x, w, y, N, K, out_f32); } \
     else if (N <= 64) { bf16_gemm_small_m_nt_kernel<2, M_VAL><<<(N + 1) / 2, 64, 0, g_stream>>>(x, w, y, N, K, out_f32); } \
+    else if (N <= 768) { bf16_gemm_small_m_nt_kernel<4, M_VAL><<<(N + 3) / 4, 128, 0, g_stream>>>(x, w, y, N, K, out_f32); } \
     else { bf16_gemm_small_m_nt_kernel<8, M_VAL><<<(N + 7) / 8, 256, 0, g_stream>>>(x, w, y, N, K, out_f32); }
     switch (M) {
         case 2: DISPATCH_BF16_SM(2); break;
@@ -7026,9 +7027,17 @@ __global__ void topk20_stage2_kernel(int32_t* __restrict__ out_ids, float* __res
 // C Launchers
 // ============================================================================
 
+__device__ __forceinline__ uint4 q2_ldcs_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
 // Register-tiled Q2 screen for K=3072, M=1..16: each warp processes ROWS weight
-// rows per iteration, reusing x conversions across rows (bit-exact dot order,
-// same per-block row partition as the M=4 kernel). Dynamic SMEM M*6144 B.
+// rows per iteration, reusing x conversions across rows. Each 64-weight block is
+// loaded as one 128-bit ld.global.cs.v4.u32 (evict-first, no L2 pollution) and
+// scaled once per block. Dynamic SMEM M*6144 B.
 template<int M_VAL, int ROWS, bool WRITE_Y = true>
 __global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_rt_kernel(
     const __nv_bfloat16* __restrict__ x,      // [M_VAL, 3072]
@@ -7072,76 +7081,78 @@ __global__ void __launch_bounds__(256, 2) q2_lmhead_screen_k3072_rt_kernel(
     const int stride = NUM_BLOCKS * WARPS; // 4096
     for (int k0 = 0; ; k0 += ROWS) {
         if (base + (int64_t)stride * k0 >= N) break;
-        float acc[ROWS][M_VAL];
+        // Two rows per pass: lanes 0..15 own row rp (48 blocks / 16 lanes = 3 full blocks),
+        // lanes 16..31 own row rp+1 => 100% lane utilization with 128-bit streaming loads.
         #pragma unroll
-        for (int r = 0; r < ROWS; ++r)
-            #pragma unroll
-            for (int m = 0; m < M_VAL; ++m) acc[r][m] = 0.0f;
-
-        #pragma unroll 1
-        for (int w = 0; w < 6; ++w) {
-            int u_idx = w * 32 + lane;
-            int g = u_idx >> 2;
-            int jj_base = (u_idx & 3) << 3;
-            uint32_t bits[ROWS];
-            float sc[ROWS];
-            #pragma unroll
-            for (int r = 0; r < ROWS; ++r) {
-                int row = base + (int64_t)stride * (k0 + r);
-                if (row < N) {
-                    const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(W_q2 + (size_t)row * 768);
-                    const __nv_bfloat16* sc_row = W_sc + (size_t)row * 48;
-                    bits[r] = __ldg(&w_u32[u_idx]);
-                    sc[r] = __bfloat162float(__ldg(&sc_row[g]));
-                } else {
-                    bits[r] = 0u;
-                    sc[r] = 0.0f;
-                }
-            }
-            float dot[ROWS][M_VAL];
-            #pragma unroll
-            for (int r = 0; r < ROWS; ++r)
-                #pragma unroll
-                for (int m = 0; m < M_VAL; ++m) dot[r][m] = 0.0f;
-            #pragma unroll 1
-            for (int j = 0; j < 8; ++j) {
-                float2 wf[ROWS];
-                #pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    wf[r] = unpack_q2_pair_f32(bits[r]);
-                    bits[r] >>= 4;
-                }
-                int jj = jj_base + j;
-                #pragma unroll
-                for (int m = 0; m < M_VAL; ++m) {
-                    float2 xf = __bfloat1622float2(s_x[((m * 32 + jj) * 48) + g]);
-                    #pragma unroll
-                    for (int r = 0; r < ROWS; ++r) {
-                        dot[r][m] = fmaf(wf[r].x, xf.x, fmaf(wf[r].y, xf.y, dot[r][m]));
-                    }
-                }
-            }
-            #pragma unroll
-            for (int r = 0; r < ROWS; ++r)
-                #pragma unroll
-                for (int m = 0; m < M_VAL; ++m) acc[r][m] = fmaf(dot[r][m], sc[r], acc[r][m]);
-        }
-
-        #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
+        for (int rp = 0; rp < ROWS; rp += 2) {
+            int half = lane >> 4;
+            int sub = lane & 15;
+            int r = rp + half;
             int row = base + (int64_t)stride * (k0 + r);
-            if (row >= N) continue;
+            float acc[M_VAL];
+            #pragma unroll
+            for (int m = 0; m < M_VAL; ++m) acc[m] = 0.0f;
+            if (row < N) {
+                const uint4* w_row4 = reinterpret_cast<const uint4*>(W_q2 + (size_t)row * 768);
+                const __nv_bfloat16* sc_row = W_sc + (size_t)row * 48;
+                #pragma unroll
+                for (int it = 0; it < 3; ++it) {
+                    int b = it * 16 + sub;
+                    uint4 wv = q2_ldcs_u4(w_row4 + b);
+                    float sc = __bfloat162float(__ldg(&sc_row[b]));
+                    uint32_t words[4] = { wv.x, wv.y, wv.z, wv.w };
+                    float dot[M_VAL];
+                    #pragma unroll
+                    for (int m = 0; m < M_VAL; ++m) dot[m] = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        uint32_t bits = words[w];
+                        int jj_base = w * 8;
+                        #pragma unroll 1
+                        for (int j = 0; j < 8; ++j) {
+                            float2 wf = unpack_q2_pair_f32(bits);
+                            bits >>= 4;
+                            int jj = jj_base + j;
+                            #pragma unroll
+                            for (int m = 0; m < M_VAL; ++m) {
+                                float2 xf = __bfloat1622float2(s_x[((m * 32 + jj) * 48) + b]);
+                                dot[m] = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, dot[m]));
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int m = 0; m < M_VAL; ++m) acc[m] = fmaf(dot[m], sc, acc[m]);
+                }
+            }
+            int row1 = base + (int64_t)stride * (k0 + rp + 1);
             #pragma unroll
             for (int m = 0; m < M_VAL; ++m) {
-                float val = warp_reduce_sum(acc[r][m]);
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], off);
+                }
+                float val0 = acc[m];
+                float val1 = __shfl_sync(0xffffffffu, val0, 16);
                 if (lane == 0) {
-                    if constexpr (WRITE_Y) y[(size_t)m * N + row] = val - 1000.0f;
-                    float bv0 = s_bv0[wid][m];
-                    if (val > bv0) {
-                        s_bv1[wid][m] = bv0; s_bi1[wid][m] = s_bi0[wid][m];
-                        s_bv0[wid][m] = val; s_bi0[wid][m] = row;
-                    } else if (val > s_bv1[wid][m]) {
-                        s_bv1[wid][m] = val; s_bi1[wid][m] = row;
+                    if (row < N) {
+                        if constexpr (WRITE_Y) y[(size_t)m * N + row] = val0 - 1000.0f;
+                        float bv0 = s_bv0[wid][m];
+                        if (val0 > bv0) {
+                            s_bv1[wid][m] = bv0; s_bi1[wid][m] = s_bi0[wid][m];
+                            s_bv0[wid][m] = val0; s_bi0[wid][m] = row;
+                        } else if (val0 > s_bv1[wid][m]) {
+                            s_bv1[wid][m] = val0; s_bi1[wid][m] = row;
+                        }
+                    }
+                    if (row1 < N) {
+                        if constexpr (WRITE_Y) y[(size_t)m * N + row1] = val1 - 1000.0f;
+                        float bv0 = s_bv0[wid][m];
+                        if (val1 > bv0) {
+                            s_bv1[wid][m] = bv0; s_bi1[wid][m] = s_bi0[wid][m];
+                            s_bv0[wid][m] = val1; s_bi0[wid][m] = row1;
+                        } else if (val1 > s_bv1[wid][m]) {
+                            s_bv1[wid][m] = val1; s_bi1[wid][m] = row1;
+                        }
                     }
                 }
             }
@@ -7642,10 +7653,14 @@ __global__ void bf16_lmhead_rescore_top64_part_argmax_kernel(
     float* __restrict__ part_vals,                // [M, parts]
     int32_t* __restrict__ part_ids,               // [M, parts]
     float* __restrict__ part_max_err,             // [M, parts]
-    int M, int N, int parts
+    float* __restrict__ part_sums,                // [M, parts] online softmax mass rel. to part best
+    int M, int N, int parts,
+    const int32_t* __restrict__ rare_ids,
+    const int32_t* __restrict__ rare_counts,
+    int max_rare
 ) {
     constexpr int NUM_TOP = 64;
-    constexpr int TOTAL = 104; // 64 top screened + 40 control tokens
+    constexpr int BASE_TOTAL = 104; // 64 top screened + 40 control tokens
     constexpr int K_VEC = K >> 3;
     int part = blockIdx.x;
     int m = blockIdx.y;
@@ -7653,13 +7668,22 @@ __global__ void bf16_lmhead_rescore_top64_part_argmax_kernel(
     int wid = threadIdx.x >> 5; // 0..1
     int lane = threadIdx.x & 31;
 
+    int rare_n = (rare_ids != nullptr && rare_counts != nullptr && max_rare > 0) ? rare_counts[m] : 0;
+    if (rare_n < 0) rare_n = 0;
+    if (rare_n > max_rare) rare_n = max_rare;
+    const int total = BASE_TOTAL + rare_n;
+
     const uint4* x_vec = reinterpret_cast<const uint4*>(x + (size_t)m * K);
     float best_v = -1e30f;
     int32_t best_id = 0;
     float max_err = 0.0f;
+    float sum_exp = 0.0f;
 
-    for (int cidx = part * 2 + wid; cidx < TOTAL; cidx += parts * 2) {
-        int32_t row = (cidx < NUM_TOP) ? top64_ids[(size_t)m * NUM_TOP + cidx] : (CTRL_START + (cidx - NUM_TOP));
+    for (int cidx = part * 2 + wid; cidx < total; cidx += parts * 2) {
+        int32_t row;
+        if (cidx < NUM_TOP) row = top64_ids[(size_t)m * NUM_TOP + cidx];
+        else if (cidx < BASE_TOTAL) row = CTRL_START + (cidx - NUM_TOP);
+        else row = rare_ids[(size_t)m * max_rare + (cidx - BASE_TOTAL)];
         if (row < 0 || row >= N) continue;
         const uint4* w_vec = reinterpret_cast<const uint4*>(W_bf16 + (size_t)row * K);
         float acc = 0.0f;
@@ -7685,8 +7709,12 @@ __global__ void bf16_lmhead_rescore_top64_part_argmax_kernel(
                 if (abs_err > max_err) max_err = abs_err;
             }
             if (acc > best_v || (acc == best_v && row < best_id)) {
+                if (best_v > -1e29f) sum_exp *= expf(best_v - acc);
+                sum_exp += 1.0f;
                 best_v = acc;
                 best_id = row;
+            } else {
+                sum_exp += expf(acc - best_v);
             }
         }
     }
@@ -7694,24 +7722,33 @@ __global__ void bf16_lmhead_rescore_top64_part_argmax_kernel(
     __shared__ float s_v[2];
     __shared__ int32_t s_id[2];
     __shared__ float s_err[2];
+    __shared__ float s_sum[2];
     if (lane == 0) {
         s_v[wid] = best_v;
         s_id[wid] = best_id;
         s_err[wid] = max_err;
+        s_sum[wid] = sum_exp;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         float bv = s_v[0];
         int32_t bid = s_id[0];
         float me = s_err[0];
-        if (s_v[1] > bv || (s_v[1] == bv && s_id[1] < bid)) {
-            bv = s_v[1];
+        float sum = s_sum[0];
+        float bv1 = s_v[1];
+        float sum1 = s_sum[1];
+        if (bv1 > bv || (bv1 == bv && s_id[1] < bid)) {
+            sum = sum * expf(bv - bv1) + sum1;
+            bv = bv1;
             bid = s_id[1];
+        } else {
+            sum += sum1 * expf(bv1 - bv);
         }
         if (s_err[1] > me) me = s_err[1];
         part_vals[m * parts + part] = bv;
         part_ids[m * parts + part] = bid;
         part_max_err[m * parts + part] = me;
+        part_sums[m * parts + part] = sum;
     }
 }
 
@@ -7719,10 +7756,12 @@ __global__ void bf16_lmhead_rescore_top64_final_kernel(
     const float* __restrict__ part_vals,
     const int32_t* __restrict__ part_ids,
     const float* __restrict__ part_max_err,
+    const float* __restrict__ part_sums,
     const float* __restrict__ q2_65th,
     int32_t* __restrict__ argmax_out,
     float* __restrict__ best_vals_out,
     int32_t* __restrict__ need_full,
+    float* __restrict__ conf_out,
     int M, int parts
 ) {
     int m = blockIdx.x * blockDim.x + threadIdx.x;
@@ -7730,18 +7769,24 @@ __global__ void bf16_lmhead_rescore_top64_final_kernel(
     float bv = part_vals[m * parts];
     int32_t bid = part_ids[m * parts];
     float me = part_max_err[m * parts];
+    float sum = part_sums[m * parts];
     for (int p = 1; p < parts; ++p) {
         float v = part_vals[m * parts + p];
         int32_t id = part_ids[m * parts + p];
         float e = part_max_err[m * parts + p];
+        float ps = part_sums[m * parts + p];
         if (v > bv || (v == bv && id < bid)) {
+            sum = sum * expf(bv - v) + ps;
             bv = v;
             bid = id;
+        } else {
+            sum += ps * expf(v - bv);
         }
         if (e > me) me = e;
     }
     argmax_out[m] = bid;
     best_vals_out[m] = bv;
+    if (conf_out != nullptr) conf_out[m] = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
     // Exact margin safety check: track max |bf16 - q2| across top-64 (avoiding selection bias
     // from Q2 overestimation on top-64). If bv > q2_65th + 1.25*max_abs_err + 0.25,
     // skip the 960-row fallback; otherwise trigger zero-sync GPU fallback on rows 64..1023.
@@ -7982,7 +8027,8 @@ void launch_q2_bf16_lmhead_rescore_k3072_mma(
 template<int K, int CTRL_START>
 static void launch_q2_bf16_lmhead_argmax_mma_impl(
     const __nv_bfloat16* x, const uint8_t* W_q2, const __nv_bfloat16* sc, const __nv_bfloat16* wb,
-    int32_t* cand_ids_scratch, int32_t* argmax_out, int M, int N
+    int32_t* cand_ids_scratch, int32_t* argmax_out, int M, int N_vocab, int N_screen,
+    const int32_t* rare_ids, const int32_t* rare_counts, int max_rare, float* conf_out
 ) {
     float* cand_vals     = reinterpret_cast<float*>(cand_ids_scratch + 32768);
     int32_t* top64_ids   = cand_ids_scratch + 65536;
@@ -7993,6 +8039,7 @@ static void launch_q2_bf16_lmhead_argmax_mma_impl(
     float* part_vals     = reinterpret_cast<float*>(cand_ids_scratch + 70000);
     int32_t* part_ids    = cand_ids_scratch + 71536;
     float* part_max_err  = reinterpret_cast<float*>(cand_ids_scratch + 73072);
+    float* part_sums     = reinterpret_cast<float*>(cand_ids_scratch + 73600);
 
     for (int off = 0; off < M; off += 32) {
         int chunk = (M - off < 32) ? (M - off) : 32;
@@ -8003,7 +8050,7 @@ static void launch_q2_bf16_lmhead_argmax_mma_impl(
             if (chunk <= 4) {
 #define LAUNCH_Q2_RT_NOY(MV, ROWS) \
                 q2_lmhead_screen_k3072_rt_kernel<MV, ROWS, false><<<512, 256, (MV) * 32 * 48 * (int)sizeof(__nv_bfloat162), g_stream>>>( \
-                    xp, W_q2, sc, nullptr, cand_ids_scratch, N, cand_vals)
+                    xp, W_q2, sc, nullptr, cand_ids_scratch, N_screen, cand_vals)
                 switch (chunk) {
                     case 1: LAUNCH_Q2_RT_NOY(1, 2); break;
                     case 2: LAUNCH_Q2_RT_NOY(2, 4); break;
@@ -8013,15 +8060,15 @@ static void launch_q2_bf16_lmhead_argmax_mma_impl(
                 }
 #undef LAUNCH_Q2_RT_NOY
             } else if (chunk <= 16) {
-                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N_screen, cand_vals);
             } else {
-                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N_screen, cand_vals);
             }
         } else {
             if (chunk <= 16) {
-                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+                q2_lmhead_screen_mma_kernel<1, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N_screen, cand_vals);
             } else {
-                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N, cand_vals);
+                q2_lmhead_screen_mma_kernel<2, K, false><<<512, 256, 0, g_stream>>>(xp, W_q2, sc, nullptr, cand_ids_scratch, chunk, N_screen, cand_vals);
             }
         }
         q2_lmhead_select_top64_kernel<<<chunk, 512, 0, g_stream>>>(
@@ -8029,15 +8076,19 @@ static void launch_q2_bf16_lmhead_argmax_mma_impl(
         );
         int parts = (chunk == 1) ? 48 : ((chunk <= 3) ? 24 : 16);
         dim3 g_top64(parts, chunk);
+        const int32_t* rare_ids_c = rare_ids ? (rare_ids + (size_t)off * max_rare) : nullptr;
+        const int32_t* rare_counts_c = rare_counts ? (rare_counts + off) : nullptr;
         bf16_lmhead_rescore_top64_part_argmax_kernel<K, CTRL_START><<<g_top64, 64, 0, g_stream>>>(
-            xp, wb, top64_ids, top64_vals, part_vals, part_ids, part_max_err, chunk, N, parts
+            xp, wb, top64_ids, top64_vals, part_vals, part_ids, part_max_err, part_sums, chunk, N_vocab, parts,
+            rare_ids_c, rare_counts_c, max_rare
         );
+        float* conf_c = conf_out ? (conf_out + off) : nullptr;
         bf16_lmhead_rescore_top64_final_kernel<<<1, 32, 0, g_stream>>>(
-            part_vals, part_ids, part_max_err, q2_65th, ap, best_vals, need_full, chunk, parts
+            part_vals, part_ids, part_max_err, part_sums, q2_65th, ap, best_vals, need_full, conf_c, chunk, parts
         );
         dim3 g_fb(16, chunk);
         bf16_lmhead_rescore_fallback_part_kernel<K><<<g_fb, 256, 0, g_stream>>>(
-            xp, wb, cand_ids_scratch, need_full, part_vals, part_ids, chunk, N
+            xp, wb, cand_ids_scratch, need_full, part_vals, part_ids, chunk, N_vocab
         );
         bf16_lmhead_rescore_fallback_final_kernel<<<1, 32, 0, g_stream>>>(
             part_vals, part_ids, best_vals, need_full, ap, chunk
@@ -8053,11 +8104,28 @@ extern "C" void launch_q2_bf16_lmhead_argmax_mma(
     const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
     const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
     if (K == 2048) {
-        launch_q2_bf16_lmhead_argmax_mma_impl<2048, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N);
+        launch_q2_bf16_lmhead_argmax_mma_impl<2048, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N, N, nullptr, nullptr, 0, nullptr);
     } else if (K == 2560) {
-        launch_q2_bf16_lmhead_argmax_mma_impl<2560, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N);
+        launch_q2_bf16_lmhead_argmax_mma_impl<2560, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N, N, nullptr, nullptr, 0, nullptr);
     } else if (K == 3072) {
-        launch_q2_bf16_lmhead_argmax_mma_impl<3072, 0>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N);
+        launch_q2_bf16_lmhead_argmax_mma_impl<3072, 0>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N, N, nullptr, nullptr, 0, nullptr);
+    }
+}
+
+extern "C" void launch_q2_bf16_lmhead_argmax_mma_shortlist(
+    const void* x_bf16, const uint8_t* W_q2, const void* W_scale_bf16, const void* W_bf16,
+    int32_t* cand_ids_scratch, int32_t* argmax_out, int M, int N_vocab, int N_screen, int K,
+    const int32_t* rare_ids, const int32_t* rare_counts, int max_rare, float* conf_out
+) {
+    const __nv_bfloat16* x = (const __nv_bfloat16*)x_bf16;
+    const __nv_bfloat16* sc = (const __nv_bfloat16*)W_scale_bf16;
+    const __nv_bfloat16* wb = (const __nv_bfloat16*)W_bf16;
+    if (K == 2048) {
+        launch_q2_bf16_lmhead_argmax_mma_impl<2048, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N_vocab, N_screen, rare_ids, rare_counts, max_rare, conf_out);
+    } else if (K == 2560) {
+        launch_q2_bf16_lmhead_argmax_mma_impl<2560, 248044>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N_vocab, N_screen, rare_ids, rare_counts, max_rare, conf_out);
+    } else if (K == 3072) {
+        launch_q2_bf16_lmhead_argmax_mma_impl<3072, 0>(x, W_q2, sc, wb, cand_ids_scratch, argmax_out, M, N_vocab, N_screen, rare_ids, rare_counts, max_rare, conf_out);
     }
 }
 

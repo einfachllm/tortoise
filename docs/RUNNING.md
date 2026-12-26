@@ -134,3 +134,7 @@ You normally never need these; every model ships with tuned defaults. On NemoCho
 | `KV_DTYPE` / `--kv-dtype` | `fp8` | `fp8`, `q4` (halves KV memory) |
 | `TOP_P` / `--top-p` | `0.95` | `0`–`1`, default nucleus cutoff when a request doesn't set `top_p` |
 | `NEMO_MAX_TOKENS_CAP` | unset | Hard upper cap on NemoChonk output tokens |
+| `NEMO_MTP_DRAFT_VOCAB_FIRST` / `NEMO_MTP_DRAFT_VOCAB_LATER` | `32768` | Draft-head shortlist rows for step 0 / later steps; context rare IDs are exact-rescored on top; full 262K target verify keeps output lossless |
+| `NEMO_MTP_CONF_TAU` | `0.5` | B=1 draft confidence early-stop threshold; `0` disables early stop |
+| `NEMO_MTP_CONF_MAXK` | `7` | B=1 maximum draft depth under confidence gating; `0` falls back to the base adaptive policy |
+| `NEMO_TRACE_MTP` | unset | `1` prints per-step draft/verify traces to stderr (diagnostics; slows decode) |

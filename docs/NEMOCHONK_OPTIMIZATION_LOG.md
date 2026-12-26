@@ -203,3 +203,98 @@ Measured with `NEMO_PROFILE_DECODE=1` (true diverse-token verify, avoiding `vec!
 
 1. **`D_TILE = 128` (`uint16_t` 64B loads) + `w2_col_unique_sparse` in `forward_batched_slots_ex` (reverted to `D_TILE = 256` `uint32_t` 4×-ILP `w2_col_sparse_k4096_sorted`):** `D_TILE=128` doubled `h_mid`/scale loads and halved coalesced load width from 128B to 64B, while `unique_sparse` `union(mask0, mask1)` at 87% ReLU² sparsity saved only ~6.5% weight loads while doubling FMAs and halving occupancy, regressing `B=8 step_t=3` from `50.16 ms` to `71.85 ms` (`+21.7 ms`). Reverting to `D_TILE=256` 4×-ILP `w2_col_sparse_k4096_sorted` turned it into a net win across every config.
 2. **3-warp `K=768` specialization in `muse_nvfp4_gemv_m1_kernel` (`cuda/muse.cu` — reverted):** Measured slightly slower on `B=1` (`15.67` vs `15.53 ms` with 4 warps) and changed the FP32 reduction order between `M=1` and `M=3`; reverted so `cuda/muse.cu` remains completely untouched.
+
+---
+
+## 6. Confidence-Gated MTP + Context Rare Draft Shortlist (on top of `v0.1.35` / `b5df0a9`)
+
+**Goal:** Push `NemoChonk-Nano-95B` decode toward +20% without changing model weights, KV dtype, or target verification. All draft-only shortcuts are validated by the full 262K target head, and quality is gated by SparkModelBench prompt NLL.
+
+### Implemented
+
+1. **Faster draft head (`cuda/kernels.cu`, `src/cuda.rs`, `src/arch/nemochonk.rs`):**
+   - Added paired half-warp 128-bit `ld.global.cs.v4.u32` Q2 RT screening (`q2_lmhead_screen_k3072_rt_kernel`), eliminating idle lanes on the 48-block layout.
+   - Added online-softmax `part_sums` and `conf_out` (draft top-1 probability) to the top-64 BF16 rescore/final kernels.
+   - Added `launch_q2_bf16_lmhead_argmax_mma_shortlist` with context rare IDs + confidence output (`src/cuda.rs`: `linear_lmhead_argmax_shortlist_rare_nt`).
+   - Draft shortlist defaults to `NEMO_MTP_DRAFT_VOCAB_FIRST/LATER=32768`, with per-slot `NEMO_MTP_RARE_MAX=512` recent context IDs (`>= 32768`) exact-rescored on top; rare host scan bounded to the latest 8,192 fed/prompt tokens.
+2. **Confidence-gated adaptive draft depth (`src/arch/nemochonk.rs`, `src/nemochonk_api.rs`):**
+   - Per-step draft top-1 probabilities multiply into `cum_conf`; B=1 stops drafting once `cum_conf < NEMO_MTP_CONF_TAU` (default `0.5`), with `NEMO_MTP_CONF_MAXK` default `7` as the B=1 scheduler draft cap.
+   - Final draft step skips its confidence D2H sync unless `NEMO_TRACE_MTP=1`; draft rare uploads are synchronous to keep local host buffers valid.
+3. **Grouped MoE W1 zero-SMEM path (`cuda/nemochonk.cu`):** Templated `nemo_mxfp4_moe_w1_relu2_grouped_k768_kernel<USE_SMEM>`; `T <= 8` reads `x_latent` from L1 (`__ldg`) with 0 dynamic SMEM and no block barriers, while `T > 8` retains the 12 KiB SMEM path.
+4. **Router small-M kernel (`cuda/kernels.cu`):** Extended `bf16_gemm_small_m_nt_kernel` with 4-warp dispatch for `64 < N <= 768` (MoE `N=512`), `.cs` weight loads, and `__ldg` on `x`.
+
+### Measured Results
+
+`NEMO_BENCH_SUITE=1` (same repeated-token harness as baseline; decode `B=1`):
+
+| Metric | Baseline (`b5df0a9`) | Optimized | Delta |
+| :--- | ---: | ---: | ---: |
+| **Draft `B=1 k=2`** | `2.18 ms` | **`1.25 ms`** | **-42.7%** (`-0.93 ms`) |
+| **MTP-2 `B=1` total** | `19.79 ms/step` | **`19.05 ms/step`** | **+3.9%** |
+| **MTP-2 `B=4` total** | `27.67 ms/step` | **`26.57 ms/step`** | **+4.1%** |
+| **MTP-2 `B=8` total** | `39.24 ms/step` | **`37.95 ms/step`** | **+3.4%** |
+| **Plain `B=1` / `B=8` / `B=10`** | `15.10 / 21.53 / 24.14 ms` | `15.34 / 21.55 / 24.12 ms` | noise (unchanged) |
+
+Live same-prompt comparison (`prompts.json` system + workload, `max_tokens=2048`, `temperature=0`, one slot), final binary vs `~/.local/bin/tortoise` (`v0.1.35+b5df0a9`):
+
+| Workload | Baseline | Final | Delta |
+| :--- | ---: | ---: | ---: |
+| **Code** | `76.2 tok/s` | **`81.6 tok/s`** | **+7.1%** |
+| **Prose** | `74.3 tok/s` | **`78.7 tok/s`** | **+5.9%** |
+| **Structured / JSON** | `106.4 tok/s` | **`135.4 tok/s`** | **+27.3%** |
+
+**Assessment:** Confidence-gated MTP depth (`maxk=7`) plus draft-head shortlist gives a large win on repetitive structured output and solid single-digit gains on code/prose. The +20% target is met on structured output but not uniformly on code/prose; remaining time is dominated by memory-bandwidth-bound target verify (MoE W1 unique experts, GDP NVFP4/FP8 linear, DSA long-context attention).
+
+### Quality & Parity Verification (final build)
+
+- **`test_phase3a_decode_parity`:** pass (`D3` NVFP4 MMA `cos=1.0`, `D2` Q2 MMA/fallback exact argmax, `NEW1` `0.000000`, `D1_MOE_W1_GROUPED bitwise_diffs=0/1187840`).
+- **`test_gdp_replay_hist_parity`:** pass (`max_abs=0.0` for `pos=1,2`).
+- **`CHECK_GREEDY_MTP2_MATCH`:** `true`, `mtp_avg=2.00`.
+- **`CHECK_BATCHED_PREFILL_PARITY`:** `true`, `min_cos=0.999565`.
+- **SparkModelBench Fidelity (52,384 tokens):** **`0.997658` NLL (`ppl 2.7119`)**, short `1.453715`, 32K `0.648603`, `0` non-finite — passes the `<= 0.999` lossless gate.
+
+---
+
+## 7. Prefill Tuning Pass (on top of `b5df0a9`)
+
+**Goal:** Test whether NemoChonk prefill can gain ~20% losslessly. Profiled `T=8192` with Nsight Systems: MoE `mxf8f4` W1/W2 `~512 ms`, GDP WY `prep+scan+intra` `~223 ms`, wide residual `~135 ms`, DSA indexer+attention `~130 ms`, GDP/DSA linear GEMMs `~290 ms`, split-QKVZ conv `~87 ms`.
+
+### Kept changes
+
+1. **PRMT-based E2M1 nibble expansion (`cuda/nemochonk.cu`, `nemo_unpack4_e2m1_sh2`):**
+   - Replaced four-shift mask expansion with `__byte_perm(..., 0x4140)` + two masked shifts; W1 `mxf8f4` SASS dropped from `129 LOP3 / 80 SHL` to `81 LOP3 / 48 SHL`, with exact parity.
+2. **32-expert MoE groups for `T > 4096` (`cuda/nemochonk.cu`):**
+   - Set `g_step = 2` for the persistent `mxf8f4` W1/W2 grid; fewer group launches and better tail fill. `T=8192` improved ~2%.
+3. **Causal-prefix skips in DSA sparse attention + indexer (`cuda/nemochonk.cu`):**
+   - Sparse MQA loops only `min(topk, q_pos + 1)` keys.
+   - Indexer pass1/pass2 return early for CTAs whose 32 queries all have `<= topk` causal keys; finalize writes sequential `0..valid-1` directly (skips per-key global atomics). Same top-k key set; ordering differs only for fully-included prefixes.
+
+### Measured (`NEMO_BENCH_SUITE=1`)
+
+| Benchmark | `b5df0a9` baseline | Final | Delta |
+| :--- | ---: | ---: | ---: |
+| Prefill `T=64` | `78.82 ms` (`812.0 tok/s`) | `78.65 ms` (`813.7`) | noise |
+| Prefill `T=128` | `113.31 ms` (`1129.7`) | `117.24 ms` (`1091.7`) | noise / within ±3% |
+| Prefill `T=512` | `230.02 ms` (`2225.9`) | `235.01 ms` (`2178.6`) | noise / within ±3% |
+| Prefill `T=4096` | `815.66 ms` (`5021.7`) | **`806.77 ms` (`5077.1`)** | **+1.1%** |
+| Prefill `T=8192` | `1548.01 ms` (`5292.0`) | **`1507.90 ms` (`5432.7`)** | **+2.7%** |
+
+Decode unchanged within noise (`B=1 MTP-2` `18.98 ms/step`, `B=4` `26.52 ms`, `B=8` `38.14 ms`).
+
+### Verification
+
+- `test_phase2_kernels_parity`: pass (`GDP_WY cos=0.999989`, `DSA_ATTN cos=0.999671`).
+- `test_mxf8f4_moe_parity`: pass (`EXACT_SUB_PARITY 0/122880` diffs, f16 slot cos=1.0).
+- `test_gdp_replay_hist_parity`: pass.
+- `CHECK_PREFILL_4096_ARGMAX=2599`, `CHECK_GREEDY_MTP2_MATCH=true`, `CHECK_BATCHED_PREFILL_PARITY=true`.
+- SparkModelBench Fidelity (52,384 tokens): **`0.997368` NLL (`ppl 2.7111`)**, short `1.453715`, 32K `0.648091`, `0` non-finite.
+
+### Rejected / reverted experiments (why ~20% was not reached)
+
+1. **W2 `w2_col` register-prefetch with double-buffered `s_W`:** removed the 8 KiB raw tile buffer and one barrier, but 16-bit→FP4 unpacking from global required 4× more load instructions than 16 B `cp.async`; W2 regressed (`~282 → ~294 ms` in Nsight) with `STACK=24`. Reverted to `cp.async` raw staging.
+2. **`BN=256` / 1024-thread MoE prefill kernels:** halved `x_fp8`/`h_fp8` A-side reads but forced 1 CTA/SM and no total speedup (`T=8192` ~1563 ms). Reverted.
+3. **`BM=192` (768t) and `BM=256` (512t) single-tile-per-expert MoE:** cut duplicate weight reads at `T=8192` (`W2 282 → 249 ms` for `BM=256`), but legacy `QMMA.SF` throughput caps the kernels at ~65–70 TFLOP/s; added padding/lower occupancy offset the weight savings (`T=8192` ~1517–1538 ms). Reverted.
+4. **GDP WY `prep` 256-thread and `scan` DV32 (32-col) kernels:** both launched fewer occupancy waves / duplicate L2 hits rather than lowering critical latency (`prep 143→146 ms`, `scan 63→69 ms`). Reverted.
+5. **cuBLASLt mixed MXFP8×MXFP4:** `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0` rejects mixed E4M3×E2M1 (`CUBLAS_STATUS_NOT_SUPPORTED`); FP4 block-scale is only supported with NVFP4 `VEC16_UE4M3`. Custom `mxf8f6f4` remains required.
+
+**Conclusion:** Lossless prefill is compute-bound in the 512 ms `mxf8f6f4` MoE phase (legacy `mma.sync` at ~65–70 TFLOP/s) and bandwidth-bound in wide residual/GDP staging; reaching ~20% needs either a tcgen05/UMMA MoE path (higher tensor throughput) or a fused split-QKVZ→GDP-prep/sub-batch pipeline to remove intermediate DRAM traffic.

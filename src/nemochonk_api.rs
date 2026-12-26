@@ -21,7 +21,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::arch::nemochonk::{
     NemoCacheSnapshot, NemoChonkModel, NemoSessionCache, NemoWorkspace, NEMO_MAX_SLOTS,
-    NEMO_MAX_VERIFY_T,
+    NEMO_MAX_VERIFY_T, NEMO_MTP_RARE_MAX,
 };
 use crate::cuda::{self, CublasHandle, DeviceBuf};
 use crate::suffix::SuffixAutomaton;
@@ -1779,6 +1779,24 @@ fn run_scheduler_loop(
                 };
             }
         }
+        // With per-token draft confidence gating enabled, start from the max depth and let
+        // draft_mtp_batched early-stop once cumulative confidence falls below the threshold.
+        static CONF_TAU: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            std::env::var("NEMO_MTP_CONF_TAU")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(0.5)
+                .max(0.0)
+        });
+        static CONF_MAXK: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("NEMO_MTP_CONF_MAXK")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(7)
+        });
+        if b_cnt == 1 && *CONF_TAU > 0.0 && *CONF_MAXK > 0 {
+            target_k = target_k.max(*CONF_MAXK);
+        }
         let min_rem_tokens = active_idxs
             .iter()
             .map(|&i| {
@@ -1911,6 +1929,31 @@ fn run_scheduler_loop(
                     }
                 }
 
+                // Context rare IDs (recent tokens >= the 32K frequency shortlist) are exact-rescored
+                // by the draft head so rare code/JSON identifiers outside the screen stay draftable.
+                let rare_lists: Vec<Vec<i32>> = mtp_b_indices
+                    .iter()
+                    .map(|&b| {
+                        let si = active_idxs[b];
+                        let r = slots[si].req.as_ref().unwrap();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut out = Vec::new();
+                        // Bound the per-step host scan on long-context requests.
+                        for t in std::iter::once(start_toks[b])
+                            .chain(r.fed_tokens.iter().rev().copied().take(8192))
+                            .chain(r.prompt_ids.iter().rev().copied().take(8192))
+                        {
+                            if t >= 32768 && seen.insert(t) {
+                                out.push(t);
+                                if out.len() >= NEMO_MTP_RARE_MAX {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    })
+                    .collect();
+
                 // Collect mutable refs to MTP-drafted caches safely via raw ptrs (distinct indices)
                 let drafts_res = {
                     let mut cache_refs: Vec<&mut NemoSessionCache> = Vec::with_capacity(mtp_b_indices.len());
@@ -1919,7 +1962,7 @@ fn run_scheduler_loop(
                         let ptr = &mut slots[si].cache as *mut NemoSessionCache;
                         cache_refs.push(unsafe { &mut *ptr });
                     }
-                    model.draft_mtp_batched(&cublas, &mut cache_refs, &ws, &mtp_start_toks, k)
+                    model.draft_mtp_batched_rare(&cublas, &mut cache_refs, &ws, &mtp_start_toks, k, &rare_lists)
                 };
 
                 match drafts_res {
@@ -2004,6 +2047,15 @@ fn run_scheduler_loop(
                     } else {
                         break;
                     }
+                }
+                static TRACE_MTP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                    std::env::var("NEMO_TRACE_MTP").as_deref() == Ok("1")
+                });
+                if *TRACE_MTP && b_cnt == 1 {
+                    eprintln!(
+                        "[NEMO_VERIFY k={} accepted={} start={} drafts={:?} verified={:?}]",
+                        k, accepted, start_toks[b], d_slice, v_slice
+                    );
                 }
                 total_emitted += 1 + accepted;
                 total_drafted += k;

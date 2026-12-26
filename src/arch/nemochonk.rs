@@ -579,6 +579,8 @@ pub const NEMO_MAX_VERIFY_T: usize = 16;
 /// Maximum concurrent resident session slots for NemoChonk-Nano-95B (tiered KV slots;
 /// `4 x 1M` primary + up to `8 x 256K` secondary fits the 128 GB Spark budget).
 pub const NEMO_MAX_SLOTS: usize = 12;
+/// Maximum context-derived rare vocab IDs rescored exactly per draft row.
+pub const NEMO_MTP_RARE_MAX: usize = 512;
 
 /// Chunk limit for direct grouped MXFP4 prefill MoE (no host sync, master weights read once).
 pub const NEMO_MOE_DIRECT_PREFILL_MAX_T: usize = 128;
@@ -1012,6 +1014,9 @@ pub struct NemoWorkspace {
     pub batch_ptrs: DeviceBuf,       // 32KB device pointer table
     pub batch_seq_starts: DeviceBuf, // [8] i32
     pub batch_use_topk: DeviceBuf,   // [8] i32
+    pub mtp_rare_ids: DeviceBuf,     // [NEMO_MAX_SLOTS, NEMO_MTP_RARE_MAX] i32
+    pub mtp_rare_counts: DeviceBuf,  // [NEMO_MAX_SLOTS] i32
+    pub mtp_conf: DeviceBuf,         // [32] f32 draft top-1 probability
     // CUDA Graph caches (keyed by shape; 1 warm-up pass then captured replay)
     pub decode_graphs: RefCell<HashMap<(usize, usize, bool, bool, bool, bool), Option<CudaGraphExec>>>,
     pub mtp_graphs: RefCell<HashMap<(usize, bool, bool, bool), Option<CudaGraphExec>>>,
@@ -1089,12 +1094,15 @@ impl NemoWorkspace {
             mtp_h_post: DeviceBuf::alloc(32 * d * 2)?,
             logits: DeviceBuf::alloc(32 * cfg.vocab_size * 4)?,
             argmax_out: DeviceBuf::alloc(32 * 4)?,
-            mtp_draft_out: DeviceBuf::alloc(4 * NEMO_MAX_SLOTS * 4)?,
+            mtp_draft_out: DeviceBuf::alloc(NEMO_MAX_VERIFY_T * NEMO_MAX_SLOTS * 4)?,
             sample_ids: DeviceBuf::alloc(32 * 20 * 4)?,
             sample_vals: DeviceBuf::alloc(32 * 20 * 4)?,
             batch_ptrs: DeviceBuf::alloc(64 * 1024)?,
             batch_seq_starts: DeviceBuf::alloc(16 * 4)?,
             batch_use_topk: DeviceBuf::alloc(16 * 4)?,
+            mtp_rare_ids: DeviceBuf::alloc(NEMO_MAX_SLOTS * NEMO_MTP_RARE_MAX * 4)?,
+            mtp_rare_counts: DeviceBuf::alloc(NEMO_MAX_SLOTS * 4)?,
+            mtp_conf: DeviceBuf::alloc(32 * 4)?,
             decode_graphs: RefCell::new(HashMap::new()),
             mtp_graphs: RefCell::new(HashMap::new()),
         })
@@ -3662,6 +3670,32 @@ impl NemoChonkModel {
         start_tokens: &[i32],
         k: usize,
     ) -> Result<Vec<Vec<i32>>> {
+        self.draft_mtp_batched_impl(cublas, caches, ws, start_tokens, k, &[])
+    }
+
+    /// Draft with per-row context rare-token lists (`rare_lists[b]` exact-rescored even
+    /// when the frequency-ordered Q2 screen shortlist is smaller than the full vocab).
+    pub fn draft_mtp_batched_rare(
+        &self,
+        cublas: &CublasHandle,
+        caches: &mut [&mut NemoSessionCache],
+        ws: &NemoWorkspace,
+        start_tokens: &[i32],
+        k: usize,
+        rare_lists: &[Vec<i32>],
+    ) -> Result<Vec<Vec<i32>>> {
+        self.draft_mtp_batched_impl(cublas, caches, ws, start_tokens, k, rare_lists)
+    }
+
+    fn draft_mtp_batched_impl(
+        &self,
+        cublas: &CublasHandle,
+        caches: &mut [&mut NemoSessionCache],
+        ws: &NemoWorkspace,
+        start_tokens: &[i32],
+        k: usize,
+        rare_lists: &[Vec<i32>],
+    ) -> Result<Vec<Vec<i32>>> {
         let b_cnt = caches.len();
         let Some(mtp) = &self.weights.mtp else {
             return Ok(vec![Vec::new(); b_cnt]);
@@ -3698,6 +3732,32 @@ impl NemoChonkModel {
         let mut drafts: Vec<Vec<i32>> = vec![Vec::with_capacity(k); b_cnt];
         let mut seq_starts = vec![0i32; b_cnt];
         let scores_stride = ws.idx_scores_elems / b_cnt.max(1);
+
+        // Upload context rare-token IDs once per draft call (stable workspace pointers keep
+        // CUDA-graph captures valid across steps).
+        let mut rare_ids_ptr: *const i32 = std::ptr::null();
+        let mut rare_counts_ptr: *const i32 = std::ptr::null();
+        let mut rare_max_i32 = 0i32;
+        if rare_lists.len() >= b_cnt {
+            let max = NEMO_MTP_RARE_MAX;
+            let mut ids_host = vec![-1i32; b_cnt * max];
+            let mut counts_host = vec![0i32; b_cnt];
+            for b in 0..b_cnt {
+                let n = rare_lists[b].len().min(max);
+                ids_host[b * max..b * max + n].copy_from_slice(&rare_lists[b][..n]);
+                counts_host[b] = n as i32;
+            }
+            // Synchronous: host vectors are local to this block and must outlive the copy.
+            ws.mtp_rare_ids.copy_from_host(unsafe {
+                std::slice::from_raw_parts(ids_host.as_ptr() as *const u8, ids_host.len() * 4)
+            })?;
+            ws.mtp_rare_counts.copy_from_host(unsafe {
+                std::slice::from_raw_parts(counts_host.as_ptr() as *const u8, counts_host.len() * 4)
+            })?;
+            rare_ids_ptr = ws.mtp_rare_ids.as_i32_ptr();
+            rare_counts_ptr = ws.mtp_rare_counts.as_i32_ptr();
+            rare_max_i32 = max as i32;
+        }
 
         let emit_mtp_step = |any_topk: bool, is_first_step: bool| -> Result<()> {
             unsafe {
@@ -3899,14 +3959,14 @@ impl NemoChonkModel {
                 let legacy = parse_opt("NEMO_MTP_DRAFT_VOCAB");
                 let first = parse_opt("NEMO_MTP_DRAFT_VOCAB_FIRST")
                     .or(legacy)
-                    .unwrap_or(Some(196608));
+                    .unwrap_or(Some(32768));
                 let later = parse_opt("NEMO_MTP_DRAFT_VOCAB_LATER")
                     .or(legacy)
-                    .unwrap_or(Some(98304));
+                    .unwrap_or(Some(32768));
                 (first, later)
             });
             let draft_vocab = if is_first_step { vocab_first } else { vocab_later };
-            cublas.linear_lmhead_argmax_shortlist_nt(
+            cublas.linear_lmhead_argmax_shortlist_rare_nt(
                 bi,
                 &self.weights.output,
                 draft_vocab,
@@ -3914,11 +3974,39 @@ impl NemoChonkModel {
                 ws.argmax_out.as_mut_i32_ptr(),
                 ws.logits.as_mut_ptr(),
                 &ws.dequant_scratch,
+                rare_ids_ptr,
+                rare_counts_ptr,
+                rare_max_i32,
+                ws.mtp_conf.as_mut_f32_ptr(),
             )?;
             Ok(())
         };
 
-        let use_graph = std::env::var("NEMO_NO_GRAPH").as_deref() != Ok("1");
+        // Optional per-token draft-confidence early stop (B=1 only): stop drafting once the
+        // cumulative draft top-1 probability over drafted tokens falls below tau, avoiding
+        // a verify pass over unlikely tail drafts. Disabled when tau <= 0.
+        static CONF_TAU: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+            std::env::var("NEMO_MTP_CONF_TAU")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(0.5)
+                .max(0.0)
+        });
+        static TRACE_MTP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("NEMO_TRACE_MTP").as_deref() == Ok("1")
+        });
+        static USE_GRAPH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("NEMO_NO_GRAPH").as_deref() != Ok("1")
+        });
+        let conf_tau = *CONF_TAU;
+        let trace_mtp = *TRACE_MTP;
+        // Serve path always supplies per-row rare lists (possibly empty per slot); raw
+        // microbench/generate callers pass &[] so they stay at fixed requested depth.
+        let can_conf = b_cnt == 1 && rare_lists.len() >= b_cnt && (conf_tau > 0.0 || trace_mtp);
+        let mut cum_conf = 1.0f32;
+        let mut done_steps = k;
+
+        let use_graph = *USE_GRAPH;
         ws.d_token_ids.copy_from_host_async(unsafe {
             std::slice::from_raw_parts(cur_toks.as_ptr() as *const u8, b_cnt * 4)
         })?;
@@ -3976,13 +4064,36 @@ impl NemoChonkModel {
             }
             // Keep drafted tokens on GPU between steps (zero mid-step CPU syncs!)
             ws.mtp_draft_out.copy_from_raw_device_offset(step * b_cnt * 4, ws.argmax_out.as_ptr(), b_cnt * 4)?;
+            // The final step has no next-draft decision; skip its D2H confidence sync unless tracing.
+            let need_conf = can_conf && (step + 1 < k || trace_mtp);
+            if need_conf {
+                let mut conf_host = [0.0f32; 1];
+                ws.mtp_conf.copy_to_host_slice(&mut conf_host)?;
+                let p = conf_host[0];
+                cum_conf *= p;
+                if trace_mtp {
+                    let mut tok_host = [0i32; 1];
+                    ws.argmax_out.copy_to_host_slice(&mut tok_host)?;
+                    eprintln!(
+                        "[NEMO_DRAFT step={} p_top1={:.3} cum={:.3} tok={}]",
+                        step, p, cum_conf, tok_host[0]
+                    );
+                }
+                if conf_tau > 0.0 && cum_conf < conf_tau {
+                    done_steps = step + 1;
+                    if trace_mtp {
+                        eprintln!("[NEMO_DRAFT early-stop step={} cum={:.3} < {:.3}]", step, cum_conf, conf_tau);
+                    }
+                    break;
+                }
+            }
             if step + 1 < k {
                 ws.d_token_ids.copy_from_raw_device(ws.argmax_out.as_ptr(), b_cnt * 4)?;
             }
         }
-        let mut all_drafts = vec![0i32; k * b_cnt];
+        let mut all_drafts = vec![0i32; done_steps * b_cnt];
         ws.mtp_draft_out.copy_to_host_slice(&mut all_drafts)?;
-        for step in 0..k {
+        for step in 0..done_steps {
             for b in 0..b_cnt {
                 drafts[b].push(all_drafts[step * b_cnt + b]);
             }
