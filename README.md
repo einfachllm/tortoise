@@ -29,12 +29,12 @@
 
 ## News
 
+- **`v0.1.36`** — Faster `NemoChonk-Nano-95B`: confidence-gated MTP depth and a context rare-token draft shortlist lift same-prompt structured/JSON decode **+27%** (`135.4 tok/s`), code **+7%**, and prose **+6%**, with 8K prefill **+2.7%** to `5,433 tok/s` (lossless `0.9974` NLL, `24/24` needles).
 - **`v0.1.35`** — Faster `Qwen4-35B-A3B` decode (**+3%–7%** to `132.4` code · `86.0` prose · `209.0` JSON tok/s) and multi-agent (**+9%–16%** to `147.7` C2 · `179.4` C4 · `252.2` C8 tok/s) via zero-logits `Q2Bf16` target & shared DFlash2 draft LM-heads, mixed Suffix/DFlash2 batching, and Dual HC / NVFP4 fixes (lossless `0.9297` NLL, `15/15` gates).
 - **`v0.1.34`** — Faster `NemoChonk-Nano-95B` decode (**+8%–35%** to `82.9` code · `94.7` prose · `112.3` JSON tok/s), multi-agent (**+8%–9%** to `183.7` C4 · `261.2` C8 tok/s), and 262K prefill (**+14%** to `3,943 tok/s`) with lossless `10/12` RigMark, `24/24` needles, and `0.9967` NLL.
 - **`v0.1.33`** — Faster `NemoChonk-Nano-95B` decode (`76.8` code · `70.0` prose · `112.7` JSON tok/s, `239.0` C8 tok/s, `5,292 tok/s` 8K prefill) via 4×-ILP deterministic sparse MoE FC2, top-64 exact Q2 LM-head rescore, and graphed adaptive MTP-2/3/5/7 (`0.9974` NLL).
 - **`v0.1.32`** — Faster `Muse-Glimmer-1.5-30B` (**+32%** prefill to `4,020 tok/s`, **+57%–101%** multi-agent to `131.1 C4 / 199.5 C8 / 318.6 C16 tok/s`, auto tree verification) and `NemoChonk-Nano-95B` (**+26%** prefill to `5,242 tok/s`, **+27%** JSON decode to `103.6 tok/s`, faster C4/C8, lossless `0.9973` NLL).
 - **`v0.1.31`** — Faster long sessions: `NemoChonk-Nano-95B` decode **+80%** at 54K context, `Muse-Glimmer-1.5-30B` **+17%** C4 / **+29%** C8 and prefix reuse after long replies. Removed `--prefix-max-tokens` (whole conversations are always cached).
-- **`v0.1.30`** — `NemoChonk-Nano-95B` **2.38×** 262K prefill (`3,462 tok/s` cold via zero-score-table Fused FP8 TC DSA Indexer), **+17%** B=1 decode (`74.1/64.9/82.8 tok/s`), and **+9%** concurrency (`172.7` C4 / `225.2` C8 tok/s), keeping lossless `20.0/20` Fidelity (`24/24` needles, `0.9986` NLL).
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
@@ -47,10 +47,10 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **Start time** | **~10–15 s** | **~67–78 s** | **~87 s** | **~24–31 s** |
 | **Decode (`B=1`)** | **132.4** code · **86.0** prose · **209.0** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **82.9** code · **94.7** prose · **112.3** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
 | **Multi-agent** | **179.4** C4 · **252.2** C8 tok/s | **109.1** C4 · **143.2** C8 tok/s | **183.7** C4 · **261.2** C8 tok/s *(10 tiered slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
-| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **5,324 tok/s** *(8K; **3,943 tok/s** @ 262K; 0.01 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
+| **Prefill (cold)** | **~6,000 tok/s** *(0.06 s cached replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **5,433 tok/s** *(8K; **3,943 tok/s** @ 262K; 0.01 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
 | **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~38 GiB** *(NF4 PLE)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~69 GiB** base *(~107 GiB w/ 4×1M + 6×256K)* | **~37 GiB** base *(~53 GiB w/ 8×131K)* |
-| **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **10/12** RigMark · `0.9967` NLL (`20/20`) · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
+| **Quality** | **71.4** SMB · `0.928` NLL · `24/24` Needles | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **10/12** RigMark · `0.9974` NLL (`20/20`) · `24/24` Needles | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
 
 > **Decision Model (`tortoise decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **~13 s** start time, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
@@ -216,7 +216,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Df
 TORTOISE_NO_PROMPT=1 TORTOISE_NO_TUI=1 tortoise qwen4 --host 127.0.0.1 --port 8089
 ```
 
-Environment variables are also supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (0–2, default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_API_KEY` (optional Bearer auth for all routes except `/health`, or `--api-key`), `TORTOISE_MAX_QUEUE` (max queued Qwen4 requests before `429`, default `64`), `TORTOISE_CUDA_CHECK=1` (sync-on-check CUDA debug mode), `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`, `MUSE_MIXED_CHUNK` (prompt chunk processed together with the other sessions' decoding, default `1024`; `0` = off). They override the saved per-model settings. Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
+Environment variables are also supported: `MODEL`, `MODEL_DIR`, `MODELS_DIR`, `HOST`, `PORT`, `MAX_CONTEXT`, `MAX_SLOTS`, `MTP=0..3` (built-in MTP instead of DFlash2; `0` = off), `MAX_TOKENS` (default output limit, `4096`), `TEMPERATURE` (0–2, default `0.7`, `0` = deterministic), `TOP_P`, `TORTOISE_PREFIX_CACHE=0|1`, `TORTOISE_API_KEY` (optional Bearer auth for all routes except `/health`, or `--api-key`), `TORTOISE_MAX_QUEUE` (max queued Qwen4 requests before `429`, default `64`), `TORTOISE_CUDA_CHECK=1` (sync-on-check CUDA debug mode), `TORTOISE_NO_PROMPT=1`, `TORTOISE_CONFIG` (config file path); Muse only: `MUSE_REASONING_EFFORT`, `MUSE_TOP_K`, `MUSE_DRAFT_BLOCK`, `MUSE_NO_DRAFT=1`, `MUSE_MIXED_CHUNK` (prompt chunk processed together with the other sessions' decoding, default `1024`; `0` = off). They override the saved per-model settings. NemoChonk tuning: `NEMO_MTP_DRAFT_VOCAB_FIRST` / `NEMO_MTP_DRAFT_VOCAB_LATER` (draft shortlist rows, default `32768` each), `NEMO_MTP_CONF_TAU` (confidence early-stop threshold, default `0.5`), `NEMO_MTP_CONF_MAXK` (B=1 draft cap, default `7`), and `NEMO_TRACE_MTP=1` (diagnostic trace). Requests can always override `max_tokens`, `temperature`, and `top_p`. Precision/memory tuning lives in [`docs/RUNNING.md`](docs/RUNNING.md#8-advanced-precision--memory-settings).
 
 </details>
 

@@ -6,6 +6,7 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 
 | Date | Label | Base Commit | Hardware | Model | B=1 Decode (1K) | B=8 Peak Decode (1K) | B=1 Decode (32K) | B=8 Peak Decode (32K) | 32K Cached TTFT (B=1) |
 | :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-26 | `v0.1.36` (NemoChonk confidence-gated MTP + context rare-token draft shortlist, faster draft head, PRMT E2M1 unpack, 32-expert MoE groups, causal-prefix DSA skips) | `v0.1.36` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **81.6 code / 78.7 prose / 135.4 struct** *(same-prompt live: +7.1% / +5.9% / +27.3%; `0.9974` NLL)* | **B=4 / B=8 MTP-2 +4.1% / +3.4%** *(26.57 / 37.95 ms/step)* | — | — | **8K prefill 5,433** *(+2.7% vs 5,292)* |
 | 2026-12-25 | `v0.1.35` (Qwen4 zero-logits `Q2Bf16` target & shared DFlash2 draft LM-heads, mixed Suffix/DFlash2 batching, Dual HC & NVFP4 fixes) | `v0.1.35` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | **132.4 code / 86.0 prose / 209.0 struct** *(15/15 gates; `0.9297` NLL, `2.53` PPL, `0` non-finite)* | **252.2 agg** *(C4 **179.4**, C2 **147.7**, C1 110.0)* | — | — | — |
 | 2026-12-25 | `v0.1.34` (NemoChonk ReLU²-0.05 sparse FC2, 196K/96K per-step draft head, fused `clamped_relu2` W4A16 MMA, zero-copy GDP z, sampled Q2 top-20 head, 96-CTA WY scan, native FP8 dense DSA, `cp.async` W2_COL) | `v0.1.34` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B-A7B-Preview` | **82.9 code / 94.7 prose / 112.3 struct** *(15/15 gates; 10/12 RigMark Quality)* | **261.2 agg** *(C4 **183.7**, C2 117.8, C1 76.8; staggered C4 **25.67 s**, gap `1.69 s`, full streams)* | — | — | **0.00–0.01 s** *(8K cold **4,966** [5,324 raw], 32K **4,854**, 65K **4,676**, 131K **4,409**, 262K **3,943** [+13.9%]; replay **20.8M tok/s**)* |
 | 2026-12-22 | `v0.1.31` (NemoChonk sparse MTP attention; Muse batched drafting + 4K rollback) | `v0.1.31` | NVIDIA GB10 (`sm_121`) | `NemoChonk-Nano-95B` & `Muse-Glimmer-1.5-30B` | unchanged at short context | **Muse 130–131 agg** *(C4 93.3, C2 50.2; mixed prompts, incl. prefill)* | **NemoChonk 50–52** *(25K; 48–53 @ 54K)* | — | **NemoChonk 0.08 s** *(24K follow-up turn)* |
@@ -28,6 +29,24 @@ Versioned benchmark history for tracking throughput, interactivity, TTFT, and pr
 | 2026-12-11 | `v0.1.1` (Tortoise) | `399166d` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 69.4 tok/s | 161.0 tok/s (133.0 avg) | 55.4 tok/s | 118.7 tok/s (94.3 avg) | 0.96 s (16.8× vs cold) |
 | 2026-12-11 | `chat-api-bench-v1` (Tortoise) | `393e6f6` | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 67.4 tok/s | 148.0 tok/s (118.2 avg) | 52.8 tok/s | 108.0 tok/s (85.3 avg) | 1.37 s (18.9× vs cold) |
 | 2026-12-11 | `sglang:qwen4` baseline (`a574b8c4d271`) | — | NVIDIA GB10 (`sm_121`) | `Qwen4-35B-A3B-NVFP4` | 35.2 tok/s | **192.0 tok/s** (189.7 avg) | 33.6 tok/s | 82.3 tok/s (31.9 avg) | 8.07 s *(0 cached on `tg=256` sweep; 0.30 s on `tg=3` check)* |
+
+---
+
+## `2026-12-26` — `v0.1.36` (NemoChonk Confidence-Gated MTP + Rare Draft Shortlist, +2.7% 8K Prefill)
+
+Measured on 1× NVIDIA DGX Spark (GB10, `sm_121`, 128 GB unified LPDDR5X). Decode comparison is same-prompt live (`prompts.json` system + workload, `max_tokens=2048`, `temperature=0`, one slot) against the `v0.1.35+b5df0a9` binary; prefill uses `NEMO_BENCH_SUITE=1`.
+
+- **Key engine optimizations:**
+  - **Confidence-gated MTP draft depth:** per-step draft top-1 probabilities multiply into `cum_conf`; B=1 stops drafting once cumulative confidence falls below `NEMO_MTP_CONF_TAU` (default `0.5`), with `NEMO_MTP_CONF_MAXK=7`. Final draft step skips its D2H confidence sync unless `NEMO_TRACE_MTP=1`.
+  - **Context rare-token draft shortlist:** draft head defaults to `32768` rows (`NEMO_MTP_DRAFT_VOCAB_FIRST/LATER`), with up to `NEMO_MTP_RARE_MAX=512` recent-token IDs (`>= 32768`) exact-rescored on top so rare code/JSON identifiers stay draftable. Full 262K target verify keeps output lossless.
+  - **Faster draft head:** paired half-warp 128-bit `ld.global.cs.v4.u32` Q2 screening, online-softmax `part_sums` + top-1 confidence output, and `launch_q2_bf16_lmhead_argmax_mma_shortlist`.
+  - **Grouped MoE W1 zero-SMEM path (`T <= 8`)** and **4-warp router small-M dispatch** (`64 < N <= 768`).
+  - **Prefill tuning:** `PRMT`-based E2M1 nibble expansion, 32-expert MoE groups for `T > 4096`, and causal-prefix skips in DSA sparse attention/indexer.
+- **Results (`v0.1.35` baseline → `v0.1.36`):**
+  - **Same-prompt decode:** code `76.2 → 81.6` (+7.1%) · prose `74.3 → 78.7` (+5.9%) · structured/JSON `106.4 → 135.4 tok/s` (+27.3%).
+  - **MTP-2 step time:** `B=1` `19.79 → 19.05 ms` (+3.9%) · `B=4` `27.67 → 26.57 ms` (+4.1%) · `B=8` `39.24 → 37.95 ms` (+3.4%); draft `B=1 k=2` `2.18 → 1.25 ms` (−42.7%).
+  - **Prefill (`NEMO_BENCH_SUITE`):** `T=8192` `1,548.01 → 1,507.90 ms` (`5,292 → 5,433 tok/s`, +2.7%); `T=4096` `815.66 → 806.77 ms` (+1.1%); decode unchanged within noise.
+- **Quality & verification:** `cargo test --release` 80/80 pass; parity tests pass (`test_phase3a_decode_parity`, `test_gdp_replay_hist_parity`, `test_phase2_kernels_parity`, `test_mxf8f4_moe_parity`); SparkModelBench Fidelity **`0.997368` NLL** (`2.7111` PPL, `0` non-finite) with greedy MTP-2 parity and batched prefill parity passing.
 
 ---
 
