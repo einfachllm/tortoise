@@ -29,12 +29,12 @@
 
 ## News
 
+- **`v0.1.37`** — Fixed concurrent `NemoChonk-Nano-95B` decode when a batch mixes CPU suffix drafts with an early-stopped MTP draft.
 - **`v0.1.36`** — Faster `NemoChonk-Nano-95B`: confidence-gated MTP depth and a context rare-token draft shortlist lift same-prompt structured/JSON decode **+27%** (`135.4 tok/s`), code **+7%**, and prose **+6%**, with 8K prefill **+2.7%** to `5,433 tok/s` (lossless `0.9974` NLL, `24/24` needles).
 - **`v0.1.35`** — Faster `Qwen4-35B-A3B` decode (**+3%–7%** to `132.4` code · `86.0` prose · `209.0` JSON tok/s) and multi-agent (**+9%–16%** to `147.7` C2 · `179.4` C4 · `252.2` C8 tok/s) via zero-logits `Q2Bf16` target & shared DFlash2 draft LM-heads, mixed Suffix/DFlash2 batching, and Dual HC / NVFP4 fixes (lossless `0.9297` NLL, `15/15` gates).
 - **`v0.1.34`** — Faster `NemoChonk-Nano-95B` decode (**+8%–35%** to `82.9` code · `94.7` prose · `112.3` JSON tok/s), multi-agent (**+8%–9%** to `183.7` C4 · `261.2` C8 tok/s), and 262K prefill (**+14%** to `3,943 tok/s`) with lossless `10/12` RigMark, `24/24` needles, and `0.9967` NLL.
 - **`v0.1.33`** — Faster `NemoChonk-Nano-95B` decode (`76.8` code · `70.0` prose · `112.7` JSON tok/s, `239.0` C8 tok/s, `5,292 tok/s` 8K prefill) via 4×-ILP deterministic sparse MoE FC2, top-64 exact Q2 LM-head rescore, and graphed adaptive MTP-2/3/5/7 (`0.9974` NLL).
 - **`v0.1.32`** — Faster `Muse-Glimmer-1.5-30B` (**+32%** prefill to `4,020 tok/s`, **+57%–101%** multi-agent to `131.1 C4 / 199.5 C8 / 318.6 C16 tok/s`, auto tree verification) and `NemoChonk-Nano-95B` (**+26%** prefill to `5,242 tok/s`, **+27%** JSON decode to `103.6 tok/s`, faster C4/C8, lossless `0.9973` NLL).
-- **`v0.1.31`** — Faster long sessions: `NemoChonk-Nano-95B` decode **+80%** at 54K context, `Muse-Glimmer-1.5-30B` **+17%** C4 / **+29%** C8 and prefix reuse after long replies. Removed `--prefix-max-tokens` (whole conversations are always cached).
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
