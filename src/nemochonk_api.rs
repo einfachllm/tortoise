@@ -120,6 +120,30 @@ const GREEDY_TEMP: f32 = 1e-5;
 /// Above this temperature MTP draft acceptance collapses, so the batch decodes without MTP.
 const MTP_MAX_TEMP: f32 = 0.8;
 
+/// Normalize a per-slot speculative draft batch to a uniform draft length
+/// `k = min_b drafts[b].len()` (0 if empty) and pack `[start_tok_b, draft_b[0..k]]`
+/// slot-major into `flat_tokens`.
+///
+/// Mixed batches (e.g. a CPU suffix draft of length `k_req` paired with a lone MTP
+/// slot whose confidence-gated early-stop returned fewer tokens) can yield unequal
+/// per-slot draft lengths, while `forward_batched_slots_ex` requires every slot in
+/// the batch to have identical `step_t = 1 + k` (`flat_tokens.len() == B * step_t`).
+fn build_uniform_verify_batch(
+    start_toks: &[i32],
+    drafts: &mut [Vec<i32>],
+) -> (usize, usize, Vec<i32>) {
+    debug_assert_eq!(start_toks.len(), drafts.len());
+    let k = drafts.iter().map(|d| d.len()).min().unwrap_or(0);
+    let step_t = 1 + k;
+    let mut flat_tokens = Vec::with_capacity(start_toks.len() * step_t);
+    for (b, d) in drafts.iter_mut().enumerate() {
+        d.truncate(k);
+        flat_tokens.push(start_toks[b]);
+        flat_tokens.extend_from_slice(d);
+    }
+    (k, step_t, flat_tokens)
+}
+
 /// Replace greedy tokens with sampled ones for slots whose request uses `temperature > 0`.
 /// `toks` holds `active_idxs.len() * step_t` rows laid out slot-major, matching `ws.logits`.
 fn apply_sampling(
@@ -1994,16 +2018,10 @@ fn run_scheduler_loop(
             None
         };
 
-        if let Some((drafts, slot_used_mtp)) = spec_round {
-            let k = drafts[0].len();
-            let step_t = 1 + k;
+        if let Some((mut drafts, slot_used_mtp)) = spec_round {
+            let (k, step_t, flat_tokens) = build_uniform_verify_batch(&start_toks, &mut drafts);
 
             let saved_seqs: Vec<usize> = active_idxs.iter().map(|&si| slots[si].cache.seq_len).collect();
-            let mut flat_tokens = Vec::with_capacity(b_cnt * step_t);
-            for b in 0..b_cnt {
-                flat_tokens.push(start_toks[b]);
-                flat_tokens.extend_from_slice(&drafts[b]);
-            }
 
             let all_greedy = active_idxs
                 .iter()
@@ -3747,6 +3765,47 @@ mod tests {
         caps[4].0 = true;
         assert_eq!(pick_best_free_slot(&caps, 300_000, 4096), None);
         assert_eq!(pick_best_free_slot(&caps, 8_192, 4096), Some(4));
+    }
+
+    #[test]
+    fn uniform_verify_batch_truncates_mismatched_draft_lengths() {
+        // Case 1 (suffix len=2 paired with early-stopped MTP len=1): previously produced B=2 step_t=3 tokens=5
+        let mut drafts = vec![vec![11, 12], vec![21]];
+        let (k, step_t, flat) = build_uniform_verify_batch(&[10, 20], &mut drafts);
+        assert_eq!((k, step_t), (1, 2));
+        assert_eq!(drafts, vec![vec![11], vec![21]]);
+        assert_eq!(flat, vec![10, 11, 20, 21]);
+        assert_eq!(flat.len(), 2 * step_t);
+
+        // Case 2 (early-stopped MTP len=1 paired with suffix len=2): previously produced B=2 step_t=2 tokens=5
+        let mut drafts = vec![vec![11], vec![21, 22]];
+        let (k, step_t, flat) = build_uniform_verify_batch(&[10, 20], &mut drafts);
+        assert_eq!((k, step_t), (1, 2));
+        assert_eq!(drafts, vec![vec![11], vec![21]]);
+        assert_eq!(flat, vec![10, 11, 20, 21]);
+        assert_eq!(flat.len(), 2 * step_t);
+
+        // Case 3 (B=3 with distinct draft lengths)
+        let mut drafts = vec![vec![11, 12, 13, 14], vec![21, 22], vec![31, 32, 33]];
+        let (k, step_t, flat) = build_uniform_verify_batch(&[10, 20, 30], &mut drafts);
+        assert_eq!((k, step_t), (2, 3));
+        assert_eq!(drafts, vec![vec![11, 12], vec![21, 22], vec![31, 32]]);
+        assert_eq!(flat, vec![10, 11, 12, 20, 21, 22, 30, 31, 32]);
+        assert_eq!(flat.len(), 3 * step_t);
+
+        // Case 4 (empty draft in one slot degenerates cleanly to step_t=1)
+        let mut drafts = vec![vec![11, 12], vec![]];
+        let (k, step_t, flat) = build_uniform_verify_batch(&[10, 20], &mut drafts);
+        assert_eq!((k, step_t), (0, 1));
+        assert_eq!(drafts, vec![Vec::<i32>::new(), Vec::<i32>::new()]);
+        assert_eq!(flat, vec![10, 20]);
+
+        // Case 5 (already uniform lengths are preserved)
+        let mut drafts = vec![vec![11, 12, 13], vec![21, 22, 23]];
+        let (k, step_t, flat) = build_uniform_verify_batch(&[10, 20], &mut drafts);
+        assert_eq!((k, step_t), (3, 4));
+        assert_eq!(drafts, vec![vec![11, 12, 13], vec![21, 22, 23]]);
+        assert_eq!(flat, vec![10, 11, 12, 13, 20, 21, 22, 23]);
     }
 
 }
