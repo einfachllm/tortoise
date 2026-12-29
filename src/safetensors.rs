@@ -680,6 +680,10 @@ impl ShardedSafeTensors {
     /// `N % 32 == 0 && K % 128 == 0`, dropping unused `data`, `scale_fp8`, and `scale_fp8_swz`
     /// (~160-250 MiB VRAM saved on NemoChonk Dual layers + zero FP4 activation quantization!).
     pub fn upload_device_nvfp4_mma(&self, name: &str) -> Result<Nvfp4Weight> {
+        self.upload_device_nvfp4_mma_ex(name, false)
+    }
+
+    pub fn upload_device_nvfp4_mma_ex(&self, name: &str, keep_lt: bool) -> Result<Nvfp4Weight> {
         let (bytes, meta) = self.get_bytes(name)?;
         if meta.dtype != "BF16" || meta.shape.len() != 2 || meta.shape[1] % 16 != 0 {
             bail!(
@@ -700,6 +704,11 @@ impl ShardedSafeTensors {
         let row_scale = DeviceBuf::alloc((n as usize) * 4)?;
         let wm = DeviceBuf::alloc((n as usize) * (k as usize / 2))?;
         let sm = DeviceBuf::alloc((n as usize) * (k as usize / 16))?;
+        let scale_fp8_swz = if keep_lt {
+            DeviceBuf::alloc(swizzled_scale_bytes(n as usize, k as usize / 16))?
+        } else {
+            DeviceBuf::alloc(16)?
+        };
         unsafe {
             launch_quantize_bf16_to_nvfp4_group16(
                 tmp_bf16.as_ptr(),
@@ -717,18 +726,27 @@ impl ShardedSafeTensors {
                 n,
                 k,
             );
+            if keep_lt {
+                launch_swizzle_fp8_scales(tmp_sc.as_u8_ptr(), scale_fp8_swz.as_mut_u8_ptr(), n, k / 16);
+            }
         }
         crate::cuda::sync()?;
         Ok(Nvfp4Weight {
-            data: DeviceBuf::alloc(16)?,
-            scale_fp8: DeviceBuf::alloc(16)?,
-            scale_fp8_swz: DeviceBuf::alloc(16)?,
+            data: if keep_lt { tmp_data } else { DeviceBuf::alloc(16)? },
+            scale_fp8: if keep_lt { tmp_sc } else { DeviceBuf::alloc(16)? },
+            scale_fp8_swz,
             row_scale,
             wm: Some(wm),
             sm: Some(sm),
             n,
             k,
         })
+    }
+
+    pub fn upload_device_dual_with_lt(&self, name: &str) -> Result<LinearWeight> {
+        let fp8 = self.upload_device_fp8(name)?;
+        let nvfp4 = self.upload_device_nvfp4_mma_ex(name, true)?;
+        Ok(LinearWeight::Dual { fp8, nvfp4 })
     }
 
     pub fn upload_device_linear(&self, name: &str, dtype: LinearDtype) -> Result<LinearWeight> {

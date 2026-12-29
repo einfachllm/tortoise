@@ -29,7 +29,7 @@ pub const HC_LOWRANK: usize = 256;
 pub const NUM_LAYERS: usize = 40;
 pub const VOCAB_SIZE: usize = 248320;
 pub const MAX_BATCH_VERIFY_T: usize = 64;
-pub const MAX_VERIFY_K: usize = 16;
+pub const MAX_VERIFY_K: usize = 32;
 pub const RMS_EPS: f32 = 1e-6;
 pub const ROPE_THETA: f32 = 10_000_000.0;
 
@@ -1459,7 +1459,8 @@ pub struct Workspace {
     pub batch_ptrs_dev: DeviceBuf,   // [(1 + NUM_LAYERS * 4) * 8] u64
     pub decode_graphs: Vec<Option<CudaGraphExec>>,       // 1 persistent CUDA graph per slot (T=1)
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
-    pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent T=2..=8 speculative verify CUDA Graph [slot][k_blk]
+    pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent speculative verify CUDA Graph [slot][k_blk * 2 + record_taps]
+    pub verify_stoch_graphs: Vec<Vec<Option<CudaGraphExec>>>, // persistent stochastic verify+sample+rollback graph [slot][k_blk]
     pub batch_verify_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>, // persistent batched DFlash2 verify graphs keyed by (slot_indices, blk_sz)
     pub batch_verify_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,            // hit counts so 1-step tail transitions don't waste capture time
     pub batch_rollback_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>,
@@ -1543,6 +1544,10 @@ pub struct Workspace {
     pub dflash_taps: DeviceBuf,    // [max_t, 5 * H] bf16
     pub verify_logits: DeviceBuf,  // [8, VOCAB_SIZE] f32
     pub verify_argmax: DeviceBuf,  // [8] i32
+    pub stoch_ctl: DeviceBuf,      // 32B sampling params + seed for graph-resident sampling
+    pub stoch_out: DeviceBuf,      // [4] i32: k, bonus, keep, pad
+    pub stoch_seen_mask: DeviceBuf,// presence-penalty seen-token bitmask
+    pub stoch_seen_host: Vec<u32>, // reusable host bitmask scratch
     pub ple_conv_backup: DeviceBuf,
     pub ple_conv_in_hist: DeviceBuf,
     pub gdn_conv_backup: Vec<DeviceBuf>,   // 30 x [8192, 3] bf16
@@ -1599,7 +1604,8 @@ impl Workspace {
             batch_ptrs_dev: DeviceBuf::alloc((1 + num_layers * 7) * 8 * 8)?,
             decode_graphs: (0..8).map(|_| None).collect(),
             batch_decode_graphs: (0..9).map(|_| None).collect(),
-            verify_graphs: (0..8).map(|_| (0..=MAX_VERIFY_K).map(|_| None).collect()).collect(),
+            verify_graphs: (0..8).map(|_| (0..(MAX_VERIFY_K + 1) * 2).map(|_| None).collect()).collect(),
+            verify_stoch_graphs: (0..8).map(|_| (0..(MAX_VERIFY_K + 1) * 2).map(|_| None).collect()).collect(),
             batch_verify_graphs: std::collections::HashMap::new(),
             batch_verify_hits: std::collections::HashMap::new(),
             batch_rollback_graphs: std::collections::HashMap::new(),
@@ -1678,6 +1684,10 @@ impl Workspace {
             argmax_dev: DeviceBuf::alloc(4)?,
             topk20_ids_dev: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * 20 * 4)?,
             topk20_vals_dev: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * 20 * 4)?,
+            stoch_ctl: DeviceBuf::alloc(32)?,
+            stoch_out: DeviceBuf::alloc(16)?,
+            stoch_seen_mask: DeviceBuf::alloc((VOCAB_SIZE / 32 + 1) * 4)?,
+            stoch_seen_host: Vec::new(),
 
             dflash_taps: DeviceBuf::alloc(max_t * 5 * h * 2)?,
             verify_logits: DeviceBuf::alloc(MAX_BATCH_VERIFY_T * vocab_size * 4)?,
@@ -1903,53 +1913,83 @@ impl Qwen4Model {
                     }
                     return Ok(());
                 }
-                // Fused Group-RMSNorm + NVFP4 Quantize for mix_down (reads hyper ONCE, skips 67 MB re-read!)
-                if pending_inject {
-                    unsafe {
-                        launch_hc_inject_bf16(ws.hyper.as_mut_ptr(), ws.block_out.as_ptr(), ws.hc_inj_pre.as_ptr(), ti, h as i32);
-                    }
-                }
+                // L2-resident chunked HC pre-mix + fused inject/group-RMSNorm/NVFP4-quantize + fused mix_streams/block_inject!
+                static HC_L2_CHUNK_ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let hc_l2_chunk = *HC_L2_CHUNK_ENV.get_or_init(|| {
+                    std::env::var("TORTOISE_HC_L2_CHUNK")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|&v| v >= 128)
+                        .unwrap_or(512)
+                });
                 let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
-                let down_fp4_bytes = ((t * (hc_dim / 2)) + 255) & !255;
-                let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
-                unsafe {
-                    launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
-                        ws.hyper.as_ptr(), hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
-                        act_fp4, down_sc, ti, RMS_EPS,
-                    );
-                    let err_d = cublaslt_gemm_nvfp4_nt(
-                        ti, hc_lowrank as i32, hc_dim as i32,
-                        act_fp4, down_sc,
-                        md.data.as_u8_ptr(), md.scale_fp8_swz.as_u8_ptr(),
-                        ws.hc_mid.as_mut_ptr(),
-                    );
-                    if err_d == 0 {
-                        launch_scale_rows_bf16(ws.hc_mid.as_mut_ptr(), md.row_scale.as_f32_ptr(), std::ptr::null(), ti, hc_lowrank as i32);
-                    } else {
-                        self.cublas.linear_nvfp4_nt(ti, md, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                let inj_w_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                let mut off = 0usize;
+                while off < t {
+                    let cur = (t - off).min(hc_l2_chunk);
+                    let cur_i = cur as i32;
+                    let down_fp4_bytes = ((cur * (hc_dim / 2)) + 255) & !255;
+                    let down_sc = unsafe { act_fp4.add(down_fp4_bytes) };
+                    unsafe {
+                        let hyp_ptr = ws.hyper.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void;
+                        let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
+                        let bin_ptr = ws.block_in.as_mut_u8_ptr().add(off * h * 2) as *mut c_void;
+                        let inj_ptr = ws.hc_inj_pre.as_mut_u8_ptr().add(off * hc_count * 2) as *mut c_void;
+                        if pending_inject {
+                            launch_hc_inject_and_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+                                hyp_ptr, bout_ptr, inj_ptr as *const c_void,
+                                hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                act_fp4, down_sc, cur_i, RMS_EPS,
+                            );
+                        } else {
+                            launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+                                hyp_ptr as *const c_void, hc.hc_norm.as_ptr(), ws.hyper_norm.as_mut_ptr(),
+                                act_fp4, down_sc, cur_i, RMS_EPS,
+                            );
+                        }
+                        let err_d = cublaslt_gemm_nvfp4_nt(
+                            cur_i, hc_lowrank as i32, hc_dim as i32,
+                            act_fp4, down_sc,
+                            md.data.as_u8_ptr(), md.scale_fp8_swz.as_u8_ptr(),
+                            ws.hc_mid.as_mut_ptr(),
+                        );
+                        let act_fp4_bytes = ((cur * (hc_lowrank / 2)) + 255) & !255;
+                        let act_sc = act_fp4.add(act_fp4_bytes);
+                        if err_d == 0 && hc_lowrank == 256 {
+                            launch_scale_rows_hc_silu_to_nvfp4_swizzled_k256(
+                                ws.hc_mid.as_ptr(), md.row_scale.as_f32_ptr(),
+                                act_fp4, act_sc, cur_i, 0.25,
+                            );
+                        } else {
+                            if err_d == 0 {
+                                launch_scale_rows_bf16(ws.hc_mid.as_mut_ptr(), md.row_scale.as_f32_ptr(), std::ptr::null(), cur_i, hc_lowrank as i32);
+                            } else {
+                                self.cublas.linear_nvfp4_nt(cur_i, md, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                            }
+                            launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (cur * hc_lowrank) as i32, 0.25);
+                            launch_quantize_bf16_act_to_nvfp4_swizzled(ws.hc_mid.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), cur_i, hc_lowrank as i32);
+                        }
+                        let err = cublaslt_gemm_nvfp4_nt(
+                            cur_i, hc_dim as i32, hc_lowrank as i32,
+                            act_fp4, act_sc,
+                            mu.data.as_u8_ptr(), mu.scale_fp8_swz.as_u8_ptr(),
+                            ws.hc_mix_pre.as_mut_ptr(),
+                        );
+                        if err == 0 {
+                            launch_hc_mix_streams_scaled_and_inject_bf16(
+                                ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(),
+                                mu.row_scale.as_f32_ptr(), inj_w_ptr,
+                                bin_ptr, inj_ptr, cur_i, h as i32,
+                            );
+                        } else {
+                            self.cublas.linear_nvfp4_nt(cur_i, mu, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                            launch_hc_mix_streams_and_inject_bf16(
+                                ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), inj_w_ptr,
+                                bin_ptr, inj_ptr, cur_i, h as i32,
+                            );
+                        }
                     }
-                    launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (t * hc_lowrank) as i32, 0.25);
-                }
-                // Fused mix_up (FP4 TC) + col_scale + stream_mix: skips 134 MB scale_rows_bf16 round-trip!
-                let act_fp4_bytes = ((t * (hc_lowrank / 2)) + 255) & !255;
-                let act_sc = unsafe { act_fp4.add(act_fp4_bytes) };
-                unsafe {
-                    launch_quantize_bf16_act_to_nvfp4_swizzled(ws.hc_mid.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, hc_lowrank as i32);
-                    let err = cublaslt_gemm_nvfp4_nt(
-                        ti, hc_dim as i32, hc_lowrank as i32,
-                        act_fp4, act_sc,
-                        mu.data.as_u8_ptr(), mu.scale_fp8_swz.as_u8_ptr(),
-                        ws.hc_mix_pre.as_mut_ptr(),
-                    );
-                    if err == 0 {
-                        launch_hc_mix_streams_scaled_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), mu.row_scale.as_f32_ptr(), ws.block_in.as_mut_ptr(), ti, h as i32);
-                    } else {
-                        self.cublas.linear_nvfp4_nt(ti, mu, ws.hc_mid.as_ptr(), ws.hc_mix_pre.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                        launch_hc_mix_streams_bf16(ws.hc_mix_pre.as_ptr(), ws.hyper_norm.as_ptr(), ws.block_in.as_mut_ptr(), ti, h as i32);
-                    }
-                }
-                if let Some(ref inj_w) = hc.block_inject {
-                    self.cublas.linear_bf16_nt(ti, hc_count as i32, hc_dim as i32, ws.hyper_norm.as_ptr(), inj_w.as_ptr(), ws.hc_inj_pre.as_mut_ptr(), false)?;
+                    off += cur;
                 }
                 return Ok(());
             }
@@ -2336,6 +2376,54 @@ impl Qwen4Model {
                 );
             }
         } else {
+            // Fast path: Native Blackwell sm_120a/sm_121a persistent kind::mxf4nvf4 grouped MoE
+            // (zero host sync, fused W1+SiLU+NVFP4 quantize in registers/SMEM, coalesced W2 -> moe_ed_all).
+            static USE_QWEN4_NVF4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let use_qwen4_nvf4 = *USE_QWEN4_NVF4.get_or_init(|| {
+                std::env::var("TORTOISE_QWEN4_MOE_NVF4").as_deref() != Ok("0")
+            });
+            if use_qwen4_nvf4
+                && slot_remap.is_none()
+                && !moe_cpu_route()
+                && h == 2048
+                && moe_inter == 512
+                && num_experts == 256
+                && t >= 512
+            {
+                let rc = unsafe {
+                    launch_moe_route_build(
+                        ws.topk_idx.as_i32_ptr(), (t * top_k) as i32, top_k as i32, num_experts as i32,
+                        ws.moe_route_scratch.as_mut_i32_ptr(), ws.moe_tok_idx.as_mut_i32_ptr(), ws.moe_inv_row.as_mut_i32_ptr(),
+                    )
+                };
+                if rc != 0 {
+                    bail!("launch_moe_route_build failed: {}", rc);
+                }
+                let pre_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+                let pre_sc = unsafe { pre_fp4.add(((t * (h / 2)) + 255) & !255) };
+                unsafe {
+                    launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4, pre_sc, ti, h as i32);
+                    launch_qwen4_moe_prefill_nvf4(
+                        pre_fp4, pre_sc,
+                        ws.moe_tok_idx.as_i32_ptr(), ws.moe_route_scratch.as_i32_ptr(),
+                        w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(),
+                        s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
+                        w_down.as_u8_ptr(), s_down.as_u8_ptr(),
+                        ws.moe_prefill_inter_fp4.as_mut_u8_ptr(), ws.moe_prefill_inter_sc.as_mut_u8_ptr(),
+                        ws.moe_prefill_act_fp4.as_mut_u8_ptr() as *mut i32,
+                        ws.moe_ed_all.as_mut_ptr(),
+                        ti, num_experts as i32, top_k as i32,
+                    );
+                    launch_moe_gather_reduce_bf16(
+                        ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
+                        ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                        s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
+                        ti, h as i32, top_k as i32,
+                    );
+                }
+                return Ok(());
+            }
+
             // Native Blackwell sm_121 FP4 Tensor-Core Expert-Grouped Prefill MoE (fused gate+up!)
             // Expert routing (counts, per-expert packed token list, inverse row map). Default: built on the GPU,
             // only the per-expert counts (num_experts i32) come back to the host for the cuBLASLt launch plan.
@@ -2355,6 +2443,12 @@ impl Qwen4Model {
                 };
                 if rc != 0 {
                     bail!("launch_moe_route_build failed: {}", rc);
+                }
+                // Pre-quantize activations before the host routing sync so GPU quant overlaps CPU metadata planning.
+                let pre_fp4_b = ws.dequant_scratch.as_mut_u8_ptr();
+                unsafe {
+                    let pre_sc_b = pre_fp4_b.add(((t * (h / 2)) + 255) & !255);
+                    launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4_b, pre_sc_b, ti, h as i32);
                 }
                 let mut counts_i32 = vec![0i32; num_experts];
                 let cb = unsafe { std::slice::from_raw_parts_mut(counts_i32.as_mut_ptr() as *mut u8, num_experts * 4) };
@@ -2393,6 +2487,11 @@ impl Qwen4Model {
                 let ir_b = unsafe { std::slice::from_raw_parts(inv_row.as_ptr() as *const u8, inv_row.len() * 4) };
                 ws.moe_tok_idx.copy_from_host(pt_b)?;
                 ws.moe_inv_row.copy_from_host(ir_b)?;
+                unsafe {
+                    let p4 = ws.dequant_scratch.as_mut_u8_ptr();
+                    let psc = p4.add(((t * (h / 2)) + 255) & !255);
+                    launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), p4, psc, ti, h as i32);
+                }
             }
 
             let gs_swz_bytes = layout.gate_s_swz_bytes;
@@ -2403,10 +2502,7 @@ impl Qwen4Model {
             let pre_fp4 = scratch_base;
             let pre_fp4_bytes = ((t * (h / 2)) + 255) & !255;
             let pre_sc = unsafe { scratch_base.add(pre_fp4_bytes) };
-            // Pre-quantize all T tokens to NVFP4 ONCE per layer (instead of top_k x across experts!)
-            unsafe {
-                launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4, pre_sc, ti, h as i32);
-            }
+            // Activation NVFP4 quantization was enqueued on g_stream ahead of the routing sync.
 
             // Build batched active-expert metadata: {tok_off, count, pad_off, sc_row_off, slot}
             let mut slots_host: Vec<i32> = Vec::with_capacity(num_experts);
@@ -2451,12 +2547,18 @@ impl Qwen4Model {
                 let inter_sc_all = ws.moe_prefill_inter_sc.as_mut_u8_ptr();
 
                 // L2-resident expert-batching: keeps act_fp4 + eg + inter_fp4 inside GB10's 24 MB L2
-                // instead of spilling 419 MB of eg_all to DRAM on 512-expert 16K prefill.
+                // instead of spilling 268-419 MB of eg_all to DRAM on 256/512-expert 8K-16K prefill.
                 static MOE_L2_ROWS_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
                 let l2_row_budget = (*MOE_L2_ROWS_ENV.get_or_init(|| {
                     std::env::var("TORTOISE_MOE_L2_ROWS").ok().and_then(|v| v.parse::<usize>().ok())
                 }))
-                .unwrap_or(if num_experts >= 512 && t >= 2048 { 6144 } else { 0 });
+                .unwrap_or(if num_experts >= 512 && t >= 2048 {
+                    6144
+                } else if num_experts >= 256 && t >= 2048 {
+                    4096
+                } else {
+                    0
+                });
 
                 let mut b_start = 0usize;
                 while b_start < num_active {
@@ -2610,13 +2712,42 @@ impl Qwen4Model {
             }
         }
 
-        // 3. Shared expert + sigmoid gate
-        self.cublas.linear_weight_nt(ti, &layer.shared_gate, ws.block_in.as_ptr(), ws.shared_g.as_mut_ptr(), false, &ws.dequant_scratch)?;
-        self.cublas.linear_weight_nt(ti, &layer.shared_up, ws.block_in.as_ptr(), ws.shared_u.as_mut_ptr(), false, &ws.dequant_scratch)?;
-        unsafe {
-            launch_silu_mul_bf16(ws.shared_g.as_ptr(), ws.shared_u.as_ptr(), ws.shared_g.as_mut_ptr(), (t * shared_inter) as i32);
+        // 3. Shared expert + sigmoid gate (fused NVFP4 activation sharing + fused SiLU*up -> NVFP4!)
+        let mut shared_fused = false;
+        if t >= 64 {
+            if let (LinearWeight::Nvfp4(wg), LinearWeight::Nvfp4(wu), LinearWeight::Nvfp4(wd)) =
+                (&layer.shared_gate, &layer.shared_up, &layer.shared_down)
+            {
+                let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+                let act_sc = unsafe { act_fp4.add(((t * (h / 2)) + 255) & !255) };
+                unsafe {
+                    launch_quantize_bf16_act_to_nvfp4_swizzled(ws.block_in.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, h as i32);
+                    let eg = cublaslt_gemm_nvfp4_nt(ti, wg.n, wg.k, act_fp4, act_sc, wg.data.as_u8_ptr(), wg.scale_fp8_swz.as_u8_ptr(), ws.shared_g.as_mut_ptr());
+                    let eu = cublaslt_gemm_nvfp4_nt(ti, wu.n, wu.k, act_fp4, act_sc, wu.data.as_u8_ptr(), wu.scale_fp8_swz.as_u8_ptr(), ws.shared_u.as_mut_ptr());
+                    if eg == 0 && eu == 0 {
+                        let mid_sc = act_fp4.add(((t * (shared_inter / 2)) + 255) & !255);
+                        launch_silu_mul_scaled_to_nvfp4_swizzled(
+                            ws.shared_g.as_ptr(), ws.shared_u.as_ptr(),
+                            wg.row_scale.as_f32_ptr(), wu.row_scale.as_f32_ptr(),
+                            act_fp4, mid_sc, ti, shared_inter as i32,
+                        );
+                        let ed = cublaslt_gemm_nvfp4_nt(ti, wd.n, wd.k, act_fp4, mid_sc, wd.data.as_u8_ptr(), wd.scale_fp8_swz.as_u8_ptr(), ws.shared_out.as_mut_ptr());
+                        if ed == 0 {
+                            launch_scale_rows_bf16(ws.shared_out.as_mut_ptr(), wd.row_scale.as_f32_ptr(), std::ptr::null(), ti, wd.n);
+                            shared_fused = true;
+                        }
+                    }
+                }
+            }
         }
-        self.cublas.linear_weight_nt(ti, &layer.shared_down, ws.shared_g.as_ptr(), ws.shared_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        if !shared_fused {
+            self.cublas.linear_weight_nt(ti, &layer.shared_gate, ws.block_in.as_ptr(), ws.shared_g.as_mut_ptr(), false, &ws.dequant_scratch)?;
+            self.cublas.linear_weight_nt(ti, &layer.shared_up, ws.block_in.as_ptr(), ws.shared_u.as_mut_ptr(), false, &ws.dequant_scratch)?;
+            unsafe {
+                launch_silu_mul_bf16(ws.shared_g.as_ptr(), ws.shared_u.as_ptr(), ws.shared_g.as_mut_ptr(), (t * shared_inter) as i32);
+            }
+            self.cublas.linear_weight_nt(ti, &layer.shared_down, ws.shared_g.as_ptr(), ws.shared_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+        }
         self.cublas.linear_bf16_nt(ti, 1, h as i32, ws.block_in.as_ptr(), layer.shared_gate_proj.as_ptr(), ws.shared_logit.as_mut_ptr(), false)?;
         unsafe {
             launch_shared_expert_gate_add_bf16(ws.block_out.as_mut_ptr(), ws.shared_out.as_ptr(), ws.shared_logit.as_ptr(), ti, h as i32);
@@ -2756,8 +2887,33 @@ impl Qwen4Model {
             match &layer.attn {
                 AttnBlockWeights::Gdn(gdn) => {
                     let tp0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    self.cublas.linear_weight_nt(ti, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_weight_nt(ti, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    if t >= 64 {
+                        if let (LinearWeight::Nvfp4(wqkv), LinearWeight::Nvfp4(wz)) = (&gdn.in_proj_qkv, &gdn.in_proj_z) {
+                            let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+                            let act_sc = unsafe { act_fp4.add(((t * (h / 2)) + 255) & !255) };
+                            unsafe {
+                                launch_quantize_bf16_act_to_nvfp4_swizzled(ws.block_in.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, h as i32);
+                                let e1 = cublaslt_gemm_nvfp4_nt(ti, wqkv.n, wqkv.k, act_fp4, act_sc, wqkv.data.as_u8_ptr(), wqkv.scale_fp8_swz.as_u8_ptr(), ws.qkv_buf.as_mut_ptr());
+                                if e1 == 0 {
+                                    launch_scale_rows_bf16(ws.qkv_buf.as_mut_ptr(), wqkv.row_scale.as_f32_ptr(), std::ptr::null(), ti, wqkv.n);
+                                } else {
+                                    self.cublas.linear_weight_nt(ti, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                                }
+                                let e2 = cublaslt_gemm_nvfp4_nt(ti, wz.n, wz.k, act_fp4, act_sc, wz.data.as_u8_ptr(), wz.scale_fp8_swz.as_u8_ptr(), ws.z_buf.as_mut_ptr());
+                                if e2 == 0 {
+                                    launch_scale_rows_bf16(ws.z_buf.as_mut_ptr(), wz.row_scale.as_f32_ptr(), std::ptr::null(), ti, wz.n);
+                                } else {
+                                    self.cublas.linear_weight_nt(ti, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                                }
+                            }
+                        } else {
+                            self.cublas.linear_weight_nt(ti, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                            self.cublas.linear_weight_nt(ti, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                        }
+                    } else {
+                        self.cublas.linear_weight_nt(ti, &gdn.in_proj_qkv, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                        self.cublas.linear_weight_nt(ti, &gdn.in_proj_z, ws.block_in.as_ptr(), ws.z_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    }
                     self.cublas.linear_bf16_nt(ti, gdn_v_heads as i32, h as i32, ws.block_in.as_ptr(), gdn.in_proj_a.as_ptr(), ws.a_buf.as_mut_ptr(), false)?;
                     self.cublas.linear_bf16_nt(ti, gdn_v_heads as i32, h as i32, ws.block_in.as_ptr(), gdn.in_proj_b.as_ptr(), ws.b_buf.as_mut_ptr(), false)?;
                     if record_rollback {
@@ -2854,21 +3010,76 @@ impl Qwen4Model {
                     }
                     if let Some(s0) = tr0 { sync()?; ms_gdn_rec += s0.elapsed().as_secs_f64() * 1000.0; }
                     let tp1 = if prof { Some(std::time::Instant::now()) } else { None };
-                    unsafe {
-                        launch_rmsnorm_gated_sigmoid_bf16(
-                            ws.gdn_out.as_ptr(), ws.z_buf.as_ptr(), gdn.norm_w.as_ptr(), ws.gdn_normed.as_mut_ptr(),
-                            ti, gdn_v_heads as i32, gdn_head_dim as i32, RMS_EPS,
-                        );
+                    let mut fused_gdn_out = false;
+                    if t >= 64 && gdn_head_dim == 128 {
+                        if let LinearWeight::Nvfp4(wo) = &gdn.out_proj {
+                            let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+                            let act_sc = unsafe { act_fp4.add(((t * (gdn_v_dim / 2)) + 255) & !255) };
+                            unsafe {
+                                launch_rmsnorm_gated_sigmoid_to_nvfp4_swizzled(
+                                    ws.gdn_out.as_ptr(), ws.z_buf.as_ptr(), gdn.norm_w.as_ptr(),
+                                    act_fp4, act_sc, ti, gdn_v_heads as i32, RMS_EPS,
+                                );
+                                let eo = cublaslt_gemm_nvfp4_nt(
+                                    ti, wo.n, wo.k, act_fp4, act_sc,
+                                    wo.data.as_u8_ptr(), wo.scale_fp8_swz.as_u8_ptr(),
+                                    ws.block_out.as_mut_ptr(),
+                                );
+                                if eo == 0 {
+                                    launch_scale_rows_bf16(ws.block_out.as_mut_ptr(), wo.row_scale.as_f32_ptr(), std::ptr::null(), ti, wo.n);
+                                    fused_gdn_out = true;
+                                }
+                            }
+                        }
                     }
-                    self.cublas.linear_weight_nt(ti, &gdn.out_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    if !fused_gdn_out {
+                        unsafe {
+                            launch_rmsnorm_gated_sigmoid_bf16(
+                                ws.gdn_out.as_ptr(), ws.z_buf.as_ptr(), gdn.norm_w.as_ptr(), ws.gdn_normed.as_mut_ptr(),
+                                ti, gdn_v_heads as i32, gdn_head_dim as i32, RMS_EPS,
+                            );
+                        }
+                        self.cublas.linear_weight_nt(ti, &gdn.out_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    }
                     if let Some(s0) = tp1 { sync()?; ms_gdn_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                     gdn_idx += 1;
                 }
                 AttnBlockWeights::Qsa(qsa) => {
                     let tq0 = if prof { Some(std::time::Instant::now()) } else { None };
-                    self.cublas.linear_weight_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_weight_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                    self.cublas.linear_weight_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    if t >= 64 {
+                        if let (LinearWeight::Nvfp4(wq), LinearWeight::Nvfp4(wk), LinearWeight::Nvfp4(wv)) =
+                            (&qsa.q_proj, &qsa.k_proj, &qsa.v_proj)
+                        {
+                            let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
+                            let act_sc = unsafe { act_fp4.add(((t * (h / 2)) + 255) & !255) };
+                            unsafe {
+                                launch_quantize_bf16_act_to_nvfp4_swizzled(ws.block_in.as_ptr(), act_fp4, act_sc, std::ptr::null_mut(), ti, h as i32);
+                                if cublaslt_gemm_nvfp4_nt(ti, wq.n, wq.k, act_fp4, act_sc, wq.data.as_u8_ptr(), wq.scale_fp8_swz.as_u8_ptr(), ws.qkv_buf.as_mut_ptr()) == 0 {
+                                    launch_scale_rows_bf16(ws.qkv_buf.as_mut_ptr(), wq.row_scale.as_f32_ptr(), std::ptr::null(), ti, wq.n);
+                                } else {
+                                    self.cublas.linear_weight_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                                }
+                                if cublaslt_gemm_nvfp4_nt(ti, wk.n, wk.k, act_fp4, act_sc, wk.data.as_u8_ptr(), wk.scale_fp8_swz.as_u8_ptr(), ws.k_buf.as_mut_ptr()) == 0 {
+                                    launch_scale_rows_bf16(ws.k_buf.as_mut_ptr(), wk.row_scale.as_f32_ptr(), std::ptr::null(), ti, wk.n);
+                                } else {
+                                    self.cublas.linear_weight_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                                }
+                                if cublaslt_gemm_nvfp4_nt(ti, wv.n, wv.k, act_fp4, act_sc, wv.data.as_u8_ptr(), wv.scale_fp8_swz.as_u8_ptr(), ws.v_buf.as_mut_ptr()) == 0 {
+                                    launch_scale_rows_bf16(ws.v_buf.as_mut_ptr(), wv.row_scale.as_f32_ptr(), std::ptr::null(), ti, wv.n);
+                                } else {
+                                    self.cublas.linear_weight_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                                }
+                            }
+                        } else {
+                            self.cublas.linear_weight_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                            self.cublas.linear_weight_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                            self.cublas.linear_weight_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                        }
+                    } else {
+                        self.cublas.linear_weight_nt(ti, &qsa.q_proj, ws.block_in.as_ptr(), ws.qkv_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                        self.cublas.linear_weight_nt(ti, &qsa.k_proj, ws.block_in.as_ptr(), ws.k_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                        self.cublas.linear_weight_nt(ti, &qsa.v_proj, ws.block_in.as_ptr(), ws.v_buf.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    }
                     self.cublas.linear_bf16_nt(ti, qsa_idx_qk_dim as i32, h as i32, ws.block_in.as_ptr(), qsa.idx_qk_proj.as_ptr(), ws.idx_qk_buf.as_mut_ptr(), false)?;
                     unsafe {
                         launch_qsa_split_q_gate_bf16(ws.qkv_buf.as_ptr(), ws.z_buf.as_mut_ptr(), ws.gdn_out.as_mut_ptr(), ti, qsa_q_heads as i32, qsa_head_dim as i32);
@@ -3820,7 +4031,7 @@ impl Qwen4Model {
                 let mut rejected = false;
                 while k < slen - 1 {
                     let rbase = (base + k) * 20;
-                    let (r_ids, mut p, cut) = Self::build_topk20_dist(
+                    let (r_ids, p, cut) = Self::build_topk20_dist(
                         &ids[rbase..rbase + 20],
                         &vals[rbase..rbase + 20],
                         temp,
@@ -3829,29 +4040,19 @@ impl Qwen4Model {
                         Some(seen),
                         &drafts[i][..=k],
                     );
-                    let draft_tok = drafts[i][k + 1];
-                    if let Some(j) = r_ids[..cut].iter().position(|&id| id == draft_tok) {
-                        let p_draft = p[j];
-                        if rng.gen::<f32>() < p_draft {
-                            k += 1;
-                            continue;
-                        }
-                        // Rejected: zero out draft_tok to sample from exact residual distribution.
-                        p[j] = 0.0;
+                    // Exact deterministic-draft target sampling: draw x ~ p_target; accept iff x == draft_tok.
+                    let mut u = rng.gen::<f32>();
+                    let mut x = r_ids[0];
+                    for a in 0..cut {
+                        u -= p[a];
+                        if u <= 0.0 { x = r_ids[a]; break; }
                     }
-                    let rem_sum: f32 = p[..cut].iter().sum();
-                    bonus = if rem_sum > 1e-12 {
-                        let mut u = rng.gen::<f32>() * rem_sum;
-                        let mut picked = r_ids[0];
-                        for a in 0..cut {
-                            if p[a] <= 0.0 { continue; }
-                            u -= p[a];
-                            if u <= 0.0 { picked = r_ids[a]; break; }
-                        }
-                        picked
-                    } else {
-                        r_ids[0]
-                    };
+                    let draft_tok = drafts[i][k + 1];
+                    if x == draft_tok {
+                        k += 1;
+                        continue;
+                    }
+                    bonus = x;
                     rejected = true;
                     break;
                 }
@@ -4166,7 +4367,8 @@ impl Qwen4Model {
         if let Some(slot_idx) = graph_slot.filter(|&s| !self.uses_ssd_experts() && s < ws.verify_graphs.len() && k_blk <= MAX_VERIFY_K) {
             let pos_i32 = start_pos as i32;
             ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
-            let mut use_graph = ws.verify_graphs[slot_idx][k_blk].is_some();
+            let taps_idx = k_blk * 2 + (record_taps as usize);
+            let mut use_graph = ws.verify_graphs[slot_idx][taps_idx].is_some();
             if !use_graph {
                 sync()?;
                 CudaGraphExec::begin_capture()?;
@@ -4190,7 +4392,7 @@ impl Qwen4Model {
                 match CudaGraphExec::end_capture() {
                     Ok(graph) => {
                         res?;
-                        ws.verify_graphs[slot_idx][k_blk] = Some(graph);
+                        ws.verify_graphs[slot_idx][taps_idx] = Some(graph);
                         use_graph = true;
                     }
                     Err(e) => {
@@ -4199,7 +4401,7 @@ impl Qwen4Model {
                 }
             }
             if use_graph {
-                ws.verify_graphs[slot_idx][k_blk].as_ref().unwrap().launch()?;
+                ws.verify_graphs[slot_idx][taps_idx].as_ref().unwrap().launch()?;
             } else {
                 ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
                 let mut gdn_idx = 0usize;
@@ -4338,30 +4540,51 @@ impl Qwen4Model {
         Ok((verified, old_ple_prev))
     }
 
-    /// Lossless stochastic K-token speculative verification (2 <= K <= 8) with exact top-20/top-p rejection sampling!
-    /// Returns `(k_accepted_drafts, bonus_tok, old_ple_prev)` where `0 <= k_accepted_drafts <= K - 1`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_block_k_stochastic(
+    fn prepare_stoch_ctl(
         &self,
         ws: &mut Workspace,
-        cache: &mut SessionCache,
-        draft_block: &[i32],
         temperature: f32,
         top_p: f32,
         presence_penalty: f32,
         seen: Option<&std::collections::HashSet<i32>>,
-        record_taps: bool,
-    ) -> Result<(usize, i32, [i32; 2])> {
-        let k_blk = draft_block.len();
-        if k_blk == 0 || k_blk > DFLASH_BLOCK_SIZE {
-            bail!("Invalid verify_block_k_stochastic size {}", k_blk);
-        }
-        let start_pos = cache.seq_len;
-        if start_pos + k_blk > cache.max_ctx {
-            bail!("Context exceeds max_ctx during verify_block_k_stochastic");
-        }
-        let old_ple_prev = cache.ple_prev_tokens;
+        k_blk: usize,
+    ) -> Result<bool> {
+        let seed: u64 = rand::random::<u64>();
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&temperature.to_le_bytes());
+        buf[4..8].copy_from_slice(&top_p.to_le_bytes());
+        buf[8..12].copy_from_slice(&presence_penalty.to_le_bytes());
+        buf[12..16].copy_from_slice(&(k_blk as i32).to_le_bytes());
+        buf[16..24].copy_from_slice(&seed.to_le_bytes());
+        ws.stoch_ctl.copy_from_host_async(&buf)?;
 
+        let need_mask = presence_penalty.abs() > 1e-6;
+        if need_mask {
+            let words = VOCAB_SIZE / 32 + 1;
+            ws.stoch_seen_host.clear();
+            ws.stoch_seen_host.resize(words, 0u32);
+            if let Some(s) = seen {
+                for &t in s.iter() {
+                    if t >= 0 && (t as usize) < VOCAB_SIZE {
+                        let ti = t as usize;
+                        ws.stoch_seen_host[ti >> 5] |= 1u32 << (ti & 31);
+                    }
+                }
+            }
+            let mb = unsafe { std::slice::from_raw_parts(ws.stoch_seen_host.as_ptr() as *const u8, words * 4) };
+            ws.stoch_seen_mask.copy_from_host_async(mb)?;
+        }
+        Ok(need_mask)
+    }
+
+    fn stoch_ops_graph_safe(
+        &self,
+        ws: &Workspace,
+        cache: &SessionCache,
+        k_blk: usize,
+        record_taps: bool,
+        need_mask: bool,
+    ) -> Result<()> {
         ws.ple_conv_backup.copy_from_raw_device(cache.ple_conv_state.as_ptr(), cache.ple_conv_state.len_bytes())?;
         let mut gdn_idx = 0usize;
         for l in &cache.layers {
@@ -4370,15 +4593,7 @@ impl Qwen4Model {
                 gdn_idx += 1;
             }
         }
-
-        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(k_blk);
-        self.compute_ple_mixes(draft_block, &mut cache.ple_prev_tokens, &mut mixes);
-        self.load_ple_embeddings(ws, &mixes)?;
-        let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
-        ws.token_ids.copy_from_host_async(tok_bytes)?;
-
-        self.execute_forward_ops(ws, cache, k_blk, start_pos, std::ptr::null(), true, record_taps, true)?;
-
+        self.execute_forward_ops(ws, cache, k_blk, 0, ws.d_pos.as_i32_ptr(), true, record_taps, true)?;
         if !self.has_q2_fast_lm_head(ws) {
             unsafe {
                 launch_topk20_batched_f32(
@@ -4390,79 +4605,150 @@ impl Qwen4Model {
                 );
             }
         }
-        let mut ids = vec![0i32; k_blk * 20];
-        let mut vals = vec![0.0f32; k_blk * 20];
-        ws.topk20_ids_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, ids.len() * 4) })?;
-        ws.topk20_vals_dev.copy_to_host(unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) })?;
-        cache.seq_len += k_blk;
-
-        let mut rng = rand::thread_rng();
-        let mut k = 0usize;
-        while k < k_blk - 1 {
-            let (r_ids, mut probs, cut) = Self::build_topk20_dist(
-                &ids[k * 20..(k + 1) * 20],
-                &vals[k * 20..(k + 1) * 20],
-                temperature,
-                top_p,
-                presence_penalty,
-                seen,
-                &draft_block[..=k],
+        let seed_ptr = unsafe { ws.stoch_ctl.as_ptr().add(16) as *const u64 };
+        let mask_ptr = if need_mask { ws.stoch_seen_mask.as_ptr() as *const u32 } else { std::ptr::null() };
+        unsafe {
+            launch_tortoise_stoch_verify(
+                ws.topk20_ids_dev.as_i32_ptr(),
+                ws.topk20_vals_dev.as_f32_ptr(),
+                ws.token_ids.as_i32_ptr(),
+                ws.stoch_ctl.as_f32_ptr(),
+                seed_ptr,
+                mask_ptr,
+                k_blk as i32,
+                ws.stoch_out.as_mut_i32_ptr(),
             );
-            let draft_tok = draft_block[k + 1];
-            let mut found_idx = None;
-            for i in 0..cut {
-                if r_ids[i] == draft_tok {
-                    found_idx = Some(i);
-                    break;
+        }
+        // Roll back GPU states to `keep = k + 1` tokens directly inside the stream/graph.
+        // Rollback kernels early-exit when `keep >= k_blk` (full acceptance leaves forward states untouched).
+        let d_na = unsafe { ws.stoch_out.as_i32_ptr().add(2) };
+        let hc_dim = self.config.hc_dim();
+        unsafe {
+            launch_dilated_conv1d_rollback_bf16(
+                ws.ple_conv_in_hist.as_ptr(), ws.ple_conv_backup.as_ptr(), cache.ple_conv_state.as_mut_ptr(),
+                d_na, k_blk as i32, hc_dim as i32, 4, 3,
+            );
+            self.launch_gdn_rollback_device_keep(ws, cache, d_na, k_blk as i32);
+        }
+        Ok(())
+    }
+
+    unsafe fn launch_gdn_rollback_device_keep(
+        &self,
+        ws: &Workspace,
+        cache: &SessionCache,
+        d_na: *const i32,
+        blk_sz: i32,
+    ) {
+        let gdn_qkv_dim = self.config.gdn_qkv_dim();
+        let gdn_k_heads = self.config.gdn_k_heads;
+        let gdn_v_heads = self.config.gdn_v_heads;
+        let mut gdn_idx = 0usize;
+        for l in 0..self.config.num_layers {
+            if let AttnBlockWeights::Gdn(gdn) = &self.layers[l].attn {
+                if let LayerState::Gdn { conv_state, ssm_state } = &cache.layers[l] {
+                    launch_causal_conv1d_rollback_bf16(
+                        ws.gdn_qkv_in_hist[gdn_idx].as_ptr(), ws.gdn_conv_backup[gdn_idx].as_ptr(), conv_state.as_mut_ptr(),
+                        d_na, blk_sz, gdn_qkv_dim as i32,
+                    );
+                    launch_gdn_recurrent_bf16_rollback(
+                        ws.gdn_qkv_conv_hist[gdn_idx].as_ptr(),
+                        ws.gdn_a_hist[gdn_idx].as_ptr(),
+                        ws.gdn_b_hist[gdn_idx].as_ptr(),
+                        gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                        ws.gdn_ssm_backup[gdn_idx].as_ptr(), ssm_state.as_mut_ptr(),
+                        d_na, blk_sz, gdn_k_heads as i32, gdn_v_heads as i32,
+                    );
                 }
+                gdn_idx += 1;
             }
-            if let Some(j) = found_idx {
-                let p_d = probs[j];
-                if rng.gen::<f32>() < p_d {
-                    k += 1;
-                    continue;
-                }
-                // Rejected: sample from residual distribution (zero out draft_tok)
-                probs[j] = 0.0;
-            }
-            let rem_sum: f32 = probs[..cut].iter().sum();
-            let bonus = if rem_sum > 1e-12 {
-                let mut r = rng.gen::<f32>() * rem_sum;
-                let mut picked = r_ids[0];
-                for i in 0..cut {
-                    if probs[i] <= 0.0 { continue; }
-                    r -= probs[i];
-                    if r <= 0.0 {
-                        picked = r_ids[i];
-                        break;
+        }
+    }
+
+    /// Stochastic K-token speculative verification with fused CUDA Graph + on-device sampling & rollback.
+    /// Also restores cache states on GPU to `keep = k + 1` committed tokens and updates `cache.seq_len` and
+    /// `cache.ple_prev_tokens` accordingly. Callers only need to invoke `rollback_verify_k` when EOS/max-token
+    /// truncation makes their `rollback_keep` smaller than `k + 1`.
+    pub fn verify_block_k_stochastic(
+        &self,
+        ws: &mut Workspace,
+        cache: &mut SessionCache,
+        draft_block: &[i32],
+        temperature: f32,
+        top_p: f32,
+        presence_penalty: f32,
+        seen: Option<&std::collections::HashSet<i32>>,
+        record_taps: bool,
+        graph_slot: Option<usize>,
+    ) -> Result<(usize, i32, [i32; 2])> {
+        let k_blk = draft_block.len();
+        if k_blk == 0 || k_blk > MAX_VERIFY_K {
+            bail!("Invalid verify_block_k_stochastic size {}", k_blk);
+        }
+        let start_pos = cache.seq_len;
+        if start_pos + k_blk > cache.max_ctx {
+            bail!("Context exceeds max_ctx during verify_block_k_stochastic");
+        }
+        let old_ple_prev = cache.ple_prev_tokens;
+
+        let need_mask = self.prepare_stoch_ctl(ws, temperature, top_p, presence_penalty, seen, k_blk)?;
+        let pos_i32 = start_pos as i32;
+        ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
+
+        let mut mixes: Vec<(i64, i64)> = Vec::with_capacity(k_blk);
+        self.compute_ple_mixes(draft_block, &mut cache.ple_prev_tokens, &mut mixes);
+        self.load_ple_embeddings(ws, &mixes)?;
+        let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
+        ws.token_ids.copy_from_host_async(tok_bytes)?;
+
+        static USE_STOCH_GRAPH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("TORTOISE_STOCH_VERIFY_GRAPH").as_deref() != Ok("0")
+        });
+        let use_graph = *USE_STOCH_GRAPH && !self.uses_ssd_experts();
+        let mut graph_ran = false;
+        let stoch_key = k_blk * 2 + (record_taps as usize);
+        if use_graph {
+            if let Some(slot_idx) = graph_slot.filter(|&s| s < ws.verify_stoch_graphs.len()) {
+                if ws.verify_stoch_graphs[slot_idx][stoch_key].is_none() {
+                    sync()?;
+                    CudaGraphExec::begin_capture()?;
+                    let res = self.stoch_ops_graph_safe(ws, cache, k_blk, record_taps, need_mask);
+                    match CudaGraphExec::end_capture() {
+                        Ok(graph) => {
+                            if res.is_ok() {
+                                ws.verify_stoch_graphs[slot_idx][stoch_key] = Some(graph);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("stochastic verify graph capture failed ({}), falling back to eager", e);
+                        }
                     }
+                    res?;
                 }
-                picked
-            } else {
-                r_ids[0]
-            };
-            return Ok((k, bonus, old_ple_prev));
+                if let Some(g) = ws.verify_stoch_graphs[slot_idx][stoch_key].as_ref() {
+                    g.launch()?;
+                    graph_ran = true;
+                }
+            }
+        }
+        if !graph_ran {
+            self.stoch_ops_graph_safe(ws, cache, k_blk, record_taps, need_mask)?;
         }
 
-        // All draft tokens accepted -> sample bonus token from position k_blk - 1
-        let (r_ids, probs, cut) = Self::build_topk20_dist(
-            &ids[(k_blk - 1) * 20..k_blk * 20],
-            &vals[(k_blk - 1) * 20..k_blk * 20],
-            temperature,
-            top_p,
-            presence_penalty,
-            seen,
-            &draft_block[..k_blk],
-        );
-        let mut r = rng.gen::<f32>();
-        let mut bonus = r_ids[0];
-        for i in 0..cut {
-            r -= probs[i];
-            if r <= 0.0 {
-                bonus = r_ids[i];
-                break;
-            }
-        }
+        let mut out_i32 = [0i32; 4];
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(out_i32.as_mut_ptr() as *mut u8, 16) };
+        ws.stoch_out.copy_to_host(out_bytes)?;
+        let k = (out_i32[0].max(0) as usize).min(k_blk.saturating_sub(1));
+        let bonus = out_i32[1];
+        let keep = (k + 1).min(k_blk);
+
+        let mut hist = Vec::with_capacity(2 + keep);
+        hist.push(old_ple_prev[0]);
+        hist.push(old_ple_prev[1]);
+        hist.extend_from_slice(&draft_block[..keep]);
+        cache.ple_prev_tokens = [hist[hist.len() - 2], hist[hist.len() - 1]];
+        cache.seq_len = start_pos + keep;
+
         Ok((k, bonus, old_ple_prev))
     }
 
@@ -4539,7 +4825,6 @@ impl Qwen4Model {
             return Ok(i32::from_le_bytes(buf));
         }
 
-        // 2-Stage Parallel GPU Top-20: copies only 160 bytes instead of 993 KB + eliminates 248K CPU exp()!
         unsafe {
             launch_topk20_f32(
                 ws.logits.as_f32_ptr(),
@@ -4548,26 +4833,22 @@ impl Qwen4Model {
                 VOCAB_SIZE as i32,
             );
         }
-        let mut ids = [0i32; 20];
-        let mut vals = [0.0f32; 20];
-        let ids_b = unsafe { std::slice::from_raw_parts_mut(ids.as_mut_ptr() as *mut u8, 20 * 4) };
-        let vals_b = unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, 20 * 4) };
-        ws.topk20_ids_dev.copy_to_host(ids_b)?;
-        ws.topk20_vals_dev.copy_to_host(vals_b)?;
-
-        let (r_ids, probs, cut) = Self::build_topk20_dist(&ids, &vals, temperature, top_p, presence_penalty, seen, &[]);
-        if temperature <= 1e-5 {
-            return Ok(r_ids[0]);
+        let need_mask = self.prepare_stoch_ctl(ws, temperature, top_p, presence_penalty, seen, 1)?;
+        let seed_ptr = unsafe { ws.stoch_ctl.as_ptr().add(16) as *const u64 };
+        let mask_ptr = if need_mask { ws.stoch_seen_mask.as_ptr() as *const u32 } else { std::ptr::null() };
+        unsafe {
+            launch_tortoise_sample_one(
+                ws.topk20_ids_dev.as_i32_ptr(),
+                ws.topk20_vals_dev.as_f32_ptr(),
+                ws.stoch_ctl.as_f32_ptr(),
+                seed_ptr,
+                mask_ptr,
+                ws.argmax_dev.as_mut_i32_ptr(),
+            );
         }
-        let mut rng = rand::thread_rng();
-        let mut r: f32 = rng.gen::<f32>();
-        for i in 0..cut {
-            r -= probs[i];
-            if r <= 0.0 {
-                return Ok(r_ids[i]);
-            }
-        }
-        Ok(r_ids[0])
+        let mut buf = [0u8; 4];
+        ws.argmax_dev.copy_to_host(&mut buf)?;
+        Ok(i32::from_le_bytes(buf))
     }
 
     fn execute_batch_decode_ops(&self, ws: &Workspace, b: usize) -> Result<()> {
@@ -5001,5 +5282,58 @@ mod tests {
         assert_eq!(cut_nan, 1);
         assert_eq!(probs_nan[0], 1.0);
         assert!(probs_nan.iter().all(|p| p.is_finite()));
+    }
+
+    #[test]
+    fn test_tortoise_stoch_verify_kernel_greedy_and_penalty() {
+        let _ = crate::cuda::init_device(0);
+        let k_blk = 8usize;
+        // Draft [anchor=50, 11, 12, 13, 14, 15, 16, 17]
+        let draft = [50i32, 11, 12, 13, 14, 15, 16, 17];
+        let mut ids = vec![0i32; k_blk * 20];
+        let mut vals = vec![0.0f32; k_blk * 20];
+        for r in 0..k_blk {
+            for j in 0..20 {
+                ids[r * 20 + j] = 1000 + r as i32 * 100 + j as i32;
+                vals[r * 20 + j] = 10.0 - j as f32;
+            }
+            // Rows 0,1,2: argmax matches draft[1..4] (11,12,13) -> 3 drafts accepted.
+            // Row 3: argmax != draft[4] (14) -> bonus from row 3 top1.
+            if r < 3 {
+                ids[r * 20] = draft[r + 1];
+            }
+        }
+        let d_ids = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids.len() * 4) }).unwrap();
+        let d_vals = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) }).unwrap();
+        let d_draft = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(draft.as_ptr() as *const u8, draft.len() * 4) }).unwrap();
+        let cfg = [0.0f32, 1.0, 0.0];
+        let d_cfg = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(cfg.as_ptr() as *const u8, 12) }).unwrap();
+        let seed: u64 = 12345;
+        let d_seed = DeviceBuf::from_bytes(&seed.to_le_bytes()).unwrap();
+        let d_out = DeviceBuf::alloc(16).unwrap();
+        unsafe {
+            launch_tortoise_stoch_verify(d_ids.as_i32_ptr(), d_vals.as_f32_ptr(), d_draft.as_i32_ptr(), d_cfg.as_f32_ptr(), d_seed.as_ptr() as *const u64, std::ptr::null(), k_blk as i32, d_out.as_mut_i32_ptr());
+        }
+        crate::cuda::sync().unwrap();
+        let mut out = [0i32; 4];
+        d_out.copy_to_host(unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 16) }).unwrap();
+        assert_eq!(out[0], 3, "expected k=3 drafts accepted, got {:?}", out);
+        assert_eq!(out[1], ids[3 * 20], "expected bonus from row 3 argmax");
+        assert_eq!(out[2], 4, "keep should be k+1 = 4");
+
+        // Presence penalty on seen token (row 0 top-1 token 11) forces rejection of 11.
+        let mut mask = vec![0u32; VOCAB_SIZE / 32 + 1];
+        let t_pen = draft[1] as usize;
+        mask[t_pen >> 5] |= 1u32 << (t_pen & 31);
+        let d_mask = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(mask.as_ptr() as *const u8, mask.len() * 4) }).unwrap();
+        let cfg_pen = [0.0f32, 1.0, 100.0];
+        let d_cfg_pen = DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(cfg_pen.as_ptr() as *const u8, 12) }).unwrap();
+        unsafe {
+            launch_tortoise_stoch_verify(d_ids.as_i32_ptr(), d_vals.as_f32_ptr(), d_draft.as_i32_ptr(), d_cfg_pen.as_f32_ptr(), d_seed.as_ptr() as *const u64, d_mask.as_ptr() as *const u32, k_blk as i32, d_out.as_mut_i32_ptr());
+        }
+        crate::cuda::sync().unwrap();
+        d_out.copy_to_host(unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, 16) }).unwrap();
+        assert_eq!(out[0], 0, "seen penalized draft must not be accepted");
+        assert_ne!(out[1], draft[1], "bonus must not be the penalized token");
     }
 }

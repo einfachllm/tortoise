@@ -929,27 +929,16 @@ impl MuseEngine {
             for i in 0..t {
                 let m = (tk_cnt[i] as usize).min(top_k);
                 let base = i * top_k;
-                let Some((ids, mut p)) = topk_dist(&tk_ids[base..base + m], &tk_vals[base..base + m], temp, top_p) else {
+                let Some((ids, p)) = topk_dist(&tk_ids[base..base + m], &tk_vals[base..base + m], temp, top_p) else {
                     bail!("logits row {} has no finite value (numerical blow-up)", i);
                 };
                 if i + 1 < t {
-                    let d = draft[i + 1];
-                    let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
-                    if pd > 0.0 && rng.gen::<f32>() < pd {
+                    // Exact deterministic-draft target sampling: draw x ~ p_target; accept iff x == d.
+                    let x = sample_from(&ids, &p, &mut rng);
+                    if x == draft[i + 1] {
                         continue;
                     }
-                    if let Some(j) = ids.iter().position(|&x| x == d) {
-                        p[j] = 0.0;
-                        let s: f32 = p.iter().sum();
-                        if s > 0.0 {
-                            for x in p.iter_mut() {
-                                *x /= s;
-                            }
-                        } else {
-                            return Ok((i, d));
-                        }
-                    }
-                    return Ok((i, sample_from(&ids, &p, &mut rng)));
+                    return Ok((i, x));
                 }
                 return Ok((i, sample_from(&ids, &p, &mut rng)));
             }
@@ -960,28 +949,15 @@ impl MuseEngine {
             // copy only the rows we get to (most steps reject early), ~0.8 MB each
             let row_bytes = unsafe { std::slice::from_raw_parts_mut(self.host_logits.as_mut_ptr() as *mut u8, v * 4) };
             self.ws.logits.copy_to_host_offset(i * v * 4, row_bytes)?;
-            let Some((ids, mut p)) = row_dist(&self.host_logits, temp, top_k, top_p, &mut self.sample_idx) else {
+            let Some((ids, p)) = row_dist(&self.host_logits, temp, top_k, top_p, &mut self.sample_idx) else {
                 bail!("logits row {} has no finite value (numerical blow-up)", i);
             };
             if i + 1 < t {
-                let d = draft[i + 1];
-                let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
-                if pd > 0.0 && rng.gen::<f32>() < pd {
+                let x = sample_from(&ids, &p, &mut rng);
+                if x == draft[i + 1] {
                     continue;
                 }
-                // reject: sample from the residual (target with the draft token removed)
-                if let Some(j) = ids.iter().position(|&x| x == d) {
-                    p[j] = 0.0;
-                    let s: f32 = p.iter().sum();
-                    if s > 0.0 {
-                        for x in p.iter_mut() {
-                            *x /= s;
-                        }
-                    } else {
-                        return Ok((i, d));
-                    }
-                }
-                return Ok((i, sample_from(&ids, &p, &mut rng)));
+                return Ok((i, x));
             }
             return Ok((i, sample_from(&ids, &p, &mut rng)));
         }
@@ -1983,64 +1959,34 @@ impl MuseEngine {
                     let r = lrow + i;
                     let m = (tk_cnt[r] as usize).min(top_k);
                     let off = r * gk;
-                    let Some((ids, mut p)) = topk_dist(&tk_ids[off..off + m], &tk_vals[off..off + m], temp, top_p) else {
+                    let Some((ids, p)) = topk_dist(&tk_ids[off..off + m], &tk_vals[off..off + m], temp, top_p) else {
                         bail!("logits row {} has no finite value (numerical blow-up)", r);
                     };
-                    if i + 1 < blk {
-                        let d = draft[i + 1];
-                        let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
-                        if pd > 0.0 && rng.gen::<f32>() < pd {
-                            continue;
-                        }
-                        if let Some(j) = ids.iter().position(|&x| x == d) {
-                            p[j] = 0.0;
-                            let s: f32 = p.iter().sum();
-                            if s > 0.0 {
-                                for x in p.iter_mut() { *x /= s; }
-                            } else {
-                                res = Some((i, d));
-                                break;
-                            }
-                        }
-                        res = Some((i, sample_from(&ids, &p, &mut rng)));
-                        break;
+                    let x = sample_from(&ids, &p, &mut rng);
+                    if i + 1 < blk && x == draft[i + 1] {
+                        continue;
                     }
-                    res = Some((i, sample_from(&ids, &p, &mut rng)));
+                    res = Some((i, x));
                     break;
                 }
-                res.unwrap()
+                res.unwrap_or((blk - 1, draft[blk - 1]))
             } else {
                 let mut res = None;
                 for i in 0..blk {
                     let r = lrow + i;
                     let row_bytes = unsafe { std::slice::from_raw_parts_mut(self.host_logits.as_mut_ptr() as *mut u8, v * 4) };
                     self.ws.logits.copy_to_host_offset(r * v * 4, row_bytes)?;
-                    let Some((ids, mut p)) = row_dist(&self.host_logits, temp, top_k, top_p, &mut self.sample_idx) else {
+                    let Some((ids, p)) = row_dist(&self.host_logits, temp, top_k, top_p, &mut self.sample_idx) else {
                         bail!("logits row {} has no finite value (numerical blow-up)", r);
                     };
-                    if i + 1 < blk {
-                        let d = draft[i + 1];
-                        let pd = ids.iter().position(|&x| x == d).map(|j| p[j]).unwrap_or(0.0);
-                        if pd > 0.0 && rng.gen::<f32>() < pd {
-                            continue;
-                        }
-                        if let Some(j) = ids.iter().position(|&x| x == d) {
-                            p[j] = 0.0;
-                            let s: f32 = p.iter().sum();
-                            if s > 0.0 {
-                                for x in p.iter_mut() { *x /= s; }
-                            } else {
-                                res = Some((i, d));
-                                break;
-                            }
-                        }
-                        res = Some((i, sample_from(&ids, &p, &mut rng)));
-                        break;
+                    let x = sample_from(&ids, &p, &mut rng);
+                    if i + 1 < blk && x == draft[i + 1] {
+                        continue;
                     }
-                    res = Some((i, sample_from(&ids, &p, &mut rng)));
+                    res = Some((i, x));
                     break;
                 }
-                res.unwrap()
+                res.unwrap_or((blk - 1, draft[blk - 1]))
             };
 
             let n_accept = k + 1;

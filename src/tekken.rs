@@ -24,7 +24,10 @@ pub const TEKKEN_AVAIL_TOOLS_END_ID: i32 = 6;
 pub const TEKKEN_TOOL_RESULTS_START_ID: i32 = 7;
 pub const TEKKEN_TOOL_RESULTS_END_ID: i32 = 8;
 pub const TEKKEN_TOOL_CALLS_ID: i32 = 9;
+pub const TEKKEN_IMG_ID: i32 = 10;
 pub const TEKKEN_PAD_ID: i32 = 11;
+pub const TEKKEN_IMG_BREAK_ID: i32 = 12;
+pub const TEKKEN_IMG_END_ID: i32 = 13;
 pub const TEKKEN_SYS_START_ID: i32 = 17;
 pub const TEKKEN_SYS_END_ID: i32 = 18;
 pub const TEKKEN_TOOL_CONTENT_ID: i32 = 19;
@@ -85,10 +88,17 @@ pub struct TekkenTokenizer {
     special_str_to_id: FxHashMap<String, i32>,
 }
 
-/// Structured chat turn for Tekken v15 prompt building (supports reasoning + tool calls + tool results).
+/// Ordered content part for a multimodal Tekken user turn.
+pub enum TekkenPart<'a> {
+    Text(&'a str),
+    Image { merged_h: usize, merged_w: usize },
+}
+
+/// Structured chat turn for Tekken v15 prompt building (supports reasoning + tool calls + tool results + vision).
 pub struct TekkenTurn<'a> {
     pub role: &'a str,
     pub content: &'a str,
+    pub parts: Option<&'a [TekkenPart<'a>]>,
     pub reasoning: Option<&'a str>,
     /// (name, arguments_json) pairs for assistant tool calls
     pub tool_calls: Vec<(&'a str, &'a str)>,
@@ -366,7 +376,31 @@ impl TekkenTokenizer {
             match turn.role {
                 "user" => {
                     ids.push(TEKKEN_INST_START_ID);
-                    ids.extend(self.encode_ordinary(turn.content));
+                    if let Some(parts) = turn.parts {
+                        for part in parts {
+                            match *part {
+                                TekkenPart::Text(s) => {
+                                    if !s.is_empty() {
+                                        ids.extend(self.encode_ordinary(s));
+                                    }
+                                }
+                                TekkenPart::Image { merged_h, merged_w } => {
+                                    for r in 0..merged_h {
+                                        for _ in 0..merged_w {
+                                            ids.push(TEKKEN_IMG_ID);
+                                        }
+                                        if r + 1 < merged_h {
+                                            ids.push(TEKKEN_IMG_BREAK_ID);
+                                        } else {
+                                            ids.push(TEKKEN_IMG_END_ID);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ids.extend(self.encode_ordinary(turn.content));
+                    }
                     ids.push(TEKKEN_INST_END_ID);
                 }
                 "assistant" => {

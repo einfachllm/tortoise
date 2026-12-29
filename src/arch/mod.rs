@@ -330,10 +330,11 @@ impl EngineModel {
         presence_penalty: f32,
         seen: Option<&std::collections::HashSet<i32>>,
         record_taps: bool,
+        graph_slot: Option<usize>,
     ) -> Result<(usize, i32, [i32; 2])> {
         match (self, ws, cache) {
             (Self::Qwen4(m), EngineWorkspace::Qwen4(w), EngineCache::Qwen4(c)) => {
-                m.verify_block_k_stochastic(w, c, draft_block, temp, top_p, presence_penalty, seen, record_taps)
+                m.verify_block_k_stochastic(w, c, draft_block, temp, top_p, presence_penalty, seen, record_taps, graph_slot)
             }
         }
     }

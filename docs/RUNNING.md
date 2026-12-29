@@ -44,7 +44,7 @@ tortoise
 
 ### Generation settings
 
-The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, range 0–2; top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
+The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, range 0–2; top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. At `temperature > 0`, Qwen4, NemoChonk, and Muse verify greedy drafts with exact target-distribution sampling (`t ~ p_target`, accepting iff `t` equals the drafted token, otherwise emitting `t` as the bonus token), so speculative decoding does not skew sampled outputs; on Qwen4 this sampling and the state rollback run inside the speculative verify CUDA Graph. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
 
 ### Muse prefix reuse
 
@@ -134,6 +134,11 @@ You normally never need these; every model ships with tuned defaults. On NemoCho
 | `KV_DTYPE` / `--kv-dtype` | `fp8` | `fp8`, `q4` (halves KV memory) |
 | `TOP_P` / `--top-p` | `0.95` | `0`–`1`, default nucleus cutoff when a request doesn't set `top_p` |
 | `NEMO_MAX_TOKENS_CAP` | unset | Hard upper cap on NemoChonk output tokens |
+| `NEMO_MAX_PREFILL_T` | `16384` | NemoChonk prefill chunk size in tokens (clamped to `4096`–`16384`); 16K chunks give ~+6% 32K and ~+5% 64K cold prefill with unchanged 8K throughput |
+| `NEMO_NO_VISION` | unset | `1` skips loading NemoChonk's 30-layer Pixtral vision encoder (~1.65 GiB VRAM); by default multimodal `image_url` (`data:image/...;base64,...` and `file://`) inputs are enabled on `/v1/chat/completions` |
+| `NEMO_MOE_MXF4` | `1` | Native Blackwell `kind::mxf4` W4A4 routed MoE prefill for `T > 1024` (`0` falls back to `mxf8f4`) |
+| `TORTOISE_QWEN4_MOE_NVF4` | `1` | Native Blackwell `kind::mxf4nvf4` persistent grouped MoE prefill on `Qwen4-35B-A3B` (`T >= 512`; `0` falls back to cuBLASLt) |
+| `TORTOISE_HC_L2_CHUNK` | `512` | L2-resident token chunk size for fused Hyper-Connections prefill on `Qwen4-35B-A3B` |
 | `NEMO_MTP_DRAFT_VOCAB_FIRST` / `NEMO_MTP_DRAFT_VOCAB_LATER` | `32768` | Draft-head shortlist rows for step 0 / later steps; context rare IDs are exact-rescored on top; full 262K target verify keeps output lossless |
 | `NEMO_MTP_CONF_TAU` | `0.5` | B=1 draft confidence early-stop threshold; `0` disables early stop |
 | `NEMO_MTP_CONF_MAXK` | `7` | B=1 maximum draft depth under confidence gating; `0` falls back to the base adaptive policy |

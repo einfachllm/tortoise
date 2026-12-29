@@ -27,8 +27,9 @@ use crate::cuda::{self, CublasHandle, DeviceBuf};
 use crate::suffix::SuffixAutomaton;
 use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
 use crate::tekken::{
-    TekkenTokenizer, TekkenTurn, TEKKEN_ARGS_ID, TEKKEN_BOS_ID, TEKKEN_CALL_ID, TEKKEN_EOS_ID,
-    TEKKEN_SYS_END_ID, TEKKEN_THINK_END_ID, TEKKEN_THINK_START_ID, TEKKEN_TOOL_CALLS_ID,
+    TekkenPart, TekkenTokenizer, TekkenTurn, TEKKEN_ARGS_ID, TEKKEN_BOS_ID, TEKKEN_CALL_ID,
+    TEKKEN_EOS_ID, TEKKEN_IMG_ID, TEKKEN_SYS_END_ID, TEKKEN_THINK_END_ID, TEKKEN_THINK_START_ID,
+    TEKKEN_TOOL_CALLS_ID,
 };
 use crate::tokenizer::Utf8Stream;
 
@@ -53,10 +54,111 @@ enum NemoEvent {
     Error(String),
 }
 
+pub struct NemoImageInput {
+    pub patches_bf16: Vec<u16>,
+    pub h_p: usize,
+    pub w_p: usize,
+}
+
+#[inline]
+fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fffu32 + lsb;
+    ((bits.wrapping_add(rounding_bias)) >> 16) as u16
+}
+
+fn preprocess_image_url(
+    url: &str,
+    max_image_size: usize,
+    patch_size: usize,
+    merge: usize,
+) -> Result<NemoImageInput> {
+    use base64::Engine as _;
+    let raw_bytes = if let Some(rest) = url.strip_prefix("data:") {
+        let comma = rest
+            .find(',')
+            .ok_or_else(|| anyhow::anyhow!("Invalid data: image URL (missing comma)"))?;
+        let meta = &rest[..comma];
+        let payload = &rest[comma + 1..];
+        if !meta.contains(";base64") {
+            anyhow::bail!("Only base64-encoded data: image URLs are supported");
+        }
+        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|e| anyhow::anyhow!("Invalid base64 image data: {}", e))?
+    } else if let Some(path) = url.strip_prefix("file://") {
+        std::fs::read(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path, e))?
+    } else {
+        anyhow::bail!("Unsupported image_url scheme (expected data:image/...;base64,... or file://...)");
+    };
+
+    let img = image::load_from_memory(&raw_bytes)
+        .map_err(|e| anyhow::anyhow!("Failed to decode image: {}", e))?
+        .to_rgb8();
+    let orig_w = img.width() as usize;
+    let orig_h = img.height() as usize;
+    if orig_w == 0 || orig_h == 0 {
+        anyhow::bail!("Image has zero dimensions");
+    }
+
+    let unit = patch_size * merge; // 28
+    let max_aligned = (max_image_size / unit).max(1) * unit;
+    let (mut w, mut h) = if orig_w.max(orig_h) > max_image_size {
+        let scale = (max_image_size as f64) / (orig_w.max(orig_h) as f64);
+        (
+            (orig_w as f64 * scale).round() as usize,
+            (orig_h as f64 * scale).round() as usize,
+        )
+    } else {
+        (orig_w, orig_h)
+    };
+    w = (((w + unit / 2) / unit).max(1) * unit).min(max_aligned);
+    h = (((h + unit / 2) / unit).max(1) * unit).min(max_aligned);
+
+    let resized = if w != orig_w || h != orig_h {
+        image::imageops::resize(&img, w as u32, h as u32, image::imageops::FilterType::CatmullRom)
+    } else {
+        img
+    };
+
+    let h_p = h / patch_size;
+    let w_p = w / patch_size;
+    let mean = [0.48145466f32, 0.4578275, 0.40821073];
+    let inv_std = [1.0f32 / 0.26862954, 1.0f32 / 0.26130258, 1.0f32 / 0.27577711];
+    let patch_dim = 3 * patch_size * patch_size;
+    let mut patches_bf16 = Vec::with_capacity(h_p * w_p * patch_dim);
+    let raw = resized.as_raw();
+    for py_idx in 0..h_p {
+        let y0 = py_idx * patch_size;
+        for px_idx in 0..w_p {
+            let x0 = px_idx * patch_size;
+            for c in 0..3usize {
+                let m = mean[c];
+                let istd = inv_std[c];
+                for dy in 0..patch_size {
+                    let row_base = (y0 + dy) * w * 3;
+                    for dx in 0..patch_size {
+                        let px = raw[row_base + (x0 + dx) * 3 + c] as f32 * (1.0f32 / 255.0);
+                        patches_bf16.push(f32_to_bf16((px - m) * istd));
+                    }
+                }
+            }
+        }
+    }
+    Ok(NemoImageInput {
+        patches_bf16,
+        h_p,
+        w_p,
+    })
+}
+
 pub struct NemoJob {
     id: String,
     api: &'static str,
     prompt_ids: Vec<i32>,
+    images: Vec<NemoImageInput>,
     max_new: usize,
     temperature: f32,
     top_p: f32,
@@ -70,6 +172,8 @@ struct RunningReq {
     api: &'static str,
     prompt_ids: Vec<i32>,
     fed_tokens: Vec<i32>,
+    vision_emb: Option<DeviceBuf>,
+    has_vision: bool,
     prefill_off: usize,
     cached_tokens: usize,
     sys_end_pos: Option<usize>,
@@ -706,6 +810,7 @@ fn finish_slot_req(
         let contended_huge = other_decoding && slot.cache.seq_len > MAX_CONTENDED_TURN_SNAP_TOKENS;
         // Save full conversation prefix (prompt + committed assistant tokens) for multi-turn reuse
         if prefix_cache_enabled
+            && !r.has_vision
             && worth_turn_snap
             && !contended_huge
             && r.fed_tokens.len() == slot.cache.seq_len
@@ -900,6 +1005,8 @@ fn run_scheduler_loop(
                     api: job.api,
                     prompt_ids: job.prompt_ids,
                     fed_tokens: Vec::new(),
+                    vision_emb: None,
+                    has_vision: false,
                     prefill_off: 0,
                     cached_tokens: 0,
                     sys_end_pos: None,
@@ -927,9 +1034,11 @@ fn run_scheduler_loop(
 
             // Lookup longest matching prefix across both system & multi-turn caches
             // Exact full-prompt match is allowed when `last_hidden` + `first_tok` were cached.
+            let has_images = !job.images.is_empty();
+            let req_prefix_cache = prefix_cache_enabled && !has_images;
             let mut cached_tokens = 0usize;
             let mut exact_hit_first_tok: Option<i32> = None;
-            let best_sys = if prefix_cache_enabled {
+            let best_sys = if req_prefix_cache {
                 sys_prefix_cache
                     .iter()
                     .enumerate()
@@ -939,7 +1048,7 @@ fn run_scheduler_loop(
             } else {
                 None
             };
-            let best_turn = if prefix_cache_enabled {
+            let best_turn = if req_prefix_cache {
                 turn_prefix_cache
                     .iter()
                     .enumerate()
@@ -1029,7 +1138,67 @@ fn run_scheduler_loop(
                 .position(|&id| id == TEKKEN_SYS_END_ID)
                 .map(|p| p + 1)
                 .filter(|&len| len >= 16 && len < total);
-            let need_save_prefix = prefix_cache_enabled && sys_end_pos.map(|sp| cached_tokens < sp).unwrap_or(false);
+            let need_save_prefix = req_prefix_cache && sys_end_pos.map(|sp| cached_tokens < sp).unwrap_or(false);
+
+            // Encode any attached images on GPU before prefill
+            let vision_emb = if has_images {
+                let mut bufs = Vec::with_capacity(job.images.len());
+                let mut total_bytes = 0usize;
+                let mut enc_err = None;
+                let t_vis = Instant::now();
+                for img in &job.images {
+                    match model.encode_image_patches(&cublas, &img.patches_bf16, img.h_p, img.w_p) {
+                        Ok(b) => {
+                            total_bytes += b.len_bytes();
+                            bufs.push(b);
+                        }
+                        Err(e) => {
+                            enc_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                if let Some(err_msg) = enc_err {
+                    let _ = job.tx.send(NemoEvent::Error(err_msg));
+                    continue;
+                }
+                tracing::info!(
+                    "NemoChonk [slot {}] encoded {} image(s) ({} tokens) in {:.1}ms",
+                    slot.id,
+                    bufs.len(),
+                    total_bytes / (d_bytes.max(1)),
+                    t_vis.elapsed().as_secs_f64() * 1000.0
+                );
+                if bufs.len() == 1 {
+                    Some(bufs.pop().unwrap())
+                } else {
+                    match DeviceBuf::alloc(total_bytes) {
+                        Ok(concat) => {
+                            let mut byte_off = 0usize;
+                            let mut cp_err = None;
+                            for b in &bufs {
+                                let dst = unsafe { concat.as_mut_u8_ptr().add(byte_off) as *mut std::ffi::c_void };
+                                if let Err(e) = b.copy_to_raw_device(dst, b.len_bytes()) {
+                                    cp_err = Some(e.to_string());
+                                    break;
+                                }
+                                byte_off += b.len_bytes();
+                            }
+                            if let Some(err_msg) = cp_err {
+                                let _ = job.tx.send(NemoEvent::Error(err_msg));
+                                continue;
+                            }
+                            Some(concat)
+                        }
+                        Err(e) => {
+                            let _ = job.tx.send(NemoEvent::Error(e.to_string()));
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                None
+            };
 
             let max_new = job.max_new.min(slot.cache.max_ctx.saturating_sub(total));
             let now = Instant::now();
@@ -1067,6 +1236,8 @@ fn run_scheduler_loop(
                     api: job.api,
                     prompt_ids: job.prompt_ids,
                     fed_tokens,
+                    vision_emb: None,
+                    has_vision: false,
                     prefill_off: total,
                     cached_tokens,
                     sys_end_pos,
@@ -1100,6 +1271,8 @@ fn run_scheduler_loop(
                 api: job.api,
                 prompt_ids: job.prompt_ids,
                 fed_tokens: Vec::new(),
+                vision_emb,
+                has_vision: has_images,
                 prefill_off: cached_tokens,
                 cached_tokens,
                 sys_end_pos,
@@ -1174,7 +1347,7 @@ fn run_scheduler_loop(
                 break;
             }
             let Some(r) = slot.req.as_ref() else { continue };
-            if r.prefill_done || r.logprobs_out.is_some() {
+            if r.prefill_done || r.logprobs_out.is_some() || r.has_vision {
                 continue;
             }
             let rem_budget = prefill_budget.saturating_sub(packed_tokens);
@@ -1478,7 +1651,32 @@ fn run_scheduler_loop(
             let ct0 = Instant::now();
             let chunk_res = {
                 let r = slot.req.as_ref().unwrap();
-                model.forward_chunk(&cublas, &mut slot.cache, &ws, &r.prompt_ids[off..end], is_last)
+                if let Some(ref vemb) = r.vision_emb {
+                    let img_offset = r.prompt_ids[..off]
+                        .iter()
+                        .filter(|&&id| id == TEKKEN_IMG_ID)
+                        .count();
+                    let positions: Vec<i32> = r.prompt_ids[off..end]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &id)| if id == TEKKEN_IMG_ID { Some(i as i32) } else { None })
+                        .collect();
+                    let vis_arg = if positions.is_empty() {
+                        None
+                    } else {
+                        Some((vemb, positions.as_slice(), img_offset))
+                    };
+                    model.forward_chunk_with_vision(
+                        &cublas,
+                        &mut slot.cache,
+                        &ws,
+                        &r.prompt_ids[off..end],
+                        is_last,
+                        vis_arg,
+                    )
+                } else {
+                    model.forward_chunk(&cublas, &mut slot.cache, &ws, &r.prompt_ids[off..end], is_last)
+                }
             };
             if let Err(e) = chunk_res {
                 if let Some(r) = slot.req.take() {
@@ -1550,6 +1748,7 @@ fn run_scheduler_loop(
                     r.need_save_prefix = false;
                 }
                 if is_last {
+                    r.vision_emb = None; // free GPU vision embeddings once prefill completes
                     let _ = slot.last_hidden.copy_from_raw_device(ws.last_hidden.as_ptr(), d_bytes);
                     let first_res = model.argmax_last(&ws).and_then(|greedy| {
                         if r.temperature > GREEDY_TEMP {
@@ -1572,6 +1771,7 @@ fn run_scheduler_loop(
                             let other_decoding = n_decoding_during_prefill > 0;
                             let contended_huge_prompt = other_decoding && total > MAX_CONTENDED_TURN_SNAP_TOKENS;
                             if prefix_cache_enabled
+                                && !r.has_vision
                                 && !contended_huge_prompt
                                 && total >= MIN_TURN_PREFIX_TOKENS
                                 && total.saturating_sub(cached) >= MIN_TURN_PREFIX_TOKENS
@@ -1880,7 +2080,11 @@ fn run_scheduler_loop(
                         all_ok = false;
                         continue;
                     }
-                    if let Some((_mlen, d)) = r.sam.draft(min_match, slot_cap) {
+                    if let Some((mlen, mut d)) = r.sam.draft(min_match, slot_cap) {
+                        // For jumps beyond 8 tokens require a longer proven suffix context (mlen >= 8).
+                        if mlen < 8 && d.len() > 7 {
+                            d.truncate(7);
+                        }
                         let worth_it = if b_cnt == 1 {
                             d.len() >= 3 || (!use_mtp_cfg && !d.is_empty())
                         } else {
@@ -1900,6 +2104,11 @@ fn run_scheduler_loop(
                     }
                 }
                 if all_ok && common_k >= 1 {
+                    // Snap suffix batch size to small buckets within Nemo's fast T<=16 fused GEMM regime
+                    // so persistent verify CUDA Graphs are reused and fused DB projections stay active.
+                    let buckets = [15usize, 11, 7, 3];
+                    let snapped = buckets.into_iter().find(|&b| b <= common_k).unwrap_or(common_k);
+                    common_k = snapped.max(1);
                     let mut out = Vec::with_capacity(b_cnt);
                     for d_opt in &mut per_slot_suffix {
                         let mut d = d_opt.take().unwrap();
@@ -2534,11 +2743,16 @@ async fn handle_chat(
     State(st): State<Arc<NemoAppState>>,
     Json(req): Json<ChatReq>,
 ) -> impl IntoResponse {
+    enum OwnedPart {
+        Text(String),
+        Image { merged_h: usize, merged_w: usize },
+    }
     let mut sys_parts: Vec<String> = Vec::new();
-    let mut owned_turns: Vec<(String, String, Option<String>, Vec<(String, String)>)> = Vec::new();
+    let mut owned_turns: Vec<(String, String, Option<Vec<OwnedPart>>, Option<String>, Vec<(String, String)>)> = Vec::new();
+    let mut images: Vec<NemoImageInput> = Vec::new();
     for m in &req.messages {
-        let txt = msg_text(&m.content);
         if m.role == "system" {
+            let txt = msg_text(&m.content);
             if !txt.is_empty() {
                 sys_parts.push(txt);
             }
@@ -2555,7 +2769,46 @@ async fn handle_chat(
                     }
                 }
             }
-            owned_turns.push((m.role.clone(), txt, m.reasoning_content.clone(), tcs));
+            let (txt, parts_opt) = if m.role == "user" {
+                if let serde_json::Value::Array(arr) = &m.content {
+                    let mut parts = Vec::with_capacity(arr.len());
+                    let mut has_img = false;
+                    for item in arr {
+                        let typ = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if typ == "image_url" || item.get("image_url").is_some() {
+                            let url = item
+                                .get("image_url")
+                                .and_then(|u| u.get("url").or(Some(u)))
+                                .and_then(|v| v.as_str())
+                                .or_else(|| item.get("url").and_then(|v| v.as_str()));
+                            let Some(url) = url else {
+                                return (StatusCode::BAD_REQUEST, "image_url item missing url field").into_response();
+                            };
+                            let img_in = match preprocess_image_url(url, 1540, 14, 2) {
+                                Ok(v) => v,
+                                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+                            };
+                            let merged_h = img_in.h_p / 2;
+                            let merged_w = img_in.w_p / 2;
+                            images.push(img_in);
+                            parts.push(OwnedPart::Image { merged_h, merged_w });
+                            has_img = true;
+                        } else if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                            parts.push(OwnedPart::Text(s.to_string()));
+                        }
+                    }
+                    if has_img {
+                        (String::new(), Some(parts))
+                    } else {
+                        (msg_text(&m.content), None)
+                    }
+                } else {
+                    (msg_text(&m.content), None)
+                }
+            } else {
+                (msg_text(&m.content), None)
+            };
+            owned_turns.push((m.role.clone(), txt, parts_opt, m.reasoning_content.clone(), tcs));
         }
     }
     let sys_joined = if sys_parts.is_empty() {
@@ -2568,11 +2821,29 @@ async fn handle_chat(
         .as_ref()
         .filter(|t| !t.is_empty())
         .and_then(|t| serde_json::to_string(t).ok());
+    let tekken_parts_storage: Vec<Option<Vec<TekkenPart<'_>>>> = owned_turns
+        .iter()
+        .map(|(_, _, parts_opt, _, _)| {
+            parts_opt.as_ref().map(|ps| {
+                ps.iter()
+                    .map(|p| match p {
+                        OwnedPart::Text(s) => TekkenPart::Text(s.as_str()),
+                        OwnedPart::Image { merged_h, merged_w } => TekkenPart::Image {
+                            merged_h: *merged_h,
+                            merged_w: *merged_w,
+                        },
+                    })
+                    .collect()
+            })
+        })
+        .collect();
     let turn_refs: Vec<TekkenTurn<'_>> = owned_turns
         .iter()
-        .map(|(r, c, reas, tcs)| TekkenTurn {
+        .enumerate()
+        .map(|(idx, (r, c, _, reas, tcs))| TekkenTurn {
             role: r.as_str(),
             content: c.as_str(),
+            parts: tekken_parts_storage[idx].as_deref(),
             reasoning: reas.as_deref(),
             tool_calls: tcs.iter().map(|(n, a)| (n.as_str(), a.as_str())).collect(),
         })
@@ -2613,6 +2884,7 @@ async fn handle_chat(
         id: cmpl_id.clone(),
         api: "chat",
         prompt_ids: prompt_ids.clone(),
+        images,
         max_new,
         temperature,
         top_p,
@@ -2962,6 +3234,7 @@ async fn handle_completions(
             id: cmpl_id.clone(),
             api: "completions",
             prompt_ids: prompt_ids.clone(),
+            images: Vec::new(),
             max_new: 0,
             temperature: 0.0,
             top_p: 1.0,
@@ -3017,6 +3290,7 @@ async fn handle_completions(
         id: cmpl_id.clone(),
         api: "completions",
         prompt_ids,
+        images: Vec::new(),
         max_new,
         temperature,
         top_p,
@@ -3289,7 +3563,11 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp
 
         // 1. Prefill benchmarks
         let mut pf_4096_tok = 0i32;
-        for &(n_tok, reps) in &[(64usize, 3usize), (128, 3), (512, 2), (4096, 1), (8192, 1)] {
+        let mut pf_cases: Vec<(usize, usize)> = vec![(64, 3), (128, 3), (512, 2), (4096, 1), (8192, 1)];
+        if inner.cache.max_ctx >= 16384 {
+            pf_cases.push((16384, 1));
+        }
+        for &(n_tok, reps) in &pf_cases {
             let ids = make_ids(n_tok);
             let mut times = Vec::with_capacity(reps);
             for _ in 0..reps {

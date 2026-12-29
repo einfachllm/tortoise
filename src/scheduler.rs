@@ -1356,13 +1356,22 @@ pub fn spawn_scheduler(
                     let slot = &mut slots[a.slot_idx];
                     let sam_min_match = if a.use_dflash { 6 } else if a.use_mtp { 5 } else { 3 };
                     let is_sampled = a.temperature > 1e-5 || a.presence_penalty.abs() > 1e-6;
-                    let sam_max_draft = if is_sampled { DFLASH_BLOCK_SIZE - 1 } else { 15 };
+                    let sam_max_draft = if is_sampled { 23 } else { 31 };
                     let sam_proposal = if use_suffix {
                         slot.sam.draft(sam_min_match, sam_max_draft).map(|(mlen, mut toks)| {
-                            // Stay on fast Q2 LM-head (T<=8) for medium matches (6..7); unlock T=16 for long greedy copy/edit spans (mlen>=8)!
-                            if (is_sampled || (a.use_dflash && mlen < 8)) && toks.len() > 7 {
-                                toks.truncate(7);
-                            }
+                            // Scale verify length with proven SAM match length; cap short-context matches conservatively.
+                            let cap = if is_sampled {
+                                if mlen >= 16 { 23 } else if mlen >= 12 { 15 } else { 7 }
+                            } else if mlen >= 16 {
+                                31
+                            } else if mlen >= 8 {
+                                15
+                            } else {
+                                7
+                            };
+                            let want = toks.len().min(cap);
+                            let bucket = [31usize, 23, 15, 7].into_iter().find(|&b| b <= want).unwrap_or(want);
+                            toks.truncate(bucket);
                             (mlen, toks)
                         }).filter(|(_, toks)| slot.cache.seq_len() + 1 + toks.len() <= slot.cache.max_ctx())
                     } else {
@@ -1374,6 +1383,7 @@ pub fn spawn_scheduler(
                         draft_blk.push(a.next_tok);
                         draft_blk.extend_from_slice(&sam_toks);
                         let k_draft = sam_toks.len();
+                        let mut stoch_pre_rolled = false;
                         let (k, bonus, old_ple_prev) = if is_sampled {
                             match model.verify_block_k_stochastic(
                                 &mut workspace,
@@ -1384,8 +1394,9 @@ pub fn spawn_scheduler(
                                 a.presence_penalty,
                                 Some(&a.seen_tokens),
                                 a.use_dflash,
+                                Some(a.slot_idx),
                             ) {
-                                Ok(v) => v,
+                                Ok(v) => { stoch_pre_rolled = true; v },
                                 Err(e) => {
                                     error!("Suffix stochastic verify error: {:?}", e);
                                     slot.busy = false;
@@ -1423,7 +1434,9 @@ pub fn spawn_scheduler(
                             a.output_tokens,
                             a.ignore_eos,
                         );
-                        let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep);
+                        if !stoch_pre_rolled || rollback_keep != k + 1 {
+                            let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep);
+                        }
                         if a.use_dflash {
                             if let (Some((ref df, _)), Some(ref mut dws), Some(ref mut dc)) = (&dflash, &mut df_ws, &mut slot.df_cache) {
                                 let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), rollback_keep, anchor_pos);
@@ -1535,6 +1548,7 @@ pub fn spawn_scheduler(
                             }
                         };
                         let actual_blk = draft_blk.len();
+                        let mut stoch_pre_rolled = false;
                         let (k, bonus, old_ple_prev) = if a.temperature <= 1e-5 && a.presence_penalty.abs() <= 1e-6 {
                             let (verified, old_ple_prev) = match model.verify_block_k(&mut workspace, &mut slot.cache, &draft_blk, Some(a.slot_idx), true) {
                                 Ok(v) => v,
@@ -1561,8 +1575,9 @@ pub fn spawn_scheduler(
                                 a.presence_penalty,
                                 Some(&a.seen_tokens),
                                 true,
+                                Some(a.slot_idx),
                             ) {
-                                Ok(v) => v,
+                                Ok(v) => { stoch_pre_rolled = true; v },
                                 Err(e) => {
                                     error!("DFlash2 stochastic verify error: {:?}", e);
                                     slot.busy = false;
@@ -1584,7 +1599,9 @@ pub fn spawn_scheduler(
                             a.output_tokens,
                             a.ignore_eos,
                         );
-                        let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep);
+                        if !stoch_pre_rolled || rollback_keep != k + 1 {
+                            let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep);
+                        }
                         let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), rollback_keep, anchor_pos);
 
                         let mut done = false;

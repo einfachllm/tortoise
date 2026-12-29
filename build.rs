@@ -30,13 +30,13 @@ fn main() {
     };
     let compute_arch = gencode_arch.replacen("sm_", "compute_", 1);
     let gencode_flag = format!("arch={},code={}", compute_arch, gencode_arch);
-    let arch_flag = format!("-arch={}", cuda_arch);
 
     // Compile custom Blackwell CUDA kernels (sm_121 on GB10/aarch64, sm_120 on x86_64)
     let status = Command::new(&nvcc)
         .args([
             "-O3",
-            &arch_flag,
+            "-gencode",
+            &gencode_flag,
             "--use_fast_math",
             "-Xcompiler",
             "-fPIC,-O3",
@@ -69,7 +69,8 @@ fn main() {
     let status = Command::new(&nvcc)
         .args([
             "-O3",
-            &arch_flag,
+            "-gencode",
+            &gencode_flag,
             "--use_fast_math",
             "-Xcompiler",
             "-fPIC,-O3",

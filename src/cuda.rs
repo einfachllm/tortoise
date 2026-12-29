@@ -255,6 +255,16 @@ extern "C" {
         x: *const c_void, state_in: *const c_void, state_out: *mut c_void,
         d_n_accept: *const i32, blk_sz: i32, c: i32, kernel_size: i32, dilation: i32,
     );
+    pub fn launch_tortoise_stoch_verify(
+        topk_ids: *const i32, topk_vals: *const f32, draft_ids: *const i32,
+        cfg: *const f32, seed: *const u64, seen_mask: *const u32,
+        k_blk: i32, out: *mut i32,
+    );
+    pub fn launch_tortoise_sample_one(
+        topk_ids: *const i32, topk_vals: *const f32,
+        cfg: *const f32, seed: *const u64, seen_mask: *const u32,
+        out: *mut i32,
+    );
     pub fn launch_causal_conv1d_rollback_bf16(
         x: *const c_void, state_in: *const c_void, state_out: *mut c_void,
         d_n_accept: *const i32, blk_sz: i32, c: i32,
@@ -604,9 +614,44 @@ extern "C" {
     pub fn launch_hc_mix_streams_scaled_bf16(
         mix_pre: *const c_void, normed: *const c_void, col_scale: *const f32, out: *mut c_void, t: i32, h: i32,
     );
+    pub fn launch_hc_mix_streams_scaled_and_inject_bf16(
+        mix_pre: *const c_void, normed: *const c_void, col_scale: *const f32, inj_w: *const c_void,
+        out: *mut c_void, inj_out: *mut c_void, t: i32, h: i32,
+    );
+    pub fn launch_hc_inject_and_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
+        hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void,
+        weight: *const c_void, out_bf16: *mut c_void,
+        dst_fp4: *mut u8, dst_scale_swizzled: *mut u8, t: i32, eps: f32,
+    );
     pub fn launch_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
         x: *const c_void, weight: *const c_void, out_bf16: *mut c_void,
         dst_fp4: *mut u8, dst_scale_swizzled: *mut u8, t: i32, eps: f32,
+    );
+    pub fn launch_qwen4_moe_prefill_nvf4(
+        x_fp4: *const u8, x_sc: *const u8,
+        sorted_tok: *const i32, route_scratch: *const i32,
+        w_gu_all: *const u8, s_gu_all: *const u8,
+        s2_gate: *const f32, s2_up: *const f32,
+        w_down_all: *const u8, s_down_all: *const u8,
+        inter_fp4: *mut u8, inter_sc: *mut u8,
+        tile_scratch: *mut i32, moe_ed_all: *mut c_void,
+        t: i32, e: i32, top_k: i32,
+    );
+    pub fn launch_rmsnorm_gated_sigmoid_to_nvfp4_swizzled(
+        x: *const c_void, z: *const c_void, weight: *const c_void,
+        dst_fp4: *mut u8, dst_scale_swizzled: *mut u8,
+        t: i32, num_heads: i32, eps: f32,
+    );
+    pub fn launch_scale_rows_hc_silu_to_nvfp4_swizzled_k256(
+        src: *const c_void, col_scale: *const f32,
+        dst_fp4: *mut u8, dst_scale_swizzled: *mut u8,
+        t: i32, inv_hc: f32,
+    );
+    pub fn launch_silu_mul_scaled_to_nvfp4_swizzled(
+        gate: *const c_void, up: *const c_void,
+        g_col_scale: *const f32, u_col_scale: *const f32,
+        dst_fp4: *mut u8, dst_scale_swizzled: *mut u8,
+        t: i32, k: i32,
     );
     pub fn launch_gdn_chunked_wy_bf16(
         qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
@@ -658,6 +703,14 @@ extern "C" {
         write_logit: *const c_void, retention_logit: *const c_void,
         read_logit: *const c_void, norm_w: *const c_void,
         out_fp8: *mut u8, out_sc_swz: *mut u8,
+        sc_read_logit: *const c_void, sc_norm_w: *const c_void, sc_out: *mut c_void,
+        t: i32, s: i32, d: i32, max_forget: f32, eps: f32,
+    );
+    pub fn launch_nemo_wide_write_read_rmsnorm_fp8_rowwise(
+        streams: *mut c_void, update: *const c_void, extra_update: *const c_void,
+        write_logit: *const c_void, retention_logit: *const c_void,
+        read_logit: *const c_void, norm_w: *const c_void,
+        out: *mut c_void, out_fp8: *mut u8, out_sc_f32: *mut f32,
         sc_read_logit: *const c_void, sc_norm_w: *const c_void, sc_out: *mut c_void,
         t: i32, s: i32, d: i32, max_forget: f32, eps: f32,
     );
@@ -882,6 +935,26 @@ extern "C" {
         dst_fp8: *mut u8, dst_sc_swz: *mut u8,
         t: i32, h: i32, per_head_w: i32, eps: f32,
     );
+    pub fn launch_nemo_rmsnorm_gated_strided_scaled_to_mxfp8_swizzle(
+        o: *const c_void, z_base: *const c_void,
+        row_scale: *const f32, col_scale: *const f32, row_scale_stride: i32,
+        w: *const c_void, dst_fp8: *mut u8, dst_sc_swz: *mut u8,
+        t: i32, h: i32, z_row_stride: i32, z_col_off: i32, per_head_w: i32, eps: f32,
+    );
+    pub fn launch_nemo_gdp_prefill_wy_fused_conv(
+        qkvz: *const c_void, row_scale: *const f32, col_scale: *const f32, row_scale_stride: i32,
+        conv_q: *mut c_void, conv_k: *mut c_void, conv_v: *mut c_void,
+        w_conv_q: *const c_void, w_conv_k: *const c_void, w_conv_v: *const c_void,
+        g: *const f32, beta: *const f32,
+        state: *mut f32, out: *mut c_void, scratch_base: *mut c_void, rs_copy_buf: *mut f32,
+        t: i32, h: i32,
+    );
+    pub fn launch_nemo_vision_rope2d_bf16(q: *mut c_void, k: *mut c_void, n: i32, h: i32, d: i32, w_p: i32, theta: f32);
+    pub fn launch_nemo_vision_mha_bf16(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, n: i32, h: i32, scale: f32);
+    pub fn launch_nemo_vision_swiglu_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n: i64);
+    pub fn launch_nemo_vision_patch_merge_unfold_bf16(src: *const c_void, dst: *mut c_void, h_p: i32, w_p: i32, c: i32);
+    pub fn launch_nemo_vision_gelu_tanh_bf16(x: *mut c_void, n: i64);
+    pub fn launch_nemo_vision_scatter_emb_bf16(emb: *mut c_void, img_emb: *const c_void, positions: *const i32, img_offset: i32, n_img: i32, d: i32);
     pub fn launch_nemo_clamped_relu2_to_mxfp8_swizzle(
         src_bf16: *const c_void, dst_fp8: *mut u8, dst_sc_swz: *mut u8,
         t: i32, k: i32, clamp_scale: f32,
@@ -1401,7 +1474,7 @@ impl CublasHandle {
                     }))
                     .unwrap_or(cur_max_m)
                 };
-                if m <= max_m {
+                if m <= max_m || (m >= 256 && !out_f32 && nvfp4.data.len_bytes() > 16) {
                     self.linear_nvfp4_nt(m, nvfp4, a, c, out_f32, scratch_bf16)
                 } else {
                     self.linear_fp8_nt(m, fp8, a, c, out_f32, scratch_bf16)
@@ -1808,6 +1881,7 @@ impl CublasHandle {
         // single kernel, BF16 activations (zero FP4 act quant + zero scale_rows_bf16)!
         // Tile in chunks of 64 so MMA-repacked weights (which drop legacy data/scale_fp8)
         // never fall through to dummy buffers even if M > 64 (e.g. TORTOISE_DUAL_NVFP4_MAX_M > 64).
+        if m <= 64 || w.data.len_bytes() <= 16 {
         if let (Some(ref wm), Some(ref sm)) = (&w.wm, &w.sm) {
             let mut off = 0i32;
             let out_elem_bytes = if out_f32 { 4usize } else { 2usize };
@@ -1824,6 +1898,7 @@ impl CublasHandle {
                 off += chunk;
             }
             return Ok(());
+        }
         }
         if m == 1 {
             unsafe {
