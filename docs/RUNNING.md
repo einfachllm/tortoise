@@ -39,6 +39,7 @@ tortoise
 | `tortoise run qwen4 --temperature 0` | Default sampling temperature when a request doesn't set one (0–2, default 0.7, `0` = deterministic; `--top-p` sets default top-p) |
 | `tortoise run /path/to/model` | Use a model folder elsewhere |
 | `tortoise models` / `tortoise doctor` | Check downloaded models or GPU/memory/disk/port |
+| `tortoise update` | Update Tortoise to the latest GitHub release (`--check` only checks, `--force` reinstalls, `--from-source` builds from source; use `sudo tortoise update` if installed in `/usr/local/bin`) |
 | `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (defaults to the saved host and port; `--url http://127.0.0.1:8080` overrides, `tortoise --monitor` is a shortcut, `--demo` previews) |
 | `tortoise run qwen4 --no-tui` | Start with standard logs instead of the live terminal dashboard (`TORTOISE_NO_TUI=1` also disables it) |
 

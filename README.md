@@ -85,6 +85,8 @@ tortoise
 
 and press **Enter** to launch your last model.
 
+To update Tortoise to the latest release, run `tortoise update` (or `tortoise upgrade`).
+
 ### Connect Your App
 
 Add an **OpenAI-compatible** provider in your editor or app (Claude Code, Kilo Code, OpenAI SDK, etc.):
@@ -156,6 +158,7 @@ curl http://localhost:8089/v1/decisions \
 | `tortoise models` | List supported models, sizes, and local download status |
 | `tortoise pull qwen4` | Download a model and its DFlash2 drafter without starting the server |
 | `tortoise doctor` | Check GPU, memory, disk space, Hugging Face CLI, and port |
+| `tortoise update` | Update Tortoise to the latest GitHub release (SHA-256 verified, in place): `--check` only checks, `--force` reinstalls, `--from-source` builds from source |
 | `tortoise monitor` | Attach the live **Rosa** terminal dashboard to a running server (`--url`; defaults to the saved host and port, or use `tortoise --monitor`; `--demo` previews) |
 | `tortoise config muse` | Show a model's settings and where each comes from; `--temperature 1.0` etc. saves one, `--reset` restores the defaults |
 | `tortoise config` | View or update global settings (`--models-dir`, `--host`, `--port`, `--reset`) |

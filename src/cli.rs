@@ -47,6 +47,9 @@ pub enum CliCommand {
     /// List supported models and their local download status
     #[command(visible_alias = "ls")]
     Models(ModelsArgs),
+    /// Update Tortoise to the latest release from GitHub
+    #[command(alias = "upgrade")]
+    Update(UpdateArgs),
     /// Check GPU, memory, disk space, Hugging Face CLI, and port availability
     Doctor,
     /// Open the live Rosa terminal dashboard attached to a running Tortoise server
@@ -199,6 +202,19 @@ pub struct PullArgs {
     /// Skip downloading the DFlash2 fast-mode drafter
     #[arg(long)]
     pub no_draft: bool,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct UpdateArgs {
+    /// Only check whether a newer release is available without installing it
+    #[arg(long)]
+    pub check: bool,
+    /// Reinstall the latest release even if it matches the current version
+    #[arg(long)]
+    pub force: bool,
+    /// Build and install from source (latest main) instead of a prebuilt release binary
+    #[arg(long)]
+    pub from_source: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -2112,6 +2128,244 @@ fn apply_global_config_args(cfg: &mut UserConfig, args: &ConfigArgs) -> bool {
     changed
 }
 
+const GITHUB_REPO: &str = "einfachllm/tortoise";
+
+/// Parses `v0.1.39` / `0.1.39` (ignoring any `-pre` suffix) into comparable numeric parts.
+fn parse_version(tag: &str) -> Option<Vec<u64>> {
+    let core = tag.trim().trim_start_matches('v').split('-').next()?;
+    let parts: Vec<u64> = core.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+fn latest_release_tag() -> Result<String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "-H",
+            "User-Agent: tortoise-cli",
+            "-H",
+            "Accept: application/vnd.github+json",
+            &url,
+        ])
+        .output()
+        .context("failed to run curl (is curl installed?)")?;
+    if !out.status.success() {
+        bail!(
+            "could not check the latest GitHub release (curl exit {}). Check your network connection.",
+            out.status.code().unwrap_or(-1)
+        );
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("GitHub release response was not valid JSON")?;
+    json.get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .context("GitHub release response is missing tag_name")
+}
+
+/// Finds the SHA-256 hex digest for `asset` in a `sha256sum` format manifest.
+fn checksum_for_asset<'a>(sums: &'a str, asset: &str) -> Option<&'a str> {
+    for line in sums.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(digest), Some(name)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if name.trim_start_matches('*') == asset
+            && digest.len() == 64
+            && digest.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(digest);
+        }
+    }
+    None
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn current_exe_path() -> Result<PathBuf> {
+    let raw = std::env::current_exe().context("could not determine current binary path")?;
+    let text = raw.to_string_lossy();
+    let cleaned = text.strip_suffix(" (deleted)").unwrap_or(&text);
+    Ok(PathBuf::from(cleaned))
+}
+
+pub fn run_update_cmd(args: UpdateArgs) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let st = Style::detect();
+    let current_version = env!("CARGO_PKG_VERSION");
+
+    if args.from_source && !args.check {
+        let target = current_exe_path()?;
+        let install_dir = target.parent().context("binary path has no parent directory")?;
+        let tmp = std::env::temp_dir().join(format!("tortoise-install-{}", std::process::id()));
+        fs::create_dir_all(&tmp)?;
+        let _guard = TempDirGuard(tmp.clone());
+        let script = tmp.join("install.sh");
+        println!("Fetching install.sh to build from source...");
+        let status = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "15",
+                &format!("https://raw.githubusercontent.com/{GITHUB_REPO}/main/install.sh"),
+                "-o",
+            ])
+            .arg(&script)
+            .status()
+            .context("failed to run curl")?;
+        if !status.success() {
+            bail!("failed to download install.sh");
+        }
+        let status = Command::new("bash")
+            .arg(&script)
+            .arg("--from-source")
+            .env("TORTOISE_NO_PROMPT", "1")
+            .env("TORTOISE_INSTALL_DIR", install_dir)
+            .status()
+            .context("failed to run bash")?;
+        if !status.success() {
+            bail!("source build failed");
+        }
+        println!("{} Updated Tortoise from source at {}", st.green("✓"), display_path(&target));
+        return Ok(());
+    }
+
+    let tag = latest_release_tag()?;
+    let latest_ver = parse_version(&tag).with_context(|| format!("unrecognized release tag '{tag}'"))?;
+    let current_ver = parse_version(current_version).unwrap_or_default();
+    let update_available = latest_ver > current_ver;
+
+    if args.check {
+        if update_available {
+            println!(
+                "{} Update available: v{current_version} → {tag}. Run `tortoise update` to install it.",
+                st.yellow("!")
+            );
+        } else {
+            println!("{} Tortoise is up to date (v{current_version}, latest {tag}).", st.green("✓"));
+        }
+        return Ok(());
+    }
+
+    if !update_available && !args.force {
+        println!(
+            "{} Tortoise is already up to date (v{current_version}, latest {tag}). Use `--force` to reinstall.",
+            st.green("✓")
+        );
+        return Ok(());
+    }
+
+    if std::env::consts::OS != "linux" {
+        bail!("self-update only supports Linux (and WSL2); reinstall manually on this platform");
+    }
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "aarch64",
+        "x86_64" => "x86_64",
+        other => bail!("unsupported architecture '{other}' for prebuilt binaries"),
+    };
+
+    let target = current_exe_path()?;
+    let target_dir = target.parent().context("binary path has no parent directory")?;
+    let asset = format!("tortoise-linux-{arch}.tar.gz");
+    let release_base = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}");
+
+    let tmp = std::env::temp_dir().join(format!("tortoise-update-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+    let _guard = TempDirGuard(tmp.clone());
+
+    println!("Downloading {tag} ({asset})...");
+    for (name, url) in [
+        (asset.as_str(), format!("{release_base}/{asset}")),
+        ("SHA256SUMS.txt", format!("{release_base}/SHA256SUMS.txt")),
+    ] {
+        let status = Command::new("curl")
+            .args(["-fsSL", "--connect-timeout", "15", &url, "-o"])
+            .arg(tmp.join(name))
+            .status()
+            .context("failed to run curl")?;
+        if !status.success() {
+            bail!("failed to download {url}");
+        }
+    }
+
+    let sums = fs::read_to_string(tmp.join("SHA256SUMS.txt"))?;
+    let expected = checksum_for_asset(&sums, &asset)
+        .context("SHA256SUMS.txt has no valid checksum for this platform's tarball")?
+        .to_ascii_lowercase();
+    let sha_out = Command::new("sha256sum")
+        .arg(tmp.join(&asset))
+        .output()
+        .context("failed to run sha256sum")?;
+    if !sha_out.status.success() {
+        bail!("sha256sum failed on downloaded tarball");
+    }
+    let actual = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if actual != expected {
+        bail!("checksum verification failed for {asset}; refusing to install unverified binary");
+    }
+
+    let untar = Command::new("tar")
+        .arg("-xzf")
+        .arg(tmp.join(&asset))
+        .arg("-C")
+        .arg(&tmp)
+        .status()
+        .context("failed to run tar")?;
+    if !untar.success() {
+        bail!("failed to extract {asset}");
+    }
+    let extracted = tmp.join("tortoise");
+    if !extracted.is_file() {
+        bail!("release archive did not contain a `tortoise` binary");
+    }
+    let runs = Command::new(&extracted).arg("--version").output();
+    if !runs.as_ref().map(|o| o.status.success()).unwrap_or(false) {
+        bail!("downloaded binary failed to run on this machine");
+    }
+
+    // Stage inside the target directory so rename(2) replaces the binary atomically on one filesystem.
+    let staging = target_dir.join(format!(".tortoise-update-{}", std::process::id()));
+    let install_result = (|| -> Result<()> {
+        fs::copy(&extracted, &staging).with_context(|| {
+            format!(
+                "cannot write to {} (if Tortoise is in a system directory such as /usr/local/bin, re-run with sudo)",
+                display_path(target_dir)
+            )
+        })?;
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
+        fs::rename(&staging, &target)?;
+        Ok(())
+    })();
+    if install_result.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    install_result?;
+
+    println!(
+        "{} Updated Tortoise to {} (at {}).",
+        st.green("✓"),
+        st.bold(&tag),
+        display_path(&target)
+    );
+    println!("Restart any running Tortoise server to use the new binary.");
+    Ok(())
+}
+
 pub fn run_pull_cmd(args: PullArgs) -> Result<()> {
     let spec = lookup_model(&args.model).ok_or_else(|| {
         anyhow::anyhow!(
@@ -3236,5 +3490,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_version_parsing_and_comparison() {
+        assert_eq!(parse_version("v0.1.39"), Some(vec![0, 1, 39]));
+        assert_eq!(parse_version("0.1.39"), Some(vec![0, 1, 39]));
+        assert_eq!(parse_version("v0.1.40-rc.1"), Some(vec![0, 1, 40]));
+        assert_eq!(parse_version("not-a-version"), None);
+        assert!(parse_version("v0.1.40").unwrap() > parse_version("0.1.9").unwrap());
+        assert!(parse_version("v0.2.0").unwrap() > parse_version("v0.1.99").unwrap());
+        assert!(parse_version("v0.1.39").unwrap() <= parse_version("v0.1.39").unwrap());
+    }
 
+    #[test]
+    fn update_checksum_lookup_matches_exact_asset() {
+        let d1 = "a".repeat(64);
+        let d2 = "b".repeat(64);
+        let manifest = format!(
+            "{d1}  tortoise-linux-x86_64.tar.gz\n{d2} *tortoise-linux-aarch64.tar.gz\n"
+        );
+        assert_eq!(checksum_for_asset(&manifest, "tortoise-linux-aarch64.tar.gz"), Some(d2.as_str()));
+        assert_eq!(checksum_for_asset(&manifest, "tortoise-linux-x86_64.tar.gz"), Some(d1.as_str()));
+        assert_eq!(checksum_for_asset(&manifest, "tortoise"), None);
+        assert!(checksum_for_asset("abc123  tortoise-linux-x86_64.tar.gz", "tortoise-linux-x86_64.tar.gz").is_none());
+    }
+
+    #[test]
+    fn cli_parses_update_command_and_flags() {
+        let c = Cli::try_parse_from(["tortoise", "update"]).unwrap();
+        match c.command {
+            Some(CliCommand::Update(a)) => {
+                assert!(!a.check && !a.force && !a.from_source);
+            }
+            other => panic!("expected update command, got {other:?}"),
+        }
+        let c = Cli::try_parse_from(["tortoise", "upgrade", "--check"]).unwrap();
+        match c.command {
+            Some(CliCommand::Update(a)) => assert!(a.check),
+            other => panic!("expected upgrade alias, got {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["tortoise", "update", "--force"]).unwrap().command,
+            Some(CliCommand::Update(UpdateArgs { force: true, .. }))
+        ));
+    }
 }

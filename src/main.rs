@@ -242,6 +242,7 @@ async fn main() -> Result<()> {
         }
         Some(cli::CliCommand::Config(a)) => cli::run_config_cmd(a),
         Some(cli::CliCommand::Pull(a)) => cli::run_pull_cmd(a),
+        Some(cli::CliCommand::Update(a)) => cli::run_update_cmd(a),
         Some(cli::CliCommand::Serve(args)) => run_server(args, false).await,
         Some(cli::CliCommand::Shortcut(argv)) => {
             let (run_args, config) = cli::parse_shortcut(&argv)?;
