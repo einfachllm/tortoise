@@ -82,18 +82,102 @@ fn resolve_cache_prompt(req: &ChatCompletionRequest, headers: &HeaderMap) -> boo
     true
 }
 
+fn build_mrope_positions(
+    ids: &[i32],
+    images: &[crate::arch::qwen4_vision::Qwen4ImageInput],
+) -> (Vec<[i32; 3]>, i32) {
+    let mut mrope = Vec::with_capacity(ids.len());
+    let mut pos: i32 = 0;
+    let mut img_idx: usize = 0;
+    let mut i = 0usize;
+    while i < ids.len() {
+        if ids[i] == crate::tokenizer::IMAGE_PAD_ID && img_idx < images.len() {
+            let img = &images[img_idx];
+            let mh = img.merged_h() as i32;
+            let mw = img.merged_w() as i32;
+            let expected = (mh * mw) as usize;
+            for r in 0..mh {
+                for c in 0..mw {
+                    mrope.push([pos, pos + r, pos + c]);
+                }
+            }
+            pos += mh.max(mw).max(1);
+            img_idx += 1;
+            i += expected;
+        } else {
+            mrope.push([pos, pos, pos]);
+            pos += 1;
+            i += 1;
+        }
+    }
+    let rope_delta = pos - (ids.len() as i32);
+    (mrope, rope_delta)
+}
+
+fn encode_multimodal_user_content(
+    state: &AppState,
+    content: &Value,
+    ids: &mut Vec<i32>,
+    images: &mut Vec<crate::arch::qwen4_vision::Qwen4ImageInput>,
+) -> Result<(), (StatusCode, Value)> {
+    let tok = &state.tokenizer;
+    match content {
+        Value::String(s) => {
+            ids.extend(tok.encode_segment(s, false));
+            Ok(())
+        }
+        Value::Array(parts) => {
+            for part in parts {
+                let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ptype == "image_url" || ptype == "image" || part.get("image_url").is_some() {
+                    let Some(ref vcfg) = state.vision_config else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": {"message": "This model does not have a vision encoder loaded", "type": "invalid_request_error"}}),
+                        ));
+                    };
+                    let url = part
+                        .get("image_url")
+                        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str())))
+                        .or_else(|| part.get("url").and_then(|u| u.as_str()))
+                        .ok_or_else(|| (
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": {"message": "Missing image_url.url in multimodal message", "type": "invalid_request_error"}}),
+                        ))?;
+                    let img = crate::arch::qwen4_vision::preprocess_qwen4_image_url(url, vcfg).map_err(|e| (
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": {"message": format!("Failed to process image_url: {}", e), "type": "invalid_request_error"}}),
+                    ))?;
+                    let n_toks = img.num_merged_tokens();
+                    ids.push(crate::tokenizer::VISION_START_ID);
+                    ids.resize(ids.len() + n_toks, crate::tokenizer::IMAGE_PAD_ID);
+                    ids.push(crate::tokenizer::VISION_END_ID);
+                    images.push(img);
+                } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    ids.extend(tok.encode_segment(t, false));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn prepare_chat_tokens(
     state: &AppState,
     req: &ChatCompletionRequest,
-) -> (Vec<i32>, usize, bool) {
+) -> Result<(Vec<i32>, usize, bool, Vec<crate::arch::qwen4_vision::Qwen4ImageInput>, Option<Vec<[i32; 3]>>, i32), (StatusCode, Value)> {
     if state.is_flash_next {
-        return prepare_chat_tokens_flash_next(state, req);
+        let (ids, sp, th) = prepare_chat_tokens_flash_next(state, req);
+        return Ok((ids, sp, th, Vec::new(), None, 0));
     }
     let tok = &state.tokenizer;
     let effort = resolve_effort(req);
     let thinking_open = effort != "off";
 
     let mut ids: Vec<i32> = Vec::new();
+    let mut images: Vec<crate::arch::qwen4_vision::Qwen4ImageInput> = Vec::new();
     ids.extend(tok.encode_segment("<|im_start|>system\n", true));
     ids.extend(tok.encode_segment(format_reasoning_instruction(effort, false), false));
     if let Some(ref tools) = req.tools {
@@ -174,7 +258,9 @@ fn prepare_chat_tokens(
             _ => {
                 seen_non_system = true;
                 ids.extend(tok.encode_segment("<|im_start|>user\n", true));
-                ids.extend(tok.encode_segment(&text, false));
+                if let Some(content) = msg.get("content") {
+                    encode_multimodal_user_content(state, content, &mut ids, &mut images)?;
+                }
                 ids.extend(tok.encode_segment("<|im_end|>\n", true));
             }
         }
@@ -185,7 +271,14 @@ fn prepare_chat_tokens(
         ids.extend(tok.encode_segment("</think>", true));
     }
 
-    (ids, system_prefix_len, thinking_open)
+    let (mrope_pos, rope_delta) = if !images.is_empty() {
+        let (mp, rd) = build_mrope_positions(&ids, &images);
+        (Some(mp), rd)
+    } else {
+        (None, 0)
+    };
+
+    Ok((ids, system_prefix_len, thinking_open, images, mrope_pos, rope_delta))
 }
 
 /// Exact `chat_template.jinja` renderer for `Qwen3.8-Flash-Next` (`qwen4_exp`).
@@ -344,7 +437,10 @@ pub async fn create_chat_completion(
 ) -> Response {
     let cache_prompt = resolve_cache_prompt(&req, &headers);
     if req.stream {
-        let (delta_tokens, system_prefix_len, thinking_open) = prepare_chat_tokens(&state, &req);
+        let (delta_tokens, system_prefix_len, thinking_open, images, mrope_pos, rope_delta) = match prepare_chat_tokens(&state, &req) {
+            Ok(v) => v,
+            Err((s, b)) => return (s, Json(b)).into_response(),
+        };
         let prompt_tokens = delta_tokens.len();
         if let Err((s, b)) = crate::responses_api::check_prompt_context(
             prompt_tokens,
@@ -378,6 +474,9 @@ pub async fn create_chat_completion(
             ignore_eos,
             cache_prompt,
             cache_salt: None,
+            images,
+            mrope_pos,
+            rope_delta,
             prompt_logprobs_tx: None,
             token_tx: tok_tx,
             finalize_tx: None,
@@ -413,7 +512,7 @@ async fn run_chat_non_streaming(
     req: ChatCompletionRequest,
     cache_prompt: bool,
 ) -> Result<Value, (StatusCode, Value)> {
-    let (delta_tokens, system_prefix_len, thinking_open) = prepare_chat_tokens(&state, &req);
+    let (delta_tokens, system_prefix_len, thinking_open, images, mrope_pos, rope_delta) = prepare_chat_tokens(&state, &req)?;
     let prompt_tokens = delta_tokens.len();
     crate::responses_api::check_prompt_context(prompt_tokens, state.scheduler.max_context, false)?;
     let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or_else(crate::gen_defaults::max_tokens);
@@ -442,6 +541,9 @@ async fn run_chat_non_streaming(
             ignore_eos,
             cache_prompt,
             cache_salt: None,
+            images,
+            mrope_pos,
+            rope_delta,
             prompt_logprobs_tx: None,
             token_tx: tok_tx,
             finalize_tx: None,
@@ -911,6 +1013,9 @@ pub async fn create_completion(
             ignore_eos: true,
             cache_prompt: false,
             cache_salt: None,
+            images: Vec::new(),
+            mrope_pos: None,
+            rope_delta: 0,
             prompt_logprobs_tx: Some(lp_tx),
             token_tx: tok_tx,
             finalize_tx: None,
@@ -996,6 +1101,9 @@ pub async fn create_completion(
             ignore_eos,
             cache_prompt,
             cache_salt,
+            images: Vec::new(),
+            mrope_pos: None,
+            rope_delta: 0,
             prompt_logprobs_tx: None,
             token_tx: tok_tx,
             finalize_tx: None,
@@ -1131,6 +1239,9 @@ pub async fn create_completion(
         ignore_eos,
         cache_prompt,
         cache_salt,
+        images: Vec::new(),
+        mrope_pos: None,
+        rope_delta: 0,
         prompt_logprobs_tx: None,
         token_tx: tok_tx,
         finalize_tx: None,

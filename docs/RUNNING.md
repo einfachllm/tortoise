@@ -138,7 +138,12 @@ You normally never need these; every model ships with tuned defaults. On NemoCho
 | `NEMO_NO_VISION` | unset | `1` skips loading NemoChonk's 30-layer Pixtral vision encoder (~1.65 GiB VRAM); by default multimodal `image_url` (`data:image/...;base64,...` and `file://`) inputs are enabled on `/v1/chat/completions` |
 | `NEMO_MOE_MXF4` | `1` | Native Blackwell `kind::mxf4` W4A4 routed MoE prefill for `T > 1024` (`0` falls back to `mxf8f4`) |
 | `TORTOISE_QWEN4_MOE_NVF4` | `1` | Native Blackwell `kind::mxf4nvf4` persistent grouped MoE prefill on `Qwen4-35B-A3B` (`T >= 512`; `0` falls back to cuBLASLt) |
-| `TORTOISE_HC_L2_CHUNK` | `512` | L2-resident token chunk size for fused Hyper-Connections prefill on `Qwen4-35B-A3B` |
+| `TORTOISE_MOE_SMALL_T_NVF4_MIN` | `16` | Minimum token count (`2`–`64`) to use transposed `m16n8k64` NVFP4 small-T grouped MoE on `Qwen4-35B-A3B` (`C4/C8` decode & short prefill) |
+| `TORTOISE_HC_FP8_CHUNK` | `256` | L2-resident token chunk size for fused FP8 Tensor-Core Hyper-Connections (`t >= 16`) on `Qwen4-35B-A3B` (`dual`/`fp8`) |
+| `TORTOISE_NO_VISION` | unset | `1` skips loading the native 27-layer `Qwen4-35B-A3B` vision encoder (`qwen4_moe_vision` + 3D M-RoPE); enabled by default for OpenAI `image_url` inputs |
+| `NEMO_USE_DFLASH` | unset | `1` (or `--draft-dir`) uses an external DFlash2 drafter on `NemoChonk-Nano-95B` instead of the default built-in MTP-2/3 drafter |
+| `NEMO_MIN_TOPK` / `NEMO_TOPK_RATIO` / `NEMO_TOPK_MASS` | `10` / `0.0` / `1.0` | Opt-in adaptive expert pruning on `NemoChonk-Nano-95B` (default `10` = 100% lossless; e.g. `NEMO_MIN_TOPK=6` trades small fidelity for speed) |
+| `NEMO_SPARSE_W1` / `NEMO_W1_THR` | unset / `-1.85` | Opt-in 1-bit sign `W1` zero-neuron screener on `NemoChonk-Nano-95B` (`T <= 8`, ~5.4 GiB extra VRAM) |
 | `NEMO_MTP_DRAFT_VOCAB_FIRST` / `NEMO_MTP_DRAFT_VOCAB_LATER` | `32768` | Draft-head shortlist rows for step 0 / later steps; context rare IDs are exact-rescored on top; full 262K target verify keeps output lossless |
 | `NEMO_MTP_CONF_TAU` | `0.5` | B=1 draft confidence early-stop threshold; `0` disables early stop |
 | `NEMO_MTP_CONF_MAXK` | `7` | B=1 maximum draft depth under confidence gating; `0` falls back to the base adaptive policy |

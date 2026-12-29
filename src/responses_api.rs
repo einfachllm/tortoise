@@ -140,6 +140,7 @@ pub struct AppState {
     pub tokenizer: Arc<Qwen4Tokenizer>,
     pub model_name: String,
     pub is_flash_next: bool,
+    pub vision_config: Option<crate::config::VisionConfig>,
     pub telemetry: Arc<crate::telemetry::Telemetry>,
 }
 
@@ -708,6 +709,9 @@ async fn create_response(State(state): State<Arc<AppState>>, Json(req): Json<Cre
             ignore_eos: false,
             cache_prompt: true,
             cache_salt: None,
+            images: Vec::new(),
+            mrope_pos: None,
+            rope_delta: 0,
             prompt_logprobs_tx: None,
             token_tx: tok_tx,
             finalize_tx: Some(fin_tx),
@@ -771,6 +775,9 @@ async fn run_non_streaming(state: Arc<AppState>, req: CreateResponseRequest) -> 
         ignore_eos: false,
         cache_prompt: true,
         cache_salt: None,
+        images: Vec::new(),
+        mrope_pos: None,
+        rope_delta: 0,
         prompt_logprobs_tx: None,
         token_tx: tok_tx,
         finalize_tx: Some(fin_tx),

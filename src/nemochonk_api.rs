@@ -23,6 +23,7 @@ use crate::arch::nemochonk::{
     NemoCacheSnapshot, NemoChonkModel, NemoSessionCache, NemoWorkspace, NEMO_MAX_SLOTS,
     NEMO_MAX_VERIFY_T, NEMO_MTP_RARE_MAX,
 };
+use crate::dflash2::{DFlash2Cache, DFlash2Model, DFlash2Snapshot, DFlash2Workspace};
 use crate::cuda::{self, CublasHandle, DeviceBuf};
 use crate::suffix::SuffixAutomaton;
 use crate::telemetry::{ActiveBanner, SlotSnapshot, Telemetry};
@@ -200,6 +201,7 @@ struct RunningReq {
 struct BatchSlot {
     id: usize,
     cache: NemoSessionCache,
+    df_cache: Option<DFlash2Cache>,
     last_hidden: DeviceBuf,
     req: Option<RunningReq>,
 }
@@ -207,6 +209,7 @@ struct BatchSlot {
 struct PrefixEntry {
     tokens: Vec<i32>,
     snap: NemoCacheSnapshot,
+    df_snap: Option<DFlash2Snapshot>,
     last_hidden: Option<Vec<u8>>,
     first_tok: Option<i32>,
     last_used: u64,
@@ -380,6 +383,7 @@ fn insert_system_prefix(
     turn_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snap: NemoCacheSnapshot,
+    df_snap: Option<DFlash2Snapshot>,
     last_hidden: Option<Vec<u8>>,
     tick: u64,
     max_bytes: usize,
@@ -389,11 +393,15 @@ fn insert_system_prefix(
         if e.last_hidden.is_none() && last_hidden.is_some() {
             e.last_hidden = last_hidden;
         }
+        if e.df_snap.is_none() && df_snap.is_some() {
+            e.df_snap = df_snap;
+        }
         return;
     }
     sys_cache.push(PrefixEntry {
         tokens,
         snap,
+        df_snap,
         last_hidden,
         first_tok: None,
         last_used: tick,
@@ -429,6 +437,7 @@ fn insert_turn_prefix(
     turn_cache: &mut Vec<PrefixEntry>,
     tokens: Vec<i32>,
     snap: NemoCacheSnapshot,
+    df_snap: Option<DFlash2Snapshot>,
     last_hidden: Option<Vec<u8>>,
     first_tok: Option<i32>,
     tick: u64,
@@ -439,6 +448,9 @@ fn insert_turn_prefix(
         if e.last_hidden.is_none() && last_hidden.is_some() {
             e.last_hidden = last_hidden;
             e.first_tok = first_tok;
+        }
+        if e.df_snap.is_none() && df_snap.is_some() {
+            e.df_snap = df_snap;
         }
         return;
     }
@@ -458,6 +470,7 @@ fn insert_turn_prefix(
     let entry = PrefixEntry {
         tokens,
         snap,
+        df_snap,
         last_hidden,
         first_tok,
         last_used: tick,
@@ -689,16 +702,19 @@ pub fn spawn_nemo_scheduler(
     ws: NemoWorkspace,
     num_slots: usize,
     mtp_k: usize,
+    dflash: Option<DFlash2Model>,
     telemetry: Arc<Telemetry>,
 ) -> Result<std::sync::mpsc::Sender<NemoJob>> {
     let num_slots = num_slots.clamp(1, NEMO_MAX_SLOTS);
     let max_ctx = slot0_cache.max_ctx;
     let kv_fp8 = slot0_cache.kv_fp8;
     let dim_bytes = model.config().dim * 2;
+    let df_cfg = dflash.as_ref().map(|d| d.config.clone());
     let mut slots = Vec::with_capacity(num_slots);
     slots.push(BatchSlot {
         id: 0,
         cache: slot0_cache,
+        df_cache: df_cfg.as_ref().map(DFlash2Cache::new).transpose()?,
         last_hidden: DeviceBuf::alloc(dim_bytes)?,
         req: None,
     });
@@ -711,6 +727,7 @@ pub fn spawn_nemo_scheduler(
         slots.push(BatchSlot {
             id,
             cache: NemoSessionCache::alloc(model.config(), s_ctx, kv_fp8)?,
+            df_cache: df_cfg.as_ref().map(DFlash2Cache::new).transpose()?,
             last_hidden: DeviceBuf::alloc(dim_bytes)?,
             req: None,
         });
@@ -733,7 +750,7 @@ pub fn spawn_nemo_scheduler(
                 tracing::error!("nemo-scheduler cuda::init_device failed: {}", e);
                 return;
             }
-            run_scheduler_loop(model, cublas, ws, slots, rx, mtp_k, telemetry);
+            run_scheduler_loop(model, cublas, ws, slots, rx, mtp_k, dflash, telemetry);
         })?;
 
     Ok(tx)
@@ -828,11 +845,13 @@ fn finish_slot_req(
                 if let Ok(snap) = slot.cache.snapshot() {
                     *tick += 1;
                     let n_tok = r.fed_tokens.len();
+                    let df_snap = slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok());
                     insert_turn_prefix(
                         sys_prefix_cache,
                         turn_prefix_cache,
                         r.fed_tokens,
                         snap,
+                        df_snap,
                         Some(lh_host),
                         None,
                         *tick,
@@ -886,8 +905,12 @@ fn run_scheduler_loop(
     mut slots: Vec<BatchSlot>,
     rx: std::sync::mpsc::Receiver<NemoJob>,
     mtp_k: usize,
+    dflash: Option<DFlash2Model>,
     telemetry: Arc<Telemetry>,
 ) {
+    let mut df_ws = dflash
+        .as_ref()
+        .and_then(|df| DFlash2Workspace::new(&df.config, ws.max_t, df.hot_vocab).ok());
     let mut queue: VecDeque<NemoJob> = VecDeque::new();
     let mut sys_prefix_cache: Vec<PrefixEntry> = Vec::new();
     let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
@@ -914,12 +937,17 @@ fn run_scheduler_loop(
         tracing::info!("NemoChonk prefix caching disabled");
     }
     let d_bytes = model.config().dim * 2;
-    let use_mtp_cfg = model.weights.mtp.is_some() && mtp_k > 0;
+    let use_dflash_cfg = dflash.is_some() && df_ws.is_some() && ws.dflash_taps.is_some();
+    let use_mtp_cfg = !use_dflash_cfg && model.weights.mtp.is_some() && mtp_k > 0;
     let use_suffix = std::env::var("NEMO_NO_SUFFIX").map(|v| v != "1").unwrap_or(true);
     let env_mtp_k = mtp_k.clamp(1, 7);
     tracing::info!(
         "NemoChonk speculative decoding: {}{}",
-        nemo_mtp_label(if use_mtp_cfg { mtp_k } else { 0 }),
+        if let Some(ref df) = dflash {
+            format!("DFlash2 (block {}, {} layers)", df.config.block_size, df.config.num_hidden_layers)
+        } else {
+            nemo_mtp_label(if use_mtp_cfg { mtp_k } else { 0 })
+        },
         if use_suffix { " + CPU Suffix Automaton" } else { "" }
     );
 
@@ -1077,6 +1105,11 @@ fn run_scheduler_loop(
                     let entry = &mut turn_prefix_cache[idx];
                     entry.last_used = tick;
                     if slot.cache.restore(&entry.snap).is_ok() {
+                        if let (Some(ref mut dc), Some(ref ds)) = (&mut slot.df_cache, &entry.df_snap) {
+                            let _ = dc.restore(ds);
+                        } else if let Some(ref mut dc) = slot.df_cache {
+                            dc.reset();
+                        }
                         cached_tokens = entry.tokens.len();
                         if cached_tokens == total {
                             if let (Some(lh), Some(ft)) = (&entry.last_hidden, entry.first_tok) {
@@ -1109,6 +1142,11 @@ fn run_scheduler_loop(
                 let entry = &mut sys_prefix_cache[idx];
                 entry.last_used = tick;
                 if slot.cache.restore(&entry.snap).is_ok() {
+                    if let (Some(ref mut dc), Some(ref ds)) = (&mut slot.df_cache, &entry.df_snap) {
+                        let _ = dc.restore(ds);
+                    } else if let Some(ref mut dc) = slot.df_cache {
+                        dc.reset();
+                    }
                     cached_tokens = entry.tokens.len();
                     if cached_tokens < total && slot.cache.mtp_seq_len + 1 == slot.cache.seq_len {
                         if let Some(lh) = &entry.last_hidden {
@@ -1129,6 +1167,9 @@ fn run_scheduler_loop(
                 if let Err(e) = slot.cache.reset() {
                     let _ = job.tx.send(NemoEvent::Error(e.to_string()));
                     continue;
+                }
+                if let Some(ref mut dc) = slot.df_cache {
+                    dc.reset();
                 }
             }
 
@@ -1451,6 +1492,20 @@ fn run_scheduler_loop(
                                 &r.prompt_ids[item.off + 1..mtp_end + 1],
                             );
                         }
+                        if let (Some(ref df), Some(ref dws), Some(ref mut dc), Some(ref taps)) =
+                            (&dflash, &df_ws, &mut slot.df_cache, &ws.dflash_taps)
+                        {
+                            let df_keep_start = item.total.saturating_sub(df.config.sliding_window);
+                            if item.end > df_keep_start {
+                                let keep_from = item.off.max(df_keep_start);
+                                let n_ing = item.end - keep_from;
+                                let row_off = item.tok_off + (keep_from - item.off);
+                                let taps_ptr = unsafe {
+                                    (taps.as_ptr() as *const u8).add(row_off * 5 * d_bytes) as *const std::ffi::c_void
+                                };
+                                let _ = df.ingest_context_ptr(&cublas, &ws.dequant_scratch, dws, dc, taps_ptr, n_ing, keep_from);
+                            }
+                        }
                         if item.save_sys_now {
                             let _ = model.extract_chunk_last_hidden_at(
                                 &ws,
@@ -1470,11 +1525,13 @@ fn run_scheduler_loop(
                                         let r = slot.req.as_ref().unwrap();
                                         tick += 1;
                                         let tokens = r.prompt_ids[..item.end].to_vec();
+                                        let df_snap = slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok());
                                         insert_system_prefix(
                                             &mut sys_prefix_cache,
                                             &mut turn_prefix_cache,
                                             tokens,
                                             snap,
+                                            df_snap,
                                             Some(lh_host),
                                             tick,
                                             max_turn_prefix_bytes,
@@ -1536,11 +1593,13 @@ fn run_scheduler_loop(
                                     if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
                                         if let Ok(snap) = slot.cache.snapshot() {
                                             tick += 1;
+                                            let df_snap = slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok());
                                             insert_turn_prefix(
                                                 &sys_prefix_cache,
                                                 &mut turn_prefix_cache,
                                                 r.prompt_ids.clone(),
                                                 snap,
+                                                df_snap,
                                                 Some(lh_host),
                                                 Some(greedy_tok),
                                                 tick,
@@ -1701,6 +1760,20 @@ fn run_scheduler_loop(
                     &r.prompt_ids[off + 1..mtp_end + 1],
                 );
             }
+            if let (Some(ref df), Some(ref dws), Some(ref mut dc), Some(ref taps)) =
+                (&dflash, &df_ws, &mut slot.df_cache, &ws.dflash_taps)
+            {
+                let df_keep_start = total.saturating_sub(df.config.sliding_window);
+                if end > df_keep_start {
+                    let keep_from = off.max(df_keep_start);
+                    let n_ing = end - keep_from;
+                    let row_off = keep_from - off;
+                    let taps_ptr = unsafe {
+                        (taps.as_ptr() as *const u8).add(row_off * 5 * d_bytes) as *const std::ffi::c_void
+                    };
+                    let _ = df.ingest_context_ptr(&cublas, &ws.dequant_scratch, dws, dc, taps_ptr, n_ing, keep_from);
+                }
+            }
             if save_sys_now {
                 let _ = model.extract_chunk_last_hidden(&ws, end - off, &slot.last_hidden);
                 if prepare_prefix_budget(
@@ -1716,11 +1789,13 @@ fn run_scheduler_loop(
                             let r = slot.req.as_ref().unwrap();
                             tick += 1;
                             let tokens = r.prompt_ids[..end].to_vec();
+                            let df_snap = slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok());
                             insert_system_prefix(
                                 &mut sys_prefix_cache,
                                 &mut turn_prefix_cache,
                                 tokens,
                                 snap,
+                                df_snap,
                                 Some(lh_host),
                                 tick,
                                 max_turn_prefix_bytes,
@@ -1788,11 +1863,13 @@ fn run_scheduler_loop(
                                 if slot.last_hidden.copy_to_host(&mut lh_host).is_ok() {
                                     if let Ok(snap) = slot.cache.snapshot() {
                                         tick += 1;
+                                        let df_snap = slot.df_cache.as_ref().and_then(|dc| dc.snapshot().ok());
                                         insert_turn_prefix(
                                             &sys_prefix_cache,
                                             &mut turn_prefix_cache,
                                             r.prompt_ids.clone(),
                                             snap,
+                                            df_snap,
                                             Some(lh_host),
                                             // Exact-hit replay is greedy-only, so cache the argmax token.
                                             Some(greedy_tok),
@@ -2126,8 +2203,90 @@ fn run_scheduler_loop(
             None
         };
 
+        let df_max_blk = dflash.as_ref().map(|df| {
+            static NEMO_DF_BLK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let env_blk = *NEMO_DF_BLK.get_or_init(|| {
+                std::env::var("NEMO_DFLASH_BLK")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(16)
+            });
+            env_blk.min(df.config.block_size).min(max_step_for_b).min(min_rem_tokens + 1)
+        }).unwrap_or(0);
+        let can_dflash = use_dflash_cfg
+            && b_cnt <= 4
+            && df_max_blk >= 2
+            && active_idxs.iter().all(|&i| {
+                let s = &slots[i];
+                let r = s.req.as_ref().unwrap();
+                s.df_cache.as_ref().map(|dc| dc.ctx_len == s.cache.seq_len).unwrap_or(false)
+                    && s.cache.seq_len + df_max_blk < s.cache.max_ctx
+                    && r.gen_count + (df_max_blk - 1) <= r.max_new
+                    && r.temperature <= MTP_MAX_TEMP
+            });
+
         let spec_round: Option<(Vec<Vec<i32>>, Vec<bool>)> = if let Some(sd) = suffix_all_drafts {
             Some((sd, vec![false; b_cnt]))
+        } else if can_dflash {
+            let df = dflash.as_ref().unwrap();
+            let dws = df_ws.as_mut().unwrap();
+            static NEMO_DF_TRIM: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            let trim_thresh = *NEMO_DF_TRIM.get_or_init(|| {
+                std::env::var("NEMO_DFLASH_TRIM")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .unwrap_or(0.05)
+            });
+            let df_res: Result<Vec<Vec<i32>>> = if b_cnt == 1 {
+                let si = active_idxs[0];
+                let dc = slots[si].df_cache.as_ref().unwrap();
+                let pos = slots[si].cache.seq_len;
+                df.draft_block_adaptive_raw(
+                    &cublas,
+                    &model.weights.tok_embeddings,
+                    &model.weights.output,
+                    &ws.dequant_scratch,
+                    dws,
+                    dc,
+                    start_toks[0],
+                    pos,
+                    df_max_blk,
+                    trim_thresh,
+                    Some(slots[si].id),
+                )
+                .map(|blk| vec![blk[1..].to_vec()])
+            } else {
+                let dc_refs: Vec<&DFlash2Cache> = active_idxs
+                    .iter()
+                    .map(|&si| slots[si].df_cache.as_ref().unwrap())
+                    .collect();
+                let s_ids: Vec<usize> = active_idxs.iter().map(|&si| slots[si].id).collect();
+                let poss: Vec<usize> = active_idxs.iter().map(|&si| slots[si].cache.seq_len).collect();
+                df.draft_batch_raw(
+                    &cublas,
+                    &model.weights.tok_embeddings,
+                    &model.weights.output,
+                    &ws.dequant_scratch,
+                    dws,
+                    &dc_refs,
+                    &s_ids,
+                    &start_toks,
+                    &poss,
+                    df_max_blk,
+                )
+                .map(|blks| blks.into_iter().map(|b| b[1..].to_vec()).collect())
+            };
+            match df_res {
+                Ok(d) => Some((d, vec![false; b_cnt])),
+                Err(e) => {
+                    for &si in &active_idxs {
+                        if let Some(r) = slots[si].req.take() {
+                            let _ = r.tx.send(NemoEvent::Error(e.to_string()));
+                        }
+                    }
+                    continue;
+                }
+            }
         } else if can_mtp {
             let k = max_k_for_b;
             let mut slot_used_mtp = vec![true; b_cnt];
@@ -2347,7 +2506,17 @@ fn run_scheduler_loop(
                     );
                 }
 
-                // Update slot last_hidden & zero-rollback GDP state
+                // Update slot last_hidden, DFlash2 context KV, & zero-rollback GDP state
+                if let (Some(ref df), Some(ref dws), Some(ref mut dc), Some(ref taps)) =
+                    (&dflash, &df_ws, &mut slots[si].df_cache, &ws.dflash_taps)
+                {
+                    if dc.ctx_len == saved_seqs[b] {
+                        let taps_ptr = unsafe {
+                            (taps.as_ptr() as *const u8).add((b * step_t) * 5 * d_bytes) as *const std::ffi::c_void
+                        };
+                        let _ = df.ingest_context_ptr(&cublas, &ws.dequant_scratch, dws, dc, taps_ptr, 1 + accepted, saved_seqs[b]);
+                    }
+                }
                 unsafe {
                     let src = ws.verify_hidden.as_u8_ptr().add((b * step_t + accepted) * d_bytes) as *const std::ffi::c_void;
                     let _ = slots[si].last_hidden.copy_from_raw_device(src, d_bytes);
@@ -2464,6 +2633,17 @@ fn run_scheduler_loop(
             };
 
             for (b, &si) in active_idxs.iter().enumerate() {
+                let start_pos = slots[si].cache.seq_len.saturating_sub(1);
+                if let (Some(ref df), Some(ref dws), Some(ref mut dc), Some(ref taps)) =
+                    (&dflash, &df_ws, &mut slots[si].df_cache, &ws.dflash_taps)
+                {
+                    if dc.ctx_len == start_pos {
+                        let taps_ptr = unsafe {
+                            (taps.as_ptr() as *const u8).add(b * 5 * d_bytes) as *const std::ffi::c_void
+                        };
+                        let _ = df.ingest_context_ptr(&cublas, &ws.dequant_scratch, dws, dc, taps_ptr, 1, start_pos);
+                    }
+                }
                 unsafe {
                     let src = ws.verify_hidden.as_u8_ptr().add(b * d_bytes) as *const std::ffi::c_void;
                     let _ = slots[si].last_hidden.copy_from_raw_device(src, d_bytes);

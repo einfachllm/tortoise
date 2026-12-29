@@ -11,6 +11,7 @@ pub mod decision;
 pub mod muse;
 pub mod nemochonk;
 pub mod qwen4;
+pub mod qwen4_vision;
 
 use anyhow::Result;
 use std::path::Path;
@@ -60,6 +61,18 @@ impl EngineCache {
     pub fn seq_len(&self) -> usize {
         match self {
             Self::Qwen4(c) => c.seq_len,
+        }
+    }
+
+    pub fn rope_delta(&self) -> i32 {
+        match self {
+            Self::Qwen4(c) => c.rope_delta,
+        }
+    }
+
+    pub fn set_rope_delta(&mut self, delta: i32) {
+        match self {
+            Self::Qwen4(c) => c.rope_delta = delta,
         }
     }
 
@@ -165,6 +178,18 @@ impl EngineModel {
         }
     }
 
+    pub fn has_vision(&self) -> bool {
+        match self {
+            Self::Qwen4(m) => m.has_vision(),
+        }
+    }
+
+    pub fn encode_image_patches(&self, img: &qwen4_vision::Qwen4ImageInput) -> Result<DeviceBuf> {
+        match self {
+            Self::Qwen4(m) => m.encode_image_patches(img),
+        }
+    }
+
     pub fn new_workspace(&self, max_t: usize, max_ctx: usize) -> Result<EngineWorkspace> {
         match self {
             Self::Qwen4(m) => Ok(EngineWorkspace::Qwen4(qwen4::Workspace::new(&m.config, max_t, max_ctx)?)),
@@ -189,6 +214,25 @@ impl EngineModel {
         match (self, ws, cache) {
             (Self::Qwen4(m), EngineWorkspace::Qwen4(w), EngineCache::Qwen4(c)) => {
                 m.forward_chunk(w, c, slot_idx, tokens, need_logits, record_taps)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_chunk_with_vision(
+        &self,
+        ws: &mut EngineWorkspace,
+        cache: &mut EngineCache,
+        slot_idx: usize,
+        tokens: &[i32],
+        need_logits: bool,
+        record_taps: bool,
+        vision: Option<(&DeviceBuf, &[i32], usize)>,
+        mrope_pos: Option<&[[i32; 3]]>,
+    ) -> Result<()> {
+        match (self, ws, cache) {
+            (Self::Qwen4(m), EngineWorkspace::Qwen4(w), EngineCache::Qwen4(c)) => {
+                m.forward_chunk_with_vision(w, c, slot_idx, tokens, need_logits, record_taps, vision, mrope_pos)
             }
         }
     }

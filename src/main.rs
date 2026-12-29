@@ -476,7 +476,40 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(16384)
             .clamp(4096, 16384);
-        let ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, max_prefill_t)?;
+        let mut ws = crate::arch::nemochonk::NemoWorkspace::alloc(&cfg, max_prefill_t)?;
+        let nemo_dflash_opt_in = args.draft_dir.is_some()
+            || std::env::var("NEMO_USE_DFLASH").as_deref() == Ok("1");
+        let nemo_dflash_disabled = !nemo_dflash_opt_in
+            || std::env::var("NEMO_NO_DFLASH").as_deref() == Ok("1")
+            || args.mtp == Some(0);
+        let nemo_draft_dir = if nemo_dflash_disabled {
+            None
+        } else {
+            args.draft_dir.clone().or_else(|| {
+                let candidates = [
+                    args.model_dir.parent().map(|p| p.join("TensorFold/NemoChonk-Nano-95B-A7B-DFlash2")),
+                    args.model_dir.parent().map(|p| p.join("NemoChonk-Nano-95B-A7B-DFlash2")),
+                ];
+                candidates
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p.join("model.safetensors").exists() && p.join("config.json").exists())
+            })
+        };
+        let nemo_dflash = if let Some(ref dd) = nemo_draft_dir {
+            match dflash2::DFlash2Model::load_with_head(dd, cfg.dim, cfg.vocab_size, &model.weights.output) {
+                Ok(df) => {
+                    ws.enable_dflash_taps(cfg.dim)?;
+                    Some(df)
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to load NemoChonk DFlash2 from {:?}: {} (falling back to MTP)", dd, e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut inner = crate::nemochonk_api::NemoServerInner {
             model,
             cublas,
@@ -490,10 +523,15 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         let num_slots = args.max_slots.clamp(1, crate::arch::nemochonk::NEMO_MAX_SLOTS);
         let max_ctx = inner.cache.max_ctx;
         let crate::nemochonk_api::NemoServerInner { model, cublas, cache: slot0_cache, ws } = inner;
+        let spec_label = if let Some(ref df) = nemo_dflash {
+            format!("DFlash2-{}", df.config.block_size)
+        } else {
+            crate::nemochonk_api::nemo_mtp_label(nemo_mtp_k)
+        };
         let telemetry = Telemetry::new(
             model_name.clone(),
-            crate::nemochonk_api::nemo_mtp_label(nemo_mtp_k),
-            nemo_mtp_k,
+            spec_label,
+            if nemo_dflash.is_some() { 15 } else { nemo_mtp_k },
             args.host.clone(),
             args.port,
             num_slots,
@@ -506,6 +544,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             ws,
             num_slots,
             nemo_mtp_k,
+            nemo_dflash,
             telemetry.clone(),
         )?;
         let state = Arc::new(crate::nemochonk_api::NemoAppState {
@@ -661,6 +700,11 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         args.max_slots.clamp(1, 8),
         args.max_context,
     );
+    let vision_config = if model.has_vision() {
+        model.config().vision.clone()
+    } else {
+        None
+    };
     let scheduler = spawn_scheduler(
         model,
         dflash,
@@ -682,6 +726,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
         tokenizer,
         model_name: model_name.clone(),
         is_flash_next,
+        vision_config,
         telemetry: telemetry.clone(),
     });
     let app = apply_api_key_auth(build_router(state), args.api_key.clone());

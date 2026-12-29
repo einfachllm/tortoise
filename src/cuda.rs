@@ -344,6 +344,11 @@ extern "C" {
         q_gate_in: *const c_void, q_out: *mut c_void, gate_out: *mut c_void,
         t: i32, num_q_heads: i32, head_dim: i32,
     );
+    pub fn launch_qsa_split_q_gate_scaled_bf16(
+        q_gate_in: *const c_void, row_scale: *const f32, col_scale: *const f32,
+        q_out: *mut c_void, gate_out: *mut c_void,
+        t: i32, num_q_heads: i32, head_dim: i32,
+    );
     pub fn launch_qsa_qk_norm_rope_cache_fp8(
         q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
         q_norm_w: *const c_void, k_norm_w: *const c_void,
@@ -447,6 +452,10 @@ extern "C" {
         x: *const c_void, proj_coeffs: *const c_void, base_kernel: *const c_void, out: *mut c_void,
         block_size: i32, h: i32, side: i32,
     );
+    pub fn launch_dflash_grouped_conv_k_bf16(
+        x: *const c_void, proj_coeffs: *const c_void, base_kernel: *const c_void, out: *mut c_void,
+        block_size: i32, h: i32, side: i32, k_size: i32,
+    );
     pub fn launch_dflash_qk_norm_rope_bf16(
         q: *mut c_void, k: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
         t: i32, num_q_heads: i32, num_kv_heads: i32, start_pos: i32, d_pos: *const i32, eps: f32, rope_theta: f32,
@@ -466,6 +475,10 @@ extern "C" {
     pub fn launch_dflash_candidate_selector_bf16(
         blk_ids: *mut i32, topk_ids: *const i32, topk_vals: *const f32,
         sel_h: *const c_void, pred_cb: *const c_void, succ_cb: *const c_void, n_slots: i32,
+    );
+    pub fn launch_dflash_candidate_selector_k_bf16(
+        blk_ids: *mut i32, topk_ids: *const i32, topk_vals: *const f32,
+        sel_h: *const c_void, pred_cb: *const c_void, succ_cb: *const c_void, n_slots: i32, k_cand: i32,
     );
 
     // Continuous Batching (B <= 8 parallel coding agents!)
@@ -662,6 +675,111 @@ extern "C" {
         qkv: *const c_void, a_in: *const c_void, b_in: *const c_void,
         a_log: *const c_void, dt_bias: *const c_void, ssm_state_fp16: *mut c_void, out: *mut c_void,
         scratch: *mut c_void, t: i32,
+    );
+    pub fn launch_gdn_chunked_wy_fused_conv_bf16(
+        qkv_raw: *const c_void, conv_w: *const c_void, conv_state: *mut c_void, qkv_conv_tail_buf: *mut c_void,
+        a_in: *const c_void, b_in: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
+        ssm_state_fp16: *mut c_void, out: *mut c_void, scratch: *mut c_void, t: i32,
+    );
+    pub fn launch_gdn_chunked_wy_v48_fused_conv_bf16(
+        qkv_raw: *const c_void, conv_w: *const c_void, conv_state: *mut c_void, qkv_conv_tail_buf: *mut c_void,
+        a_in: *const c_void, b_in: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
+        ssm_state_fp16: *mut c_void, out: *mut c_void, scratch: *mut c_void, t: i32,
+    );
+    pub fn launch_gdn_chunked_wy_fused_conv_scaled_bf16(
+        qkv_raw: *const c_void, qkv_row_sc: *const f32, qkv_col_sc: *const f32,
+        conv_w: *const c_void, conv_state: *mut c_void, qkv_conv_tail_buf: *mut c_void,
+        a_in: *const c_void, b_in: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
+        ssm_state_fp16: *mut c_void, out: *mut c_void, scratch: *mut c_void, t: i32,
+    );
+    pub fn launch_gdn_chunked_wy_v48_fused_conv_scaled_bf16(
+        qkv_raw: *const c_void, qkv_row_sc: *const f32, qkv_col_sc: *const f32,
+        conv_w: *const c_void, conv_state: *mut c_void, qkv_conv_tail_buf: *mut c_void,
+        a_in: *const c_void, b_in: *const c_void, a_log: *const c_void, dt_bias: *const c_void,
+        ssm_state_fp16: *mut c_void, out: *mut c_void, scratch: *mut c_void, t: i32,
+    );
+    pub fn launch_hc_inject_group_rmsnorm_1pw_to_fp8_rowwise_h2048(
+        hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, weight: *const c_void,
+        inj_w: *const c_void, inj_out: *mut c_void,
+        out_bf16: *mut c_void, dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, eps: f32,
+    );
+    pub fn launch_group_rmsnorm_1pw_to_fp8_rowwise_h2048(
+        hyper: *const c_void, weight: *const c_void,
+        inj_w: *const c_void, inj_out: *mut c_void,
+        out_bf16: *mut c_void, dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, eps: f32,
+    );
+    pub fn launch_hc_mix_up_streams_tc_fp8(
+        mid_fp8: *const u8, mid_scale: *const f32,
+        mu_fp8: *const u8, mu_scale: *const f32,
+        hyper_norm: *const c_void, block_in: *mut c_void, t: i32, h: i32, k_mid: i32,
+    );
+    pub fn launch_moe_nvfp4_grouped_small_t_mma(
+        x_bf16: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
+        w_gate_up: *const u8, s_gate_up: *const u8, s2_gate: *const f32, s2_up: *const f32,
+        w_down: *const u8, s_down: *const u8, s2_down: *const f32,
+        group_buf: *mut i32, x_fp4_buf: *mut u8, x_sc_buf: *mut u8,
+        inter_fp4_buf: *mut u8, inter_sc_buf: *mut u8,
+        slot_acc_f32: *mut f32, out_bf16: *mut c_void,
+        t: i32, d_active_t: *const i32, num_experts: i32, top_k: i32, h: i32, inter_dim: i32,
+    );
+    pub fn launch_qwen4_vision_add_bias_bf16(x: *mut c_void, bias: *const c_void, n: i32, d: i32);
+    pub fn launch_qwen4_vision_add_bias_residual_bf16(x: *mut c_void, delta: *const c_void, bias: *const c_void, n: i32, d: i32);
+    pub fn launch_qwen4_vision_add_bias_gelu_tanh_bf16(x: *mut c_void, bias: *const c_void, n: i32, d: i32);
+    pub fn launch_qwen4_vision_add_bias_gelu_exact_bf16(x: *mut c_void, bias: *const c_void, n: i32, d: i32);
+    pub fn launch_qwen4_vision_add_pos_embed_interp_bf16(
+        x: *mut c_void, pos_embed: *const c_void, coords_hw: *const i32, n: i32, h_p: i32, w_p: i32, grid: i32, d: i32,
+    );
+    pub fn launch_qwen4_vision_qkv_bias_rope2d_bf16(
+        qkv: *const c_void, bias: *const c_void, coords_hw: *const i32,
+        q_out: *mut c_void, k_out: *mut c_void, v_out: *mut c_void,
+        n: i32, num_heads: i32, head_dim: i32, rope_theta: f32,
+    );
+    pub fn launch_qwen4_vision_mha_d72_bf16(
+        q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, n: i32, num_heads: i32,
+    );
+    pub fn launch_vision_scatter_repeat4_bf16(
+        hyper: *mut c_void, img_emb: *const c_void, positions: *const i32, img_offset: i32, n_img: i32, h: i32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_fp8_mrope(
+        q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_cache_fp8: *mut u8, v_cache_fp8: *mut u8, k_scale: *mut f32, v_scale: *mut f32,
+        t: i32, num_q_heads: i32, start_pos: i32, d_mrope_pos: *const i32, rope_delta: i32,
+        eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_qk_norm_rope_cache_q4_mrope(
+        q: *mut c_void, k_in: *const c_void, v_in: *const c_void,
+        q_norm_w: *const c_void, k_norm_w: *const c_void,
+        k_cache_q4: *mut u8, v_cache_q4: *mut u8, k_scale: *mut f32, v_scale: *mut f32,
+        t: i32, num_q_heads: i32, start_pos: i32, d_mrope_pos: *const i32, rope_delta: i32,
+        eps: f32, rope_theta: f32,
+    );
+    pub fn launch_qsa_idx_q_norm_rope_and_k_compress_fp8_mrope(
+        qk: *const c_void, q_norm_w: *const c_void, k_norm_w: *const c_void,
+        out_q: *mut c_void, pending_k: *mut c_void, idx_k_cache: *mut u8, idx_k_scale: *mut f32,
+        t: i32, start_pos: i32, d_mrope_pos: *const i32, rope_delta: i32, eps: f32, rope_theta: f32,
+    );
+    pub fn launch_scale_outer_hc_silu_to_fp8_rowwise_k256(
+        src_raw: *const c_void, row_scale: *const f32, col_scale: *const f32,
+        dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, inv_hc: f32,
+    );
+    pub fn launch_hc_mix_streams_outer_scaled_and_inject_bf16(
+        mix_pre: *const c_void, normed: *const c_void,
+        row_scale: *const f32, col_scale: *const f32,
+        inj_w: *const c_void, out: *mut c_void, inj_out: *mut c_void, t: i32, h: i32,
+    );
+    pub fn launch_rmsnorm_gated_sigmoid_to_mxfp8_swizzled(
+        x: *const c_void, z: *const c_void, weight: *const c_void,
+        dst_fp8: *mut u8, dst_sc_swz: *mut u8, t: i32, num_heads: i32, eps: f32,
+    );
+    pub fn launch_rmsnorm_gated_sigmoid_scaled_to_mxfp8_swizzled(
+        x: *const c_void, z: *const c_void, weight: *const c_void,
+        z_row_sc: *const f32, z_col_sc: *const f32,
+        dst_fp8: *mut u8, dst_sc_swz: *mut u8, t: i32, num_heads: i32, eps: f32,
+    );
+    pub fn launch_silu_mul_to_mxfp8_swizzled(
+        gate: *const c_void, up: *const c_void,
+        dst_fp8: *mut u8, dst_sc_swz: *mut u8, t: i32, k: i32,
     );
     // Mistral 5 / NemoChonk kernels (cuda/nemochonk.cu)
     pub fn launch_nemo_wide_init_from_emb(emb: *const c_void, streams: *mut c_void, t: i32, s: i32, d: i32);
@@ -900,6 +1018,21 @@ extern "C" {
         logits: *const f32, bias: *const f32, topk_ids: *mut i32, topk_weights: *mut f32,
         t: i32, e: i32, topk: i32, routed_scale: f32,
     );
+    pub fn launch_nemo_sigmoid_bias_topk_pruned(
+        logits: *const f32, bias: *const f32, topk_ids: *mut i32, topk_weights: *mut f32,
+        t: i32, e: i32, topk: i32, routed_scale: f32,
+        min_k: i32, prune_ratio: f32, cum_mass: f32,
+    );
+    pub fn launch_nemo_build_w1_sign1b(
+        w1_fp4: *const u8, w1_sign1b: *mut u8, e: i32, n: i32,
+    );
+    pub fn launch_nemo_mxfp4_moe_w1_relu2_sparse_grouped_k768(
+        x_latent: *const c_void, topk_ids: *const i32,
+        expert_counts: *const i32, expert_offsets: *const i32, sorted_ts: *const i32,
+        w1_sign1b: *const u8, w1_fp4: *const u8, w1_scale: *const u8,
+        h_mid: *mut c_void, scratch_base: *mut c_void,
+        t: i32, topk: i32, n: i32, clamp_scale: f32, thr_mult: f32,
+    );
     pub fn launch_nemo_gdp_recurrent(
         q: *const c_void, k: *const c_void, v: *const c_void,
         g: *const f32, beta: *const f32, state: *mut f32, state_hist: *mut f32, out: *mut c_void,
@@ -954,7 +1087,18 @@ extern "C" {
     pub fn launch_nemo_vision_swiglu_bf16(gate: *const c_void, up: *const c_void, out: *mut c_void, n: i64);
     pub fn launch_nemo_vision_patch_merge_unfold_bf16(src: *const c_void, dst: *mut c_void, h_p: i32, w_p: i32, c: i32);
     pub fn launch_nemo_vision_gelu_tanh_bf16(x: *mut c_void, n: i64);
+    pub fn launch_nemo_wide_read_tap_bf16(
+        streams: *const c_void, read_logit: *const c_void, dst_taps: *mut c_void,
+        t: i32, s: i32, d: i32, tap_idx: i32, num_taps: i32,
+    );
     pub fn launch_nemo_vision_scatter_emb_bf16(emb: *mut c_void, img_emb: *const c_void, positions: *const i32, img_offset: i32, n_img: i32, d: i32);
+    pub fn launch_nemo_quantize_bf16_col_nvfp4(
+        w_bf16: *const c_void, w_col: *mut u8, s_col: *mut u8, k_scale: *mut f32, n: i32, k: i32,
+    );
+    pub fn launch_nemo_nvfp4_col_sparse_w2(
+        h_mid: *const c_void, w_col: *const u8, s_col: *const u8, k_scale: *const f32,
+        out: *mut c_void, t: i32, n: i32, k: i32,
+    );
     pub fn launch_nemo_clamped_relu2_to_mxfp8_swizzle(
         src_bf16: *const c_void, dst_fp8: *mut u8, dst_sc_swz: *mut u8,
         t: i32, k: i32, clamp_scale: f32,
@@ -1008,6 +1152,11 @@ extern "C" {
         x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
         cand_ids_scratch: *mut i32, topk16_ids_out: *mut i32, topk16_vals_out: *mut f32,
         m: i32, n: i32, k: i32,
+    );
+    pub fn launch_q2_bf16_lmhead_topk_mma(
+        x_bf16: *const c_void, w_q2: *const u8, w_scale_bf16: *const c_void, w_bf16: *const c_void,
+        cand_ids_scratch: *mut i32, topk_ids_out: *mut i32, topk_vals_out: *mut f32,
+        m: i32, n: i32, k: i32, topk: i32,
     );
     pub fn launch_nemo_add_bf16(a: *const c_void, b: *const c_void, dst: *mut c_void, n: i64);
     pub fn launch_nemo_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64);

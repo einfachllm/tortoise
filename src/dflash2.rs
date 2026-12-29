@@ -38,7 +38,12 @@ pub struct DFlash2Config {
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub mask_token_id: i32,
+    pub block_size: usize,
     pub conv_group_size: usize,
+    pub conv_kernel_size: usize,
+    pub selector_top_k: usize,
+    pub vocab_size: usize,
+    pub no_rope_layers: Vec<usize>,
     pub target_layer_ids: Vec<usize>,
 }
 
@@ -66,10 +71,30 @@ impl DFlash2Config {
             .and_then(|d| d.get("mask_token_id"))
             .and_then(|x| x.as_i64())
             .unwrap_or(DFLASH_MASK_TOKEN_ID as i64) as i32;
+        let block_size = dc
+            .and_then(|d| d.get("block_size"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(DFLASH_BLOCK_SIZE as u64) as usize;
         let conv_group_size = dc
             .and_then(|d| d.get("conv_group_size"))
             .and_then(|x| x.as_u64())
             .unwrap_or(16) as usize;
+        let conv_kernel_size = dc
+            .and_then(|d| d.get("conv_kernel_size"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(2) as usize;
+        let selector_top_k = dc
+            .and_then(|d| d.get("selector_top_k"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(DFLASH_SELECTOR_TOPK as u64) as usize;
+        let vocab_size = v.get("vocab_size")
+            .or_else(|| v.get("draft_vocab_size"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(VOCAB_SIZE as u64) as usize;
+        let no_rope_layers = v.get("no_rope_layers")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(|e| e.as_u64().map(|n| n as usize)).collect())
+            .unwrap_or_default();
         let target_layer_ids = dc
             .and_then(|d| d.get("target_layer_ids"))
             .and_then(|x| x.as_array())
@@ -77,6 +102,8 @@ impl DFlash2Config {
             .unwrap_or_else(|| vec![19, 23, 27, 31, 35]);
         anyhow::ensure!(head_dim == 128, "DFlash2 only supports head_dim=128, got {}", head_dim);
         anyhow::ensure!(conv_group_size == 16, "DFlash2 only supports conv_group_size=16, got {}", conv_group_size);
+        anyhow::ensure!(matches!(conv_kernel_size, 2 | 4), "DFlash2 conv_kernel_size must be 2 or 4, got {}", conv_kernel_size);
+        anyhow::ensure!(matches!(selector_top_k, 16 | 32), "DFlash2 selector_top_k must be 16 or 32, got {}", selector_top_k);
         anyhow::ensure!(hidden_size % 16 == 0, "DFlash2 hidden_size must be a multiple of 16, got {}", hidden_size);
         anyhow::ensure!(
             num_attention_heads % num_key_value_heads == 0,
@@ -94,14 +121,22 @@ impl DFlash2Config {
             rms_norm_eps,
             rope_theta,
             mask_token_id,
+            block_size,
             conv_group_size,
+            conv_kernel_size,
+            selector_top_k,
+            vocab_size,
+            no_rope_layers,
             target_layer_ids,
         })
     }
 
     pub fn q_dim(&self) -> usize { self.num_attention_heads * self.head_dim }
     pub fn kv_dim(&self) -> usize { self.num_key_value_heads * self.head_dim }
-    pub fn conv_proj_dim(&self) -> usize { 4 * (self.hidden_size / self.conv_group_size) }
+    pub fn conv_proj_dim(&self) -> usize { 2 * self.conv_kernel_size * (self.hidden_size / self.conv_group_size) }
+    pub fn layer_rope_theta(&self, layer_idx: usize) -> f32 {
+        if self.no_rope_layers.contains(&layer_idx) { 0.0 } else { self.rope_theta }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,8 +191,28 @@ impl SingleSafeTensors {
         unsafe {
             launch_quantize_bf16_to_fp8_rowwise(tmp.as_ptr(), data.as_mut_u8_ptr(), scale.as_mut_f32_ptr(), n, k);
         }
+        // Also build Blackwell MXFP8 (VEC32_UE8M0) copy so batched C=4/C=8 drafting (M >= 32)
+        // uses 172-TFLOPS MXFP8 Tensor Cores without scale_outer_bf16 passes!
+        let (mx_data, mx_scale) = if (k & 31) == 0 && (n & 15) == 0 && n < 8192 && k < 8192 {
+            let num_k_tiles = ((k as usize / 32) + 3) / 4;
+            let sc_bytes = ((n as usize + 127) / 128) * num_k_tiles * 512;
+            let mxd = DeviceBuf::alloc((n as usize) * (k as usize))?;
+            let mxs = DeviceBuf::alloc(sc_bytes)?;
+            unsafe {
+                crate::cuda::launch_quantize_bf16_to_mxfp8_swizzle(
+                    tmp.as_ptr(),
+                    mxd.as_mut_u8_ptr(),
+                    mxs.as_mut_u8_ptr(),
+                    n,
+                    k,
+                );
+            }
+            (Some(mxd), Some(mxs))
+        } else {
+            (None, None)
+        };
         sync()?;
-        Ok(Fp8Weight { data, scale, mx_data: None, mx_scale: None, n, k })
+        Ok(Fp8Weight { data, scale, mx_data, mx_scale, n, k })
     }
 }
 
@@ -325,10 +380,10 @@ impl DFlash2Workspace {
             blk_mlp: DeviceBuf::alloc(DFLASH_MAX_BATCH_T * h * 2)?,
 
             unary_logits: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * hot_vocab * 4)?,
-            topk_ids: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_TOPK * 4)?,
-            topk_vals: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_TOPK * 4)?,
+            topk_ids: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * cfg.selector_top_k * 4)?,
+            topk_vals: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * cfg.selector_top_k * 4)?,
             sel_h: DeviceBuf::alloc(DFLASH_MAX_BATCH_SLOTS * DFLASH_SELECTOR_RANK * 2)?,
-            draft_graphs: (0..8).map(|_| (0..=DFLASH_BLOCK_SIZE).map(|_| None).collect()).collect(),
+            draft_graphs: (0..12).map(|_| (0..=cfg.block_size.max(DFLASH_BLOCK_SIZE)).map(|_| None).collect()).collect(),
             batch_draft_graphs: std::collections::HashMap::new(),
             batch_draft_hits: std::collections::HashMap::new(),
         })
@@ -337,7 +392,7 @@ impl DFlash2Workspace {
 
 fn build_hot_vocab_draft_head(target_head: &LinearWeight, hot_vocab: usize, h: usize) -> Result<DraftLmHead> {
     let force_fp8 = std::env::var("TORTOISE_DFLASH_HEAD_FP8").as_deref() == Ok("1");
-    if !force_fp8 && matches!(h, 2048 | 2560) {
+    if !force_fp8 && matches!(h, 2048 | 2560 | 3072) {
         if let LinearWeight::Q2Bf16 { n, k, .. } = target_head {
             if *k as usize == h && hot_vocab <= *n as usize {
                 return Ok(DraftLmHead::SharedTargetQ2);
@@ -407,24 +462,43 @@ fn build_hot_vocab_fp8_head(target_head: &LinearWeight, hot_vocab: usize, h: usi
 
 impl DFlash2Model {
     pub fn load(draft_dir: &Path, target: &EngineModel) -> Result<Self> {
+        Self::load_with_head(draft_dir, target.hidden_size(), VOCAB_SIZE, target.lm_head())
+    }
+
+    pub fn load_with_head(
+        draft_dir: &Path,
+        target_hidden: usize,
+        target_vocab: usize,
+        target_lm_head: &LinearWeight,
+    ) -> Result<Self> {
         let config = DFlash2Config::from_dir(draft_dir)?;
         anyhow::ensure!(
-            config.hidden_size == target.hidden_size(),
+            config.hidden_size == target_hidden,
             "DFlash2 hidden_size ({}) != target hidden_size ({})",
-            config.hidden_size, target.hidden_size()
+            config.hidden_size, target_hidden
         );
         let st_path = draft_dir.join("model.safetensors");
-        info!("Loading DFlash2 drafter from {:?} (H={}, inter={}, Q={}x{}, KV={}x{}, rope_theta={})",
+        info!(
+            "Loading DFlash2 drafter from {:?} (H={}, inter={}, Q={}x{}, KV={}x{}, blk={}, k_conv={}, sel_k={}, rope_theta={}, no_rope={:?})",
             st_path, config.hidden_size, config.intermediate_size,
             config.num_attention_heads, config.head_dim,
-            config.num_key_value_heads, config.head_dim, config.rope_theta);
+            config.num_key_value_heads, config.head_dim,
+            config.block_size, config.conv_kernel_size, config.selector_top_k,
+            config.rope_theta, config.no_rope_layers
+        );
         let st = SingleSafeTensors::open(&st_path)?;
 
+        let max_vocab = config.vocab_size.min(target_vocab);
+        let default_hot_vocab = if matches!(target_lm_head, LinearWeight::Q2Bf16 { .. }) && max_vocab >= 260_000 {
+            max_vocab
+        } else {
+            DFLASH_DEFAULT_HOT_VOCAB
+        };
         let hot_vocab = std::env::var("TORTOISE_DFLASH_HOT_VOCAB")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(DFLASH_DEFAULT_HOT_VOCAB)
-            .clamp(4096, VOCAB_SIZE) & !15;
+            .unwrap_or(default_hot_vocab)
+            .clamp(4096, max_vocab) & !15;
 
         let fc = st.upload_device_fp8("fc.weight")?;
         let hidden_norm = st.upload_device("hidden_norm.weight")?;
@@ -433,7 +507,7 @@ impl DFlash2Model {
         let pred_cb = st.upload_device("candidate_selector.predecessor_codebook")?;
         let succ_bytes = st.get_bytes("candidate_selector.successor_codebook")?;
         let succ_cb = DeviceBuf::from_bytes(&succ_bytes[..hot_vocab * DFLASH_SELECTOR_RANK * 2])?;
-        let draft_lm_head = build_hot_vocab_draft_head(target.lm_head(), hot_vocab, config.hidden_size)?;
+        let draft_lm_head = build_hot_vocab_draft_head(target_lm_head, hot_vocab, config.hidden_size)?;
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for l in 0..config.num_hidden_layers {
@@ -495,13 +569,14 @@ impl DFlash2Model {
             launch_rmsnorm_plain_bf16(ws.ctx_proj.as_ptr(), self.hidden_norm.as_ptr(), ws.ctx_proj.as_mut_ptr(), ni, h, eps);
         }
         for (l, layer) in self.layers.iter().enumerate() {
+            let l_theta = self.config.layer_rope_theta(l);
             cublas.linear_bf16_nt(ni, kv_dim, h, ws.ctx_proj.as_ptr(), layer.k_proj.as_ptr(), ws.ctx_k.as_mut_ptr(), false)?;
             cublas.linear_bf16_nt(ni, kv_dim, h, ws.ctx_proj.as_ptr(), layer.v_proj.as_ptr(), ws.ctx_v.as_mut_ptr(), false)?;
             unsafe {
                 launch_dflash_qk_norm_rope_bf16(
                     std::ptr::null_mut(), ws.ctx_k.as_mut_ptr(),
                     std::ptr::null(), layer.k_norm.as_ptr(),
-                    ni, q_heads, kv_heads, start_pos as i32, std::ptr::null(), eps, rope_theta,
+                    ni, q_heads, kv_heads, start_pos as i32, std::ptr::null(), eps, l_theta,
                 );
                 launch_dflash_kv_write_bf16(
                     ws.ctx_k.as_ptr(), ws.ctx_v.as_ptr(),
@@ -546,6 +621,7 @@ impl DFlash2Model {
             launch_rmsnorm_plain_bf16(ws.ctx_proj.as_ptr(), self.hidden_norm.as_ptr(), ws.ctx_proj.as_mut_ptr(), ti, h, eps);
         }
         for (l, layer) in self.layers.iter().enumerate() {
+            let l_theta = self.config.layer_rope_theta(l);
             cublas.linear_bf16_nt(ti, kv_dim_i, h, ws.ctx_proj.as_ptr(), layer.k_proj.as_ptr(), ws.ctx_k.as_mut_ptr(), false)?;
             cublas.linear_bf16_nt(ti, kv_dim_i, h, ws.ctx_proj.as_ptr(), layer.v_proj.as_ptr(), ws.ctx_v.as_mut_ptr(), false)?;
             for i in 0..b {
@@ -558,7 +634,7 @@ impl DFlash2Model {
                     launch_dflash_qk_norm_rope_bf16(
                         std::ptr::null_mut(), k_ptr,
                         std::ptr::null(), layer.k_norm.as_ptr(),
-                        n as i32, q_heads, kv_heads, start_positions[i] as i32, std::ptr::null(), eps, rope_theta,
+                        n as i32, q_heads, kv_heads, start_positions[i] as i32, std::ptr::null(), eps, l_theta,
                     );
                     launch_dflash_kv_write_bf16(
                         k_ptr as *const c_void, v_ptr,
@@ -574,9 +650,10 @@ impl DFlash2Model {
         Ok(())
     }
 
-    fn run_draft_lm_head_topk16(
+    fn run_draft_lm_head_topk(
         &self,
-        target: &EngineModel,
+        cublas: &CublasHandle,
+        target_lm_head: &LinearWeight,
         target_deq_scratch: &DeviceBuf,
         ws: &DFlash2Workspace,
         prop_h: *const c_void,
@@ -584,11 +661,12 @@ impl DFlash2Model {
     ) -> Result<()> {
         let h = self.config.hidden_size as i32;
         let n = self.hot_vocab as i32;
+        let topk = self.config.selector_top_k as i32;
         match &self.draft_lm_head {
             DraftLmHead::SharedTargetQ2 => {
-                if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, .. } = target.lm_head() {
+                if let LinearWeight::Q2Bf16 { q2_data, q2_scale, bf16_data, .. } = target_lm_head {
                     unsafe {
-                        launch_q2_bf16_lmhead_topk16_mma(
+                        launch_q2_bf16_lmhead_topk_mma(
                             prop_h,
                             q2_data.as_u8_ptr(),
                             q2_scale.as_ptr(),
@@ -599,6 +677,7 @@ impl DFlash2Model {
                             slots,
                             n,
                             h,
+                            topk,
                         );
                     }
                     return Ok(());
@@ -607,7 +686,7 @@ impl DFlash2Model {
             }
             DraftLmHead::Q2Bf16 { q2_data, q2_scale, bf16_data } => {
                 unsafe {
-                    launch_q2_bf16_lmhead_topk16_mma(
+                    launch_q2_bf16_lmhead_topk_mma(
                         prop_h,
                         q2_data.as_u8_ptr(),
                         q2_scale.as_ptr(),
@@ -618,12 +697,13 @@ impl DFlash2Model {
                         slots,
                         n,
                         h,
+                        topk,
                     );
                 }
                 Ok(())
             }
             DraftLmHead::Fp8(fw) => {
-                target.cublas().linear_fp8_nt(slots, fw, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
+                cublas.linear_fp8_nt(slots, fw, prop_h, ws.unary_logits.as_mut_ptr(), true, target_deq_scratch)?;
                 unsafe {
                     launch_topk16_f32(ws.unary_logits.as_f32_ptr(), ws.topk_ids.as_mut_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(), slots, n);
                 }
@@ -632,9 +712,12 @@ impl DFlash2Model {
         }
     }
 
-    fn execute_draft_ops(
+    #[allow(clippy::too_many_arguments)]
+    fn execute_draft_ops_raw(
         &self,
-        target: &EngineModel,
+        cublas: &CublasHandle,
+        embed_weight: &DeviceBuf,
+        target_lm_head: &LinearWeight,
         target_deq_scratch: &DeviceBuf,
         ws: &DFlash2Workspace,
         cache: &DFlash2Cache,
@@ -648,33 +731,35 @@ impl DFlash2Model {
         let hi = h as i32;
         let kv_dim = self.config.kv_dim() as i32;
         let conv_proj_dim = self.config.conv_proj_dim() as i32;
+        let k_conv = self.config.conv_kernel_size as i32;
+        let k_cand = self.config.selector_top_k as i32;
         let inter = self.config.intermediate_size as i32;
         let q_heads = self.config.num_attention_heads as i32;
         let kv_heads = self.config.num_key_value_heads as i32;
         let eps = self.config.rms_norm_eps;
-        let rope_theta = self.config.rope_theta;
         let win = self.config.sliding_window as i32;
 
         unsafe {
-            launch_embed_lookup_bf16(ws.blk_ids.as_i32_ptr(), target.embed_weight().as_ptr(), ws.blk_h.as_mut_ptr(), bi, hi);
+            launch_embed_lookup_bf16(ws.blk_ids.as_i32_ptr(), embed_weight.as_ptr(), ws.blk_h.as_mut_ptr(), bi, hi);
         }
 
         for (l, layer) in self.layers.iter().enumerate() {
+            let l_theta = self.config.layer_rope_theta(l);
             unsafe {
                 launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), layer.input_layernorm.as_ptr(), ws.blk_norm.as_mut_ptr(), bi, hi, eps);
             }
-            target.cublas().linear_bf16_nt(bi, conv_proj_dim, hi, ws.blk_norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
+            cublas.linear_bf16_nt(bi, conv_proj_dim, hi, ws.blk_norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
             unsafe {
-                launch_dflash_grouped_conv_bf16(ws.blk_norm.as_ptr(), ws.blk_conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 0);
+                launch_dflash_grouped_conv_k_bf16(ws.blk_norm.as_ptr(), ws.blk_conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 0, k_conv);
             }
-            target.cublas().linear_fp8_nt(bi, &layer.q_proj, ws.blk_conv_out.as_ptr(), ws.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
-            target.cublas().linear_bf16_nt(bi, kv_dim, hi, ws.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws.blk_k.as_mut_ptr(), false)?;
-            target.cublas().linear_bf16_nt(bi, kv_dim, hi, ws.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws.blk_v.as_mut_ptr(), false)?;
+            cublas.linear_fp8_nt(bi, &layer.q_proj, ws.blk_conv_out.as_ptr(), ws.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
+            cublas.linear_bf16_nt(bi, kv_dim, hi, ws.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws.blk_k.as_mut_ptr(), false)?;
+            cublas.linear_bf16_nt(bi, kv_dim, hi, ws.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws.blk_v.as_mut_ptr(), false)?;
             unsafe {
                 launch_dflash_qk_norm_rope_bf16(
                     ws.blk_q.as_mut_ptr(), ws.blk_k.as_mut_ptr(),
                     layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
-                    bi, q_heads, kv_heads, anchor_pos as i32, d_pos, eps, rope_theta,
+                    bi, q_heads, kv_heads, anchor_pos as i32, d_pos, eps, l_theta,
                 );
                 launch_dflash_block_attn_bf16(
                     ws.blk_q.as_ptr(), cache.k_caches[l].as_ptr(), cache.v_caches[l].as_ptr(),
@@ -682,27 +767,27 @@ impl DFlash2Model {
                     bi, q_heads, kv_heads, cache.ctx_len as i32, d_ctx_len, win,
                 );
             }
-            target.cublas().linear_fp8_nt(bi, &layer.o_proj, ws.blk_attn.as_ptr(), ws.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
+            cublas.linear_fp8_nt(bi, &layer.o_proj, ws.blk_attn.as_ptr(), ws.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
             unsafe {
-                launch_dflash_grouped_conv_bf16(ws.blk_o.as_ptr(), ws.blk_conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 1);
+                launch_dflash_grouped_conv_k_bf16(ws.blk_o.as_ptr(), ws.blk_conv_c.as_ptr(), layer.attn_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 1, k_conv);
                 launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_mut_ptr(), bi * hi);
             }
 
             unsafe {
                 launch_rmsnorm_plain_bf16(ws.blk_h.as_ptr(), layer.post_attention_layernorm.as_ptr(), ws.blk_norm.as_mut_ptr(), bi, hi, eps);
             }
-            target.cublas().linear_bf16_nt(bi, conv_proj_dim, hi, ws.blk_norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
+            cublas.linear_bf16_nt(bi, conv_proj_dim, hi, ws.blk_norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws.blk_conv_c.as_mut_ptr(), false)?;
             unsafe {
-                launch_dflash_grouped_conv_bf16(ws.blk_norm.as_ptr(), ws.blk_conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 0);
+                launch_dflash_grouped_conv_k_bf16(ws.blk_norm.as_ptr(), ws.blk_conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 0, k_conv);
             }
-            target.cublas().linear_fp8_nt(bi, &layer.gate_proj, ws.blk_conv_out.as_ptr(), ws.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
-            target.cublas().linear_fp8_nt(bi, &layer.up_proj, ws.blk_conv_out.as_ptr(), ws.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
+            cublas.linear_fp8_nt(bi, &layer.gate_proj, ws.blk_conv_out.as_ptr(), ws.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
+            cublas.linear_fp8_nt(bi, &layer.up_proj, ws.blk_conv_out.as_ptr(), ws.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
             unsafe {
                 launch_silu_mul_bf16(ws.blk_g.as_ptr(), ws.blk_u.as_ptr(), ws.blk_g.as_mut_ptr(), bi * inter);
             }
-            target.cublas().linear_fp8_nt(bi, &layer.down_proj, ws.blk_g.as_ptr(), ws.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
+            cublas.linear_fp8_nt(bi, &layer.down_proj, ws.blk_g.as_ptr(), ws.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
             unsafe {
-                launch_dflash_grouped_conv_bf16(ws.blk_mlp.as_ptr(), ws.blk_conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 1);
+                launch_dflash_grouped_conv_k_bf16(ws.blk_mlp.as_ptr(), ws.blk_conv_c.as_ptr(), layer.mlp_conv_base.as_ptr(), ws.blk_conv_out.as_mut_ptr(), bi, hi, 1, k_conv);
                 launch_add_bf16_inplace(ws.blk_h.as_mut_ptr(), ws.blk_conv_out.as_mut_ptr(), bi * hi);
             }
         }
@@ -714,11 +799,11 @@ impl DFlash2Model {
         let prop_h = unsafe { (ws.blk_norm.as_ptr() as *const u8).add(h * 2) as *const c_void };
         let slots = (blk_sz - 1) as i32;
 
-        // Hot-vocab draft LM head -> GPU Top-16 + GPU CandidateSelector!
-        self.run_draft_lm_head_topk16(target, target_deq_scratch, ws, prop_h, slots)?;
-        target.cublas().linear_bf16_nt(slots, DFLASH_SELECTOR_RANK as i32, hi, prop_h, self.selector_h_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
+        // Hot-vocab draft LM head -> GPU Top-K + GPU CandidateSelector!
+        self.run_draft_lm_head_topk(cublas, target_lm_head, target_deq_scratch, ws, prop_h, slots)?;
+        cublas.linear_bf16_nt(slots, DFLASH_SELECTOR_RANK as i32, hi, prop_h, self.selector_h_proj.as_ptr(), ws.sel_h.as_mut_ptr(), false)?;
         unsafe {
-            launch_dflash_candidate_selector_bf16(
+            launch_dflash_candidate_selector_k_bf16(
                 ws.blk_ids.as_mut_i32_ptr(),
                 ws.topk_ids.as_i32_ptr(),
                 ws.topk_vals.as_f32_ptr(),
@@ -726,6 +811,7 @@ impl DFlash2Model {
                 self.pred_cb.as_ptr(),
                 self.succ_cb.as_ptr(),
                 slots,
+                k_cand,
             );
         }
         Ok(())
@@ -744,8 +830,28 @@ impl DFlash2Model {
         block_size: usize,
         graph_slot: Option<usize>,
     ) -> Result<Vec<i32>> {
-        let blk_sz = block_size.clamp(2, DFLASH_BLOCK_SIZE);
-        let mut blk = vec![DFLASH_MASK_TOKEN_ID; blk_sz];
+        self.draft_block_raw(
+            target.cublas(), target.embed_weight(), target.lm_head(),
+            target_deq_scratch, ws, cache, anchor_tok, anchor_pos, block_size, graph_slot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_raw(
+        &self,
+        cublas: &CublasHandle,
+        embed_weight: &DeviceBuf,
+        target_lm_head: &LinearWeight,
+        target_deq_scratch: &DeviceBuf,
+        ws: &mut DFlash2Workspace,
+        cache: &DFlash2Cache,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        block_size: usize,
+        graph_slot: Option<usize>,
+    ) -> Result<Vec<i32>> {
+        let blk_sz = block_size.clamp(2, self.config.block_size);
+        let mut blk = vec![self.config.mask_token_id; blk_sz];
         blk[0] = anchor_tok;
         let id_bytes = unsafe { std::slice::from_raw_parts(blk.as_ptr() as *const u8, blk_sz * 4) };
         ws.blk_ids.copy_from_host_async(id_bytes)?;
@@ -758,8 +864,8 @@ impl DFlash2Model {
             if ws.draft_graphs[slot_idx][blk_sz].is_none() {
                 sync()?;
                 CudaGraphExec::begin_capture()?;
-                let res = self.execute_draft_ops(
-                    target, target_deq_scratch, ws, cache, blk_sz,
+                let res = self.execute_draft_ops_raw(
+                    cublas, embed_weight, target_lm_head, target_deq_scratch, ws, cache, blk_sz,
                     0, ws.d_pos.as_i32_ptr(), ws.d_ctx_len.as_i32_ptr(),
                 );
                 let graph = CudaGraphExec::end_capture()?;
@@ -768,8 +874,8 @@ impl DFlash2Model {
             }
             ws.draft_graphs[slot_idx][blk_sz].as_ref().unwrap().launch()?;
         } else {
-            self.execute_draft_ops(
-                target, target_deq_scratch, ws, cache, blk_sz,
+            self.execute_draft_ops_raw(
+                cublas, embed_weight, target_lm_head, target_deq_scratch, ws, cache, blk_sz,
                 anchor_pos, std::ptr::null(), std::ptr::null(),
             )?;
         }
@@ -779,9 +885,9 @@ impl DFlash2Model {
         Ok(blk)
     }
 
-    /// Confidence-trimmed adaptive draft for B=1: drafts `max_block_size` (typically 8) via CUDA Graph,
-    /// reads the top-16 draft logits (`<= 448 B`), and trims the verify block to `2..=max_block_size`
-    /// where cumulative top-16 softmax probability stays >= `trim_thresh`.
+    /// Confidence-trimmed adaptive draft for B=1: drafts `max_block_size` via CUDA Graph,
+    /// reads the top-K draft logits, and trims the verify block to `2..=max_block_size`
+    /// where cumulative top-K softmax probability stays >= `trim_thresh`.
     pub fn draft_block_adaptive(
         &self,
         target: &EngineModel,
@@ -794,21 +900,43 @@ impl DFlash2Model {
         trim_thresh: f32,
         graph_slot: Option<usize>,
     ) -> Result<Vec<i32>> {
-        let mut blk = self.draft_block(
-            target, target_deq_scratch, ws, cache, anchor_tok, anchor_pos, max_block_size, graph_slot,
+        self.draft_block_adaptive_raw(
+            target.cublas(), target.embed_weight(), target.lm_head(),
+            target_deq_scratch, ws, cache, anchor_tok, anchor_pos, max_block_size, trim_thresh, graph_slot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_adaptive_raw(
+        &self,
+        cublas: &CublasHandle,
+        embed_weight: &DeviceBuf,
+        target_lm_head: &LinearWeight,
+        target_deq_scratch: &DeviceBuf,
+        ws: &mut DFlash2Workspace,
+        cache: &DFlash2Cache,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        max_block_size: usize,
+        trim_thresh: f32,
+        graph_slot: Option<usize>,
+    ) -> Result<Vec<i32>> {
+        let mut blk = self.draft_block_raw(
+            cublas, embed_weight, target_lm_head, target_deq_scratch, ws, cache, anchor_tok, anchor_pos, max_block_size, graph_slot,
         )?;
         if trim_thresh <= 0.0 || blk.len() <= 2 {
             return Ok(blk);
         }
+        let k_cand = self.config.selector_top_k;
         let n_slots = blk.len() - 1;
-        let mut vals = vec![0.0f32; n_slots * DFLASH_SELECTOR_TOPK];
+        let mut vals = vec![0.0f32; n_slots * k_cand];
         let v_bytes = unsafe { std::slice::from_raw_parts_mut(vals.as_mut_ptr() as *mut u8, vals.len() * 4) };
         ws.topk_vals.copy_to_host(v_bytes)?;
 
         let mut cum_p = 1.0f32;
         let mut keep_slots = 1usize; // always verify at least 1 draft token (T >= 2)
         for s in 0..n_slots {
-            let row = &vals[s * DFLASH_SELECTOR_TOPK..(s + 1) * DFLASH_SELECTOR_TOPK];
+            let row = &vals[s * k_cand..(s + 1) * k_cand];
             let mut vmax = f32::NEG_INFINITY;
             for &v in row {
                 if v > vmax { vmax = v; }
@@ -831,7 +959,7 @@ impl DFlash2Model {
         Ok(blk)
     }
 
-    /// Batched DFlash2 drafting for `B = 2..=8` slots in ONE forward pass (reads 330 MB DFlash2 FP8 weights once!).
+    /// Batched DFlash2 drafting for `B = 2..=8` slots in ONE forward pass (reads DFlash2 FP8 weights once!).
     pub fn draft_batch(
         &self,
         target: &EngineModel,
@@ -843,8 +971,28 @@ impl DFlash2Model {
         anchor_positions: &[usize],
         block_size: usize,
     ) -> Result<Vec<Vec<i32>>> {
+        self.draft_batch_raw(
+            target.cublas(), target.embed_weight(), target.lm_head(),
+            target_deq_scratch, ws, caches, slot_indices, anchor_toks, anchor_positions, block_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_batch_raw(
+        &self,
+        cublas: &CublasHandle,
+        embed_weight: &DeviceBuf,
+        target_lm_head: &LinearWeight,
+        target_deq_scratch: &DeviceBuf,
+        ws: &mut DFlash2Workspace,
+        caches: &[&DFlash2Cache],
+        slot_indices: &[usize],
+        anchor_toks: &[i32],
+        anchor_positions: &[usize],
+        block_size: usize,
+    ) -> Result<Vec<Vec<i32>>> {
         let b = caches.len();
-        let blk_sz = block_size.clamp(2, DFLASH_BLOCK_SIZE);
+        let blk_sz = block_size.clamp(2, self.config.block_size);
         let total_t = b * blk_sz;
         let slots_per = blk_sz - 1;
         let total_slots = b * slots_per;
@@ -871,36 +1019,38 @@ impl DFlash2Model {
         let kv_dim_i = kv_dim as i32;
         let conv_proj_dim = self.config.conv_proj_dim();
         let conv_proj_dim_i = conv_proj_dim as i32;
+        let k_conv = self.config.conv_kernel_size as i32;
+        let k_cand = self.config.selector_top_k;
         let inter_i = self.config.intermediate_size as i32;
         let q_heads = self.config.num_attention_heads as i32;
         let kv_heads = self.config.num_key_value_heads as i32;
         let eps = self.config.rms_norm_eps;
-        let rope_theta = self.config.rope_theta;
         let win = self.config.sliding_window as i32;
 
         let run_ops = |ws_ref: &DFlash2Workspace, use_dev_ptrs: bool| -> Result<()> {
             let ti = total_t as i32;
             let bi = blk_sz as i32;
             unsafe {
-                launch_embed_lookup_bf16(ws_ref.blk_ids.as_i32_ptr(), target.embed_weight().as_ptr(), ws_ref.blk_h.as_mut_ptr(), ti, hi);
+                launch_embed_lookup_bf16(ws_ref.blk_ids.as_i32_ptr(), embed_weight.as_ptr(), ws_ref.blk_h.as_mut_ptr(), ti, hi);
             }
 
             for (l, layer) in self.layers.iter().enumerate() {
+                let l_theta = self.config.layer_rope_theta(l);
                 unsafe {
                     launch_rmsnorm_plain_bf16(ws_ref.blk_h.as_ptr(), layer.input_layernorm.as_ptr(), ws_ref.blk_norm.as_mut_ptr(), ti, hi, eps);
                 }
-                target.cublas().linear_bf16_nt(ti, conv_proj_dim_i, hi, ws_ref.blk_norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws_ref.blk_conv_c.as_mut_ptr(), false)?;
+                cublas.linear_bf16_nt(ti, conv_proj_dim_i, hi, ws_ref.blk_norm.as_ptr(), layer.attn_conv_proj.as_ptr(), ws_ref.blk_conv_c.as_mut_ptr(), false)?;
                 for i in 0..b {
                     unsafe {
                         let norm_p = (ws_ref.blk_norm.as_ptr() as *const u8).add(i * blk_sz * h * 2) as *const c_void;
                         let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * conv_proj_dim * 2) as *const c_void;
                         let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * h * 2) as *mut c_void;
-                        launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, hi, 0);
+                        launch_dflash_grouped_conv_k_bf16(norm_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, hi, 0, k_conv);
                     }
                 }
-                target.cublas().linear_fp8_nt(ti, &layer.q_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
-                target.cublas().linear_bf16_nt(ti, kv_dim_i, hi, ws_ref.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws_ref.blk_k.as_mut_ptr(), false)?;
-                target.cublas().linear_bf16_nt(ti, kv_dim_i, hi, ws_ref.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws_ref.blk_v.as_mut_ptr(), false)?;
+                cublas.linear_fp8_nt(ti, &layer.q_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_q.as_mut_ptr(), false, target_deq_scratch)?;
+                cublas.linear_bf16_nt(ti, kv_dim_i, hi, ws_ref.blk_conv_out.as_ptr(), layer.k_proj.as_ptr(), ws_ref.blk_k.as_mut_ptr(), false)?;
+                cublas.linear_bf16_nt(ti, kv_dim_i, hi, ws_ref.blk_conv_out.as_ptr(), layer.v_proj.as_ptr(), ws_ref.blk_v.as_mut_ptr(), false)?;
                 for i in 0..b {
                     unsafe {
                         let q_p = (ws_ref.blk_q.as_mut_ptr() as *mut u8).add(i * blk_sz * q_dim * 2) as *mut c_void;
@@ -911,7 +1061,7 @@ impl DFlash2Model {
                         let d_ctx_p = if use_dev_ptrs { ws_ref.d_ctx_len.as_i32_ptr().add(i) } else { std::ptr::null() };
                         launch_dflash_qk_norm_rope_bf16(
                             q_p, k_p, layer.q_norm.as_ptr(), layer.k_norm.as_ptr(),
-                            bi, q_heads, kv_heads, anchor_positions[i] as i32, d_pos_p, eps, rope_theta,
+                            bi, q_heads, kv_heads, anchor_positions[i] as i32, d_pos_p, eps, l_theta,
                         );
                         launch_dflash_block_attn_bf16(
                             q_p as *const c_void, caches[i].k_caches[l].as_ptr(), caches[i].v_caches[l].as_ptr(),
@@ -920,40 +1070,40 @@ impl DFlash2Model {
                         );
                     }
                 }
-                target.cublas().linear_fp8_nt(ti, &layer.o_proj, ws_ref.blk_attn.as_ptr(), ws_ref.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
+                cublas.linear_fp8_nt(ti, &layer.o_proj, ws_ref.blk_attn.as_ptr(), ws_ref.blk_o.as_mut_ptr(), false, target_deq_scratch)?;
                 for i in 0..b {
                     unsafe {
                         let o_p = (ws_ref.blk_o.as_ptr() as *const u8).add(i * blk_sz * h * 2) as *const c_void;
                         let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * conv_proj_dim * 2) as *const c_void;
                         let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * h * 2) as *mut c_void;
-                        launch_dflash_grouped_conv_bf16(o_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, hi, 1);
+                        launch_dflash_grouped_conv_k_bf16(o_p, conv_c_p, layer.attn_conv_base.as_ptr(), conv_out_p, bi, hi, 1, k_conv);
                     }
                 }
                 unsafe {
                     launch_add_bf16_inplace(ws_ref.blk_h.as_mut_ptr(), ws_ref.blk_conv_out.as_mut_ptr(), ti * hi);
                     launch_rmsnorm_plain_bf16(ws_ref.blk_h.as_ptr(), layer.post_attention_layernorm.as_ptr(), ws_ref.blk_norm.as_mut_ptr(), ti, hi, eps);
                 }
-                target.cublas().linear_bf16_nt(ti, conv_proj_dim_i, hi, ws_ref.blk_norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws_ref.blk_conv_c.as_mut_ptr(), false)?;
+                cublas.linear_bf16_nt(ti, conv_proj_dim_i, hi, ws_ref.blk_norm.as_ptr(), layer.mlp_conv_proj.as_ptr(), ws_ref.blk_conv_c.as_mut_ptr(), false)?;
                 for i in 0..b {
                     unsafe {
                         let norm_p = (ws_ref.blk_norm.as_ptr() as *const u8).add(i * blk_sz * h * 2) as *const c_void;
                         let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * conv_proj_dim * 2) as *const c_void;
                         let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * h * 2) as *mut c_void;
-                        launch_dflash_grouped_conv_bf16(norm_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, hi, 0);
+                        launch_dflash_grouped_conv_k_bf16(norm_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, hi, 0, k_conv);
                     }
                 }
-                target.cublas().linear_fp8_nt(ti, &layer.gate_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
-                target.cublas().linear_fp8_nt(ti, &layer.up_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
+                cublas.linear_fp8_nt(ti, &layer.gate_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_g.as_mut_ptr(), false, target_deq_scratch)?;
+                cublas.linear_fp8_nt(ti, &layer.up_proj, ws_ref.blk_conv_out.as_ptr(), ws_ref.blk_u.as_mut_ptr(), false, target_deq_scratch)?;
                 unsafe {
                     launch_silu_mul_bf16(ws_ref.blk_g.as_ptr(), ws_ref.blk_u.as_ptr(), ws_ref.blk_g.as_mut_ptr(), ti * inter_i);
                 }
-                target.cublas().linear_fp8_nt(ti, &layer.down_proj, ws_ref.blk_g.as_ptr(), ws_ref.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
+                cublas.linear_fp8_nt(ti, &layer.down_proj, ws_ref.blk_g.as_ptr(), ws_ref.blk_mlp.as_mut_ptr(), false, target_deq_scratch)?;
                 for i in 0..b {
                     unsafe {
                         let mlp_p = (ws_ref.blk_mlp.as_ptr() as *const u8).add(i * blk_sz * h * 2) as *const c_void;
                         let conv_c_p = (ws_ref.blk_conv_c.as_ptr() as *const u8).add(i * blk_sz * conv_proj_dim * 2) as *const c_void;
                         let conv_out_p = (ws_ref.blk_conv_out.as_mut_ptr() as *mut u8).add(i * blk_sz * h * 2) as *mut c_void;
-                        launch_dflash_grouped_conv_bf16(mlp_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, hi, 1);
+                        launch_dflash_grouped_conv_k_bf16(mlp_p, conv_c_p, layer.mlp_conv_base.as_ptr(), conv_out_p, bi, hi, 1, k_conv);
                     }
                 }
                 unsafe {
@@ -975,18 +1125,18 @@ impl DFlash2Model {
             }
 
             let si = total_slots as i32;
-            self.run_draft_lm_head_topk16(target, target_deq_scratch, ws_ref, ws_ref.blk_prop_h.as_ptr(), si)?;
-            target.cublas().linear_bf16_nt(si, DFLASH_SELECTOR_RANK as i32, hi, ws_ref.blk_prop_h.as_ptr(), self.selector_h_proj.as_ptr(), ws_ref.sel_h.as_mut_ptr(), false)?;
+            self.run_draft_lm_head_topk(cublas, target_lm_head, target_deq_scratch, ws_ref, ws_ref.blk_prop_h.as_ptr(), si)?;
+            cublas.linear_bf16_nt(si, DFLASH_SELECTOR_RANK as i32, hi, ws_ref.blk_prop_h.as_ptr(), self.selector_h_proj.as_ptr(), ws_ref.sel_h.as_mut_ptr(), false)?;
 
             for i in 0..b {
                 unsafe {
                     let ids_p = ws_ref.blk_ids.as_mut_i32_ptr().add(i * blk_sz);
-                    let topk_ids_p = ws_ref.topk_ids.as_i32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
-                    let topk_vals_p = ws_ref.topk_vals.as_f32_ptr().add(i * slots_per * DFLASH_SELECTOR_TOPK);
+                    let topk_ids_p = ws_ref.topk_ids.as_i32_ptr().add(i * slots_per * k_cand);
+                    let topk_vals_p = ws_ref.topk_vals.as_f32_ptr().add(i * slots_per * k_cand);
                     let sel_h_p = (ws_ref.sel_h.as_ptr() as *const u8).add(i * slots_per * DFLASH_SELECTOR_RANK * 2) as *const c_void;
-                    launch_dflash_candidate_selector_bf16(
+                    launch_dflash_candidate_selector_k_bf16(
                         ids_p, topk_ids_p, topk_vals_p, sel_h_p,
-                        self.pred_cb.as_ptr(), self.succ_cb.as_ptr(), slots_per as i32,
+                        self.pred_cb.as_ptr(), self.succ_cb.as_ptr(), slots_per as i32, k_cand as i32,
                     );
                 }
             }
@@ -1054,15 +1204,37 @@ impl DFlash2Model {
         max_block_size: usize,
         trim_thresh: f32,
     ) -> Result<(Vec<Vec<i32>>, Vec<usize>)> {
+        self.draft_batch_adaptive_raw(
+            target.cublas(), target.embed_weight(), target.lm_head(),
+            target_deq_scratch, ws, caches, slot_indices, anchor_toks, anchor_positions, max_block_size, trim_thresh,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_batch_adaptive_raw(
+        &self,
+        cublas: &CublasHandle,
+        embed_weight: &DeviceBuf,
+        target_lm_head: &LinearWeight,
+        target_deq_scratch: &DeviceBuf,
+        ws: &mut DFlash2Workspace,
+        caches: &[&DFlash2Cache],
+        slot_indices: &[usize],
+        anchor_toks: &[i32],
+        anchor_positions: &[usize],
+        max_block_size: usize,
+        trim_thresh: f32,
+    ) -> Result<(Vec<Vec<i32>>, Vec<usize>)> {
         let b = caches.len();
-        let max_blk = max_block_size.clamp(2, DFLASH_BLOCK_SIZE);
-        let drafts = self.draft_batch(
-            target, target_deq_scratch, ws, caches,
+        let max_blk = max_block_size.clamp(2, self.config.block_size);
+        let drafts = self.draft_batch_raw(
+            cublas, embed_weight, target_lm_head, target_deq_scratch, ws, caches,
             slot_indices, anchor_toks, anchor_positions, max_blk,
         )?;
+        let k_cand = self.config.selector_top_k;
         let slots_per = max_blk - 1;
         let total_slots = b * slots_per;
-        let mut topk_vals = vec![0.0f32; total_slots * DFLASH_SELECTOR_TOPK];
+        let mut topk_vals = vec![0.0f32; total_slots * k_cand];
         let v_bytes = unsafe { std::slice::from_raw_parts_mut(topk_vals.as_mut_ptr() as *mut u8, topk_vals.len() * 4) };
         ws.topk_vals.copy_to_host(v_bytes)?;
 
@@ -1071,7 +1243,7 @@ impl DFlash2Model {
             let mut cum_p = 1.0f32;
             let mut keep = 1usize; // anchor token
             for s in 0..slots_per {
-                let row = &topk_vals[(i * slots_per + s) * DFLASH_SELECTOR_TOPK..(i * slots_per + s + 1) * DFLASH_SELECTOR_TOPK];
+                let row = &topk_vals[(i * slots_per + s) * k_cand..(i * slots_per + s + 1) * k_cand];
                 let mut max_v = f32::NEG_INFINITY;
                 for &v in row { if v > max_v { max_v = v; } }
                 let mut sum_e = 0.0f32;

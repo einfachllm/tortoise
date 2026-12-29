@@ -79,6 +79,21 @@ impl ExpertByteLayout {
     }
 }
 
+/// Vision encoder config (`qwen4_moe_vision`) parsed from `config.json`.
+#[derive(Debug, Clone)]
+pub struct VisionConfig {
+    pub depth: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_heads: usize,
+    pub in_channels: usize,
+    pub patch_size: usize,
+    pub temporal_patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub num_position_embeddings: usize,
+    pub out_hidden_size: usize,
+}
+
 /// Architecture configuration for the Qwen4 / Qwen3.8-Flash-Next model family,
 /// parsed from Hugging Face `config.json`.
 #[derive(Debug, Clone)]
@@ -130,12 +145,38 @@ pub struct ModelConfig {
 
     // MTP
     pub mtp_num_hidden_layers: usize,
+
+    // Vision + M-RoPE
+    pub vision: Option<VisionConfig>,
+    pub mrope_interleaved: bool,
+    pub mrope_section: [usize; 3],
+    pub image_token_id: i32,
+    pub vision_start_token_id: i32,
+    pub vision_end_token_id: i32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawVisionConfig {
+    depth: Option<usize>,
+    hidden_size: Option<usize>,
+    intermediate_size: Option<usize>,
+    num_heads: Option<usize>,
+    in_channels: Option<usize>,
+    patch_size: Option<usize>,
+    temporal_patch_size: Option<usize>,
+    spatial_merge_size: Option<usize>,
+    num_position_embeddings: Option<usize>,
+    out_hidden_size: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawRootConfig {
     model_type: Option<String>,
     text_config: Option<RawTextConfig>,
+    vision_config: Option<RawVisionConfig>,
+    image_token_id: Option<i32>,
+    vision_start_token_id: Option<i32>,
+    vision_end_token_id: Option<i32>,
     #[serde(flatten)]
     flat: RawTextConfig,
 }
@@ -144,6 +185,8 @@ struct RawRootConfig {
 struct RawRopeParams {
     rope_theta: Option<f32>,
     partial_rotary_factor: Option<f32>,
+    mrope_interleaved: Option<bool>,
+    mrope_section: Option<[usize; 3]>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -244,6 +287,12 @@ impl ModelConfig {
             ple_ngram_size: 3,
             ple_embedding_dtype: PleEmbeddingDtype::Fp8E4M3,
             mtp_num_hidden_layers: 1,
+            vision: None,
+            mrope_interleaved: true,
+            mrope_section: [11, 11, 10],
+            image_token_id: 248_056,
+            vision_start_token_id: 248_053,
+            vision_end_token_id: 248_054,
         }
     }
 
@@ -298,6 +347,12 @@ impl ModelConfig {
             ple_ngram_size: 3,
             ple_embedding_dtype: PleEmbeddingDtype::Nvfp4,
             mtp_num_hidden_layers: 1,
+            vision: None,
+            mrope_interleaved: false,
+            mrope_section: [11, 11, 10],
+            image_token_id: 248_056,
+            vision_start_token_id: 248_053,
+            vision_end_token_id: 248_054,
         }
     }
 
@@ -359,6 +414,29 @@ impl ModelConfig {
             _ => PleEmbeddingDtype::Fp8E4M3,
         };
 
+        let mrope_interleaved = tc
+            .rope_parameters
+            .as_ref()
+            .and_then(|r| r.mrope_interleaved)
+            .unwrap_or(false);
+        let mrope_section = tc
+            .rope_parameters
+            .as_ref()
+            .and_then(|r| r.mrope_section)
+            .unwrap_or([11, 11, 10]);
+        let vision = root.vision_config.map(|vc| VisionConfig {
+            depth: vc.depth.unwrap_or(27),
+            hidden_size: vc.hidden_size.unwrap_or(1152),
+            intermediate_size: vc.intermediate_size.unwrap_or(4304),
+            num_heads: vc.num_heads.unwrap_or(16),
+            in_channels: vc.in_channels.unwrap_or(3),
+            patch_size: vc.patch_size.unwrap_or(16),
+            temporal_patch_size: vc.temporal_patch_size.unwrap_or(2),
+            spatial_merge_size: vc.spatial_merge_size.unwrap_or(2),
+            num_position_embeddings: vc.num_position_embeddings.unwrap_or(2304),
+            out_hidden_size: vc.out_hidden_size.unwrap_or(hidden_size),
+        });
+
         Ok(Self {
             model_type,
             hidden_size,
@@ -397,6 +475,12 @@ impl ModelConfig {
             ple_ngram_size: tc.ngram_size.unwrap_or(3),
             ple_embedding_dtype,
             mtp_num_hidden_layers: tc.mtp_num_hidden_layers.unwrap_or(0),
+            vision,
+            mrope_interleaved,
+            mrope_section,
+            image_token_id: root.image_token_id.unwrap_or(248_056),
+            vision_start_token_id: root.vision_start_token_id.unwrap_or(248_053),
+            vision_end_token_id: root.vision_end_token_id.unwrap_or(248_054),
         })
     }
 

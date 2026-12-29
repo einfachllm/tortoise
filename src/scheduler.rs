@@ -28,6 +28,9 @@ pub struct InferenceJob {
     pub ignore_eos: bool,
     pub cache_prompt: bool,
     pub cache_salt: Option<String>,
+    pub images: Vec<crate::arch::qwen4_vision::Qwen4ImageInput>,
+    pub mrope_pos: Option<Vec<[i32; 3]>>,
+    pub rope_delta: i32,
     pub prompt_logprobs_tx: Option<tokio::sync::oneshot::Sender<Result<Vec<Option<f32>>, String>>>,
     pub token_tx: mpsc::UnboundedSender<JobEvent>,
     pub finalize_tx: Option<tokio::sync::oneshot::Sender<FinalizeHandle>>,
@@ -197,6 +200,8 @@ struct PrefillJob {
     use_dflash: bool,
     use_mtp: bool,
     want_sys_snap: bool,
+    vision_emb: Option<crate::cuda::DeviceBuf>,
+    has_vision: bool,
     admitted_at: Instant,
     compute_ms: f64,
     admit_seq: u64,
@@ -772,8 +777,12 @@ pub fn spawn_scheduler(
                     slot.busy = true;
                     slot.last_used = tick;
 
-                    let mut use_dflash = dflash.is_some();
-                    let mut use_mtp = mtp.is_some();
+                    let has_vision = !job.images.is_empty();
+                    let mut use_dflash = dflash.is_some() && !has_vision;
+                    let mut use_mtp = mtp.is_some() && !has_vision;
+                    if has_vision {
+                        job.cache_prompt = false;
+                    }
                     let mut prefix_matched = 0usize;
                     let cache_ready = if let Some(ref prev_id) = job.previous_response_id {
                         if slot.resident_resp_id.as_deref() == Some(prev_id.as_str()) {
@@ -909,7 +918,69 @@ pub fn spawn_scheduler(
                         continue;
                     }
 
-                    if use_suffix {
+                    let vision_emb = if has_vision {
+                        let imgs = std::mem::take(&mut job.images);
+                        let mut encoded: Vec<crate::cuda::DeviceBuf> = Vec::with_capacity(imgs.len());
+                        let mut total_bytes = 0usize;
+                        let mut enc_err: Option<String> = None;
+                        for img in &imgs {
+                            match model.encode_image_patches(img) {
+                                Ok(buf) => {
+                                    total_bytes += buf.len_bytes();
+                                    encoded.push(buf);
+                                }
+                                Err(e) => {
+                                    enc_err = Some(format!("Vision encoding failed: {}", e));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(msg) = enc_err {
+                            slot.busy = false;
+                            slot.resident_resp_id = None;
+                            let _ = job.token_tx.send(JobEvent::Error(msg));
+                            continue;
+                        }
+                        if encoded.len() == 1 {
+                            Some(encoded.pop().unwrap())
+                        } else {
+                            match crate::cuda::DeviceBuf::alloc(total_bytes.max(16)) {
+                                Ok(cat) => {
+                                    let mut off_b = 0usize;
+                                    let mut copy_ok = true;
+                                    for buf in &encoded {
+                                        let nb = buf.len_bytes();
+                                        let dst = unsafe { cat.as_mut_u8_ptr().add(off_b) as *mut std::ffi::c_void };
+                                        if buf.copy_to_raw_device(dst, nb).is_err() {
+                                            copy_ok = false;
+                                            break;
+                                        }
+                                        off_b += nb;
+                                    }
+                                    if !copy_ok {
+                                        slot.busy = false;
+                                        slot.resident_resp_id = None;
+                                        let _ = job.token_tx.send(JobEvent::Error("Vision embedding concat failed".to_string()));
+                                        continue;
+                                    }
+                                    Some(cat)
+                                }
+                                Err(e) => {
+                                    slot.busy = false;
+                                    slot.resident_resp_id = None;
+                                    let _ = job.token_tx.send(JobEvent::Error(e.to_string()));
+                                    continue;
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if has_vision {
+                        slot.cache.set_rope_delta(job.rope_delta);
+                    }
+
+                    if use_suffix && !has_vision {
                         if job.previous_response_id.is_none() {
                             slot.sam.reset();
                         }
@@ -925,6 +996,7 @@ pub fn spawn_scheduler(
                         continue;
                     }
                     let want_sys_snap = job.cache_prompt
+                        && !has_vision
                         && job.previous_response_id.is_none()
                         && job.system_prefix_len >= 512
                         && job.system_prefix_len < job.delta_tokens.len()
@@ -937,6 +1009,8 @@ pub fn spawn_scheduler(
                         use_dflash,
                         use_mtp,
                         want_sys_snap,
+                        vision_emb,
+                        has_vision,
                         admitted_at: Instant::now(),
                         compute_ms: 0.0,
                         admit_seq: tick,
@@ -981,6 +1055,9 @@ pub fn spawn_scheduler(
                             break;
                         }
                         let p = &prefilling[i];
+                        if p.has_vision && !plan.is_empty() {
+                            continue;
+                        }
                         let cap = budget;
                         let total = p.job.delta_tokens.len();
                         let mut end = (p.off + cap).min(total);
@@ -989,6 +1066,9 @@ pub fn spawn_scheduler(
                         }
                         plan.push((i, p.off, end));
                         budget -= end - p.off;
+                        if p.has_vision {
+                            break;
+                        }
                     }
                     let step_tokens: usize = plan.iter().map(|&(_, off, end)| end - off).sum();
                     let batched = plan.len() > 1;
@@ -1003,14 +1083,38 @@ pub fn spawn_scheduler(
                         let chunk_start = slot.cache.seq_len();
                         let df_keep_start = total.saturating_sub(DFLASH_SLIDING_WINDOW);
                         let need_dflash_taps = p.use_dflash && end > df_keep_start;
-                        let r = model.forward_chunk(
-                            &mut workspace,
-                            &mut slot.cache,
-                            p.slot_idx,
-                            &p.job.delta_tokens[off..end],
-                            is_last,
-                            need_dflash_taps,
-                        );
+                        let r = if p.has_vision {
+                            let img_offset = p.job.delta_tokens[..off]
+                                .iter()
+                                .filter(|&&t| t == crate::tokenizer::IMAGE_PAD_ID)
+                                .count();
+                            let positions: Vec<i32> = p.job.delta_tokens[off..end]
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, &t)| if t == crate::tokenizer::IMAGE_PAD_ID { Some(idx as i32) } else { None })
+                                .collect();
+                            let vis_arg = p.vision_emb.as_ref().map(|buf| (buf, positions.as_slice(), img_offset));
+                            let mrope_slice = p.job.mrope_pos.as_ref().map(|mp| &mp[off..end]);
+                            model.forward_chunk_with_vision(
+                                &mut workspace,
+                                &mut slot.cache,
+                                p.slot_idx,
+                                &p.job.delta_tokens[off..end],
+                                is_last,
+                                need_dflash_taps,
+                                vis_arg,
+                                mrope_slice,
+                            )
+                        } else {
+                            model.forward_chunk(
+                                &mut workspace,
+                                &mut slot.cache,
+                                p.slot_idx,
+                                &p.job.delta_tokens[off..end],
+                                is_last,
+                                need_dflash_taps,
+                            )
+                        };
                         if r.is_ok() && need_dflash_taps {
                             if let (Some((ref df, _)), Some(ref dws), Some(ref mut dc)) = (&dflash, &df_ws, &mut slot.df_cache) {
                                 let ingest_start = off.max(df_keep_start);
@@ -1357,7 +1461,7 @@ pub fn spawn_scheduler(
                     let sam_min_match = if a.use_dflash { 6 } else if a.use_mtp { 5 } else { 3 };
                     let is_sampled = a.temperature > 1e-5 || a.presence_penalty.abs() > 1e-6;
                     let sam_max_draft = if is_sampled { 23 } else { 31 };
-                    let sam_proposal = if use_suffix {
+                    let sam_proposal = if use_suffix && slot.cache.rope_delta() == 0 {
                         slot.sam.draft(sam_min_match, sam_max_draft).map(|(mlen, mut toks)| {
                             // Scale verify length with proven SAM match length; cap short-context matches conservatively.
                             let cap = if is_sampled {
@@ -1838,6 +1942,7 @@ pub fn spawn_scheduler(
                     // if ALL slots hit SAM, skip DFlash2 draft entirely!
                     let sam_hits: Vec<Option<Vec<i32>>> = if use_suffix && blk_sz >= 2 {
                         active.iter().map(|a| {
+                            if slots[a.slot_idx].cache.rope_delta() != 0 { return None; }
                             slots[a.slot_idx].sam.draft(6, blk_sz - 1).map(|(_mlen, toks)| toks)
                         }).collect()
                     } else {
