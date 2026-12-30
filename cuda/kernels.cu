@@ -227,6 +227,48 @@ void cuda_graph_destroy(void* graph_exec) {
     if (graph_exec) cudaGraphExecDestroy((cudaGraphExec_t)graph_exec);
 }
 
+// Fork/join of one auxiliary branch off the engine stream (eager or inside a graph capture).
+// Between fork and end every launcher (they all use tortoise_get_stream()) targets the aux stream.
+static cudaStream_t g_main_stream = nullptr; // non-null while a branch is being emitted
+static cudaStream_t g_aux_stream = nullptr;
+static cudaEvent_t g_aux_ready = nullptr, g_aux_done = nullptr;
+
+int cuda_aux_init(void) {
+    static int s_state = -1;
+    if (s_state < 0) {
+        cudaError_t err = cudaStreamCreateWithFlags(&g_aux_stream, cudaStreamNonBlocking);
+        if (err == cudaSuccess) err = cudaEventCreateWithFlags(&g_aux_ready, cudaEventDisableTiming);
+        if (err == cudaSuccess) err = cudaEventCreateWithFlags(&g_aux_done, cudaEventDisableTiming);
+        s_state = (int)err;
+    }
+    return s_state;
+}
+
+int cuda_aux_fork(void) {
+    if (g_main_stream || !g_aux_stream) return (int)cudaErrorInvalidValue;
+    cudaError_t err = cudaEventRecord(g_aux_ready, g_stream);
+    if (err == cudaSuccess) err = cudaStreamWaitEvent(g_aux_stream, g_aux_ready, 0);
+    if (err != cudaSuccess) return (int)err;
+    g_main_stream = g_stream;
+    g_stream = g_aux_stream;
+    return 0;
+}
+
+int cuda_aux_end(void) {
+    if (!g_main_stream) return (int)cudaErrorInvalidValue;
+    g_stream = g_main_stream;
+    g_main_stream = nullptr;
+    return (int)cudaEventRecord(g_aux_done, g_aux_stream);
+}
+
+int cuda_aux_join(void) {
+    return (int)cudaStreamWaitEvent(g_stream, g_aux_done, 0);
+}
+
+int cublas_bind_aux_stream(void* handle) {
+    return (int)cublasSetStream((cublasHandle_t)handle, g_aux_stream);
+}
+
 void* cublas_create_handle(void) {
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;

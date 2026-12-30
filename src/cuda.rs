@@ -28,6 +28,12 @@ extern "C" {
     fn cuda_graph_launch(graph_exec: *mut c_void) -> i32;
     fn cuda_graph_destroy(graph_exec: *mut c_void);
 
+    fn cuda_aux_init() -> i32;
+    fn cuda_aux_fork() -> i32;
+    fn cuda_aux_end() -> i32;
+    fn cuda_aux_join() -> i32;
+    fn cublas_bind_aux_stream(handle: *mut c_void) -> i32;
+
     fn cublas_create_handle() -> *mut c_void;
     fn cublas_destroy_handle(handle: *mut c_void);
     fn cublas_gemm_bf16_nt(
@@ -1329,6 +1335,7 @@ extern "C" {
         k_scale_ptrs: *const *const f32, v_scale_ptrs: *const *const f32,
         seq_starts: *const i32, topk_indices: *const i32, use_topk_flags: *const i32,
         out: *mut c_void, b: i32, step_t: i32, hq: i32, d: i32, topk: i32, scale: f32, q_stride: i32,
+        part_buf: *mut c_void, part_bytes: usize,
     );
 }
 
@@ -1469,6 +1476,25 @@ impl Drop for CudaGraphExec {
             self.ptr = std::ptr::null_mut();
         }
     }
+}
+
+/// Runs `emit` on the auxiliary stream, ordered after all work emitted so far. Later engine-stream work
+/// runs concurrently with it until `aux_join()`. Works eagerly and inside a CUDA Graph capture.
+pub fn aux_fork(emit: impl FnOnce() -> Result<()>) -> Result<()> {
+    let err = unsafe { cuda_aux_fork() };
+    if err != 0 { bail!("cuda_aux_fork failed: {}", cuda_err_name(err)); }
+    let res = emit(); // always switch back to the engine stream, even if `emit` failed
+    let err = unsafe { cuda_aux_end() };
+    res?;
+    if err != 0 { bail!("cuda_aux_end failed: {}", cuda_err_name(err)); }
+    Ok(())
+}
+
+/// Orders all later engine-stream work after the last `aux_fork` branch.
+pub fn aux_join() -> Result<()> {
+    let err = unsafe { cuda_aux_join() };
+    if err != 0 { bail!("cuda_aux_join failed: {}", cuda_err_name(err)); }
+    Ok(())
 }
 
 pub struct DeviceBuf {
@@ -1625,6 +1651,39 @@ impl CublasHandle {
         Ok(Self { ptr, dual_nvfp4_max_m: std::sync::atomic::AtomicI32::new(8) })
     }
 
+    /// Handle bound to the auxiliary stream (own cuBLAS workspace, safe next to the engine handle).
+    pub fn new_aux() -> Result<Self> {
+        let err = unsafe { cuda_aux_init() };
+        if err != 0 { bail!("cuda_aux_init failed: {}", cuda_err_name(err)); }
+        let h = Self::new()?;
+        let err = unsafe { cublas_bind_aux_stream(h.ptr) };
+        if err != 0 { bail!("cublasSetStream(aux) failed: {}", err); }
+        Ok(h)
+    }
+
+    fn effective_dual_max_m(&self) -> i32 {
+        let cur_max_m = self.dual_nvfp4_max_m.load(std::sync::atomic::Ordering::Relaxed);
+        if cur_max_m <= 0 { return 0; }
+        static DUAL_NVFP4_MAX_M_ENV: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+        (*DUAL_NVFP4_MAX_M_ENV.get_or_init(|| {
+            std::env::var("TORTOISE_DUAL_NVFP4_MAX_M")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok())
+        }))
+        .unwrap_or(cur_max_m)
+    }
+
+    /// True if `linear_weight_nt` runs `w` at this `m` without touching the shared scratch buffer.
+    pub fn is_scratch_free(&self, m: i32, w: &LinearWeight) -> bool {
+        let native = |nv: &Nvfp4Weight| m <= 64 && nv.wm.is_some() && nv.sm.is_some();
+        match w {
+            LinearWeight::Bf16 { .. } => true,
+            LinearWeight::Nvfp4(nv) => native(nv),
+            LinearWeight::Dual { nvfp4, .. } => m <= self.effective_dual_max_m() && native(nvfp4),
+            _ => false,
+        }
+    }
+
     pub fn set_dual_nvfp4_max_m(&self, max_m: i32) {
         self.dual_nvfp4_max_m.store(max_m, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1662,18 +1721,7 @@ impl CublasHandle {
             LinearWeight::Nvfp4(nw) => self.linear_nvfp4_nt(m, nw, a, c, out_f32, scratch_bf16),
             LinearWeight::Fp8(fw) => self.linear_fp8_nt(m, fw, a, c, out_f32, scratch_bf16),
             LinearWeight::Dual { fp8, nvfp4 } => {
-                let cur_max_m = self.dual_nvfp4_max_m.load(std::sync::atomic::Ordering::Relaxed);
-                let max_m = if cur_max_m <= 0 {
-                    0
-                } else {
-                    static DUAL_NVFP4_MAX_M_ENV: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
-                    (*DUAL_NVFP4_MAX_M_ENV.get_or_init(|| {
-                        std::env::var("TORTOISE_DUAL_NVFP4_MAX_M")
-                            .ok()
-                            .and_then(|v| v.parse::<i32>().ok())
-                    }))
-                    .unwrap_or(cur_max_m)
-                };
+                let max_m = self.effective_dual_max_m();
                 if m <= max_m || (m >= 256 && !out_f32 && nvfp4.data.len_bytes() > 16) {
                     self.linear_nvfp4_nt(m, nvfp4, a, c, out_f32, scratch_bf16)
                 } else {

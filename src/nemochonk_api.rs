@@ -3647,6 +3647,8 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
 pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp_k: usize) -> Result<()> {
     if std::env::var("NEMO_PROFILE_DECODE").as_deref() == Ok("1") {
         use crate::arch::nemochonk::NemoSessionCache;
+        // FNV-1a over the final hidden states: equal hashes across runs = bitwise equal decode.
+        let fnv = |v: &[i32]| v.iter().fold(0xcbf29ce484222325u64, |h, &x| (h ^ x as u32 as u64).wrapping_mul(0x100000001b3));
         let cfg = &inner.model.weights.config;
         let kv_fp8 = inner.cache.kv_fp8;
         let diverse_prompts = [
@@ -3695,10 +3697,34 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp
             }
             cuda::sync()?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+            let mut hid = vec![0i32; b * step_t * cfg.dim / 2];
+            inner.ws.verify_hidden.copy_to_host_slice(&mut hid)?;
             println!(
-                "DIVERSE_DECODE B={} step_t={:2} T={:2} | {:6.2} ms/step",
-                b, step_t, b * step_t, ms
+                "DIVERSE_DECODE B={} step_t={:2} T={:2} | {:6.2} ms/step | hidden={:016x}",
+                b, step_t, b * step_t, ms, fnv(&hid)
             );
+        }
+        // Past `dsa.topk` tokens the DSA indexer + top-k path is active.
+        {
+            let mut c = NemoSessionCache::alloc(cfg, 4096, kv_fp8)?;
+            let ids: Vec<i32> = (0..2600i32).map(|i| 1050 + (i * 373) % 60000).collect();
+            for chunk in ids.chunks(1024) {
+                inner.model.forward_chunk(&inner.cublas, &mut c, &inner.ws, chunk, false)?;
+            }
+            for step_t in [1usize, 3, 8] {
+                c.seq_len = 2600;
+                let toks: Vec<i32> = (0..step_t).map(|i| 1050 + (i as i32) * 373).collect();
+                let mut t0 = Instant::now();
+                for i in 0..18 {
+                    if i == 3 { cuda::sync()?; t0 = Instant::now(); }
+                    let _ = inner.model.forward_batched_slots(&inner.cublas, &mut [&mut c], &inner.ws, step_t, &toks, step_t > 1)?;
+                }
+                cuda::sync()?;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0 / 15.0;
+                let mut hid = vec![0i32; step_t * cfg.dim / 2];
+                inner.ws.verify_hidden.copy_to_host_slice(&mut hid)?;
+                println!("DIVERSE_DECODE ctx=2600 step_t={:2} | {:6.2} ms/step | hidden={:016x}", step_t, ms, fnv(&hid));
+            }
         }
         if inner.model.weights.mtp.is_some() {
             for &(b, k, steps) in &[(1usize, 2usize, 20usize), (1, 3, 20), (1, 5, 15), (4, 2, 15), (8, 2, 15)] {

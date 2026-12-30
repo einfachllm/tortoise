@@ -1243,7 +1243,7 @@ pub struct NemoWorkspace {
     pub gdp_o: DeviceBuf,            // [max_t, 24*64] BF16
     pub gdp_o_normed: DeviceBuf,     // [max_t, 24*64] BF16
     // DSA scratch
-    pub dsa_q: DeviceBuf,            // [max_t, 16*256] BF16
+    pub dsa_q: DeviceBuf,            // [max_t, 16*256] BF16 (decode: per-partition DSA softmax partials)
     pub dsa_k: DeviceBuf,            // [max_t, 256] BF16
     pub dsa_v: DeviceBuf,            // [max_t, 256] BF16
     pub dsa_o: DeviceBuf,            // [max_t, 16*256] BF16
@@ -1292,6 +1292,7 @@ pub struct NemoWorkspace {
     pub dflash_taps: Option<DeviceBuf>, // optional [max_t, 5 * dim] BF16 for DFlash2 drafter
     // CUDA Graph caches (keyed by shape; 1 warm-up pass then captured replay)
     pub decode_graphs: RefCell<HashMap<(usize, usize, bool, bool, bool, bool), Option<CudaGraphExec>>>,
+    pub aux_cublas: std::cell::OnceCell<Option<(CublasHandle, DeviceBuf)>>, // decode MoE fork (aux stream)
     pub mtp_graphs: RefCell<HashMap<(usize, bool, bool, bool), Option<CudaGraphExec>>>,
 }
 
@@ -1378,6 +1379,7 @@ impl NemoWorkspace {
             mtp_conf: DeviceBuf::alloc(32 * 4)?,
             dflash_taps: None,
             decode_graphs: RefCell::new(HashMap::new()),
+            aux_cublas: std::cell::OnceCell::new(),
             mtp_graphs: RefCell::new(HashMap::new()),
         })
     }
@@ -3850,6 +3852,176 @@ impl NemoChonkModel {
         self.forward_batched_slots_ex(cublas, caches, ws, step_t, flat_tokens, save_gdp_hist, true)
     }
 
+    /// Aux-stream cuBLAS handle + scratch if the routed MoE branch may run concurrently in decode, else `None`.
+    /// The branch must stay off cuBLASLt (one global workspace), hence the check on its projections.
+    fn decode_moe_fork_handle<'a>(
+        &self, cublas: &CublasHandle, ws: &'a NemoWorkspace, m: i32,
+    ) -> Option<&'a (CublasHandle, DeviceBuf)> {
+        if !self.weights.config.moe.shortcut_moe_pos1
+            || std::env::var("NEMO_DECODE_FORK").as_deref() == Ok("0")
+        {
+            return None;
+        }
+        let ok = self.weights.layers.iter().all(|l| match l {
+            NemoLayerWeights::Moe(x) => {
+                cublas.is_scratch_free(m, &x.routed_down_proj) && cublas.is_scratch_free(m, &x.routed_up_proj)
+            }
+            _ => true,
+        });
+        if !ok { return None; }
+        let aux = ws.aux_cublas.get_or_init(|| match CublasHandle::new_aux()
+            .and_then(|h| Ok((h, DeviceBuf::alloc(8 * 1024 * 1024)?)))
+        {
+            Ok(a) => Some(a),
+            Err(e) => { tracing::warn!("Decode MoE fork disabled: {}", e); None }
+        }).as_ref()?;
+        aux.0.set_dual_nvfp4_max_m(cublas.get_dual_nvfp4_max_m());
+        Some(aux)
+    }
+
+    /// Routed (top-k expert) half of a decode MoE layer: `normed_shortcut` -> `extra_out`.
+    /// Returns `[gate + down, W1, W2, up]` in ms when `profile` is set.
+    fn emit_decode_routed_moe(
+        &self, cublas: &CublasHandle, ws: &NemoWorkspace, scratch: &DeviceBuf, m: &NemoMoeLayerWeights, t_tot: usize, profile: bool,
+    ) -> Result<[f64; 4]> {
+        let cfg = &self.weights.config;
+        let ti = t_tot as i32;
+        let d = cfg.dim as i32;
+        let eps = cfg.norm_eps;
+        let clamp_scale = cfg.squared_relu_tanh_clamp_scale;
+        let mut tm = [0.0f64; 4];
+        let p_sync = |p: bool| -> Option<std::time::Instant> {
+            if p { let _ = crate::cuda::sync(); Some(std::time::Instant::now()) } else { None }
+        };
+        let lt0 = p_sync(profile);
+        let e = cfg.moe.num_experts as i32;
+        let topk = cfg.moe.num_experts_per_tok as i32;
+        let lat = cfg.moe.expert_latent_dim as i32;
+        let e_hid = cfg.moe.expert_hidden_dim as i32;
+        cublas.linear_bf16_nt(ti, e, d, ws.normed_shortcut.as_ptr(), m.gate.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
+        let bias_f32_ptr = if m.router_biases.len_bytes() == (e as usize) * 4 {
+            m.router_biases.as_f32_ptr()
+        } else {
+            unsafe { launch_nemo_bf16_to_f32(m.router_biases.as_ptr(), ws.router_bias_f32.as_mut_f32_ptr(), e as i64); }
+            ws.router_bias_f32.as_f32_ptr()
+        };
+        let (min_k, prune_ratio, cum_mass) = nemo_adaptive_topk_params(topk);
+        unsafe {
+            launch_nemo_sigmoid_bias_topk_pruned(
+                ws.router_logits.as_f32_ptr(), bias_f32_ptr,
+                ws.topk_ids.as_mut_i32_ptr(), ws.topk_weights.as_mut_f32_ptr(),
+                ti, e, topk, cfg.moe.routed_scale,
+                min_k, prune_ratio, cum_mass,
+            );
+        }
+        let sparse_w1_bytes = (((t_tot * (topk as usize) * 4 + 255) & !255)
+            + t_tot * (topk as usize) * (e_hid as usize) * 4);
+        let use_sparse_w1 = m.w1_sign1b.is_some()
+            && e == 512
+            && lat == 768
+            && e_hid == 4096
+            && t_tot <= 8
+            && sparse_w1_bytes <= scratch.len_bytes();
+        let grouped_moe = (use_sparse_w1 || t_tot >= nemo_moe_group_min_t())
+            && e == 512
+            && lat == 768
+            && e_hid == 4096;
+        if grouped_moe {
+            unsafe {
+                launch_nemo_moe_bucket_experts(
+                    ws.topk_ids.as_i32_ptr(),
+                    ws.moe_expert_counts.as_mut_i32_ptr(),
+                    ws.moe_expert_offsets.as_mut_i32_ptr(),
+                    ws.moe_sorted_ts.as_mut_i32_ptr(),
+                    t_tot as i32 * topk,
+                    e,
+                );
+            }
+        }
+        cublas.linear_weight_nt(ti, &m.routed_down_proj, ws.normed_shortcut.as_ptr(), ws.moe_latent_in.as_mut_ptr(), false, scratch)?;
+        let lt_w1 = if let Some(t0) = lt0 { let _ = crate::cuda::sync(); tm[0] += t0.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
+        unsafe {
+            if grouped_moe {
+                if let (true, Some(ref w1_s1b)) = (use_sparse_w1, &m.w1_sign1b) {
+                    launch_nemo_mxfp4_moe_w1_relu2_sparse_grouped_k768(
+                        ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
+                        ws.moe_expert_counts.as_i32_ptr(),
+                        ws.moe_expert_offsets.as_i32_ptr(),
+                        ws.moe_sorted_ts.as_i32_ptr(),
+                        w1_s1b.as_u8_ptr(),
+                        m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
+                        ws.moe_mid.as_mut_ptr(), scratch.as_mut_ptr(),
+                        ti, topk, e_hid, clamp_scale, nemo_w1_screen_thr(),
+                    );
+                } else {
+                    launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
+                        ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
+                        ws.moe_expert_counts.as_i32_ptr(),
+                        ws.moe_expert_offsets.as_i32_ptr(),
+                        ws.moe_sorted_ts.as_i32_ptr(),
+                        m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
+                        ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, clamp_scale,
+                    );
+                }
+                let lt_w2 = if let Some(tw1) = lt_w1 { let _ = crate::cuda::sync(); tm[1] += tw1.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
+                if self.weights.w2_is_col {
+                    // 4x-ILP single-token sparse FC2 (D_TILE=256, 128B streaming loads) with expert-sorted CTA order for L2 locality.
+                    launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
+                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
+                        ws.moe_sorted_ts.as_i32_ptr(),
+                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                        ws.moe_latent_norm.as_mut_ptr(), scratch.as_mut_f32_ptr(),
+                        ti, topk, lat, m.routed_norm.as_ptr(), eps,
+                    );
+                } else {
+                    launch_nemo_mxfp4_moe_w2_unique_k4096(
+                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
+                        ws.moe_expert_counts.as_i32_ptr(),
+                        ws.moe_expert_offsets.as_i32_ptr(),
+                        ws.moe_sorted_ts.as_i32_ptr(),
+                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                        ws.moe_latent_norm.as_mut_ptr(), scratch.as_mut_f32_ptr(),
+                        ti, topk, lat, m.routed_norm.as_ptr(), eps,
+                    );
+                }
+                if let Some(tw2) = lt_w2 { let _ = crate::cuda::sync(); tm[2] += tw2.elapsed().as_secs_f64() * 1000.0; }
+            } else {
+                launch_nemo_mxfp4_moe_w1_relu2(
+                    ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
+                    m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
+                    ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, lat, clamp_scale,
+                );
+                let lt_w2 = if let Some(tw1) = lt_w1 { let _ = crate::cuda::sync(); tm[1] += tw1.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
+                if self.weights.w2_is_col {
+                    launch_nemo_mxfp4_moe_w2_col_sparse_k4096(
+                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
+                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                        ws.moe_latent_norm.as_mut_ptr(), scratch.as_mut_f32_ptr(),
+                        ti, topk, lat, m.routed_norm.as_ptr(), eps,
+                    );
+                } else {
+                    launch_nemo_mxfp4_moe_w2_accum(
+                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
+                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
+                        ws.moe_latent_norm.as_mut_ptr(), scratch.as_mut_f32_ptr(),
+                        ti, topk, lat, e_hid, m.routed_norm.as_ptr(), eps,
+                    );
+                }
+                if e_hid != 4096 {
+                    launch_rmsnorm_plain_bf16(
+                        ws.moe_latent_norm.as_ptr(), m.routed_norm.as_ptr(),
+                        ws.moe_latent_norm.as_mut_ptr(), ti, lat, eps,
+                    );
+                }
+                if let Some(tw2) = lt_w2 { let _ = crate::cuda::sync(); tm[2] += tw2.elapsed().as_secs_f64() * 1000.0; }
+            }
+        }
+        let lt_up = p_sync(profile);
+        cublas.linear_weight_nt(ti, &m.routed_up_proj, ws.moe_latent_norm.as_ptr(), ws.extra_out.as_mut_ptr(), false, scratch)?;
+        if let Some(tu) = lt_up { let _ = crate::cuda::sync(); tm[3] += tu.elapsed().as_secs_f64() * 1000.0; }
+        Ok(tm)
+    }
+
     pub fn forward_batched_slots_ex(
         &self,
         cublas: &CublasHandle,
@@ -3999,6 +4171,21 @@ impl NemoChonkModel {
                     }
                 }
             }
+
+            // The routed MoE of layer j reads only `normed_shortcut`, which is final once layer j-2 is
+            // written, so it runs on the aux stream next to layer j-1 and the shared FFN of layer j.
+            let aux_cublas = if profile { None } else { self.decode_moe_fork_handle(cublas, ws, ti) };
+            let try_fork = |j: usize| -> Result<Option<usize>> {
+                let is_moe = |i: usize| matches!(self.weights.layers.get(i), Some(NemoLayerWeights::Moe(_)));
+                match (aux_cublas, self.weights.layers.get(j)) {
+                    (Some(aux), Some(NemoLayerWeights::Moe(m))) if !is_moe(j - 1) && !is_moe(j + 1) => {
+                        crate::cuda::aux_fork(|| self.emit_decode_routed_moe(&aux.0, ws, &aux.1, m, t_tot, false).map(|_| ()))?;
+                        Ok(Some(j))
+                    }
+                    _ => Ok(None),
+                }
+            };
+            let mut forked = try_fork(1)?;
 
             for (layer_i, layer) in self.weights.layers.iter().enumerate() {
                 self.record_dflash_tap_pre(ws, layer_i, ti, s, d);
@@ -4184,6 +4371,7 @@ impl NemoChonkModel {
                                     ws.gdp_qkvz.as_ptr(), dk_p, dv_p, dks_p, dvs_p,
                                     ws.batch_seq_starts.as_i32_ptr(), topk_ptr, ws.batch_use_topk.as_i32_ptr(),
                                     ws.dsa_o.as_mut_ptr(), bi, sti, hq, hd, cfg.dsa.topk as i32, attn_scale, dsa_q_stride,
+                                    ws.dsa_q.as_mut_ptr(), ws.dsa_q.len_bytes(),
                                 );
                             } else {
                                 let dk_p = pbase.add(doff + 0 * b_cnt) as *const *const std::ffi::c_void;
@@ -4225,9 +4413,6 @@ impl NemoChonkModel {
                     }
 
                     NemoLayerWeights::Moe(m) => {
-                        let e = cfg.moe.num_experts as i32;
-                        let topk = cfg.moe.num_experts_per_tok as i32;
-                        let lat = cfg.moe.expert_latent_dim as i32;
                         let e_hid = cfg.moe.expert_hidden_dim as i32;
                         if !cublas.linear_weight_clamped_relu2_nt(ti, &m.shared_w1, ws.normed.as_ptr(), ws.ffn_mid.as_mut_ptr(), clamp_scale, &ws.dequant_scratch)? {
                             unsafe {
@@ -4257,127 +4442,14 @@ impl NemoChonkModel {
                                 );
                             }
                         }
-                        cublas.linear_bf16_nt(ti, e, d, ws.normed_shortcut.as_ptr(), m.gate.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
-                        let bias_f32_ptr = if m.router_biases.len_bytes() == (e as usize) * 4 {
-                            m.router_biases.as_f32_ptr()
+                        if let Some(t0) = lt0 { let _ = crate::cuda::sync(); t_moe_sh += t0.elapsed().as_secs_f64() * 1000.0; }
+                        if forked == Some(layer_i) {
+                            crate::cuda::aux_join()?;
+                            forked = None;
                         } else {
-                            unsafe { launch_nemo_bf16_to_f32(m.router_biases.as_ptr(), ws.router_bias_f32.as_mut_f32_ptr(), e as i64); }
-                            ws.router_bias_f32.as_f32_ptr()
-                        };
-                        let (min_k, prune_ratio, cum_mass) = nemo_adaptive_topk_params(topk);
-                        unsafe {
-                            launch_nemo_sigmoid_bias_topk_pruned(
-                                ws.router_logits.as_f32_ptr(), bias_f32_ptr,
-                                ws.topk_ids.as_mut_i32_ptr(), ws.topk_weights.as_mut_f32_ptr(),
-                                ti, e, topk, cfg.moe.routed_scale,
-                                min_k, prune_ratio, cum_mass,
-                            );
+                            let tm = self.emit_decode_routed_moe(cublas, ws, &ws.dequant_scratch, m, t_tot, profile)?;
+                            t_moe_sh += tm[0]; t_moe_w1 += tm[1]; t_moe_w2 += tm[2]; t_moe_up += tm[3];
                         }
-                        let sparse_w1_bytes = (((t_tot * (topk as usize) * 4 + 255) & !255)
-                            + t_tot * (topk as usize) * (e_hid as usize) * 4);
-                        let use_sparse_w1 = m.w1_sign1b.is_some()
-                            && e == 512
-                            && lat == 768
-                            && e_hid == 4096
-                            && t_tot <= 8
-                            && sparse_w1_bytes <= ws.dequant_scratch.len_bytes();
-                        let grouped_moe = (use_sparse_w1 || t_tot >= nemo_moe_group_min_t())
-                            && e == 512
-                            && lat == 768
-                            && e_hid == 4096;
-                        if grouped_moe {
-                            unsafe {
-                                launch_nemo_moe_bucket_experts(
-                                    ws.topk_ids.as_i32_ptr(),
-                                    ws.moe_expert_counts.as_mut_i32_ptr(),
-                                    ws.moe_expert_offsets.as_mut_i32_ptr(),
-                                    ws.moe_sorted_ts.as_mut_i32_ptr(),
-                                    t_tot as i32 * topk,
-                                    e,
-                                );
-                            }
-                        }
-                        cublas.linear_weight_nt(ti, &m.routed_down_proj, ws.normed_shortcut.as_ptr(), ws.moe_latent_in.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                        let lt_w1 = if let Some(t0) = lt0 { let _ = crate::cuda::sync(); t_moe_sh += t0.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
-                        unsafe {
-                            if grouped_moe {
-                                if let (true, Some(ref w1_s1b)) = (use_sparse_w1, &m.w1_sign1b) {
-                                    launch_nemo_mxfp4_moe_w1_relu2_sparse_grouped_k768(
-                                        ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
-                                        ws.moe_expert_counts.as_i32_ptr(),
-                                        ws.moe_expert_offsets.as_i32_ptr(),
-                                        ws.moe_sorted_ts.as_i32_ptr(),
-                                        w1_s1b.as_u8_ptr(),
-                                        m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
-                                        ws.moe_mid.as_mut_ptr(), ws.dequant_scratch.as_mut_ptr(),
-                                        ti, topk, e_hid, clamp_scale, nemo_w1_screen_thr(),
-                                    );
-                                } else {
-                                    launch_nemo_mxfp4_moe_w1_relu2_grouped_k768(
-                                        ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
-                                        ws.moe_expert_counts.as_i32_ptr(),
-                                        ws.moe_expert_offsets.as_i32_ptr(),
-                                        ws.moe_sorted_ts.as_i32_ptr(),
-                                        m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
-                                        ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, clamp_scale,
-                                    );
-                                }
-                                let lt_w2 = if let Some(tw1) = lt_w1 { let _ = crate::cuda::sync(); t_moe_w1 += tw1.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
-                                if self.weights.w2_is_col {
-                                    // 4x-ILP single-token sparse FC2 (D_TILE=256, 128B streaming loads) with expert-sorted CTA order for L2 locality.
-                                    launch_nemo_mxfp4_moe_w2_col_sparse_k4096_sorted(
-                                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
-                                        ws.moe_sorted_ts.as_i32_ptr(),
-                                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
-                                        ws.moe_latent_norm.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
-                                        ti, topk, lat, m.routed_norm.as_ptr(), eps,
-                                    );
-                                } else {
-                                    launch_nemo_mxfp4_moe_w2_unique_k4096(
-                                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
-                                        ws.moe_expert_counts.as_i32_ptr(),
-                                        ws.moe_expert_offsets.as_i32_ptr(),
-                                        ws.moe_sorted_ts.as_i32_ptr(),
-                                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
-                                        ws.moe_latent_norm.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
-                                        ti, topk, lat, m.routed_norm.as_ptr(), eps,
-                                    );
-                                }
-                                if let Some(tw2) = lt_w2 { let _ = crate::cuda::sync(); t_moe_w2 += tw2.elapsed().as_secs_f64() * 1000.0; }
-                            } else {
-                                launch_nemo_mxfp4_moe_w1_relu2(
-                                    ws.moe_latent_in.as_ptr(), ws.topk_ids.as_i32_ptr(),
-                                    m.experts_w1.data.as_u8_ptr(), m.experts_w1.scale_ue8m0.as_u8_ptr(),
-                                    ws.moe_mid.as_mut_ptr(), ti, topk, e_hid, lat, clamp_scale,
-                                );
-                                let lt_w2 = if let Some(tw1) = lt_w1 { let _ = crate::cuda::sync(); t_moe_w1 += tw1.elapsed().as_secs_f64() * 1000.0; Some(std::time::Instant::now()) } else { None };
-                                if self.weights.w2_is_col {
-                                    launch_nemo_mxfp4_moe_w2_col_sparse_k4096(
-                                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
-                                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
-                                        ws.moe_latent_norm.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
-                                        ti, topk, lat, m.routed_norm.as_ptr(), eps,
-                                    );
-                                } else {
-                                    launch_nemo_mxfp4_moe_w2_accum(
-                                        ws.moe_mid.as_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_weights.as_f32_ptr(),
-                                        m.experts_w2.data.as_u8_ptr(), m.experts_w2.scale_ue8m0.as_u8_ptr(),
-                                        ws.moe_latent_norm.as_mut_ptr(), ws.dequant_scratch.as_mut_f32_ptr(),
-                                        ti, topk, lat, e_hid, m.routed_norm.as_ptr(), eps,
-                                    );
-                                }
-                                if e_hid != 4096 {
-                                    launch_rmsnorm_plain_bf16(
-                                        ws.moe_latent_norm.as_ptr(), m.routed_norm.as_ptr(),
-                                        ws.moe_latent_norm.as_mut_ptr(), ti, lat, eps,
-                                    );
-                                }
-                                if let Some(tw2) = lt_w2 { let _ = crate::cuda::sync(); t_moe_w2 += tw2.elapsed().as_secs_f64() * 1000.0; }
-                            }
-                        }
-                        let lt_up = p_sync(profile);
-                        cublas.linear_weight_nt(ti, &m.routed_up_proj, ws.moe_latent_norm.as_ptr(), ws.extra_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
-                        if let Some(tu) = lt_up { let _ = crate::cuda::sync(); t_moe_up += tu.elapsed().as_secs_f64() * 1000.0; }
                         has_extra_out = true;
                     }
                 }
@@ -4415,6 +4487,7 @@ impl NemoChonkModel {
                         );
                     }
                 }
+                if forked.is_none() { forked = try_fork(layer_i + 2)?; }
                 self.record_dflash_tap_post(ws, layer_i, ti, s, d, eps, true);
                 if let Some(tw) = lt_wide { let _ = crate::cuda::sync(); t_wide += tw.elapsed().as_secs_f64() * 1000.0; }
             }
@@ -4674,6 +4747,7 @@ impl NemoChonkModel {
                         mks_p as *const *const f32, mvs_p as *const *const f32,
                         ws.batch_seq_starts.as_i32_ptr(), topk_ptr, flags_ptr,
                         ws.dsa_o.as_mut_ptr(), bi, 1, hq, hd, cfg.dsa.topk as i32, attn_scale, mtp_q_stride,
+                                    ws.dsa_q.as_mut_ptr(), ws.dsa_q.len_bytes(),
                     );
                 } else {
                     launch_nemo_kv_write_from_qkv_batched_bf16(
@@ -6803,6 +6877,87 @@ mod tests {
             let diffs = r1.iter().zip(r2.iter()).filter(|(a, b)| a != b).count();
             eprintln!("D1_MOE_W1_GROUPED bitwise_diffs={diffs}/{}", r1.len());
             assert_eq!(diffs, 0, "D1 mismatch: {diffs} diffs");
+        }
+    }
+
+    /// Key-parallel DSA attention vs the single-CTA kernel and an f64 host reference.
+    #[test]
+    fn test_dsa_attn_split_parity() {
+        let _guard = crate::gen_defaults::test_support::lock_global_state();
+        crate::cuda::init_device(0).unwrap();
+        let (hq, d, topk, ctx) = (16usize, 256usize, 2048usize, 3000usize);
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / (1u64 << 24) as f32 };
+        let bytes = |v: &[u8]| { let b = DeviceBuf::alloc(v.len()).unwrap(); b.copy_from_host(v).unwrap(); b };
+        fn raw<T>(v: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+        }
+        // E4M3 magnitudes up to 15.0 (0x57..), random sign.
+        let mut fp8 = |n: usize| -> Vec<u8> { (0..n).map(|_| { let r = (rnd() * 256.0) as u8; (r & 0x80) | (0x28 + (r & 0x7f) % 0x30) }).collect() };
+        let dec8 = |x: u8| -> f64 {
+            let (e, m) = (((x >> 3) & 15) as i32, (x & 7) as f64);
+            let v = if e == 0 { m / 8.0 * 2f64.powi(-6) } else { (1.0 + m / 8.0) * 2f64.powi(e - 7) };
+            if x & 0x80 != 0 { -v } else { v }
+        };
+        let lut: Vec<f64> = (0..=255u8).map(dec8).collect();
+        for &(b, step_t, start) in &[(1usize, 1usize, 0usize), (1, 3, 40), (1, 1, 64), (2, 3, 700), (1, 1, 2047), (1, 4, 2500), (2, 5, 2990)] {
+            let t_tot = b * step_t;
+            let (kc, vc): (Vec<_>, Vec<_>) = (0..b).map(|_| (fp8(ctx * d), fp8(ctx * d))).unzip();
+            let sc: Vec<f32> = (0..ctx).map(|i| 0.02 + 0.0001 * (i % 97) as f32).collect();
+            let qh: Vec<half::bf16> = fp8(t_tot * hq * d).iter().map(|&x| half::bf16::from_f64(dec8(x) * 0.5)).collect();
+            // Distinct positions per row, as the top-k selector emits them.
+            let tk: Vec<i32> = (0..t_tot).flat_map(|r| { let n = start + r % step_t + 1; (0..topk).map(move |i| if n > topk { ((i * 1009 + r) % n) as i32 } else { -1 }) }).collect();
+            let gcd_ok = |n: usize| n % 1009 != 0;
+            assert!((0..step_t).all(|t| start + t + 1 <= topk || gcd_ok(start + t + 1)));
+            let (kd, vd): (Vec<_>, Vec<_>) = (kc.iter().map(|v| bytes(v)).collect(), vc.iter().map(|v| bytes(v)).collect());
+            let (scd, qd, tkd) = (bytes(raw(&sc)), bytes(raw(&qh)), bytes(raw(&tk)));
+            let ptrs = |v: &[DeviceBuf]| bytes(raw(&v.iter().map(|x| x.as_ptr() as u64).collect::<Vec<_>>()));
+            let (kp, vp) = (ptrs(&kd), ptrs(&vd));
+            let sp = bytes(raw(&vec![scd.as_ptr() as u64; b]));
+            let ss = bytes(raw(&vec![start as i32; b]));
+            let fl = bytes(raw(&vec![1i32; b]));
+            let part = DeviceBuf::alloc(t_tot * 32 * hq * 258 * 4).unwrap();
+            let mut outs = Vec::new();
+            for split in [false, true] {
+                let o = DeviceBuf::alloc(t_tot * hq * d * 2).unwrap();
+                unsafe {
+                    launch_nemo_dsa_mqa_attn_batched_fp8(
+                        qd.as_ptr(), kp.as_ptr() as *const *const u8, vp.as_ptr() as *const *const u8,
+                        sp.as_ptr() as *const *const f32, sp.as_ptr() as *const *const f32,
+                        ss.as_i32_ptr(), tkd.as_i32_ptr(), fl.as_i32_ptr(), o.as_mut_ptr(),
+                        b as i32, step_t as i32, hq as i32, d as i32, topk as i32, 1.0 / 16.0, (hq * d) as i32,
+                        if split { part.as_mut_ptr() } else { std::ptr::null_mut() }, part.len_bytes(),
+                    );
+                }
+                let mut h = vec![half::bf16::ZERO; t_tot * hq * d];
+                o.copy_to_host_slice(&mut h).unwrap();
+                outs.push(h);
+            }
+            let (mut e_old, mut e_new, mut rn) = (0f64, 0f64, 0f64);
+            for r in 0..t_tot {
+                let n = start + r % step_t + 1;
+                let keys: Vec<usize> = if n > topk { tk[r * topk..][..topk].iter().map(|&x| x as usize).collect() } else { (0..n).collect() };
+                for h in 0..hq {
+                    let q: Vec<f64> = qh[(r * hq + h) * d..][..d].iter().map(|x| x.to_f64()).collect();
+                    let kb = &kc[r / step_t]; let vb = &vc[r / step_t];
+                    let s: Vec<f64> = keys.iter().map(|&p| (0..d).map(|i| q[i] * lut[kb[p * d + i] as usize]).sum::<f64>() * sc[p] as f64 / 16.0).collect();
+                    let m = s.iter().cloned().fold(f64::MIN, f64::max);
+                    let w: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+                    let l: f64 = w.iter().sum();
+                    for i in 0..d {
+                        let v: f64 = keys.iter().zip(&w).map(|(&p, w)| w * sc[p] as f64 * lut[vb[p * d + i] as usize]).sum::<f64>() / l;
+                        let at = (r * hq + h) * d + i;
+                        e_old += (outs[0][at].to_f64() - v).powi(2);
+                        e_new += (outs[1][at].to_f64() - v).powi(2);
+                        rn += v * v;
+                    }
+                }
+            }
+            let (e_old, e_new) = ((e_old / rn).sqrt(), (e_new / rn).sqrt());
+            let bitwise = outs[0].iter().zip(&outs[1]).all(|(a, b)| a.to_bits() == b.to_bits());
+            println!("DSA_SPLIT B={} step_t={} start={} rel_err old={:.2e} split={:.2e} bitwise={}", b, step_t, start, e_old, e_new, bitwise);
+            if start + step_t <= 64 { assert!(bitwise); }
+            assert!(e_new < 5e-3 && e_new <= e_old * 1.05, "split kernel less accurate");
         }
     }
 

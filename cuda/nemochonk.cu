@@ -7194,6 +7194,170 @@ __global__ void __launch_bounds__(512, 2) nemo_dsa_mqa_attn_batched_fp8_shared_k
     out4[lane] = ov;
 }
 
+// Key-parallel variant: one CTA per 64 keys instead of one CTA (= one SM) for all <= 2048 keys.
+// Each CTA leaves its softmax partial (max, sum, weighted V) in `part_*`; the merge kernel combines them.
+// Partition bounds depend only on the key index, never on B / step_t.
+// Grid: (step_t, B, n_parts), Block: (512 = 16 warps).
+constexpr int NEMO_DSA_PART_KEYS = 64;
+__global__ void __launch_bounds__(512, 2) nemo_dsa_mqa_attn_batched_fp8_split_kernel(
+    const __nv_bfloat16* __restrict__ q,                 // [B, step_t, q_stride]
+    const uint8_t* const* __restrict__ k_ptrs,           // [B] -> [max_ctx, 256] FP8
+    const uint8_t* const* __restrict__ v_ptrs,           // [B] -> [max_ctx, 256] FP8
+    const float* const* __restrict__ k_scale_ptrs,       // [B] -> [max_ctx]
+    const float* const* __restrict__ v_scale_ptrs,       // [B] -> [max_ctx]
+    const int32_t* __restrict__ seq_starts,              // [B]
+    const int32_t* __restrict__ topk_indices,            // optional [B * step_t, topk]
+    const int32_t* __restrict__ use_topk_flags,          // [B]
+    float* __restrict__ part_o,                          // [B * step_t, n_parts, 16, 256]
+    float2* __restrict__ part_ml,                        // [B * step_t, n_parts, 16] (max, sum)
+    int B, int step_t, int topk, float scale, int q_stride
+) {
+    int t = blockIdx.x;
+    int b = blockIdx.y;
+    if (t >= step_t || b >= B) return;
+    int h = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+
+    int q_pos = seq_starts[b] + t;
+    int kv_len = q_pos + 1;
+    int use_topk = (topk_indices != nullptr && use_topk_flags != nullptr && use_topk_flags[b] != 0 && kv_len > topk);
+    int n_keys = use_topk ? topk : kv_len;
+    int part = blockIdx.z;
+    int j_begin = part * NEMO_DSA_PART_KEYS;
+    if (j_begin >= n_keys) return;
+    if (part + 1 < (int)gridDim.z && n_keys > j_begin + NEMO_DSA_PART_KEYS) n_keys = j_begin + NEMO_DSA_PART_KEYS;
+
+    const uint8_t* k_cache = k_ptrs[b];
+    const uint8_t* v_cache = v_ptrs[b];
+    const float* k_scales = k_scale_ptrs[b];
+    const float* v_scales = v_scale_ptrs[b];
+    int flat_t = b * step_t + t;
+    const int32_t* idx_row = use_topk ? (topk_indices + (int64_t)flat_t * topk) : nullptr;
+
+    const uint4* q4 = reinterpret_cast<const uint4*>(q + (int64_t)flat_t * q_stride + (int64_t)h * 256);
+    uint4 qv = q4[lane];
+    const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+    float q_reg[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 f = __bfloat1622float2(qb[i]);
+        q_reg[2 * i]     = f.x;
+        q_reg[2 * i + 1] = f.y;
+    }
+
+    __shared__ uint2 s_k[16][32]; // 4 KiB
+    __shared__ uint2 s_v[16][32]; // 4 KiB
+    __shared__ float s_ks[16];
+    __shared__ float s_vs[16];
+    __shared__ int s_valid[16];
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_reg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int j0 = j_begin; j0 < n_keys; j0 += 16) {
+        int j = j0 + h;
+        int pos = -1;
+        if (j < n_keys) {
+            int p = idx_row ? idx_row[j] : j;
+            if (p >= 0 && p <= q_pos) pos = p;
+        }
+        if (lane == 0) {
+            s_valid[h] = (pos >= 0) ? 1 : 0;
+            if (pos >= 0) {
+                s_ks[h] = __ldg(&k_scales[pos]) * scale;
+                s_vs[h] = __ldg(&v_scales[pos]);
+            }
+        }
+        if (pos >= 0) {
+            const uint2* k2 = reinterpret_cast<const uint2*>(k_cache + (int64_t)pos * 256);
+            const uint2* v2 = reinterpret_cast<const uint2*>(v_cache + (int64_t)pos * 256);
+            s_k[h][lane] = __ldg(&k2[lane]);
+            s_v[h][lane] = __ldg(&v2[lane]);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            if (!s_valid[u]) continue;
+            uint2 kv = s_k[u][lane];
+            const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 kf = nemo_fp8x2_to_float2(kp[i]);
+                dot = fmaf(q_reg[2 * i],     kf.x, dot);
+                dot = fmaf(q_reg[2 * i + 1], kf.y, dot);
+            }
+            float score = warp_reduce_sum(dot) * s_ks[u];
+
+            float m_new = fmaxf(m_i, score);
+            float alpha = __expf(m_i - m_new);
+            float p = __expf(score - m_new);
+            float p_v = p * s_vs[u];
+
+            uint2 vv = s_v[u][lane];
+            const uint16_t* vp = reinterpret_cast<const uint16_t*>(&vv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 vf = nemo_fp8x2_to_float2(vp[i]);
+                o_reg[2 * i]     = fmaf(p_v, vf.x, o_reg[2 * i] * alpha);
+                o_reg[2 * i + 1] = fmaf(p_v, vf.y, o_reg[2 * i + 1] * alpha);
+            }
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+        }
+        __syncthreads();
+    }
+
+    int64_t slot = ((int64_t)flat_t * gridDim.z + part) * 16 + h;
+    float4* po = reinterpret_cast<float4*>(part_o + slot * 256 + lane * 8);
+    po[0] = make_float4(o_reg[0], o_reg[1], o_reg[2], o_reg[3]);
+    po[1] = make_float4(o_reg[4], o_reg[5], o_reg[6], o_reg[7]);
+    if (lane == 0) part_ml[slot] = make_float2(m_i, l_i);
+}
+
+// Grid: (step_t, B), Block: (512 = 16 heads x 32 lanes)
+__global__ void nemo_dsa_mqa_attn_merge_kernel(
+    const float* __restrict__ part_o, const float2* __restrict__ part_ml,
+    const int32_t* __restrict__ seq_starts, const int32_t* __restrict__ topk_indices,
+    const int32_t* __restrict__ use_topk_flags,
+    __nv_bfloat16* __restrict__ out,                     // [B, step_t, 16, 256]
+    int B, int step_t, int topk, int n_parts
+) {
+    int t = blockIdx.x;
+    int b = blockIdx.y;
+    if (t >= step_t || b >= B) return;
+    int h = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int kv_len = seq_starts[b] + t + 1;
+    bool use_topk = topk_indices != nullptr && use_topk_flags != nullptr && use_topk_flags[b] != 0 && kv_len > topk;
+    int n_used = ((use_topk ? topk : kv_len) + NEMO_DSA_PART_KEYS - 1) / NEMO_DSA_PART_KEYS;
+    if (n_used > n_parts) n_used = n_parts;
+    int flat_t = b * step_t + t;
+    int64_t slot0 = (int64_t)flat_t * n_parts * 16 + h;
+
+    float m = -FLT_MAX;
+    for (int p = 0; p < n_used; ++p) m = fmaxf(m, part_ml[slot0 + p * 16].x);
+    float l = 0.0f;
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int p = 0; p < n_used; ++p) {
+        float2 ml = part_ml[slot0 + p * 16];
+        float a = expf(ml.x - m); // exactly 1 for a single partition
+        const float4* po = reinterpret_cast<const float4*>(part_o + (slot0 + p * 16) * 256 + lane * 8);
+        float4 o0 = po[0], o1 = po[1];
+        l = fmaf(a, ml.y, l);
+        o[0] = fmaf(a, o0.x, o[0]); o[1] = fmaf(a, o0.y, o[1]); o[2] = fmaf(a, o0.z, o[2]); o[3] = fmaf(a, o0.w, o[3]);
+        o[4] = fmaf(a, o1.x, o[4]); o[5] = fmaf(a, o1.y, o[5]); o[6] = fmaf(a, o1.z, o[6]); o[7] = fmaf(a, o1.w, o[7]);
+    }
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    uint4 ov;
+    __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) ob[i] = __floats2bfloat162_rn(o[2 * i] * inv_l, o[2 * i + 1] * inv_l);
+    reinterpret_cast<uint4*>(out + ((int64_t)flat_t * 16 + h) * 256)[lane] = ov;
+}
+
 __global__ void nemo_dsa_mqa_attn_batched_fp8_kernel(
     const __nv_bfloat16* __restrict__ q,                 // [B, step_t, HQ, 256]
     const uint8_t* const* __restrict__ k_ptrs,           // [B] -> [max_ctx, 256] FP8
@@ -10974,9 +11138,26 @@ void launch_nemo_dsa_mqa_attn_batched_fp8(
     const void* q, const uint8_t* const* k_ptrs, const uint8_t* const* v_ptrs,
     const float* const* k_scale_ptrs, const float* const* v_scale_ptrs,
     const int32_t* seq_starts, const int32_t* topk_indices, const int32_t* use_topk_flags,
-    void* out, int B, int step_t, int HQ, int D, int topk, float scale, int q_stride
+    void* out, int B, int step_t, int HQ, int D, int topk, float scale, int q_stride,
+    void* part_buf, size_t part_bytes
 ) {
     if (HQ == 16 && D == 256) {
+        // NEMO_DSA_SPLIT=0 restores the single-CTA-per-token kernel.
+        const char* env = getenv("NEMO_DSA_SPLIT");
+        const int n_parts = (topk + NEMO_DSA_PART_KEYS - 1) / NEMO_DSA_PART_KEYS;
+        const size_t slots = (size_t)B * step_t * n_parts * 16;
+        if (!(env && env[0] == '0') && part_buf && slots * (256 * sizeof(float) + sizeof(float2)) <= part_bytes) {
+            float* part_o = (float*)part_buf;
+            float2* part_ml = (float2*)(part_o + slots * 256);
+            cudaStream_t st = tortoise_get_stream();
+            nemo_dsa_mqa_attn_batched_fp8_split_kernel<<<dim3(step_t, B, n_parts), 512, 0, st>>>(
+                (const __nv_bfloat16*)q, k_ptrs, v_ptrs, k_scale_ptrs, v_scale_ptrs,
+                seq_starts, topk_indices, use_topk_flags, part_o, part_ml, B, step_t, topk, scale, q_stride);
+            nemo_dsa_mqa_attn_merge_kernel<<<dim3(step_t, B), 512, 0, st>>>(
+                part_o, part_ml, seq_starts, topk_indices, use_topk_flags, (__nv_bfloat16*)out, B, step_t, topk, n_parts);
+            NEMO_DEBUG_CHECK_LAUNCH("nemo_dsa_mqa_attn_batched_fp8_split_kernel");
+            return;
+        }
         dim3 grid(step_t, B);
         nemo_dsa_mqa_attn_batched_fp8_shared_kernel<<<grid, 512, 0, tortoise_get_stream()>>>(
             (const __nv_bfloat16*)q, k_ptrs, v_ptrs, k_scale_ptrs, v_scale_ptrs,

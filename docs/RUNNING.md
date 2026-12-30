@@ -140,6 +140,8 @@ You normally never need these; every model ships with tuned defaults. On NemoCho
 | `NEMO_MOE_MXF4` | `1` | Native Blackwell `kind::mxf4` W4A4 routed MoE prefill for `T > 1024` (`0` falls back to `mxf8f4`) |
 | `NEMO_GDP_PIPE` | `1` | Two-stream GDP prefill pipeline with the 16 KiB-SMEM prep kernel on `NemoChonk-Nano-95B` (bitwise identical output; `0` restores the serial 192-token path) |
 | `NEMO_MOE_PIPE` | `1` | Overlaps `W2` of one expert group with `W1` of the next in NemoChonk `kind::mxf4` prefill MoE (`T > 1024`, bitwise identical output; `0` = serial) |
+| `NEMO_DECODE_FORK` | `1` | Runs the routed MoE branch next to the preceding GDP/DSA layer in `NemoChonk-Nano-95B` decode (bitwise identical output; `0` = serial) |
+| `NEMO_DSA_SPLIT` | `1` | Spreads NemoChonk decode DSA attention over all SMs, 64 keys per CTA (same math, last-bit rounding can differ above 64 keys; `0` = one CTA per token) |
 | `TORTOISE_QWEN4_MOE_NVF4` | `1` | Native Blackwell `kind::mxf4nvf4` persistent grouped MoE prefill on `Qwen4-35B-A3B` (`T >= 512`; `0` falls back to cuBLASLt) |
 | `TORTOISE_MOE_SMALL_T_NVF4_MIN` | `16` | Minimum token count (`2`–`64`) to use transposed `m16n8k64` NVFP4 small-T grouped MoE on `Qwen4-35B-A3B` (`C4/C8` decode & short prefill) |
 | `TORTOISE_HC_FP8_CHUNK` | `256` | L2-resident token chunk size for fused FP8 Tensor-Core Hyper-Connections (`t >= 16`) on `Qwen4-35B-A3B` (`dual`/`fp8`) |

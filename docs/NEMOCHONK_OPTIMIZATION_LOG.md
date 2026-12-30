@@ -345,3 +345,55 @@ Old and new paths interleaved in one process (warm, median):
 2. **More occupancy via `launch_bounds(128, 6)` or `PreferredSharedMemoryCarveout` on the old kernel:** no change; SMEM was the limit.
 3. **`prefetch.global.L2` of all QKVZ rows at kernel start:** no change or slightly slower.
 4. **`NEMO_MOE_GSTEP=1` with the MoE pipeline:** equal or slower than the default grouping.
+
+---
+
+## 9. Concurrent Routed MoE + Key-Parallel DSA Attention in Decode
+
+**Goal:** Faster decode without touching weights, KV dtype, or target verification.
+
+### Findings (graph-node-level Nsight trace, `NEMO_PROFILE_DECODE=1`)
+
+1. **The big weight readers have little left.** QKVZ, dense FFN and MoE `W1` already stream at `~210-220 GB/s`; gaps between kernels total only `0.3 ms/step`. The CUDA Graph, however, was one serial chain, so latency-bound kernels (GDP recurrence, router, reductions, small projections) left DRAM idle.
+2. **DSA attention used 1 CTA per token.** All `<= 2048` keys ran on a single SM: `~20 us` per layer at 64 tokens of context, `~500 us` past 2048 (`~4 ms/step`) for only `~1 MB` of KV.
+
+### Implemented
+
+1. **Decode fork (`NEMO_DECODE_FORK`):** with `shortcut_moe_pos1`, the routed MoE of sublayer `j` reads only `normed_shortcut`, which is final once sublayer `j-2` is written. It now runs on an auxiliary stream next to sublayer `j-1` and the shared FFN of `j`, and joins before the wide write of `j`. The fork is captured into the CUDA Graph; the branch has its own cuBLAS handle and scratch buffer.
+2. **Key-parallel DSA attention (`NEMO_DSA_SPLIT`):** `nemo_dsa_mqa_attn_batched_fp8_split_kernel` handles 64 keys per CTA and `nemo_dsa_mqa_attn_merge_kernel` combines the softmax partials. Partition bounds depend only on the key index. Also used by the MTP drafter. BF16 KV keeps the old kernel.
+
+### Measured
+
+| `NEMO_PROFILE_DECODE=1` | Before | After | Step time |
+| :--- | ---: | ---: | ---: |
+| `B=1 T=1` | `14.66 ms` | **`13.28 ms`** | **-9.4%** |
+| `B=1 T=4` | `21.14 ms` | **`18.54 ms`** | **-12.3%** |
+| `B=1 T=8` | `25.69 ms` | **`23.73 ms`** | **-7.6%** |
+| `B=4 T=12` | `30.91 ms` | **`29.21 ms`** | **-5.5%** |
+| `B=8 T=24` | `45.92 ms` | **`43.94 ms`** | **-4.3%** |
+| `B=1 T=1`, 2,600-token context | `19.17 ms` | **`13.64 ms`** | **-28.8%** |
+| `B=1 T=3`, 2,600-token context | `22.36 ms` | **`17.05 ms`** | **-23.7%** |
+
+`B=1 T=4` before varied between `19.7` and `21.1 ms` across runs, so its gain is closer to `-9%`.
+
+Live local server, greedy, 400 tokens per request, before -> after section 9:
+
+| Request | Before | After | Change |
+| :--- | ---: | ---: | ---: |
+| Code, short prompt | `97.7 tok/s` | **`109.3 tok/s`** | **+12%** |
+| Prose, short prompt | `91.9 tok/s` | **`101.0 tok/s`** | **+10%** |
+| JSON, short prompt | `83.9 tok/s` | **`87.4 tok/s`** | **+4%** |
+| 260-record prompt, prose / code (mean) | `78.3 tok/s` | **`106.2 tok/s`** | **+36%** |
+| 4 concurrent 260-record prompts (sum of streams) | `174 tok/s` | **`202 tok/s`** | **+16%** |
+
+Generated text differs slightly from the old build (rounding, below), so MTP acceptance shifts and per-prompt gains vary; with the fork alone the text is identical and all three short prompts gain `+9-10%`. These are local builds, not SparkModelBench results; fidelity NLL has not been re-run.
+
+### Verification
+
+- **Fork:** final hidden states bitwise identical to the serial path in all 11 `B x step_t` cases.
+- **DSA split:** `test_dsa_attn_split_parity` compares both kernels with an f64 reference: identical relative error (`1.65e-3`, the BF16 output rounding floor), bitwise equal up to 64 keys. Above 64 keys the last bit can differ, so long greedy outputs may diverge from the old kernel. Past 2048 tokens the old path already differs between runs (unordered top-k).
+- `cargo test` 87/87, `memcheck` 0 errors, `racecheck` 0 hazards, `sm_120a` compiles (not run), `CHECK_GREEDY_MTP2_MATCH=true`, `CHECK_BATCHED_PREFILL_PARITY=true`, greedy selftest IDs unchanged.
+
+### Rejected
+
+- **Stream priorities** (engine or auxiliary stream raised): within noise.
