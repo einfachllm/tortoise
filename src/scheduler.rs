@@ -1082,7 +1082,36 @@ pub fn spawn_scheduler(
                         }
                     }
                     let step_tokens: usize = plan.iter().map(|&(_, off, end)| end - off).sum();
-                    let batched = plan.len() > 1;
+                    let plan_has_vision = plan.iter().any(|&(pi, _, _)| prefilling[pi].has_vision);
+                    let plan_finishing = plan
+                        .iter()
+                        .filter(|&&(pi, _, end)| end == prefilling[pi].job.delta_tokens.len())
+                        .count();
+                    static MIXED_PREFILL_DECODE_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let mixed_enabled = *MIXED_PREFILL_DECODE_ENV.get_or_init(|| {
+                        std::env::var("TORTOISE_MIXED_PREFILL_DECODE").as_deref() != Ok("0")
+                    });
+                    let mixed_decode = mixed_enabled
+                        && decoders_waiting
+                        && !plan_has_vision
+                        && active.len() <= 8
+                        && plan_finishing + active.len() <= DFLASH_BLOCK_SIZE
+                        && step_tokens + active.len() <= prefill_batch_tokens
+                        && active.iter().all(|a| {
+                            !a.use_mtp
+                                && slots[a.slot_idx].cache.rope_delta() == 0
+                                && slots[a.slot_idx].cache.seq_len() + 1 <= slots[a.slot_idx].cache.max_ctx()
+                        });
+                    let batched = plan.len() > 1 || mixed_decode;
+                    let mut mixed_dec_starts: [usize; 8] = [0; 8];
+                    let mut mixed_dec_toks: [i32; 8] = [0; 8];
+                    let mixed_dec_count = if mixed_decode { active.len() } else { 0 };
+                    if mixed_decode {
+                        for (i, a) in active.iter().enumerate() {
+                            mixed_dec_starts[i] = slots[a.slot_idx].cache.seq_len();
+                            mixed_dec_toks[i] = a.next_tok;
+                        }
+                    }
 
                     let ct0 = Instant::now();
                     let mut res = if !batched {
@@ -1175,15 +1204,22 @@ pub fn spawn_scheduler(
                             .iter()
                             .map(|&(pi, _, _)| &mut slots[prefilling[pi].slot_idx].cache as *mut EngineCache)
                             .collect();
-                        let mut cache_refs: Vec<&mut EngineCache> = cache_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
-                        let chunks: Vec<&[i32]> = plan.iter().map(|&(pi, off, end)| &prefilling[pi].job.delta_tokens[off..end]).collect();
-                        let need_logits: Vec<bool> = plan.iter().map(|&(pi, _, end)| end == prefilling[pi].job.delta_tokens.len()).collect();
+                        let mut chunks: Vec<&[i32]> = plan.iter().map(|&(pi, off, end)| &prefilling[pi].job.delta_tokens[off..end]).collect();
+                        let mut need_logits: Vec<bool> = plan.iter().map(|&(pi, _, end)| end == prefilling[pi].job.delta_tokens.len()).collect();
                         let chunk_starts: Vec<usize> = plan.iter().map(|&(pi, _, _)| slots[prefilling[pi].slot_idx].cache.seq_len()).collect();
+                        if mixed_decode {
+                            for (i, a) in active.iter().enumerate() {
+                                cache_ptrs.push(&mut slots[a.slot_idx].cache as *mut EngineCache);
+                                chunks.push(&mixed_dec_toks[i..i + 1]);
+                                need_logits.push(true);
+                            }
+                        }
+                        let mut cache_refs: Vec<&mut EngineCache> = cache_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
                         let need_any_dflash_taps = plan.iter().any(|&(pi, _, end)| {
                             let p = &prefilling[pi];
                             let total = p.job.delta_tokens.len();
                             p.use_dflash && end > total.saturating_sub(DFLASH_SLIDING_WINDOW)
-                        });
+                        }) || (mixed_decode && active.iter().any(|a| a.use_dflash));
                         let r = model.forward_prefill_batch(&mut workspace, &mut cache_refs, &chunks, &need_logits, need_any_dflash_taps);
                         if r.is_ok() && need_any_dflash_taps {
                             if let (Some((ref df, _)), Some(ref dws)) = (&dflash, &df_ws) {
@@ -1203,6 +1239,16 @@ pub fn spawn_scheduler(
                                         }
                                     }
                                     row_off += n;
+                                }
+                                if mixed_decode {
+                                    for (i, a) in active.iter().enumerate() {
+                                        if a.use_dflash {
+                                            if let Some(ref mut dc) = slots[a.slot_idx].df_cache {
+                                                let taps_ptr = unsafe { (workspace.dflash_taps().as_ptr() as *const u8).add((row_off + i) * 5 * model_h * 2) as *const std::ffi::c_void };
+                                                let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, taps_ptr, 1, mixed_dec_starts[i]);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1316,6 +1362,50 @@ pub fn spawn_scheduler(
                                     p.job.resp_id, end, total, p.admitted_at.elapsed().as_secs_f64()
                                 );
                             }
+                        }
+
+                        // If we packed active decoding agents into this prefill pass, sample & emit
+                        // their tokens immediately before any new prefill jobs are appended to `active`.
+                        if mixed_decode && mixed_dec_count > 0 {
+                            let dec_logits_base = logits_row;
+                            let mut still_active = Vec::with_capacity(active.len());
+                            for (i, mut a) in active.into_iter().enumerate() {
+                                let slot = &mut slots[a.slot_idx];
+                                let seen_opt = if a.presence_penalty.abs() > 1e-6 { Some(&a.seen_tokens) } else { None };
+                                match model.sample_logits_row(&mut workspace, dec_logits_base + i, a.temperature, a.top_p, a.presence_penalty, seen_opt) {
+                                    Err(e) => {
+                                        slot.busy = false;
+                                        let _ = a.token_tx.send(JobEvent::Error(e.to_string()));
+                                    }
+                                    Ok(next_tok) => {
+                                        if use_suffix { slot.sam.push(next_tok); }
+                                        if a.presence_penalty.abs() > 1e-6 { a.seen_tokens.insert(next_tok); }
+                                        a.output_tokens += 1;
+                                        a.next_tok = next_tok;
+                                        telemetry.record_decode_tokens(1);
+                                        let _ = a.token_tx.send(JobEvent::Token(next_tok));
+                                        let hit_eos = !a.ignore_eos && (next_tok == IM_END_ID || next_tok == ENDOFTEXT_ID);
+                                        if hit_eos || a.output_tokens >= a.max_output_tokens {
+                                            finalize_store_cache(
+                                                &model,
+                                                &mut workspace,
+                                                slot,
+                                                a.slot_idx,
+                                                a.store,
+                                                hit_eos,
+                                                if hit_eos { None } else { Some(a.next_tok) },
+                                                false,
+                                            );
+                                            let dec_s = a.decode_t0.elapsed().as_secs_f64();
+                                            let tps = if dec_s > 0.0 && a.output_tokens > 1 { (a.output_tokens - 1) as f64 / dec_s } else { 0.0 };
+                                            finish_slot(slot, &a.resp_id, a.store, hit_eos, a.prefill_ms, tps, a.output_tokens, a.prefix_cached, &a.token_tx, a.finalize_tx);
+                                        } else {
+                                            still_active.push(a);
+                                        }
+                                    }
+                                }
+                            }
+                            active = still_active;
                         }
 
                         // Remove highest index first so swap_remove never moves a pending index.

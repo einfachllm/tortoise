@@ -496,7 +496,7 @@ impl PleWorkerPool {
             h_dim,
         };
         let n_workers = self.workers.len();
-        if n_workers == 0 {
+        if n_workers == 0 || (ple.ram_resident && mixes.len() <= 64) {
             unsafe {
                 Self::run_slice(job, 0, 1);
             }
@@ -562,6 +562,8 @@ pub struct PleWeights {
     pub shard_locs: [(usize, usize, usize); PLE_NGRAM_SHARDS],
     pub nf4_mmap: Option<memmap2::Mmap>,
     pub nf4_row_stride: usize,
+    pub gpu_fp8_table: Option<DeviceBuf>, // contiguous [128 * shard_rows, head_dim] FP8 on GPU (zero NVMe faults!)
+    pub ram_resident: bool,
     pub pool: PleWorkerPool,
     pub key_proj: LinearWeight,     // [hc_dim, h]
     pub value_proj: LinearWeight,   // [h, h]
@@ -735,7 +737,7 @@ impl Qwen4Model {
         let ple_threads = std::thread::available_parallelism()
             .map(|n| n.get().min(16))
             .unwrap_or(8);
-        let ple = PleWeights {
+        let mut ple = PleWeights {
             layer_idx: ple_layer_idx,
             shard_rows: ple_shard_rows,
             head_dim: ple_head_dim,
@@ -747,6 +749,8 @@ impl Qwen4Model {
             shard_locs,
             nf4_mmap,
             nf4_row_stride,
+            gpu_fp8_table: None,
+            ram_resident: false,
             pool: PleWorkerPool::new(ple_threads),
             key_proj: st.upload_device_linear(&format!("{}.key_proj.weight", ple_p), dense_sched.for_ple())?,
             value_proj: st.upload_device_linear(&format!("{}.value_proj.weight", ple_p), dense_sched.for_ple())?,
@@ -999,7 +1003,57 @@ impl Qwen4Model {
             _ => ssd_expert_cache.is_none()
                 && mem_avail_bytes >= ple_total_bytes.saturating_add(24usize * 1024 * 1024 * 1024),
         };
-        if should_warm && ple_total_bytes > 0 {
+        if should_warm && ple_total_bytes > 0 && ple.nf4_mmap.is_none()
+            && std::env::var("TORTOISE_PLE_GPU").as_deref() != Ok("0")
+            && mem_avail_bytes >= ple_total_bytes.saturating_add(48usize * 1024 * 1024 * 1024)
+        {
+            let t_gpu = std::time::Instant::now();
+            // Parallel pre-fault into OS page cache first (25-30 GB/s instead of QD=1 0.2 GB/s!)
+            let st_ref = &st;
+            let locs = &ple.shard_locs;
+            std::thread::scope(|scope| {
+                for tid in 0..8usize {
+                    scope.spawn(move || {
+                        let mut acc = 0u8;
+                        let mut s = tid;
+                        while s < PLE_NGRAM_SHARDS {
+                            let slice = st_ref.get_slice_by_loc(locs[s]);
+                            let mut off = 0usize;
+                            while off < slice.len() {
+                                acc ^= slice[off];
+                                off += 4096;
+                            }
+                            s += 8;
+                        }
+                        std::hint::black_box(acc);
+                    });
+                }
+            });
+            if let Ok(gpu_tbl) = DeviceBuf::alloc(ple_total_bytes) {
+                let mut ok = true;
+                let mut off_bytes = 0usize;
+                for &loc in &ple.shard_locs {
+                    let slice = st.get_slice_by_loc(loc);
+                    if gpu_tbl.copy_from_host_offset(off_bytes, slice).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    off_bytes += slice.len();
+                }
+                if ok {
+                    let dt = t_gpu.elapsed().as_secs_f64();
+                    info!(
+                        "Loaded {:.2} GiB PLE FP8 n-gram table onto GPU in {:.2} s ({:.2} GB/s, zero NVMe page faults!)",
+                        ple_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                        dt,
+                        if dt > 0.0 { (ple_total_bytes as f64 / 1e9) / dt } else { 0.0 },
+                    );
+                    ple.gpu_fp8_table = Some(gpu_tbl);
+                    ple.ram_resident = true;
+                }
+            }
+        }
+        if ple.gpu_fp8_table.is_none() && should_warm && ple_total_bytes > 0 {
             let t_warm = std::time::Instant::now();
             let n_threads = 8usize;
             if let Some(ref nf4_mmap) = ple.nf4_mmap {
@@ -1047,6 +1101,7 @@ impl Qwen4Model {
                 });
             }
             let dt = t_warm.elapsed().as_secs_f64();
+            ple.ram_resident = true;
             info!(
                 "Pre-warmed {:.2} GiB PLE {} n-gram table into RAM page cache in {:.2} s ({:.2} GB/s, MemAvailable was {:.1} GiB)",
                 ple_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1207,12 +1262,67 @@ impl Qwen4Model {
         let prof_ple = std::env::var_os("TORTOISE_PROFILE_PLE").is_some();
         let t0 = if prof_ple { Some(std::time::Instant::now()) } else { None };
         let h_dim = self.config.hidden_size;
-        ws.ple_host_buf.resize(t * h_dim * 2, 0);
-        let out_bf16 = unsafe {
-            std::slice::from_raw_parts_mut(ws.ple_host_buf.as_mut_ptr() as *mut u16, t * h_dim)
-        };
-        self.ple.pool.execute(&self.safetensors, &self.ple, mixes, out_bf16, h_dim);
-        ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
+        if let Some(ref gpu_tbl) = self.ple.gpu_fp8_table {
+            let n_ids = t * 16;
+            let id_bytes = n_ids * 4;
+            let sizes = &self.ple.head_vocab_sizes;
+            let offs = &self.ple.head_offsets;
+            if id_bytes <= ws.ple_decode_pinned.len_bytes() {
+                let ids = unsafe { std::slice::from_raw_parts_mut(ws.ple_decode_pinned.as_mut_ptr() as *mut u32, n_ids) };
+                for (ti, &(mix2, mix3)) in mixes.iter().enumerate() {
+                    let base = ti * 16;
+                    for h in 0..8 {
+                        ids[base + h] = (mix2.rem_euclid(sizes[h]) + offs[h]) as u32;
+                    }
+                    for h in 8..16 {
+                        ids[base + h] = (mix3.rem_euclid(sizes[h]) + offs[h]) as u32;
+                    }
+                }
+                ws.ple_row_ids.copy_from_host_async(&ws.ple_decode_pinned.as_slice()[..id_bytes])?;
+            } else {
+                ws.ple_host_buf.resize(id_bytes, 0);
+                let ids = unsafe { std::slice::from_raw_parts_mut(ws.ple_host_buf.as_mut_ptr() as *mut u32, n_ids) };
+                for (ti, &(mix2, mix3)) in mixes.iter().enumerate() {
+                    let base = ti * 16;
+                    for h in 0..8 {
+                        ids[base + h] = (mix2.rem_euclid(sizes[h]) + offs[h]) as u32;
+                    }
+                    for h in 8..16 {
+                        ids[base + h] = (mix3.rem_euclid(sizes[h]) + offs[h]) as u32;
+                    }
+                }
+                ws.ple_row_ids.copy_from_host_async(&ws.ple_host_buf)?;
+            }
+            unsafe {
+                launch_ple_gather_fp8_to_bf16(
+                    gpu_tbl.as_u8_ptr(),
+                    ws.ple_row_ids.as_ptr() as *const u32,
+                    ws.ple_emb.as_mut_ptr(),
+                    t as i32,
+                    self.ple.head_dim as i32,
+                    self.ple.ngram_scale,
+                );
+            }
+            if let Some(s) = t0 {
+                info!("PLE_GATHER_GPU T={} elapsed={:.3}ms", t, s.elapsed().as_secs_f64() * 1000.0);
+            }
+            return Ok(());
+        }
+        let bytes = t * h_dim * 2;
+        if bytes <= ws.ple_decode_pinned.len_bytes() {
+            let out_bf16 = unsafe {
+                std::slice::from_raw_parts_mut(ws.ple_decode_pinned.as_mut_ptr() as *mut u16, t * h_dim)
+            };
+            self.ple.pool.execute(&self.safetensors, &self.ple, mixes, out_bf16, h_dim);
+            ws.ple_emb.copy_from_host_async(&ws.ple_decode_pinned.as_slice()[..bytes])?;
+        } else {
+            ws.ple_host_buf.resize(bytes, 0);
+            let out_bf16 = unsafe {
+                std::slice::from_raw_parts_mut(ws.ple_host_buf.as_mut_ptr() as *mut u16, t * h_dim)
+            };
+            self.ple.pool.execute(&self.safetensors, &self.ple, mixes, out_bf16, h_dim);
+            ws.ple_emb.copy_from_host_async(&ws.ple_host_buf)?;
+        }
         if let Some(s) = t0 {
             info!("PLE_GATHER T={} elapsed={:.3}ms", t, s.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1489,6 +1599,8 @@ pub struct Workspace {
     pub batch_varlen_rollback_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>,
     pub batch_varlen_rollback_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,
     pub ple_host_buf: Vec<u8>,       // reusable host scratch for PLE gather (zero allocs!)
+    pub ple_decode_pinned: PinnedBuf,// 256 KB pinned host scratch for async decode PLE gather (T<=64)
+    pub ple_row_ids: DeviceBuf,      // [max_t * 16] u32 row indices for GPU-resident PLE gather
 
     pub hyper: DeviceBuf,          // [max_t, 8192] bf16
     pub hyper_norm: DeviceBuf,     // [max_t, 8192] bf16
@@ -1636,6 +1748,8 @@ impl Workspace {
             batch_varlen_rollback_graphs: std::collections::HashMap::new(),
             batch_varlen_rollback_hits: std::collections::HashMap::new(),
             ple_host_buf: Vec::with_capacity(max_t * h * 2),
+            ple_decode_pinned: PinnedBuf::alloc(64 * h * 2)?,
+            ple_row_ids: DeviceBuf::alloc(max_t * 16 * 4)?,
 
             hyper: DeviceBuf::alloc(max_t * hc_dim * 2)?,
             hyper_norm: DeviceBuf::alloc(max_t * hc_dim * 2)?,
@@ -2630,15 +2744,28 @@ impl Qwen4Model {
                 let x_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
                 let x_sc = unsafe { x_fp4.add(((t * (h / 2)) + 255) & !255) };
                 unsafe {
-                    launch_moe_nvfp4_grouped_small_t_mma(
-                        ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
-                        w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(), s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
-                        w_down.as_u8_ptr(), s_down.as_u8_ptr(), s2_down.as_f32_ptr(),
-                        ws.moe_group_buf.as_mut_i32_ptr(), x_fp4, x_sc,
-                        ws.moe_prefill_inter_fp4.as_mut_u8_ptr(), ws.moe_prefill_inter_sc.as_mut_u8_ptr(),
-                        ws.moe_acc_f32.as_mut_f32_ptr(), ws.block_out.as_mut_ptr(),
-                        ti, d_active_t, num_experts as i32, top_k as i32, h as i32, moe_inter as i32,
-                    );
+                    if let Some((shared_out, shared_logit)) = shared_add {
+                        launch_moe_nvfp4_grouped_small_t_mma_add_shared(
+                            ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                            w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(), s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
+                            w_down.as_u8_ptr(), s_down.as_u8_ptr(), s2_down.as_f32_ptr(),
+                            ws.moe_group_buf.as_mut_i32_ptr(), x_fp4, x_sc,
+                            ws.moe_prefill_inter_fp4.as_mut_u8_ptr(), ws.moe_prefill_inter_sc.as_mut_u8_ptr(),
+                            ws.moe_acc_f32.as_mut_f32_ptr(), shared_out, shared_logit, ws.block_out.as_mut_ptr(),
+                            ti, d_active_t, num_experts as i32, top_k as i32, h as i32, moe_inter as i32,
+                        );
+                        return Ok(true);
+                    } else {
+                        launch_moe_nvfp4_grouped_small_t_mma(
+                            ws.block_in.as_ptr(), ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                            w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(), s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
+                            w_down.as_u8_ptr(), s_down.as_u8_ptr(), s2_down.as_f32_ptr(),
+                            ws.moe_group_buf.as_mut_i32_ptr(), x_fp4, x_sc,
+                            ws.moe_prefill_inter_fp4.as_mut_u8_ptr(), ws.moe_prefill_inter_sc.as_mut_u8_ptr(),
+                            ws.moe_acc_f32.as_mut_f32_ptr(), ws.block_out.as_mut_ptr(),
+                            ti, d_active_t, num_experts as i32, top_k as i32, h as i32, moe_inter as i32,
+                        );
+                    }
                 }
             } else {
                 unsafe {
@@ -3087,10 +3214,10 @@ impl Qwen4Model {
             launch_moe_softmax_topk(ws.router_logits.as_f32_ptr(), ws.topk_idx.as_mut_i32_ptr(), ws.topk_w.as_mut_f32_ptr(), ti, num_experts as i32, top_k as i32);
         }
 
-        // For prefill (t > 64), compute shared expert + sigmoid gate BEFORE routed experts so its
-        // gated addition fuses directly into `moe_gather_reduce_add_shared_bf16` (saves a full
-        // read+write pass of `block_out` and read pass of `shared_out` per layer).
-        let shared_add = if t > 64 {
+        // For t >= 8 (batched/speculative decode & prefill), compute shared expert + sigmoid gate
+        // BEFORE routed experts so its gated addition fuses directly into `moe_reduce_slots` /
+        // `moe_gather_reduce_add_shared_bf16` (saves 40 kernel launches & block_out passes per step).
+        let shared_add = if t >= 8 {
             self.run_shared_expert(ws, layer, t)?;
             Some((ws.shared_out.as_ptr(), ws.shared_logit.as_ptr()))
         } else {

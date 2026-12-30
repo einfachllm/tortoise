@@ -13,6 +13,8 @@ extern "C" {
     fn cuda_init_device(device_id: i32) -> i32;
     fn cuda_alloc(bytes: usize) -> *mut c_void;
     fn cuda_free(ptr: *mut c_void);
+    fn cuda_alloc_pinned(bytes: usize) -> *mut c_void;
+    fn cuda_free_pinned(ptr: *mut c_void);
     fn cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn cuda_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     fn cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -786,6 +788,10 @@ extern "C" {
         mu_fp4: *const u8, mu_sc: *const u8, mu_row_sc: *const f32,
         hyper_norm: *const c_void, block_in: *mut c_void, t: i32, h: i32, k_mid: i32,
     );
+    pub fn launch_ple_gather_fp8_to_bf16(
+        table_fp8: *const u8, row_ids: *const u32, dst_bf16: *mut c_void,
+        t: i32, head_dim: i32, ngram_scale: f32,
+    );
     pub fn launch_moe_nvfp4_grouped_small_t_mma(
         x_bf16: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
         w_gate_up: *const u8, s_gate_up: *const u8, s2_gate: *const f32, s2_up: *const f32,
@@ -793,6 +799,15 @@ extern "C" {
         group_buf: *mut i32, x_fp4_buf: *mut u8, x_sc_buf: *mut u8,
         inter_fp4_buf: *mut u8, inter_sc_buf: *mut u8,
         slot_acc_f32: *mut f32, out_bf16: *mut c_void,
+        t: i32, d_active_t: *const i32, num_experts: i32, top_k: i32, h: i32, inter_dim: i32,
+    );
+    pub fn launch_moe_nvfp4_grouped_small_t_mma_add_shared(
+        x_bf16: *const c_void, topk_indices: *const i32, topk_weights: *const f32,
+        w_gate_up: *const u8, s_gate_up: *const u8, s2_gate: *const f32, s2_up: *const f32,
+        w_down: *const u8, s_down: *const u8, s2_down: *const f32,
+        group_buf: *mut i32, x_fp4_buf: *mut u8, x_sc_buf: *mut u8,
+        inter_fp4_buf: *mut u8, inter_sc_buf: *mut u8,
+        slot_acc_f32: *mut f32, shared_out: *const c_void, shared_logit: *const c_void, out_bf16: *mut c_void,
         t: i32, d_active_t: *const i32, num_experts: i32, top_k: i32, h: i32, inter_dim: i32,
     );
     pub fn launch_qwen4_vision_add_bias_bf16(x: *mut c_void, bias: *const c_void, n: i32, d: i32);
@@ -1520,6 +1535,43 @@ pub fn aux_join() -> Result<()> {
     let err = unsafe { cuda_aux_join() };
     if err != 0 { bail!("cuda_aux_join failed: {}", cuda_err_name(err)); }
     Ok(())
+}
+
+pub struct PinnedBuf {
+    ptr: *mut u8,
+    bytes: usize,
+}
+unsafe impl Send for PinnedBuf {}
+unsafe impl Sync for PinnedBuf {}
+
+impl PinnedBuf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let ptr = unsafe { cuda_alloc_pinned(bytes) } as *mut u8;
+        if ptr.is_null() {
+            bail!("cudaHostAlloc({}) failed", bytes);
+        }
+        Ok(Self { ptr, bytes })
+    }
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.bytes
+    }
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.bytes) }
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { cuda_free_pinned(self.ptr as *mut c_void) };
+        }
+    }
 }
 
 pub struct DeviceBuf {

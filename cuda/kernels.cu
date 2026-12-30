@@ -123,6 +123,17 @@ void* cuda_alloc(size_t bytes) {
     return ptr;
 }
 
+void* cuda_alloc_pinned(size_t bytes) {
+    void* ptr = nullptr;
+    if (bytes == 0) bytes = 16;
+    if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) != cudaSuccess) return nullptr;
+    return ptr;
+}
+
+void cuda_free_pinned(void* ptr) {
+    if (ptr) cudaFreeHost(ptr);
+}
+
 void cuda_free(void* ptr) {
     if (ptr) cudaFree(ptr);
 }
@@ -15580,6 +15591,8 @@ __global__ void __launch_bounds__(128, 4) moe_nvfp4_w2_mma_small_t_kernel(
 
 __global__ void moe_reduce_slots_f32_to_bf16_vec4_kernel(
     const float*   __restrict__ slot_acc_f32, // [T * top_k, H] f32
+    const __nv_bfloat16* __restrict__ shared_out,   // [T, H] bf16 (optional)
+    const __nv_bfloat16* __restrict__ shared_logit, // [T] bf16 (optional)
     __nv_bfloat16* __restrict__ dst_bf16,     // [T, H] bf16
     int T, const int32_t* __restrict__ d_active_t, int top_k, int H
 ) {
@@ -15612,6 +15625,17 @@ __global__ void moe_reduce_slots_f32_to_bf16_vec4_kernel(
             float4 v = *reinterpret_cast<const float4*>(base + (size_t)k * H);
             s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
         }
+    }
+    if (shared_out != nullptr && shared_logit != nullptr) {
+        float g = 1.0f / (1.0f + __expf(-__bfloat162float(shared_logit[tok])));
+        uint2 sh2 = reinterpret_cast<const uint2*>(shared_out)[idx];
+        const __nv_bfloat162* shb = reinterpret_cast<const __nv_bfloat162*>(&sh2);
+        float2 sf0 = __bfloat1622float2(shb[0]);
+        float2 sf1 = __bfloat1622float2(shb[1]);
+        s0 = fmaf(g, sf0.x, s0);
+        s1 = fmaf(g, sf0.y, s1);
+        s2 = fmaf(g, sf1.x, s2);
+        s3 = fmaf(g, sf1.y, s3);
     }
     __nv_bfloat162 b0 = __floats2bfloat162_rn(s0, s1);
     __nv_bfloat162 b1 = __floats2bfloat162_rn(s2, s3);
@@ -16143,6 +16167,31 @@ void launch_hc_mix_up_streams_tc_fp8(
     }
 }
 
+__global__ void ple_gather_fp8_to_bf16_kernel(
+    const uint8_t* __restrict__ table_fp8, // [total_rows, head_dim] E4M3
+    const uint32_t* __restrict__ row_ids,  // [T * 16]
+    __nv_bfloat16* __restrict__ dst_bf16,  // [T, 16 * head_dim]
+    int head_dim, float ngram_scale
+) {
+    const int b = blockIdx.x;
+    const int d = threadIdx.x;
+    if (d >= head_dim) return;
+    const size_t row = (size_t)row_ids[b];
+    __nv_fp8_e4m3 q;
+    q.__x = table_fp8[row * (size_t)head_dim + d];
+    dst_bf16[(size_t)b * (size_t)head_dim + d] = __float2bfloat16((float)q * ngram_scale);
+}
+
+void launch_ple_gather_fp8_to_bf16(
+    const uint8_t* table_fp8, const uint32_t* row_ids, void* dst_bf16,
+    int T, int head_dim, float ngram_scale
+) {
+    if (T <= 0) return;
+    ple_gather_fp8_to_bf16_kernel<<<T * 16, head_dim, 0, g_stream>>>(
+        table_fp8, row_ids, (__nv_bfloat16*)dst_bf16, head_dim, ngram_scale
+    );
+}
+
 void launch_moe_nvfp4_grouped_small_t_mma(
     const void* x_bf16, const int32_t* topk_indices, const float* topk_weights,
     const uint8_t* w_gate_up, const uint8_t* s_gate_up, const float* s2_gate, const float* s2_up,
@@ -16167,7 +16216,36 @@ void launch_moe_nvfp4_grouped_small_t_mma(
     );
     int n_vec4 = (T * H) >> 2;
     moe_reduce_slots_f32_to_bf16_vec4_kernel<<<(n_vec4 + 255) / 256, 256, 0, g_stream>>>(
-        slot_acc_f32, (__nv_bfloat16*)out_bf16, T, d_active_t, top_k, H
+        slot_acc_f32, nullptr, nullptr, (__nv_bfloat16*)out_bf16, T, d_active_t, top_k, H
+    );
+}
+
+void launch_moe_nvfp4_grouped_small_t_mma_add_shared(
+    const void* x_bf16, const int32_t* topk_indices, const float* topk_weights,
+    const uint8_t* w_gate_up, const uint8_t* s_gate_up, const float* s2_gate, const float* s2_up,
+    const uint8_t* w_down, const uint8_t* s_down, const float* s2_down,
+    int32_t* group_buf, uint8_t* x_fp4_buf, uint8_t* x_sc_buf,
+    uint8_t* inter_fp4_buf, uint8_t* inter_sc_buf,
+    float* slot_acc_f32, const void* shared_out, const void* shared_logit, void* out_bf16,
+    int T, const int32_t* d_active_t, int num_experts, int top_k, int H, int inter_dim
+) {
+    int total_slots = T * top_k;
+    launch_quantize_bf16_to_nvfp4_linear(x_bf16, x_fp4_buf, x_sc_buf, T, H);
+    moe_group_small_t_csr_kernel<<<1, 256, 0, g_stream>>>(
+        topk_indices, group_buf, total_slots, num_experts, d_active_t, top_k
+    );
+    moe_nvfp4_w1_silu_mma_small_t_kernel<<<144, 128, 0, g_stream>>>(
+        x_fp4_buf, x_sc_buf, group_buf, w_gate_up, s_gate_up, s2_gate, s2_up,
+        inter_fp4_buf, inter_sc_buf, top_k, H, inter_dim
+    );
+    moe_nvfp4_w2_mma_small_t_kernel<<<192, 128, 0, g_stream>>>(
+        inter_fp4_buf, inter_sc_buf, group_buf, topk_weights, w_down, s_down, s2_down,
+        slot_acc_f32, top_k, H, inter_dim
+    );
+    int n_vec4 = (T * H) >> 2;
+    moe_reduce_slots_f32_to_bf16_vec4_kernel<<<(n_vec4 + 255) / 256, 256, 0, g_stream>>>(
+        slot_acc_f32, (const __nv_bfloat16*)shared_out, (const __nv_bfloat16*)shared_logit,
+        (__nv_bfloat16*)out_bf16, T, d_active_t, top_k, H
     );
 }
 
