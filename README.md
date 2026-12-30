@@ -29,12 +29,12 @@
 
 ## News
 
+- **`v0.1.43`** — Faster `Qwen4-35B-A3B` multi-agent serving (staggered C4 `24.4 s → 17.4 s`, GPU-resident FP8 PLE, mixed prefill+decode) and `Qwen3.8-Flash-Next` prefill (**+14.3%** @ 262K) with native **Vision**, **Video**, and **`preserve_thinking`**; faster `NemoChonk-Nano-95B` prefill and long-context decode.
 - **`v0.1.42`** — Full native **1M context** (`1,048,576` tokens) on both `NemoChonk-Nano-95B` (64 MiB HTTP body limit + exact 1M admission) and `Qwen4-35B-A3B` (tiered `2×1M + 6×270K` lossless FP8 KV default), plus native `Qwen4-35B-A3B` **Video** (`video_url` / `video` with GIF + `ffmpeg` frame extraction and timestamps) and **`preserve_thinking`** reasoning control.
 - **`v0.1.41`** — Faster `Qwen4-35B-A3B` cold prefill (**+14%** to `8,372 tok/s` @ 16K) and multi-agent serving (`253.3` C4 · `332.2` peak C8 tok/s, staggered C4 `21.0 s` with `0.61 s` max gap) via native Blackwell FP8 E4M3 Tensor-Core QSA attention, single-wave register-state GDN recurrence, persistent work-stealing NVFP4 MoE (100% atomic-free deterministic decode), and 4-tokens/CTA L2-chunked Hyper-Connections.
 - **`v0.1.40`** — Faster `Qwen4-35B-A3B` decode (**+10%–57%** to `158.3` code · `103.8` prose · `277.9` JSON tok/s), multi-agent (**+14%–26%** to `185.4` C2 · `236.0` C4 · `339.3` C8 tok/s, staggered C4 `21.2 s`), and quality (`11/12` RigMark via lossless FP8 PLE default) with Tensor-Core NVFP4 Hyper-Connections, batched QSA sparse attention, Dual NVFP4/MXFP8 DFlash2, and CUDA-graphed verify rollback/ingest.
 - **`v0.1.39`** — Added native `Qwen4-35B-A3B` Vision (`image_url` + 3D M-RoPE), boosted `Qwen4-35B-A3B` `dual` prefill **+21%–25%** (`7,390 tok/s` cold), decode **+6%–12%** (`144.1` code · `93.7` prose · `225.2` JSON tok/s), and multi-agent **+14%–23%** (`220.7` C4 · `288.3` C8 tok/s, **73.0** SMB); faster `NemoChonk-Nano-95B` (`86.0` SMB, `12/12` Quality, `22.9 s` staggered C4, `262.3` C8 tok/s) with optional DFlash2, expert pruning, and sparse-W1 flags.
 - **`v0.1.38`** — Faster `NemoChonk-Nano-95B` prefill (**+25%–34%** to `6,424` @ 8K / `6,392` @ 32K / `4,937 tok/s` @ 262K) and decode (**+3.6%**, `92.6` code · `102.4` prose · `135.3` JSON tok/s) with Pixtral vision restored; faster `Qwen4-35B-A3B` prefill (persistent `kind::mxf4nvf4` grouped MoE, `0.9262` NLL) and GPU-graphed exact-target stochastic verify.
-- **`v0.1.37`** — Fixed concurrent `NemoChonk-Nano-95B` decode when a batch mixes CPU suffix drafts with an early-stopped MTP draft.
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
