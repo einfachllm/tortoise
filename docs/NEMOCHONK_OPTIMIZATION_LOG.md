@@ -426,3 +426,28 @@ Live local server (greedy, 400 tokens, section 8 build -> this build): 260-recor
 - `cargo test` 88/88, `memcheck` 0 errors, `racecheck` 0 hazards, `sm_120a` compiles (not run), suite `CHECK_*` values unchanged.
 - **Prompt NLL (prefill path) and needles**, internal SparkModelBench Protocol 5 A/B, `v0.1.42` -> this build: short mix `1.45457` -> `1.45457`, 32K `0.65704` -> `0.65566`, `0` non-finite, needles `24/24` -> `24/24`.
 - **Decode-path NLL** (`NEMO_DECODE_NLL=<text file>`; the `fidelity` lane never runs decode kernels). 2,000 teacher-forced tokens, 4 per step, old -> new decode kernels: `0.56186` -> `0.56268` from 256 tokens of context and `0.26768` -> `0.26967` from 22K. The changes (`+0.0008`, `+0.0020`) are far below the `0.015` limit; the old kernels alone move by `-0.0005` / `+0.0012` between two runs.
+
+---
+
+## 11. Time-Based Prefill Chunks While Other Requests Stream
+
+**Finding:** As soon as one request was streaming, new prompts were prefilled in chunks of at most 3,072 tokens with 4 decode steps in between. Pauses in active streams were only `0.6 s`, but staggered long prompts queued up (4th request: `9.5 s` to first token).
+
+### Implemented (`src/nemochonk_api.rs`)
+
+- `contended_prefill_budget`: chunk size = measured prefill speed x `1.2 s`, between 3,072 tokens and the workspace size. Prefill slows down with depth, so chunks shrink on long contexts. A request without its own measurement borrows the latest speed only when it starts within the first 32K tokens.
+- One GPU sync per prefill chunk, because mid-prompt chunks could return before the GPU was done. The prefill speed in the telemetry uses the same timing.
+
+### Measured (local builds; C4 lane of SparkModelBench, internal Protocol 5, median of 3 rounds)
+
+| | `v0.1.42` | Before | After |
+| --- | ---: | ---: | ---: |
+| C4 wall time | `22.4 s` | `20.4 s` | **`18.2 s`** |
+| Time to first token, 4th request | `10.5 s` | `9.5 s` | **`7.0 s`** |
+| Largest pause in a stream | `0.65 s` | `0.60 s` | `1.29 s` |
+
+One active stream plus one long prompt (single run each): 82K tokens `18.6 -> 15.2 s` to first token, 152K tokens `36.1 -> 30.4 s`; largest pause `0.69` / `0.76 s` -> `1.27 s`.
+
+**Trade-off:** active streams pause about twice as long per chunk while another long prompt is being read.
+
+Fewer decode steps between chunks (2 instead of 4) saved only `0.1 s` and was not adopted. `cargo test` 89/89.

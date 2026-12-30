@@ -168,6 +168,25 @@ pub struct NemoJob {
     tx: tokio::sync::mpsc::UnboundedSender<NemoEvent>,
 }
 
+/// Smallest prefill chunk while other requests are streaming.
+const CONTENDED_PREFILL_MIN: usize = 3072;
+/// Shorter chunks are dominated by fixed cost and say little about prefill speed.
+const MIN_TIMED_PREFILL: usize = 1024;
+/// Target duration of one prefill chunk while other requests are streaming. Long enough to keep
+/// prefill efficient, short enough that active streams pause well under 2 s.
+const CONTENDED_PREFILL_TARGET_S: f64 = 1.2;
+/// Without a measurement of its own, a request starting deeper than this gets the smallest chunk:
+/// prefill slows down with depth, so another request's speed would be too optimistic.
+const CONTENDED_PREFILL_BORROW_DEPTH: usize = 32_768;
+
+/// Prefill chunk size for one request while others are streaming, from the speed of its latest
+/// chunk (`own`), or from the latest chunk of any request (`last`) if it has none yet.
+fn contended_prefill_budget(own: Option<f64>, last: Option<f64>, off: usize, max_t: usize) -> usize {
+    let rate = own.or(if off <= CONTENDED_PREFILL_BORROW_DEPTH { last } else { None });
+    let tokens = rate.map_or(0, |r| (r * CONTENDED_PREFILL_TARGET_S) as usize);
+    tokens.max(CONTENDED_PREFILL_MIN).min(max_t)
+}
+
 struct RunningReq {
     id: String,
     api: &'static str,
@@ -176,6 +195,8 @@ struct RunningReq {
     vision_emb: Option<DeviceBuf>,
     has_vision: bool,
     prefill_off: usize,
+    /// Measured speed of this request's latest prefill chunk (tokens/s).
+    prefill_tok_s: Option<f64>,
     cached_tokens: usize,
     sys_end_pos: Option<usize>,
     need_save_prefix: bool,
@@ -916,6 +937,7 @@ fn run_scheduler_loop(
     let mut turn_prefix_cache: Vec<PrefixEntry> = Vec::new();
     let mut tick: u64 = 0;
     let mut decode_burst_rem: usize = 0;
+    let mut last_prefill_tok_s: Option<f64> = None;
     let prefix_cache_enabled = crate::gen_defaults::prefix_cache_enabled();
     let vram_budget = available_vram_bytes()
         .map(|free| free.saturating_sub(MIN_VRAM_HEADROOM_BYTES) / 2);
@@ -1036,6 +1058,7 @@ fn run_scheduler_loop(
                     vision_emb: None,
                     has_vision: false,
                     prefill_off: 0,
+                    prefill_tok_s: None,
                     cached_tokens: 0,
                     sys_end_pos: None,
                     need_save_prefix: false,
@@ -1280,6 +1303,7 @@ fn run_scheduler_loop(
                     vision_emb: None,
                     has_vision: false,
                     prefill_off: total,
+                    prefill_tok_s: None,
                     cached_tokens,
                     sys_end_pos,
                     need_save_prefix: false,
@@ -1315,6 +1339,7 @@ fn run_scheduler_loop(
                 vision_emb,
                 has_vision: has_images,
                 prefill_off: cached_tokens,
+                prefill_tok_s: None,
                 cached_tokens,
                 sys_end_pos,
                 need_save_prefix,
@@ -1375,11 +1400,17 @@ fn run_scheduler_loop(
         }
         let mut packed: Vec<PackedPrefillItem> = Vec::new();
         let mut packed_tokens = 0usize;
-        // When other slots are already decoding, cap prefill chunk to 3072 tokens (~0.75 s)
-        // and run 4 interleaved decode steps after each chunk so active streams stay smooth
-        // strictly below the 2.0 s visible-gap target while keeping prefill throughput high.
+        // When other slots are already decoding, cap the prefill chunk to about 1.2 s of work and
+        // run 4 interleaved decode steps after it, so active streams stay below the 2.0 s
+        // visible-gap target at any context depth while prefill throughput stays high.
         let prefill_budget = if n_decoding_during_prefill > 0 {
-            ws.max_t.min(3072)
+            slots
+                .iter()
+                .filter_map(|s| s.req.as_ref())
+                .filter(|r| !r.prefill_done && r.logprobs_out.is_none())
+                .map(|r| contended_prefill_budget(r.prefill_tok_s, last_prefill_tok_s, r.prefill_off, ws.max_t))
+                .min()
+                .unwrap_or(ws.max_t)
         } else {
             ws.max_t
         };
@@ -1475,6 +1506,8 @@ fn run_scheduler_loop(
                         None
                     };
 
+                    // Mid-prompt chunks return before the GPU is done; wait so the timing is real.
+                    let _ = crate::cuda::sync();
                     for (idx, item) in packed.iter().enumerate() {
                         let slot = &mut slots[item.si];
                         let mtp_end = if item.save_sys_now {
@@ -1633,7 +1666,17 @@ fn run_scheduler_loop(
                             finish_slot_req(slot, &telemetry, fr, &mut sys_prefix_cache, &mut turn_prefix_cache, &mut tick, max_turn_prefix_bytes, n_decoding_during_prefill > 0, prefix_cache_enabled);
                         }
                     }
-                    telemetry.record_prefill_tokens(packed_tokens, ct0.elapsed().as_secs_f64() * 1000.0);
+                    let elapsed_s = ct0.elapsed().as_secs_f64();
+                    telemetry.record_prefill_tokens(packed_tokens, elapsed_s * 1000.0);
+                    if packed_tokens >= MIN_TIMED_PREFILL {
+                        let rate = packed_tokens as f64 / elapsed_s.max(1e-6);
+                        last_prefill_tok_s = Some(rate);
+                        for item in &packed {
+                            if let Some(r) = slots[item.si].req.as_mut() {
+                                r.prefill_tok_s = Some(rate);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1814,7 +1857,17 @@ fn run_scheduler_loop(
                     );
                 }
             }
-            telemetry.record_prefill_tokens(end - off, ct0.elapsed().as_secs_f64() * 1000.0);
+            // Mid-prompt chunks return before the GPU is done; wait so the timing is real.
+            let _ = crate::cuda::sync();
+            let elapsed_s = ct0.elapsed().as_secs_f64();
+            telemetry.record_prefill_tokens(end - off, elapsed_s * 1000.0);
+            if end - off >= MIN_TIMED_PREFILL {
+                let rate = (end - off) as f64 / elapsed_s.max(1e-6);
+                last_prefill_tok_s = Some(rate);
+                if let Some(r) = slot.req.as_mut() {
+                    r.prefill_tok_s = Some(rate);
+                }
+            }
 
             let mut finish_reason: Option<&'static str> = None;
             if let Some(r) = slot.req.as_mut() {
@@ -4314,6 +4367,22 @@ mod tests {
         caps[4].0 = true;
         assert_eq!(pick_best_free_slot(&caps, 300_000, 4096), None);
         assert_eq!(pick_best_free_slot(&caps, 8_192, 4096), Some(4));
+    }
+
+    #[test]
+    fn contended_prefill_budget_targets_chunk_time() {
+        // No measurement yet: smallest chunk
+        assert_eq!(contended_prefill_budget(None, None, 0, 8192), 3072);
+        // Fast prefill fills the workspace, slow prefill shrinks towards the minimum
+        assert_eq!(contended_prefill_budget(Some(7000.0), None, 0, 8192), 8192);
+        assert_eq!(contended_prefill_budget(Some(4000.0), None, 0, 8192), 4800);
+        assert_eq!(contended_prefill_budget(Some(1000.0), None, 0, 8192), 3072);
+        // A new request borrows the latest speed only when it starts shallow
+        assert_eq!(contended_prefill_budget(None, Some(5000.0), 0, 8192), 6000);
+        assert_eq!(contended_prefill_budget(None, Some(5000.0), 100_000, 8192), 3072);
+        // Its own speed wins, and a small workspace is never exceeded
+        assert_eq!(contended_prefill_budget(Some(4000.0), Some(7000.0), 0, 8192), 4800);
+        assert_eq!(contended_prefill_budget(None, None, 0, 2048), 2048);
     }
 
     #[test]
