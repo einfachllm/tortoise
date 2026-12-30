@@ -152,6 +152,12 @@ extern "C" {
         moe_ed_all: *const c_void, inv_row: *const i32, topk_idx: *const i32,
         topk_w: *const f32, s2_down_dev: *const f32, out_bf16: *mut c_void, t: i32, h: i32, top_k: i32,
     );
+    pub fn launch_moe_gather_reduce_add_shared_bf16(
+        moe_ed_all: *const c_void, inv_row: *const i32, topk_idx: *const i32,
+        topk_w: *const f32, s2_down_dev: *const f32,
+        shared_out: *const c_void, shared_logit: *const c_void,
+        out_bf16: *mut c_void, t: i32, h: i32, top_k: i32,
+    );
     pub fn launch_moe_scatter_add_f32_scaled(
         src_bf16: *const c_void, token_indices: *const i32, weights: *const f32,
         s2_down_dev: *const f32, act_s2_dev: *const f32, expert_idx: i32,
@@ -746,6 +752,16 @@ extern "C" {
         inj_w: *const c_void, inj_out: *mut c_void,
         out_bf16: *mut c_void, dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, eps: f32,
     );
+    pub fn launch_hc_inject_group_rmsnorm_1pw_to_fp8_rowwise_h2560(
+        hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, weight: *const c_void,
+        inj_w: *const c_void, inj_out: *mut c_void,
+        out_bf16: *mut c_void, dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, eps: f32,
+    );
+    pub fn launch_group_rmsnorm_1pw_to_fp8_rowwise_h2560(
+        hyper: *const c_void, weight: *const c_void,
+        inj_w: *const c_void, inj_out: *mut c_void,
+        out_bf16: *mut c_void, dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, eps: f32,
+    );
     pub fn launch_hc_mix_up_streams_tc_fp8(
         mid_fp8: *const u8, mid_scale: *const f32,
         mu_fp8: *const u8, mu_scale: *const f32,
@@ -820,6 +836,10 @@ extern "C" {
         src_raw: *const c_void, row_scale: *const f32, col_scale: *const f32,
         dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, inv_hc: f32,
     );
+    pub fn launch_scale_outer_hc_silu_to_fp8_rowwise_k320(
+        src_raw: *const c_void, row_scale: *const f32, col_scale: *const f32,
+        dst_fp8: *mut u8, dst_scale: *mut f32, t: i32, inv_hc: f32,
+    );
     pub fn launch_hc_mix_streams_outer_scaled_and_inject_bf16(
         mix_pre: *const c_void, normed: *const c_void,
         row_scale: *const f32, col_scale: *const f32,
@@ -833,6 +853,10 @@ extern "C" {
         x: *const c_void, z: *const c_void, weight: *const c_void,
         z_row_sc: *const f32, z_col_sc: *const f32,
         dst_fp8: *mut u8, dst_sc_swz: *mut u8, t: i32, num_heads: i32, eps: f32,
+    );
+    pub fn launch_sigmoid_gate_mul_to_mxfp8_swizzled(
+        x: *const c_void, gate: *const c_void,
+        dst_fp8: *mut u8, dst_sc_swz: *mut u8, t: i32, k: i32,
     );
     pub fn launch_silu_mul_to_mxfp8_swizzled(
         gate: *const c_void, up: *const c_void,

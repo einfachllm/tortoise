@@ -2158,8 +2158,8 @@ impl Qwen4Model {
             }
         }
 
-        // L2-chunked fused Rowwise-FP8 TC path for H=2048 Dual/Fp8 (t >= 16 -> single-pass TC for C=4/C=8 & all prefills!)
-        if t >= 16 && is_h2048 {
+        // L2-chunked fused Rowwise-FP8 TC path for H=2048 & H=2560 Dual/Fp8 (t >= 16 -> single-pass TC for C=4/C=8 & all prefills!)
+        if t >= 16 && (is_h2048 || is_h2560) {
             static HC_FP8_TC_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let use_hc_fp8_tc = *HC_FP8_TC_ENV.get_or_init(|| {
                 std::env::var("TORTOISE_HC_FP8_TC").as_deref() != Ok("0")
@@ -2203,26 +2203,46 @@ impl Qwen4Model {
                                 let inj_ptr = ws.hc_inj_pre.as_mut_u8_ptr().add(off * hc_count * 2) as *mut c_void;
                                 if pending_inject {
                                     let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
-                                    launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
-                                        hyp_ptr, bout_ptr, inj_ptr as *const c_void, hc.hc_norm.as_ptr(),
-                                        hnorm_ptr, cur_i, RMS_EPS,
-                                    );
+                                    if is_h2048 {
+                                        launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                            hyp_ptr, bout_ptr, inj_ptr as *const c_void, hc.hc_norm.as_ptr(),
+                                            hnorm_ptr, cur_i, RMS_EPS,
+                                        );
+                                    } else {
+                                        launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
+                                            hyp_ptr, bout_ptr, inj_ptr as *const c_void, hc.hc_norm.as_ptr(),
+                                            hnorm_ptr, cur_i, RMS_EPS,
+                                        );
+                                    }
                                 } else {
                                     launch_group_rmsnorm_1pw_bf16(
                                         hyp_ptr as *const c_void, hc.hc_norm.as_ptr(), hnorm_ptr,
                                         cur_i, hc_dim as i32, h as i32, RMS_EPS,
                                     );
                                 }
-                                launch_hc_mix_down_silu_inject_fp8(
-                                    hnorm_ptr as *const c_void,
-                                    md.data.as_u8_ptr(), md.scale.as_f32_ptr(),
-                                    inj_w_ptr, hmid_ptr, inj_ptr, cur_i,
-                                );
-                                launch_hc_mix_up_streams_fp8(
-                                    hmid_ptr as *const c_void, hnorm_ptr as *const c_void,
-                                    mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
-                                    bin_ptr, cur_i,
-                                );
+                                if is_h2048 {
+                                    launch_hc_mix_down_silu_inject_fp8(
+                                        hnorm_ptr as *const c_void,
+                                        md.data.as_u8_ptr(), md.scale.as_f32_ptr(),
+                                        inj_w_ptr, hmid_ptr, inj_ptr, cur_i,
+                                    );
+                                    launch_hc_mix_up_streams_fp8(
+                                        hmid_ptr as *const c_void, hnorm_ptr as *const c_void,
+                                        mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
+                                        bin_ptr, cur_i,
+                                    );
+                                } else {
+                                    launch_hc_mix_down_silu_inject_fp8_h2560(
+                                        hnorm_ptr as *const c_void,
+                                        md.data.as_u8_ptr(), md.scale.as_f32_ptr(),
+                                        inj_w_ptr, hmid_ptr, inj_ptr, cur_i,
+                                    );
+                                    launch_hc_mix_up_streams_fp8_h2560(
+                                        hmid_ptr as *const c_void, hnorm_ptr as *const c_void,
+                                        mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
+                                        bin_ptr, cur_i,
+                                    );
+                                }
                             }
                             off += cur;
                             continue;
@@ -2235,13 +2255,27 @@ impl Qwen4Model {
                             let bin_ptr = ws.block_in.as_mut_u8_ptr().add(off * h * 2) as *mut c_void;
                             let inj_ptr = ws.hc_inj_pre.as_mut_u8_ptr().add(off * hc_count * 2) as *mut c_void;
                             if pending_inject {
-                                launch_hc_inject_group_rmsnorm_1pw_to_fp8_rowwise_h2048(
-                                    hyp_ptr, bout_ptr, inj_ptr as *const c_void, hc.hc_norm.as_ptr(),
+                                if is_h2048 {
+                                    launch_hc_inject_group_rmsnorm_1pw_to_fp8_rowwise_h2048(
+                                        hyp_ptr, bout_ptr, inj_ptr as *const c_void, hc.hc_norm.as_ptr(),
+                                        inj_w_ptr, inj_ptr,
+                                        ws.hyper_norm.as_mut_ptr(), act_fp8, act_sc, cur_i, RMS_EPS,
+                                    );
+                                } else {
+                                    launch_hc_inject_group_rmsnorm_1pw_to_fp8_rowwise_h2560(
+                                        hyp_ptr, bout_ptr, inj_ptr as *const c_void, hc.hc_norm.as_ptr(),
+                                        inj_w_ptr, inj_ptr,
+                                        ws.hyper_norm.as_mut_ptr(), act_fp8, act_sc, cur_i, RMS_EPS,
+                                    );
+                                }
+                            } else if is_h2048 {
+                                launch_group_rmsnorm_1pw_to_fp8_rowwise_h2048(
+                                    hyp_ptr as *const c_void, hc.hc_norm.as_ptr(),
                                     inj_w_ptr, inj_ptr,
                                     ws.hyper_norm.as_mut_ptr(), act_fp8, act_sc, cur_i, RMS_EPS,
                                 );
                             } else {
-                                launch_group_rmsnorm_1pw_to_fp8_rowwise_h2048(
+                                launch_group_rmsnorm_1pw_to_fp8_rowwise_h2560(
                                     hyp_ptr as *const c_void, hc.hc_norm.as_ptr(),
                                     inj_w_ptr, inj_ptr,
                                     ws.hyper_norm.as_mut_ptr(), act_fp8, act_sc, cur_i, RMS_EPS,
@@ -2252,10 +2286,17 @@ impl Qwen4Model {
                                 act_fp8, md.data.as_u8_ptr(), ws.hc_mid.as_mut_ptr(), 0,
                             );
                             if e1 != 0 { bail!("cublaslt_gemm_fp8_nt_noscale HC mix_down failed: {} (cur={})", e1, cur); }
-                            launch_scale_outer_hc_silu_to_fp8_rowwise_k256(
-                                ws.hc_mid.as_ptr(), act_sc, md.scale.as_f32_ptr(),
-                                mid_fp8, mid_sc, cur_i, 0.25,
-                            );
+                            if is_h2048 {
+                                launch_scale_outer_hc_silu_to_fp8_rowwise_k256(
+                                    ws.hc_mid.as_ptr(), act_sc, md.scale.as_f32_ptr(),
+                                    mid_fp8, mid_sc, cur_i, 0.25,
+                                );
+                            } else {
+                                launch_scale_outer_hc_silu_to_fp8_rowwise_k320(
+                                    ws.hc_mid.as_ptr(), act_sc, md.scale.as_f32_ptr(),
+                                    mid_fp8, mid_sc, cur_i, 0.25,
+                                );
+                            }
                             launch_hc_mix_up_streams_tc_fp8(
                                 mid_fp8, mid_sc, mu.data.as_u8_ptr(), mu.scale.as_f32_ptr(),
                                 ws.hyper_norm.as_ptr(), bin_ptr, cur_i, h as i32, hc_lowrank as i32,
@@ -2566,7 +2607,8 @@ impl Qwen4Model {
         t: usize,
         slot_remap: Option<&FxHashMap<usize, usize>>,
         d_active_t: *const i32,
-    ) -> Result<()> {
+        shared_add: Option<(*const c_void, *const c_void)>,
+    ) -> Result<bool> {
         let ti = t as i32;
         let h = self.config.hidden_size;
         let moe_inter = self.config.moe_inter;
@@ -2707,15 +2749,26 @@ impl Qwen4Model {
                             ws.moe_ed_all.as_mut_ptr(),
                             ti, num_experts as i32, top_k as i32,
                         );
-                        launch_moe_gather_reduce_bf16(
-                            ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
-                            ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
-                            s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
-                            ti, h as i32, top_k as i32,
-                        );
+                        if let Some((shared_out, shared_logit)) = shared_add {
+                            launch_moe_gather_reduce_add_shared_bf16(
+                                ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
+                                ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                                s2_down.as_f32_ptr(), shared_out, shared_logit,
+                                ws.block_out.as_mut_ptr(),
+                                ti, h as i32, top_k as i32,
+                            );
+                        } else {
+                            launch_moe_gather_reduce_bf16(
+                                ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
+                                ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                                s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
+                                ti, h as i32, top_k as i32,
+                            );
+                        }
                     }
+                    return Ok(shared_add.is_some());
                 }
-                return Ok(());
+                return Ok(false);
             }
 
             // Native Blackwell sm_121 FP4 Tensor-Core Expert-Grouped Prefill MoE (fused gate+up!)
@@ -2927,86 +2980,32 @@ impl Qwen4Model {
                 ws.topk_idx.copy_from_host_async(rb)?;
             }
             unsafe {
-                launch_moe_gather_reduce_bf16(
-                    ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
-                    ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
-                    s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
-                    ti, h as i32, top_k as i32,
-                );
+                if let Some((shared_out, shared_logit)) = shared_add {
+                    launch_moe_gather_reduce_add_shared_bf16(
+                        ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
+                        ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                        s2_down.as_f32_ptr(), shared_out, shared_logit,
+                        ws.block_out.as_mut_ptr(),
+                        ti, h as i32, top_k as i32,
+                    );
+                } else {
+                    launch_moe_gather_reduce_bf16(
+                        ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
+                        ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                        s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
+                        ti, h as i32, top_k as i32,
+                    );
+                }
             }
+            return Ok(shared_add.is_some());
         }
-        Ok(())
+        Ok(false)
     }
 
-    fn run_moe(&self, ws: &Workspace, layer: &LayerWeights, t: usize, d_active_t: *const i32) -> Result<()> {
+    fn run_shared_expert(&self, ws: &Workspace, layer: &LayerWeights, t: usize) -> Result<()> {
         let ti = t as i32;
         let h = self.config.hidden_size;
-        let num_experts = self.config.num_experts;
-        let top_k = self.config.top_k;
         let shared_inter = self.config.shared_inter;
-
-        // 1. Router
-        self.cublas.linear_bf16_nt(ti, num_experts as i32, h as i32, ws.block_in.as_ptr(), layer.router_w.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
-        unsafe {
-            launch_moe_softmax_topk(ws.router_logits.as_f32_ptr(), ws.topk_idx.as_mut_i32_ptr(), ws.topk_w.as_mut_f32_ptr(), ti, num_experts as i32, top_k as i32);
-        }
-
-        // 2. Routed NVFP4 Experts (either permanent resident buffers or SSD-tiered GPU slot pool)
-        match &layer.experts {
-            LayerExperts::Resident(exp) => {
-                self.run_moe_experts_with_buffers(
-                    ws,
-                    &exp.w_gate_up, &exp.s_gate_up, &exp.s_gate_up_swz, &exp.s2_gate, &exp.s2_up,
-                    &exp.w_down, &exp.s_down, &exp.s_down_swz, &exp.s2_down,
-                    t, None, d_active_t,
-                )?;
-            }
-            LayerExperts::SsdTiered { layer_idx } => {
-                let cache_mtx = self
-                    .ssd_expert_cache
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Layer {} configured SsdTiered but ssd_expert_cache is None", layer_idx))?;
-
-                // Read routed expert IDs to host (for T=1, top_k=10 this is only 40 bytes!)
-                let mut idx_host = vec![0i32; t * top_k];
-                let idx_bytes = unsafe { std::slice::from_raw_parts_mut(idx_host.as_mut_ptr() as *mut u8, t * top_k * 4) };
-                ws.topk_idx.copy_to_host(idx_bytes)?;
-                let req_ids: Vec<usize> = idx_host.iter().map(|&e| e as usize).collect();
-
-                let mut cache = cache_mtx.lock().unwrap();
-                let resolved = cache.prepare_layer(*layer_idx, &req_ids)?;
-                let mut remap: FxHashMap<usize, usize> = FxHashMap::default();
-                remap.reserve(resolved.len());
-                for r in &resolved {
-                    remap.insert(r.expert_id, r.slot_id);
-                }
-
-                // For t <= 64, kernels read slot IDs directly from ws.topk_idx -> upload remapped IDs.
-                // For t > 64, prefill uses `slot_remap` on host and remaps ws.topk_idx before gather_reduce.
-                if t <= 64 {
-                    let remapped: Vec<i32> = idx_host.iter().map(|&e| remap[&(e as usize)] as i32).collect();
-                    let rb = unsafe { std::slice::from_raw_parts(remapped.as_ptr() as *const u8, remapped.len() * 4) };
-                    ws.topk_idx.copy_from_host_async(rb)?;
-                }
-
-                let bufs: &GpuExpertSlotBuffers = &cache.sink.bufs;
-                let res = self.run_moe_experts_with_buffers(
-                    ws,
-                    &bufs.w_gate_up, &bufs.s_gate_up, &bufs.s_gate_up_swz, &bufs.s2_gate, &bufs.s2_up,
-                    &bufs.w_down, &bufs.s_down, &bufs.s_down_swz, &bufs.s2_down,
-                    t,
-                    if t > 64 { Some(&remap) } else { None },
-                    d_active_t,
-                );
-                // Ensure GPU kernels finish reading pinned slots before unpinning for the next layer.
-                let sync_res = sync();
-                cache.unpin_layer(&resolved);
-                res?;
-                sync_res?;
-            }
-        }
-
-        // 3. Shared expert + sigmoid gate (fused NVFP4 or MXFP8 activation sharing + fused SiLU*up!)
         let mut shared_fused = false;
         if t >= 64 {
             if let (LinearWeight::Nvfp4(wg), LinearWeight::Nvfp4(wu), LinearWeight::Nvfp4(wd)) =
@@ -3073,8 +3072,95 @@ impl Qwen4Model {
             self.cublas.linear_weight_nt(ti, &layer.shared_down, ws.shared_g.as_ptr(), ws.shared_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
         }
         self.cublas.linear_bf16_nt(ti, 1, h as i32, ws.block_in.as_ptr(), layer.shared_gate_proj.as_ptr(), ws.shared_logit.as_mut_ptr(), false)?;
+        Ok(())
+    }
+
+    fn run_moe(&self, ws: &Workspace, layer: &LayerWeights, t: usize, d_active_t: *const i32) -> Result<()> {
+        let ti = t as i32;
+        let h = self.config.hidden_size;
+        let num_experts = self.config.num_experts;
+        let top_k = self.config.top_k;
+
+        // 1. Router
+        self.cublas.linear_bf16_nt(ti, num_experts as i32, h as i32, ws.block_in.as_ptr(), layer.router_w.as_ptr(), ws.router_logits.as_mut_ptr(), true)?;
         unsafe {
-            launch_shared_expert_gate_add_bf16(ws.block_out.as_mut_ptr(), ws.shared_out.as_ptr(), ws.shared_logit.as_ptr(), ti, h as i32);
+            launch_moe_softmax_topk(ws.router_logits.as_f32_ptr(), ws.topk_idx.as_mut_i32_ptr(), ws.topk_w.as_mut_f32_ptr(), ti, num_experts as i32, top_k as i32);
+        }
+
+        // For prefill (t > 64), compute shared expert + sigmoid gate BEFORE routed experts so its
+        // gated addition fuses directly into `moe_gather_reduce_add_shared_bf16` (saves a full
+        // read+write pass of `block_out` and read pass of `shared_out` per layer).
+        let shared_add = if t > 64 {
+            self.run_shared_expert(ws, layer, t)?;
+            Some((ws.shared_out.as_ptr(), ws.shared_logit.as_ptr()))
+        } else {
+            None
+        };
+
+        // 2. Routed NVFP4 Experts (either permanent resident buffers or SSD-tiered GPU slot pool)
+        let shared_added = match &layer.experts {
+            LayerExperts::Resident(exp) => {
+                self.run_moe_experts_with_buffers(
+                    ws,
+                    &exp.w_gate_up, &exp.s_gate_up, &exp.s_gate_up_swz, &exp.s2_gate, &exp.s2_up,
+                    &exp.w_down, &exp.s_down, &exp.s_down_swz, &exp.s2_down,
+                    t, None, d_active_t, shared_add,
+                )?
+            }
+            LayerExperts::SsdTiered { layer_idx } => {
+                let cache_mtx = self
+                    .ssd_expert_cache
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Layer {} configured SsdTiered but ssd_expert_cache is None", layer_idx))?;
+
+                // Read routed expert IDs to host (for T=1, top_k=10 this is only 40 bytes!)
+                let mut idx_host = vec![0i32; t * top_k];
+                let idx_bytes = unsafe { std::slice::from_raw_parts_mut(idx_host.as_mut_ptr() as *mut u8, t * top_k * 4) };
+                ws.topk_idx.copy_to_host(idx_bytes)?;
+                let req_ids: Vec<usize> = idx_host.iter().map(|&e| e as usize).collect();
+
+                let mut cache = cache_mtx.lock().unwrap();
+                let resolved = cache.prepare_layer(*layer_idx, &req_ids)?;
+                let mut remap: FxHashMap<usize, usize> = FxHashMap::default();
+                remap.reserve(resolved.len());
+                for r in &resolved {
+                    remap.insert(r.expert_id, r.slot_id);
+                }
+
+                // For t <= 64, kernels read slot IDs directly from ws.topk_idx -> upload remapped IDs.
+                // For t > 64, prefill uses `slot_remap` on host and remaps ws.topk_idx before gather_reduce.
+                if t <= 64 {
+                    let remapped: Vec<i32> = idx_host.iter().map(|&e| remap[&(e as usize)] as i32).collect();
+                    let rb = unsafe { std::slice::from_raw_parts(remapped.as_ptr() as *const u8, remapped.len() * 4) };
+                    ws.topk_idx.copy_from_host_async(rb)?;
+                }
+
+                let bufs: &GpuExpertSlotBuffers = &cache.sink.bufs;
+                let res = self.run_moe_experts_with_buffers(
+                    ws,
+                    &bufs.w_gate_up, &bufs.s_gate_up, &bufs.s_gate_up_swz, &bufs.s2_gate, &bufs.s2_up,
+                    &bufs.w_down, &bufs.s_down, &bufs.s_down_swz, &bufs.s2_down,
+                    t,
+                    if t > 64 { Some(&remap) } else { None },
+                    d_active_t, shared_add,
+                );
+                // Ensure GPU kernels finish reading pinned slots before unpinning for the next layer.
+                let sync_res = sync();
+                cache.unpin_layer(&resolved);
+                let added = res?;
+                sync_res?;
+                added
+            }
+        };
+
+        // 3. Shared expert (if not already computed & fused above)
+        if shared_add.is_none() {
+            self.run_shared_expert(ws, layer, t)?;
+        }
+        if !shared_added {
+            unsafe {
+                launch_shared_expert_gate_add_bf16(ws.block_out.as_mut_ptr(), ws.shared_out.as_ptr(), ws.shared_logit.as_ptr(), ti, h as i32);
+            }
         }
         Ok(())
     }
@@ -3732,10 +3818,35 @@ impl Qwen4Model {
                     }
                     if let Some(s0) = ta0 { sync()?; ms_qsa_attn += s0.elapsed().as_secs_f64() * 1000.0; }
                     let tq1 = if prof { Some(std::time::Instant::now()) } else { None };
-                    unsafe {
-                        launch_sigmoid_gate_mul_bf16(ws.gdn_normed.as_mut_ptr(), ws.gdn_out.as_ptr(), (t * qsa_q_dim) as i32);
+                    let mut fused_qsa_o = false;
+                    if t >= 32 {
+                        if let LinearWeight::Fp8(wo) | LinearWeight::Dual { fp8: wo, .. } = &qsa.o_proj {
+                            if let (Some(wo_d), Some(wo_s)) = (&wo.mx_data, &wo.mx_scale) {
+                                let act_fp8 = ws.dequant_scratch.as_mut_u8_ptr();
+                                let act_sc = unsafe { act_fp8.add(((t * qsa_q_dim) + 255) & !255) };
+                                unsafe {
+                                    launch_sigmoid_gate_mul_to_mxfp8_swizzled(
+                                        ws.gdn_normed.as_ptr(), ws.gdn_out.as_ptr(),
+                                        act_fp8, act_sc, ti, qsa_q_dim as i32,
+                                    );
+                                    let eo = cublaslt_gemm_mxfp8_nt(
+                                        ti, wo.n, wo.k, act_fp8, act_sc,
+                                        wo_d.as_u8_ptr(), wo_s.as_u8_ptr(),
+                                        ws.block_out.as_mut_ptr(), 0,
+                                    );
+                                    if eo == 0 {
+                                        fused_qsa_o = true;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    self.cublas.linear_weight_nt(ti, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    if !fused_qsa_o {
+                        unsafe {
+                            launch_sigmoid_gate_mul_bf16(ws.gdn_normed.as_mut_ptr(), ws.gdn_out.as_ptr(), (t * qsa_q_dim) as i32);
+                        }
+                        self.cublas.linear_weight_nt(ti, &qsa.o_proj, ws.gdn_normed.as_ptr(), ws.block_out.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                    }
                     if let Some(s0) = tq1 { sync()?; ms_qsa_proj += s0.elapsed().as_secs_f64() * 1000.0; }
                 }
             }
