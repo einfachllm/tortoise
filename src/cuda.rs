@@ -180,6 +180,15 @@ extern "C" {
     pub fn launch_hc_inject_and_group_rmsnorm_1pw_h2560_bf16(
         hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, norm_w: *const c_void, out_norm: *mut c_void, t: i32, eps: f32,
     );
+    pub fn launch_hc_mix_down_silu_inject_mma_nvfp4(
+        x: *const c_void, wm: *const u8, sm: *const u8, row_scale: *const f32,
+        inj_w: *const c_void, out_mid: *mut c_void, out_inj: *mut c_void,
+        m: i32, n: i32, k: i32,
+    );
+    pub fn launch_hc_mix_up_streams_mma_nvfp4(
+        mid: *const c_void, normed: *const c_void, wm: *const u8, sm: *const u8, row_scale: *const f32,
+        out: *mut c_void, m: i32, h: i32, k_mid: i32,
+    );
     pub fn launch_hc_mix_down_silu_inject_nvfp4(
         hyper_norm_bf16: *const c_void,
         w_fp4: *const u8, w_scale_fp8: *const u8, w_row_scale: *const f32,
@@ -323,7 +332,7 @@ extern "C" {
         k_cache_fp8: *const u8, v_cache_fp8: *const u8,
         k_scale: *const f32, v_scale: *const f32,
         idx_k_cache: *const u8, idx_k_scale: *const f32,
-        idx_scores: *mut f32, idx_top_blocks: *mut i32,
+        idx_scores: *mut f32, idx_top_blocks: *mut i32, max_blocks: i32,
         out_base: *mut c_void, max_blk: i32, num_q_heads: i32,
         d_pos: *const i32, d_row: *const i32, d_len: *const i32,
     );
@@ -464,6 +473,10 @@ extern "C" {
         k_in: *const c_void, v_in: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
         t: i32, kv_dim: i32, start_pos: i32, cache_cap: i32,
     );
+    pub fn launch_dflash_kv_write_bf16_dpos(
+        k_in: *const c_void, v_in: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
+        t: i32, kv_dim: i32, d_pos: *const i32, cache_cap: i32,
+    );
     pub fn launch_dflash_block_attn_bf16(
         q: *const c_void, k_cache: *const c_void, v_cache: *const c_void,
         block_k: *const c_void, block_v: *const c_void, out: *mut c_void,
@@ -479,6 +492,10 @@ extern "C" {
     pub fn launch_dflash_candidate_selector_k_bf16(
         blk_ids: *mut i32, topk_ids: *const i32, topk_vals: *const f32,
         sel_h: *const c_void, pred_cb: *const c_void, succ_cb: *const c_void, n_slots: i32, k_cand: i32,
+    );
+    pub fn launch_dflash_candidate_selector_k_trim_bf16(
+        blk_ids: *mut i32, topk_ids: *const i32, topk_vals: *const f32,
+        sel_h: *const c_void, pred_cb: *const c_void, succ_cb: *const c_void, n_slots: i32, k_cand: i32, trim_thresh: f32,
     );
 
     // Continuous Batching (B <= 8 parallel coding agents!)

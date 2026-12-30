@@ -184,7 +184,7 @@ pub fn ple_q4_enabled() -> bool {
     match PLE_Q4_OVERRIDE.load(Ordering::Relaxed) {
         1 => false,
         2 => true,
-        _ => true, // Default: 4-bit NF4 PLE Engram (lossless NLL, -9.24 GiB RAM)
+        _ => false, // Default: lossless shipped FP8 PLE Engram
     }
 }
 
@@ -676,7 +676,7 @@ impl Qwen4Model {
         let config = ModelConfig::from_model_dir(model_dir).unwrap_or_else(|_| ModelConfig::qwen4_35b_a3b());
         init_device(0)?;
         let mut cublas = CublasHandle::new()?;
-        cublas.set_dual_nvfp4_max_m(if config.hidden_size >= 2560 { 64 } else { 32 });
+        cublas.set_dual_nvfp4_max_m(64);
         info!(
             "Opening {} sharded safetensors in {:?} (layers={}, H={}, experts={}, top_k={}, dense={:?}, lm_head={:?}, hc={:?}, storage={:?})",
             config.model_type, model_dir, config.num_layers, config.hidden_size, config.num_experts, config.top_k, dense_sched, lm_head_dtype, hc_dtype, expert_storage
@@ -688,15 +688,7 @@ impl Qwen4Model {
 
         let load_hc = |prefix: &str, has_inject: bool| -> Result<HyperConnWeights> {
             let md_name = format!("{}.input_mix_weight_down.weight", prefix);
-            let mix_down = if matches!(hc_dtype, LinearDtype::Dual) {
-                // Fused `launch_hc_mix_down_silu_inject_nvfp4*` reads raw `data`/`scale_fp8` (not MMA-repacked `wm`/`sm`).
-                LinearWeight::Dual {
-                    fp8: st.upload_device_fp8(&md_name)?,
-                    nvfp4: st.upload_device_nvfp4(&md_name)?,
-                }
-            } else {
-                st.upload_device_linear(&md_name, hc_dtype)?
-            };
+            let mix_down = st.upload_device_linear(&md_name, hc_dtype)?;
             Ok(HyperConnWeights {
                 hc_norm: st.upload_device_bf16(&format!("{}.hc_norm.weight", prefix))?,
                 mix_down,
@@ -1487,6 +1479,7 @@ pub struct Workspace {
     pub batch_decode_graphs: Vec<Option<CudaGraphExec>>, // 1 persistent CUDA graph per batch size B (2..=8)
     pub verify_graphs: Vec<Vec<Option<CudaGraphExec>>>,  // persistent speculative verify CUDA Graph [slot][k_blk * 2 + record_taps]
     pub verify_stoch_graphs: Vec<Vec<Option<CudaGraphExec>>>, // persistent stochastic verify+sample+rollback graph [slot][k_blk]
+    pub rollback_graphs: Vec<Option<CudaGraphExec>>,     // persistent single-slot varlen rollback CUDA Graph [slot]
     pub batch_verify_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>, // persistent batched DFlash2 verify graphs keyed by (slot_indices, blk_sz)
     pub batch_verify_hits: std::collections::HashMap<(Vec<usize>, usize), u32>,            // hit counts so 1-step tail transitions don't waste capture time
     pub batch_rollback_graphs: std::collections::HashMap<(Vec<usize>, usize), CudaGraphExec>,
@@ -1633,6 +1626,7 @@ impl Workspace {
             batch_decode_graphs: (0..9).map(|_| None).collect(),
             verify_graphs: (0..8).map(|_| (0..(MAX_VERIFY_K + 1) * 2).map(|_| None).collect()).collect(),
             verify_stoch_graphs: (0..8).map(|_| (0..(MAX_VERIFY_K + 1) * 2).map(|_| None).collect()).collect(),
+            rollback_graphs: (0..8).map(|_| None).collect(),
             batch_verify_graphs: std::collections::HashMap::new(),
             batch_verify_hits: std::collections::HashMap::new(),
             batch_rollback_graphs: std::collections::HashMap::new(),
@@ -1786,11 +1780,19 @@ impl Qwen4Model {
                                 );
                             }
                             let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
-                            launch_hc_mix_down_silu_inject_nvfp4_h2560(
-                                hnorm_ptr as *const c_void,
-                                md.data.as_u8_ptr(), md.scale_fp8.as_u8_ptr(), md.row_scale.as_f32_ptr(),
-                                inj_ptr, hmid_ptr, inj_out_ptr, cur_i,
-                            );
+                            if let (Some(ref wm), Some(ref sm)) = (&md.wm, &md.sm) {
+                                launch_hc_mix_down_silu_inject_mma_nvfp4(
+                                    hnorm_ptr as *const c_void,
+                                    wm.as_u8_ptr(), sm.as_u8_ptr(), md.row_scale.as_f32_ptr(),
+                                    inj_ptr, hmid_ptr, inj_out_ptr, cur_i, hc_lowrank as i32, hc_dim as i32,
+                                );
+                            } else {
+                                launch_hc_mix_down_silu_inject_nvfp4_h2560(
+                                    hnorm_ptr as *const c_void,
+                                    md.data.as_u8_ptr(), md.scale_fp8.as_u8_ptr(), md.row_scale.as_f32_ptr(),
+                                    inj_ptr, hmid_ptr, inj_out_ptr, cur_i,
+                                );
+                            }
                             launch_hc_mix_up_streams_fp8_h2560(
                                 hmid_ptr as *const c_void, hnorm_ptr as *const c_void,
                                 mu_fp8.data.as_u8_ptr(), mu_fp8.scale.as_f32_ptr(),
@@ -1868,17 +1870,56 @@ impl Qwen4Model {
         }
 
         if is_h2048 {
-            // Dual-resident HC: 4-warp static-M NVFP4 mix_down + coalesced FP8 mix_up,
-            // chunked in slices of <= 8 for decode / C4 / C8 (t <= 32), and L2-chunked fused FP8 TC for prefill!
+            // Dual-resident HC: Tensor-Core W4A16 MMA NVFP4 mix_down + mix_up (single pass up to M<=64 -> decode + C4 + C8!),
+            // and L2-chunked fused FP8 TC for prefill (t > 64)!
             static HC_H2048_CHUNK_MAX_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let hc_h2048_chunk_max_t = *HC_H2048_CHUNK_MAX_T.get_or_init(|| {
                 std::env::var("TORTOISE_HC_CHUNK_MAX_T")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(15)
+                    .unwrap_or(64)
             });
             if t <= hc_h2048_chunk_max_t {
-                if let (LinearWeight::Dual { nvfp4: md, .. }, LinearWeight::Dual { fp8: mu_fp8, .. }) = (&hc.mix_down, &hc.mix_up) {
+                if let (LinearWeight::Dual { nvfp4: md, .. }, LinearWeight::Dual { fp8: mu_fp8, nvfp4: mu_nvfp4 }) = (&hc.mix_down, &hc.mix_up) {
+                    if let (Some(ref md_wm), Some(ref md_sm), Some(ref mu_wm), Some(ref mu_sm)) = (&md.wm, &md.sm, &mu_nvfp4.wm, &mu_nvfp4.sm) {
+                        let mut off = 0usize;
+                        while off < t {
+                            let cur = (t - off).min(64);
+                            let cur_i = cur as i32;
+                            unsafe {
+                                let hyp_ptr = ws.hyper.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void;
+                                let hnorm_ptr = ws.hyper_norm.as_mut_u8_ptr().add(off * hc_dim * 2) as *mut c_void;
+                                let hmid_ptr = ws.hc_mid.as_mut_u8_ptr().add(off * hc_lowrank * 2) as *mut c_void;
+                                let blk_in_ptr = ws.block_in.as_mut_u8_ptr().add(off * h * 2) as *mut c_void;
+                                let inj_out_ptr = ws.hc_inj_pre.as_mut_u8_ptr().add(off * hc_count * 2) as *mut c_void;
+                                if pending_inject {
+                                    let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
+                                    launch_hc_inject_and_group_rmsnorm_1pw_h2048_bf16(
+                                        hyp_ptr, bout_ptr, inj_out_ptr as *const c_void,
+                                        hc.hc_norm.as_ptr(), hnorm_ptr, cur_i, RMS_EPS,
+                                    );
+                                } else {
+                                    launch_group_rmsnorm_1pw_bf16(
+                                        hyp_ptr as *const c_void, hc.hc_norm.as_ptr(), hnorm_ptr,
+                                        cur_i, hc_dim as i32, h as i32, RMS_EPS,
+                                    );
+                                }
+                                let inj_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+                                launch_hc_mix_down_silu_inject_mma_nvfp4(
+                                    hnorm_ptr as *const c_void,
+                                    md_wm.as_u8_ptr(), md_sm.as_u8_ptr(), md.row_scale.as_f32_ptr(),
+                                    inj_ptr, hmid_ptr, inj_out_ptr, cur_i, hc_lowrank as i32, hc_dim as i32,
+                                );
+                                launch_hc_mix_up_streams_mma_nvfp4(
+                                    hmid_ptr as *const c_void, hnorm_ptr as *const c_void,
+                                    mu_wm.as_u8_ptr(), mu_sm.as_u8_ptr(), mu_nvfp4.row_scale.as_f32_ptr(),
+                                    blk_in_ptr, cur_i, h as i32, hc_lowrank as i32,
+                                );
+                            }
+                            off += cur;
+                        }
+                        return Ok(());
+                    }
                     let mut off = 0usize;
                     while off < t {
                         let cur = (t - off).min(8);
@@ -2092,7 +2133,7 @@ impl Qwen4Model {
                             .ok()
                             .and_then(|v| v.parse::<usize>().ok())
                             .filter(|&v| v >= 64)
-                            .unwrap_or(256)
+                            .unwrap_or(384)
                     });
                     let base = ws.dequant_scratch.as_mut_u8_ptr();
                     let act_fp8 = base;
@@ -2496,7 +2537,7 @@ impl Qwen4Model {
             std::env::var("TORTOISE_MOE_SMALL_T_NVF4_MIN")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(16)
+                .unwrap_or(8)
         });
         if (2..=64).contains(&t) {
             if t >= moe_mma_min_t && slot_remap.is_none() && (h & 127) == 0 && (moe_inter & 127) == 0 && num_experts <= 512 {
@@ -3118,10 +3159,8 @@ impl Qwen4Model {
                         && std::env::var("TORTOISE_GDN_CHUNKED").as_deref() != Ok("0");
                     let fuse_gdn_conv = gdn_chunked_ok && std::env::var("TORTOISE_GDN_FUSE_CONV").as_deref() != Ok("0");
                     let can_noscale_qkv = fuse_gdn_conv
-                        && segs.len() == 1
-                        && segs[0].d_len.is_null()
-                        && segs[0].row == 0
-                        && segs[0].len == t
+                        && !segs.is_empty()
+                        && segs.iter().all(|s| s.d_len.is_null() && s.len >= 64)
                         && t >= 64;
                     let can_noscale_z = can_noscale_qkv
                         && gdn_head_dim == 128
@@ -3247,7 +3286,11 @@ impl Qwen4Model {
                                 }
                             } else if s.len >= 64 && gdn_chunked_ok {
                                 if fuse_gdn_conv && s.d_len.is_null() {
-                                    let qkv_rs = if !qkv_noscale_col.is_null() { ws.fp8_act_sc.as_f32_ptr() } else { std::ptr::null() };
+                                    let qkv_rs = if !qkv_noscale_col.is_null() {
+                                        ws.fp8_act_sc.as_f32_ptr().add(s.row)
+                                    } else {
+                                        std::ptr::null()
+                                    };
                                     if gdn_v_heads == 32 {
                                         crate::cuda::launch_gdn_chunked_wy_fused_conv_scaled_bf16(
                                             bf16_row(qkv_dst_buf, s.row, gdn_qkv_dim),
@@ -3501,7 +3544,7 @@ impl Qwen4Model {
                                         k_cache.as_u8_ptr(), v_cache.as_u8_ptr(),
                                         k_scale.as_f32_ptr(), v_scale.as_f32_ptr(),
                                         idx_k_cache.as_u8_ptr(), idx_k_scale.as_f32_ptr(),
-                                        ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(),
+                                        ws.idx_scores.as_mut_f32_ptr(), ws.idx_top_blocks.as_mut_i32_ptr(), ws.idx_max_blocks as i32,
                                         ws.gdn_normed.as_mut_ptr(), s.len as i32, qsa_q_heads as i32,
                                         s.d_pos, s.d_row, s.d_len,
                                     );
@@ -4304,8 +4347,9 @@ impl Qwen4Model {
             std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
         });
 
-        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 4 };
+        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 8 };
         if is_varlen {
+            let cap_blk = 8usize.min(64 / b).max(max_blk);
             let pos_bytes = unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, b * 4) };
             let row_bytes = unsafe { std::slice::from_raw_parts(row_offsets.as_ptr() as *const u8, b * 4) };
             let len_bytes = unsafe { std::slice::from_raw_parts(seg_lens.as_ptr() as *const u8, b * 4) };
@@ -4315,7 +4359,7 @@ impl Qwen4Model {
             ws.d_batch_len.copy_from_host_async(len_bytes)?;
             ws.d_batch_active_t.copy_from_host_async(&act_i32.to_le_bytes())?;
 
-            let vkey = (slot_indices.to_vec(), t, max_blk);
+            let vkey = (slot_indices.to_vec(), t, cap_blk);
             let hits = if use_graph {
                 let h = ws.batch_varlen_hits.entry(vkey.clone()).or_insert(0);
                 *h = h.saturating_add(1);
@@ -4334,7 +4378,7 @@ impl Qwen4Model {
                         let d_pos = unsafe { ws.d_batch_pos.as_i32_ptr().add(i) };
                         let d_row = unsafe { ws.d_batch_row.as_i32_ptr().add(i) };
                         let d_len = unsafe { ws.d_batch_len.as_i32_ptr().add(i) };
-                        segs.push(PrefillSeg { cache: &*caches[i], row: 0, len: max_blk, start_pos: 0, d_pos, d_row, d_len, d_mrope_pos: std::ptr::null() });
+                        segs.push(PrefillSeg { cache: &*caches[i], row: 0, len: cap_blk, start_pos: 0, d_pos, d_row, d_len, d_mrope_pos: std::ptr::null() });
                     }
                     sync()?;
                     CudaGraphExec::begin_capture()?;
@@ -4662,10 +4706,11 @@ impl Qwen4Model {
         let use_graph = *USE_BATCH_ROLLBACK_GRAPH.get_or_init(|| {
             std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
         });
-        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 4 };
+        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 8 };
 
         if is_varlen {
-            let vkey = (slot_indices.to_vec(), max_blk);
+            let cap_blk = 8usize.min(64 / b).max(max_blk);
+            let vkey = (slot_indices.to_vec(), cap_blk);
             let hits = if use_graph {
                 let h = ws.batch_varlen_rollback_hits.entry(vkey.clone()).or_insert(0);
                 *h = h.saturating_add(1);
@@ -4837,7 +4882,8 @@ impl Qwen4Model {
         let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
-        if let Some(slot_idx) = graph_slot.filter(|&s| !self.uses_ssd_experts() && s < ws.verify_graphs.len() && k_blk <= MAX_VERIFY_K) {
+        let allow_graph = std::env::var_os("TORTOISE_NO_VERIFY_GRAPH").is_none();
+        if let Some(slot_idx) = graph_slot.filter(|&s| allow_graph && !self.uses_ssd_experts() && s < ws.verify_graphs.len() && k_blk <= MAX_VERIFY_K) {
             let pos_i32 = start_pos as i32;
             ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
             let taps_idx = k_blk * 2 + (record_taps as usize);
@@ -4917,12 +4963,13 @@ impl Qwen4Model {
 
     pub fn rollback_verify_k(
         &self,
-        ws: &Workspace,
+        ws: &mut Workspace,
         cache: &mut SessionCache,
         start_pos: usize,
         old_ple_prev: [i32; 2],
         draft_block: &[i32],
         n_accept: usize,
+        graph_slot: Option<usize>,
     ) -> Result<()> {
         if n_accept >= draft_block.len() {
             return Ok(());
@@ -4932,6 +4979,55 @@ impl Qwen4Model {
         hist.push(old_ple_prev[1]);
         hist.extend_from_slice(&draft_block[..n_accept]);
         cache.ple_prev_tokens = [hist[hist.len() - 2], hist[hist.len() - 1]];
+
+        if let Some(slot_idx) = graph_slot.filter(|&s| s < ws.rollback_graphs.len()) {
+            let zero_i32 = 0i32;
+            let keep_i32 = n_accept as i32;
+            ws.d_batch_row.copy_from_host_async(&zero_i32.to_le_bytes())?;
+            ws.d_batch_len.copy_from_host_async(&keep_i32.to_le_bytes())?;
+            if ws.rollback_graphs[slot_idx].is_none() {
+                let d_row = ws.d_batch_row.as_i32_ptr();
+                let d_len = ws.d_batch_len.as_i32_ptr();
+                sync()?;
+                CudaGraphExec::begin_capture()?;
+                let res = (|| -> Result<()> {
+                    cache.ple_conv_state.copy_from_raw_device(ws.ple_conv_backup.as_ptr(), ws.ple_conv_backup.len_bytes())?;
+                    unsafe {
+                        launch_dilated_conv1d_silu_bf16_varlen(
+                            ws.ple_conv_in_hist.as_ptr(), self.ple.conv1d_w.as_ptr(), cache.ple_conv_state.as_mut_ptr(),
+                            ws.ple_conv_out.as_mut_ptr(), d_row, d_len, HC_DIM as i32, 4, 3,
+                        );
+                    }
+                    let mut gdn_idx = 0usize;
+                    for l in 0..self.config.num_layers {
+                        if let (AttnBlockWeights::Gdn(gdn), LayerState::Gdn { conv_state, ssm_state }) = (&self.layers[l].attn, &cache.layers[l]) {
+                            conv_state.copy_from_raw_device(ws.gdn_conv_backup[gdn_idx].as_ptr(), conv_state.len_bytes())?;
+                            unsafe {
+                                launch_causal_conv1d_silu_bf16_varlen(
+                                    ws.gdn_qkv_in_hist[gdn_idx].as_ptr(), gdn.conv1d_w.as_ptr(),
+                                    conv_state.as_mut_ptr(), ws.qkv_conv.as_mut_ptr(), d_row, d_len, self.config.gdn_qkv_dim() as i32,
+                                );
+                                launch_gdn_recurrent_bf16_io_varlen(
+                                    ws.gdn_qkv_conv_hist[gdn_idx].as_ptr(), ws.gdn_a_hist[gdn_idx].as_ptr(), ws.gdn_b_hist[gdn_idx].as_ptr(),
+                                    gdn.a_log.as_ptr(), gdn.dt_bias.as_ptr(),
+                                    ws.gdn_ssm_backup[gdn_idx].as_ptr(), ssm_state.as_mut_ptr(), std::ptr::null_mut(),
+                                    ws.gdn_out.as_mut_ptr(), d_row, d_len,
+                                    self.config.gdn_k_heads as i32, self.config.gdn_v_heads as i32,
+                                );
+                            }
+                            gdn_idx += 1;
+                        }
+                    }
+                    Ok(())
+                })();
+                let graph = CudaGraphExec::end_capture()?;
+                res?;
+                ws.rollback_graphs[slot_idx] = Some(graph);
+            }
+            ws.rollback_graphs[slot_idx].as_ref().unwrap().launch()?;
+            cache.seq_len = start_pos + n_accept;
+            return Ok(());
+        }
 
         cache.ple_conv_state.copy_from_raw_device(ws.ple_conv_backup.as_ptr(), ws.ple_conv_backup.len_bytes())?;
         unsafe {

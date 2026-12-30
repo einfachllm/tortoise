@@ -499,12 +499,13 @@ pub fn spawn_scheduler(
             // - B=2 and B>=5: fixed blk_sz=4 (T<=32) lifts C8 from 128.3 -> 142.7-148.2 tok/s.
             if (3..=4).contains(&b) { 6 } else { 4 }
         } else if b <= 2 {
+            // Qwen4-35B-A3B: fixed blk_sz=4 batched DFlash2 at B=2 avoids varlen capture overhead and lifts C2 to ~179+ tok/s.
             4
         } else if b <= 4 {
-            // Qwen4-35B-A3B: per-slot varlen adaptive up to blk_sz=8 at B=3..4 lifts C4 to 190.0 tok/s (peak 206.8)!
+            // Qwen4-35B-A3B: per-slot varlen adaptive up to blk_sz=8 at B=3..4 lifts C4!
             8
         } else {
-            // Qwen4-35B-A3B: per-slot varlen adaptive up to blk_sz=6 at B=5..8 lifts C8 to 241.9 tok/s (peak 247.4)!
+            // Qwen4-35B-A3B: per-slot varlen adaptive up to blk_sz=6 at B=5..8 lifts C8!
             6
         }
     };
@@ -719,12 +720,13 @@ pub fn spawn_scheduler(
                         None
                     }
                     .unwrap_or_else(|| {
-                        // Prefer smallest-capacity free slot that fits (keeps full-256K slots free for long prompts)
+                        // Prefer smallest-capacity free slot that fits, reusing lowest slot indices first
+                        // so captured CUDA graphs on slots [0..k] stay warm across repeated rounds.
                         slots
                             .iter()
                             .enumerate()
                             .filter(|(_, s)| !s.busy && s.cache.max_ctx() >= selection_ctx)
-                            .min_by_key(|(_, s)| (s.cache.max_ctx(), s.last_used))
+                            .min_by_key(|(i, s)| (s.cache.max_ctx(), s.resident_resp_id.is_some(), *i))
                             .map(|(i, _)| i)
                             .unwrap()
                     });
@@ -1539,11 +1541,11 @@ pub fn spawn_scheduler(
                             a.ignore_eos,
                         );
                         if !stoch_pre_rolled || rollback_keep != k + 1 {
-                            let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep);
+                            let _ = model.rollback_verify_k(&mut workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep, Some(a.slot_idx));
                         }
                         if a.use_dflash {
                             if let (Some((ref df, _)), Some(ref mut dws), Some(ref mut dc)) = (&dflash, &mut df_ws, &mut slot.df_cache) {
-                                let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), rollback_keep, anchor_pos);
+                                let _ = df.ingest_context_ptr_graphed(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), rollback_keep, anchor_pos, Some(a.slot_idx));
                             }
                         }
 
@@ -1639,6 +1641,9 @@ pub fn spawn_scheduler(
                         let dc = slot.df_cache.as_mut().unwrap();
                         let anchor_pos = slot.cache.seq_len();
                         model.prefault_ple_token(&slot.cache, a.next_tok);
+                        static PROF_DEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                        let prof_dec = *PROF_DEC.get_or_init(|| std::env::var_os("TORTOISE_PROFILE_DECODE").is_some());
+                        let t_df0 = if prof_dec { Some(Instant::now()) } else { None };
                         let draft_blk = match if df_trim_thresh > 0.0 {
                             df.draft_block_adaptive(&model, workspace.dequant_scratch(), dws, dc, a.next_tok, anchor_pos, draft_sz, df_trim_thresh, Some(a.slot_idx))
                         } else {
@@ -1651,6 +1656,7 @@ pub fn spawn_scheduler(
                                 continue;
                             }
                         };
+                        let t_vf0 = if prof_dec { Some(Instant::now()) } else { None };
                         let actual_blk = draft_blk.len();
                         let mut stoch_pre_rolled = false;
                         let (k, bonus, old_ple_prev) = if a.temperature <= 1e-5 && a.presence_penalty.abs() <= 1e-6 {
@@ -1691,6 +1697,7 @@ pub fn spawn_scheduler(
                                 }
                             }
                         };
+                        let t_rb0 = if prof_dec { Some(Instant::now()) } else { None };
                         let n_accept = k + 1;
                         a.df_steps += 1;
                         a.df_acc_total += n_accept;
@@ -1704,9 +1711,19 @@ pub fn spawn_scheduler(
                             a.ignore_eos,
                         );
                         if !stoch_pre_rolled || rollback_keep != k + 1 {
-                            let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep);
+                            let _ = model.rollback_verify_k(&mut workspace, &mut slot.cache, anchor_pos, old_ple_prev, &draft_blk, rollback_keep, Some(a.slot_idx));
                         }
-                        let _ = df.ingest_context_ptr(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), rollback_keep, anchor_pos);
+                        let t_ing0 = if prof_dec { let _ = crate::cuda::sync(); Some(Instant::now()) } else { None };
+                        let _ = df.ingest_context_ptr_graphed(model.cublas(), workspace.dequant_scratch(), dws, dc, workspace.dflash_taps().as_ptr(), rollback_keep, anchor_pos, Some(a.slot_idx));
+                        if prof_dec && a.df_steps <= 25 {
+                            let _ = crate::cuda::sync();
+                            let d_ms = t_vf0.unwrap().duration_since(t_df0.unwrap()).as_secs_f64() * 1000.0;
+                            let v_ms = t_rb0.unwrap().duration_since(t_vf0.unwrap()).as_secs_f64() * 1000.0;
+                            let r_ms = t_ing0.unwrap().duration_since(t_rb0.unwrap()).as_secs_f64() * 1000.0;
+                            let i_ms = t_ing0.unwrap().elapsed().as_secs_f64() * 1000.0;
+                            info!("DEC_PROF step={} blk={} acc={} | draft={:.2}ms verify={:.2}ms rollback={:.2}ms ingest={:.2}ms total={:.2}ms",
+                                a.df_steps, actual_blk, n_accept, d_ms, v_ms, r_ms, i_ms, d_ms + v_ms + r_ms + i_ms);
+                        }
 
                         let mut done = false;
                         let mut hit_eos = false;
@@ -1793,7 +1810,7 @@ pub fn spawn_scheduler(
                             a.output_tokens,
                             a.ignore_eos,
                         );
-                        let _ = model.rollback_verify_k(&workspace, &mut slot.cache, anchor_pos, old_ple_prev, &a.mtp_drafts, rollback_keep);
+                        let _ = model.rollback_verify_k(&mut workspace, &mut slot.cache, anchor_pos, old_ple_prev, &a.mtp_drafts, rollback_keep, Some(a.slot_idx));
 
                         let mut done = false;
                         let mut hit_eos = false;
@@ -1957,32 +1974,6 @@ pub fn spawn_scheduler(
                             row.extend_from_slice(toks);
                             row
                         }).collect();
-                        (blk_sz, v)
-                    } else if b == 2 {
-                        let mut v = Vec::with_capacity(2);
-                        let mut ok = true;
-                        for (i, a) in active.iter().enumerate() {
-                            if let Some(ref toks) = sam_hits[i] {
-                                let mut row = Vec::with_capacity(1 + toks.len());
-                                row.push(anchor_toks[i]);
-                                row.extend_from_slice(toks);
-                                v.push(row);
-                                continue;
-                            }
-                            let dc = slots[a.slot_idx].df_cache.as_ref().unwrap();
-                            match df.draft_block(&model, workspace.dequant_scratch(), dws, dc, a.next_tok, start_positions[i], blk_sz, Some(a.slot_idx)) {
-                                Ok(blk) => v.push(blk),
-                                Err(e) => {
-                                    error!("Batched DFlash2 draft error (slot {}): {:?}", a.slot_idx, e);
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if !ok {
-                            for a in &mut active { a.use_dflash = false; }
-                            continue;
-                        }
                         (blk_sz, v)
                     } else {
                         for a in &active {

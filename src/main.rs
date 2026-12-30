@@ -92,7 +92,7 @@ pub struct ServeArgs {
     pub max_stored_responses: usize,
     /// Max prefill tokens per step while other agents are decoding.
     /// Smaller = smoother decode, larger = faster prefill.
-    #[arg(long, default_value_t = 2048)]
+    #[arg(long, default_value_t = 4096)]
     pub prefill_chunk_busy: usize,
     /// Share of GPU time given to prefill while other agents are decoding (0.05..=1.0).
     #[arg(long, default_value_t = 1.0)]
@@ -110,7 +110,7 @@ pub struct ServeArgs {
     /// Precision for Hyper-Connection projections (mix_down, mix_up): nvfp4, fp8, bf16, or dual (NVFP4 mix_down + FP8 mix_up decode, FP8 prefill).
     #[arg(long, default_value = "nvfp4")]
     pub hc_dtype: String,
-    /// Precision for PLE Engram n-gram table: auto (default: nf4 on Qwen4-35B-A3B, fp8 on Qwen3.8-Flash-Next), nf4 (-48% PLE RAM), or fp8.
+    /// Precision for PLE Engram n-gram table: auto (default: lossless fp8), nf4 (-48% PLE RAM), or fp8.
     #[arg(long, default_value = "auto")]
     pub ple_dtype: String,
     /// Precision for attention KV cache: fp8 (default), q4 (Qwen4/Flash-Next Hadamard 4-bit Lloyd-Max), or bf16 (NemoChonk).
@@ -644,10 +644,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
     let lm_head_dtype = LinearDtype::parse(&args.lm_head_dtype)?;
     let hc_dtype = LinearDtype::parse(&args.hc_dtype)?;
     let ple_q4 = match args.ple_dtype.to_ascii_lowercase().as_str() {
-        "auto" => {
-            let cfg = config::ModelConfig::from_model_dir(&args.model_dir)?;
-            cfg.model_type != "qwen4_exp"
-        }
+        "auto" => false,
         "nf4" | "q4" | "4" => true,
         "fp8" | "8" => false,
         other => anyhow::bail!("Unknown --ple-dtype '{}' (expected auto, nf4, or fp8)", other),

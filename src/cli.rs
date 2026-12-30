@@ -1674,7 +1674,7 @@ pub fn build_serve_args_for_dir(
         max_context: p.max_context.unwrap_or(fallback_ctx),
         max_slots: p.max_slots.unwrap_or(fallback_slots),
         max_stored_responses: 32,
-        prefill_chunk_busy: 2048,
+        prefill_chunk_busy: 4096,
         prefill_share: 1.0,
         prefill_batch_tokens: 16384,
         dense_dtype,

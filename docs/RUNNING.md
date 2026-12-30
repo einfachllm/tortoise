@@ -76,11 +76,11 @@ Larger context = larger KV cache = more memory. On Flash-Next, raising context m
 
 | Model | Disk | GPU/unified RAM at load | Headroom on 128 GB Spark |
 | :--- | ---: | ---: | ---: |
-| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB (+9.8 GB NF4 PLE cache) | **~38–42 GiB** *(default NF4 PLE + FP8 KV)* | ~79+ GiB free |
+| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~48 GiB** *(default lossless FP8 PLE + FP8 KV; ~39 GiB w/ `--ple-dtype nf4`)* | ~70+ GiB free |
 | `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~108–110 GiB** *(tiered `4×270K + 4×32K` FP8 KV)* | ~11–13 GiB free *(or ~18–23 GiB with `--kv-dtype q4`)* |
 | `NemoChonk-Nano-95B-A7B-Preview` | ~64 GB | **~107 GiB** *(10 tiered slots: `4×1M + 6×256K` FP8 KV)* | ~21 GiB free *(~17 GiB at 12 slots)* |
 
-Defaults use `--ple-dtype auto` (`nf4` on `Qwen4-35B-A3B` — 4-bit NF4 PLE Engram cache built once in ~18 s, `-9.24 GiB` RAM — and `fp8` on `Qwen3.8-Flash-Next` for peak quality & decode speed; pass `--ple-dtype nf4` on Flash-Next for `-23.25 GiB` RAM) and `--kv-dtype fp8` (full quality & decode speed). Pass `--kv-dtype q4` (or `KV_DTYPE=q4`) to halve QSA KV VRAM for 1M context or full `8×270K` on Flash-Next. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
+Defaults use `--ple-dtype auto` (lossless shipped `fp8` PLE Engram on both `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` for peak quality; pass `--ple-dtype nf4` to build a 4-bit NF4 PLE cache once and save `-9.24 GiB` RAM on Qwen4 or `-23.25 GiB` on Flash-Next) and `--kv-dtype fp8` (full quality & decode speed). Pass `--kv-dtype q4` (or `KV_DTYPE=q4`) to halve QSA KV VRAM for 1M context or full `8×270K` on Flash-Next. If you need even more RAM headroom on Flash-Next, stream cold experts from SSD:
 
 ```bash
 tortoise flash-next --expert-cache-gb 60
@@ -131,7 +131,7 @@ You normally never need these; every model ships with tuned defaults. On NemoCho
 | `DENSE_DTYPE` / `--dense-dtype` | `dual` | `nvfp4`, `fp8`, `bf16`, `outer12`, `dual` |
 | `HC_DTYPE` / `--hc-dtype` | `dual` | `nvfp4`, `fp8`, `bf16`, `dual` |
 | `LM_HEAD_DTYPE` / `--lm-head-dtype` | `q2bf16` | `nvfp4`, `fp8`, `bf16`, `q2bf16` |
-| `PLE_DTYPE` / `--ple-dtype` | `auto` (`nf4` Qwen4, `fp8` Flash-Next) | `auto`, `nf4`, `fp8` |
+| `PLE_DTYPE` / `--ple-dtype` | `auto` (`fp8` lossless default) | `auto`, `fp8`, `nf4` |
 | `KV_DTYPE` / `--kv-dtype` | `fp8` | `fp8`, `q4` (halves KV memory) |
 | `TOP_P` / `--top-p` | `0.95` | `0`–`1`, default nucleus cutoff when a request doesn't set `top_p` |
 | `NEMO_MAX_TOKENS_CAP` | unset | Hard upper cap on NemoChonk output tokens |

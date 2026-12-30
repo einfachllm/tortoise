@@ -385,16 +385,17 @@ impl EngineModel {
 
     pub fn rollback_verify_k(
         &self,
-        ws: &EngineWorkspace,
+        ws: &mut EngineWorkspace,
         cache: &mut EngineCache,
         start_pos: usize,
         old_ple_prev: [i32; 2],
         draft_block: &[i32],
         n_accept: usize,
+        graph_slot: Option<usize>,
     ) -> Result<()> {
         match (self, ws, cache) {
             (Self::Qwen4(m), EngineWorkspace::Qwen4(w), EngineCache::Qwen4(c)) => {
-                m.rollback_verify_k(w, c, start_pos, old_ple_prev, draft_block, n_accept)
+                m.rollback_verify_k(w, c, start_pos, old_ple_prev, draft_block, n_accept, graph_slot)
             }
         }
     }
