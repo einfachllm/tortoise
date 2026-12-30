@@ -229,8 +229,7 @@ fn prepare_chat_tokens(
     req: &ChatCompletionRequest,
 ) -> Result<(Vec<i32>, usize, bool, Vec<crate::arch::qwen4_vision::Qwen4ImageInput>, Option<Vec<[i32; 3]>>, i32), (StatusCode, Value)> {
     if state.is_flash_next {
-        let (ids, sp, th) = prepare_chat_tokens_flash_next(state, req);
-        return Ok((ids, sp, th, Vec::new(), None, 0));
+        return prepare_chat_tokens_flash_next(state, req);
     }
     let tok = &state.tokenizer;
     let effort = resolve_effort(req);
@@ -351,14 +350,16 @@ fn prepare_chat_tokens(
     Ok((ids, system_prefix_len, thinking_open, images, mrope_pos, rope_delta))
 }
 
-/// Exact `chat_template.jinja` renderer for `Qwen3.8-Flash-Next` (`qwen4_exp`).
+/// Exact `chat_template.jinja` renderer for `Qwen3.8-Flash-Next` (`qwen4_exp`), with multimodal Vision/Video + `preserve_thinking`.
+#[allow(clippy::type_complexity)]
 fn prepare_chat_tokens_flash_next(
     state: &AppState,
     req: &ChatCompletionRequest,
-) -> (Vec<i32>, usize, bool) {
+) -> Result<(Vec<i32>, usize, bool, Vec<crate::arch::qwen4_vision::Qwen4ImageInput>, Option<Vec<[i32; 3]>>, i32), (StatusCode, Value)> {
     let tok = &state.tokenizer;
     let effort = resolve_effort(req);
     let thinking_open = effort != "off";
+    let preserve_thinking = resolve_preserve_thinking(req);
     let r_inst = format_reasoning_instruction(effort, true);
     let has_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
 
@@ -405,7 +406,11 @@ fn prepare_chat_tokens_flash_next(
     }
 
     let system_prefix_len = ids.len();
+    let mut images: Vec<crate::arch::qwen4_vision::Qwen4ImageInput> = Vec::new();
     let rest = &req.messages[first_non_sys..];
+    let last_user_idx = rest
+        .iter()
+        .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"));
     for (i, msg) in rest.iter().enumerate() {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         let text = msg.get("content").map(extract_text_content).unwrap_or_default();
@@ -417,12 +422,17 @@ fn prepare_chat_tokens_flash_next(
                 ids.extend(tok.encode_segment("<|im_end|>\n", true));
             }
             "assistant" => {
-                let reasoning = msg
-                    .get("reasoning_content")
-                    .or_else(|| msg.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
+                let keep_reasoning = preserve_thinking
+                    || last_user_idx.map(|u| i > u).unwrap_or(false);
+                let reasoning = if keep_reasoning {
+                    msg.get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                } else {
+                    ""
+                };
                 ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>\n", true));
                 if !reasoning.is_empty() {
                     ids.extend(tok.encode_segment(reasoning, false));
@@ -485,7 +495,9 @@ fn prepare_chat_tokens_flash_next(
             }
             _ => {
                 ids.extend(tok.encode_segment("<|im_start|>user\n", true));
-                ids.extend(tok.encode_segment(trimmed, false));
+                if let Some(content) = msg.get("content") {
+                    encode_multimodal_user_content(state, content, &mut ids, &mut images)?;
+                }
                 ids.extend(tok.encode_segment("<|im_end|>\n", true));
             }
         }
@@ -497,7 +509,14 @@ fn prepare_chat_tokens_flash_next(
         ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>\n\n</think>\n\n", true));
     }
 
-    (ids, system_prefix_len, thinking_open)
+    let (mrope_pos, rope_delta) = if !images.is_empty() {
+        let (mp, rd) = build_mrope_positions(&ids, &images);
+        (Some(mp), rd)
+    } else {
+        (None, 0)
+    };
+
+    Ok((ids, system_prefix_len, thinking_open, images, mrope_pos, rope_delta))
 }
 
 pub async fn create_chat_completion(
