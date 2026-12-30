@@ -1241,6 +1241,7 @@ extern "C" {
     pub fn launch_nemo_dsa_topk_select_batched(
         scores: *const f32, seq_starts: *const i32, use_topk: *const i32,
         topk_out: *mut i32, b: i32, step_t: i32, scores_stride: i32, k: i32,
+        part_buf: *mut c_void, part_bytes: usize,
     );
     pub fn launch_nemo_idx_k_layernorm_write_fp8(
         raw: *const c_void, w: *const c_void, b: *const c_void,

@@ -3705,14 +3705,14 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp
             );
         }
         // Past `dsa.topk` tokens the DSA indexer + top-k path is active.
-        {
-            let mut c = NemoSessionCache::alloc(cfg, 4096, kv_fp8)?;
-            let ids: Vec<i32> = (0..2600i32).map(|i| 1050 + (i * 373) % 60000).collect();
-            for chunk in ids.chunks(1024) {
+        for ctx in [2600usize, 32000, 128000] {
+            let mut c = NemoSessionCache::alloc(cfg, ctx + 64, kv_fp8)?;
+            let ids: Vec<i32> = (0..ctx as i32).map(|i| 1050 + (i % 60000 * 373) % 60000).collect();
+            for chunk in ids.chunks(8192) {
                 inner.model.forward_chunk(&inner.cublas, &mut c, &inner.ws, chunk, false)?;
             }
             for step_t in [1usize, 3, 8] {
-                c.seq_len = 2600;
+                c.seq_len = ctx;
                 let toks: Vec<i32> = (0..step_t).map(|i| 1050 + (i as i32) * 373).collect();
                 let mut t0 = Instant::now();
                 for i in 0..18 {
@@ -3723,7 +3723,7 @@ pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp
                 let ms = t0.elapsed().as_secs_f64() * 1000.0 / 15.0;
                 let mut hid = vec![0i32; step_t * cfg.dim / 2];
                 inner.ws.verify_hidden.copy_to_host_slice(&mut hid)?;
-                println!("DIVERSE_DECODE ctx=2600 step_t={:2} | {:6.2} ms/step | hidden={:016x}", step_t, ms, fnv(&hid));
+                println!("DIVERSE_DECODE ctx={:6} step_t={:2} | {:6.2} ms/step | hidden={:016x}", ctx, step_t, ms, fnv(&hid));
             }
         }
         if inner.model.weights.mtp.is_some() {

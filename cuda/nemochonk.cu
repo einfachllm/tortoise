@@ -7358,6 +7358,224 @@ __global__ void nemo_dsa_mqa_attn_merge_kernel(
     reinterpret_cast<uint4*>(out + ((int64_t)flat_t * 16 + h) * 256)[lane] = ov;
 }
 
+// ---------------------------------------------------------------------------
+// Multi-CTA batched top-K: each score row is cut into NEMO_TOPK_PARTS ranges (one CTA each).
+//   range -> global min/max -> per-part 256-bin histogram -> prefix-sum gather.
+// Same selection rule as nemo_dsa_topk_select_batched_kernel (all bins above the split bin, then the
+// split bin until K), but the output order is deterministic and the split bin fills by lowest index.
+// Grid: (NEMO_TOPK_PARTS, step_t, B), Block: 256.
+constexpr int NEMO_TOPK_PARTS = 32;
+
+struct NemoTopkRow { int row, n, lo, hi; bool active; };
+__device__ __forceinline__ NemoTopkRow nemo_topk_row(
+    const int32_t* seq_starts, const int32_t* use_topk, int B, int step_t, int scores_stride
+) {
+    NemoTopkRow r;
+    int part = blockIdx.x, t = blockIdx.y, b = blockIdx.z;
+    r.active = b < B && t < step_t && use_topk[b] != 0;
+    r.row = b * step_t + t;
+    r.n = r.active ? min(seq_starts[b] + t + 1, scores_stride) : 0;
+    int len = (r.n + NEMO_TOPK_PARTS - 1) / NEMO_TOPK_PARTS;
+    r.lo = min(part * len, r.n);
+    r.hi = min(r.lo + len, r.n);
+    return r;
+}
+__device__ __forceinline__ int nemo_topk_bin(float v, float hi, float inv_span) {
+    int bin = (int)((hi - v) * inv_span);
+    return min(max(bin, 0), 255);
+}
+__device__ __forceinline__ void nemo_topk_range(const float2* mm, int row, float& hi, float& inv_span) {
+    float lo = FLT_MAX; hi = -FLT_MAX;
+    for (int p = 0; p < NEMO_TOPK_PARTS; ++p) {
+        float2 v = mm[row * NEMO_TOPK_PARTS + p];
+        lo = fminf(lo, v.x); hi = fmaxf(hi, v.y);
+    }
+    inv_span = (hi > lo) ? (255.0f / (hi - lo)) : 0.0f;
+}
+
+__global__ void nemo_dsa_topk_range_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ seq_starts, const int32_t* __restrict__ use_topk,
+    float2* __restrict__ part_mm, int B, int step_t, int scores_stride, int K
+) {
+    NemoTopkRow r = nemo_topk_row(seq_starts, use_topk, B, step_t, scores_stride);
+    if (!r.active || r.n <= K) return;
+    const float* row = scores + (int64_t)r.row * scores_stride;
+    __shared__ float2 s_mm[8];
+    float lo = FLT_MAX, hi = -FLT_MAX;
+    for (int i = r.lo + threadIdx.x; i < r.hi; i += 256) { lo = fminf(lo, row[i]); hi = fmaxf(hi, row[i]); }
+    for (int off = 16; off > 0; off >>= 1) {
+        lo = fminf(lo, __shfl_xor_sync(0xffffffff, lo, off));
+        hi = fmaxf(hi, __shfl_xor_sync(0xffffffff, hi, off));
+    }
+    if ((threadIdx.x & 31) == 0) s_mm[threadIdx.x >> 5] = make_float2(lo, hi);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < 8; ++w) { lo = fminf(lo, s_mm[w].x); hi = fmaxf(hi, s_mm[w].y); }
+        part_mm[r.row * NEMO_TOPK_PARTS + blockIdx.x] = make_float2(lo, hi);
+    }
+}
+
+__global__ void nemo_dsa_topk_hist_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ seq_starts, const int32_t* __restrict__ use_topk,
+    const float2* __restrict__ part_mm, int32_t* __restrict__ part_hist, int B, int step_t, int scores_stride, int K
+) {
+    NemoTopkRow r = nemo_topk_row(seq_starts, use_topk, B, step_t, scores_stride);
+    if (!r.active || r.n <= K) return;
+    const float* row = scores + (int64_t)r.row * scores_stride;
+    float hi, inv_span;
+    nemo_topk_range(part_mm, r.row, hi, inv_span);
+    __shared__ int s_hist[256];
+    s_hist[threadIdx.x] = 0;
+    __syncthreads();
+    for (int i = r.lo + threadIdx.x; i < r.hi; i += 256) atomicAdd(&s_hist[nemo_topk_bin(row[i], hi, inv_span)], 1);
+    __syncthreads();
+    part_hist[(r.row * NEMO_TOPK_PARTS + blockIdx.x) * 256 + threadIdx.x] = s_hist[threadIdx.x];
+}
+
+__global__ void nemo_dsa_topk_gather_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ seq_starts, const int32_t* __restrict__ use_topk,
+    const float2* __restrict__ part_mm, const int32_t* __restrict__ part_hist, int32_t* __restrict__ topk_out,
+    int B, int step_t, int scores_stride, int K
+) {
+    NemoTopkRow r = nemo_topk_row(seq_starts, use_topk, B, step_t, scores_stride);
+    if (!r.active) return;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, part = blockIdx.x;
+    int32_t* out = topk_out + (int64_t)r.row * K;
+    if (r.n <= K) {
+        for (int i = part * 256 + tid; i < K; i += NEMO_TOPK_PARTS * 256) out[i] = (i < r.n) ? i : -1;
+        return;
+    }
+    const float* row = scores + (int64_t)r.row * scores_stride;
+    float hi, inv_span;
+    nemo_topk_range(part_mm, r.row, hi, inv_span);
+
+    // This thread's bin: count over all parts, and over the parts before this one.
+    __shared__ int s_tot[256], s_before[256];
+    __shared__ int s_base[3]; // split bin, first output slot for bins above it, first slot for the split bin
+    int tot = 0, before = 0;
+    for (int p = 0; p < NEMO_TOPK_PARTS; ++p) {
+        int v = part_hist[(r.row * NEMO_TOPK_PARTS + p) * 256 + tid];
+        tot += v;
+        if (p < part) before += v;
+    }
+    s_tot[tid] = tot; s_before[tid] = before;
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0, bef = 0, sb = 0;
+        while (sb < 255 && acc + s_tot[sb] < K) { acc += s_tot[sb]; bef += s_before[sb]; ++sb; }
+        s_base[0] = sb; s_base[1] = bef; s_base[2] = acc + s_before[sb];
+    }
+    __syncthreads();
+    int sb = s_base[0], o_hi = s_base[1], o_eq = s_base[2];
+
+    __shared__ int2 s_cnt[8];
+    for (int i0 = r.lo; i0 < r.hi; i0 += 256) {
+        int i = i0 + tid;
+        int bin = (i < r.hi) ? nemo_topk_bin(row[i], hi, inv_span) : 256;
+        unsigned m_hi = __ballot_sync(0xffffffff, bin < sb);
+        unsigned m_eq = __ballot_sync(0xffffffff, bin == sb);
+        if (lane == 0) s_cnt[wid] = make_int2(__popc(m_hi), __popc(m_eq));
+        __syncthreads();
+        int pre_hi = 0, pre_eq = 0, all_hi = 0, all_eq = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            int2 c = s_cnt[w];
+            if (w < wid) { pre_hi += c.x; pre_eq += c.y; }
+            all_hi += c.x; all_eq += c.y;
+        }
+        unsigned below = (1u << lane) - 1u;
+        if (bin < sb) out[o_hi + pre_hi + __popc(m_hi & below)] = i;
+        else if (bin == sb) {
+            int dst = o_eq + pre_eq + __popc(m_eq & below);
+            if (dst < K) out[dst] = i;
+        }
+        o_hi += all_hi; o_eq += all_eq;
+        __syncthreads();
+    }
+}
+
+// Tensor-Core indexer scores (D=128, H=4, step_t <= 16): 16 keys x 16 queries per mma instead of one
+// warp reduction per (key, query). E4M3 -> BF16 is exact, so only the summation order changes.
+// Grid: (256, B), Block: 128 (4 warps, 16 keys each per iteration).
+__global__ void nemo_dsa_indexer_scores_batched_fp8_tc_kernel(
+    const __nv_bfloat16* __restrict__ q,             // [B * step_t, 4, 128]
+    const __nv_bfloat16* __restrict__ w,             // [B * step_t, 4]
+    const uint8_t* const* __restrict__ k_ptrs, const float* const* __restrict__ k_scale_ptrs, // [B]
+    const int32_t* __restrict__ seq_starts, const int32_t* __restrict__ use_topk,              // [B]
+    float* __restrict__ scores,                      // [B * step_t, scores_stride]
+    int B, int step_t, int scores_stride, float w_scale
+) {
+    using namespace nvcuda;
+    int b = blockIdx.y;
+    if (b >= B || use_topk[b] == 0) return;
+    int s0 = seq_starts[b];
+    int se = min(s0 + step_t, scores_stride);
+    const uint8_t* k_cache = k_ptrs[b];
+    const float* k_scale = k_scale_ptrs[b];
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    if ((int)blockIdx.x * 64 >= se) return;
+
+    __shared__ __align__(16) __nv_bfloat16 s_q[64][128];
+    __shared__ float s_w[16][4];
+    __shared__ __align__(16) __nv_bfloat16 s_k[4][16][128];
+    __shared__ __align__(16) float s_dot[4][16][16];
+    int n_tiles = (step_t + 3) >> 2; // 4 tokens x 4 heads per tile
+    const uint4* q_src = reinterpret_cast<const uint4*>(q + (int64_t)b * step_t * 512);
+    for (int i = tid; i < n_tiles * 4 * 64; i += 128)
+        reinterpret_cast<uint4*>(&s_q[0][0])[i] = (i < step_t * 64) ? __ldg(&q_src[i]) : make_uint4(0, 0, 0, 0);
+    if (tid < step_t * 4)
+        s_w[tid >> 2][tid & 3] = __bfloat162float(__ldg(&w[(int64_t)b * step_t * 4 + tid])) * w_scale;
+    __syncthreads();
+
+    for (int j0 = (blockIdx.x * 4 + wid) * 16; j0 < se; j0 += gridDim.x * 64) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int e = lane * 4 + u; // 16-element group inside the 16 x 128 key block
+            int r = e >> 3;
+            uint4 kv = (j0 + r < se) ? __ldg(&reinterpret_cast<const uint4*>(k_cache + (int64_t)j0 * 128)[e]) : make_uint4(0, 0, 0, 0);
+            const uint16_t* kp = reinterpret_cast<const uint16_t*>(&kv);
+            uint4 o[2];
+            __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(o);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { float2 f = nemo_fp8x2_to_float2(kp[i]); ob[i] = __floats2bfloat162_rn(f.x, f.y); }
+            uint4* dst = reinterpret_cast<uint4*>(&s_k[wid][r][(e & 7) * 16]);
+            dst[0] = o[0]; dst[1] = o[1];
+        }
+        __syncwarp();
+        for (int n = 0; n < n_tiles; ++n) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> c;
+            wmma::fill_fragment(c, 0.0f);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fa;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> fb;
+                wmma::load_matrix_sync(fa, &s_k[wid][0][k * 16], 128);
+                wmma::load_matrix_sync(fb, &s_q[n * 16][k * 16], 128);
+                wmma::mma_sync(c, fa, fb, c);
+            }
+            wmma::store_matrix_sync(&s_dot[wid][0][0], c, 16, wmma::mem_row_major);
+            __syncwarp();
+            int j = j0 + (lane & 15);
+            if (j < se) {
+                float ks = __ldg(&k_scale[j]);
+                #pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    int ti = (lane >> 4) * 2 + u, t = n * 4 + ti;
+                    if (t >= step_t) continue;
+                    float total = 0.0f;
+                    #pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        float dot = s_dot[wid][lane & 15][ti * 4 + h];
+                        total = fmaf(s_w[t][h], dot > 0.0f ? dot * ks : 0.0f, total);
+                    }
+                    scores[(int64_t)(b * step_t + t) * scores_stride + j] = (j > s0 + t) ? -FLT_MAX : total;
+                }
+            }
+            __syncwarp();
+        }
+    }
+}
+
 __global__ void nemo_dsa_mqa_attn_batched_fp8_kernel(
     const __nv_bfloat16* __restrict__ q,                 // [B, step_t, HQ, 256]
     const uint8_t* const* __restrict__ k_ptrs,           // [B] -> [max_ctx, 256] FP8
@@ -10799,12 +11017,30 @@ void launch_nemo_dsa_indexer_scores_batched(
         scores, B, step_t, H, D, scores_stride, w_scale);
 }
 
+// NEMO_DSA_SPLIT=0 restores the single-CTA-per-token DSA attention / top-K and the scalar indexer.
+static bool nemo_dsa_split_enabled() {
+    const char* env = getenv("NEMO_DSA_SPLIT");
+    return !(env && env[0] == '0');
+}
+
 void launch_nemo_dsa_topk_select_batched(
     const float* scores, const int32_t* seq_starts, const int32_t* use_topk,
-    int32_t* topk_out, int B, int step_t, int scores_stride, int K
+    int32_t* topk_out, int B, int step_t, int scores_stride, int K,
+    void* part_buf, size_t part_bytes
 ) {
+    cudaStream_t st = tortoise_get_stream();
+    const size_t parts = (size_t)B * step_t * NEMO_TOPK_PARTS;
+    if (nemo_dsa_split_enabled() && part_buf && parts * (sizeof(float2) + 256 * sizeof(int32_t)) <= part_bytes) {
+        float2* part_mm = (float2*)part_buf;
+        int32_t* part_hist = (int32_t*)(part_mm + parts);
+        dim3 grid(NEMO_TOPK_PARTS, step_t, B);
+        nemo_dsa_topk_range_kernel<<<grid, 256, 0, st>>>(scores, seq_starts, use_topk, part_mm, B, step_t, scores_stride, K);
+        nemo_dsa_topk_hist_kernel<<<grid, 256, 0, st>>>(scores, seq_starts, use_topk, part_mm, part_hist, B, step_t, scores_stride, K);
+        nemo_dsa_topk_gather_kernel<<<grid, 256, 0, st>>>(scores, seq_starts, use_topk, part_mm, part_hist, topk_out, B, step_t, scores_stride, K);
+        return;
+    }
     dim3 grid(step_t, B);
-    nemo_dsa_topk_select_batched_kernel<<<grid, 256, 0, tortoise_get_stream()>>>(
+    nemo_dsa_topk_select_batched_kernel<<<grid, 256, 0, st>>>(
         scores, seq_starts, use_topk, topk_out, B, step_t, scores_stride, K);
 }
 
@@ -10847,6 +11083,12 @@ void launch_nemo_dsa_indexer_scores_batched_fp8(
     int B, int step_t, int H, int D, int scores_stride, float w_scale
 ) {
     dim3 grid(256, B);
+    if (nemo_dsa_split_enabled() && H == 4 && D == 128 && step_t <= 16) {
+        nemo_dsa_indexer_scores_batched_fp8_tc_kernel<<<grid, 128, 0, tortoise_get_stream()>>>(
+            (const __nv_bfloat16*)q, (const __nv_bfloat16*)w, k_ptrs, k_scale_ptrs, seq_starts, use_topk,
+            scores, B, step_t, scores_stride, w_scale);
+        return;
+    }
     nemo_dsa_indexer_scores_batched_fp8_kernel<<<grid, 128, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)w,
         k_ptrs, k_scale_ptrs, seq_starts, use_topk,
@@ -11142,11 +11384,9 @@ void launch_nemo_dsa_mqa_attn_batched_fp8(
     void* part_buf, size_t part_bytes
 ) {
     if (HQ == 16 && D == 256) {
-        // NEMO_DSA_SPLIT=0 restores the single-CTA-per-token kernel.
-        const char* env = getenv("NEMO_DSA_SPLIT");
         const int n_parts = (topk + NEMO_DSA_PART_KEYS - 1) / NEMO_DSA_PART_KEYS;
         const size_t slots = (size_t)B * step_t * n_parts * 16;
-        if (!(env && env[0] == '0') && part_buf && slots * (256 * sizeof(float) + sizeof(float2)) <= part_bytes) {
+        if (nemo_dsa_split_enabled() && part_buf && slots * (256 * sizeof(float) + sizeof(float2)) <= part_bytes) {
             float* part_o = (float*)part_buf;
             float2* part_ml = (float2*)(part_o + slots * 256);
             cudaStream_t st = tortoise_get_stream();

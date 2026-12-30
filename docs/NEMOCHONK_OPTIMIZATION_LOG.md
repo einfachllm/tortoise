@@ -397,3 +397,30 @@ Generated text differs slightly from the old build (rounding, below), so MTP acc
 ### Rejected
 
 - **Stream priorities** (engine or auxiliary stream raised): within noise.
+
+---
+
+## 10. Multi-CTA Top-K + Tensor-Core Indexer for Long-Context Decode
+
+**Findings:** At 128K context, top-k selection still ran on 1 CTA per token (`320 us` per DSA layer, `2.6 ms/step`), and the scalar indexer did one warp reduction per (key, query) pair (`943 us` per layer at `step_t=8`, `7.5 ms/step`) although it reads only `16 MB` of keys.
+
+### Implemented (both under `NEMO_DSA_SPLIT`)
+
+1. **Top-k in 32 ranges per token:** `nemo_dsa_topk_range_kernel` -> `nemo_dsa_topk_hist_kernel` -> `nemo_dsa_topk_gather_kernel`. Same 256-bin rule as before, but prefix sums replace the atomic append, so the output order is deterministic and the split bin fills by lowest index.
+2. **`nemo_dsa_indexer_scores_batched_fp8_tc_kernel`:** 16 keys x 16 queries per `mma`. E4M3 -> BF16 is exact, so only the summation order changes. Supports `step_t <= 16` (the old fast path stopped at 8).
+
+### Measured (sections 9 + 10 together; before = `NEMO_DECODE_FORK=0 NEMO_DSA_SPLIT=0`)
+
+| Context | `step_t` | Before | After | Step time |
+| ---: | ---: | ---: | ---: | ---: |
+| `2,600` | 1 / 3 / 8 | `19.24` / `22.27` / `29.05 ms` | **`13.79` / `17.00` / `24.10 ms`** | **-28% / -24% / -17%** |
+| `32,000` | 1 / 3 / 8 | `20.04` / `23.59` / `31.20 ms` | **`14.24` / `17.33` / `24.43 ms`** | **-29% / -27% / -22%** |
+| `128,000` | 1 / 3 / 8 | `22.99` / `27.20` / `36.74 ms` | **`15.33` / `18.24` / `25.13 ms`** | **-33% / -33% / -32%** |
+
+Live local server (greedy, 400 tokens, section 8 build -> this build): 260-record prompt `77 -> 102 tok/s` (**+33%**), 3,000-record prompt `70 -> 98 tok/s` (**+40%**), 4 concurrent 3,000-record prompts `152 -> 180 tok/s` summed (**+19%**).
+
+### Verification
+
+- `test_dsa_topk_indexer_split_parity`: score error vs f64 `~6e-8` for both kernels; ids distinct, in range, valid under the bin rule, and `>= 99.9%` identical to the old kernel.
+- Repeated greedy long-prompt requests to one server now return identical text (the old build returned different text each time). Across restarts, hidden states past 2048 tokens can still differ; the prefill top-k path was not changed.
+- `cargo test` 88/88, `memcheck` 0 errors, `racecheck` 0 hazards, `sm_120a` compiles (not run), suite `CHECK_*` values unchanged. Fidelity NLL has not been re-run.

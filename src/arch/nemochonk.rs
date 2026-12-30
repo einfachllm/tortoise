@@ -1243,7 +1243,7 @@ pub struct NemoWorkspace {
     pub gdp_o: DeviceBuf,            // [max_t, 24*64] BF16
     pub gdp_o_normed: DeviceBuf,     // [max_t, 24*64] BF16
     // DSA scratch
-    pub dsa_q: DeviceBuf,            // [max_t, 16*256] BF16 (decode: per-partition DSA softmax partials)
+    pub dsa_q: DeviceBuf,            // [max_t, 16*256] BF16 (decode: per-partition DSA top-k / softmax partials)
     pub dsa_k: DeviceBuf,            // [max_t, 256] BF16
     pub dsa_v: DeviceBuf,            // [max_t, 256] BF16
     pub dsa_o: DeviceBuf,            // [max_t, 16*256] BF16
@@ -4355,6 +4355,8 @@ impl NemoChonkModel {
                                     sti,
                                     scores_stride as i32,
                                     cfg.dsa.topk as i32,
+                                    ws.dsa_q.as_mut_ptr(),
+                                    ws.dsa_q.len_bytes(),
                                 );
                             }
                             ws.dsa_topk_ids.as_i32_ptr()
@@ -4725,6 +4727,7 @@ impl NemoChonkModel {
                     launch_nemo_dsa_topk_select_batched(
                         ws.dsa_idx_scores.as_f32_ptr(), ws.batch_seq_starts.as_i32_ptr(), ws.batch_use_topk.as_i32_ptr(),
                         ws.dsa_topk_ids.as_mut_i32_ptr(), bi, 1, scores_stride as i32, cfg.dsa.topk as i32,
+                        ws.dsa_q.as_mut_ptr(), ws.dsa_q.len_bytes(),
                     );
                 }
                 (ws.dsa_topk_ids.as_i32_ptr(), ws.batch_use_topk.as_i32_ptr())
@@ -6958,6 +6961,96 @@ mod tests {
             println!("DSA_SPLIT B={} step_t={} start={} rel_err old={:.2e} split={:.2e} bitwise={}", b, step_t, start, e_old, e_new, bitwise);
             if start + step_t <= 64 { assert!(bitwise); }
             assert!(e_new < 5e-3 && e_new <= e_old * 1.05, "split kernel less accurate");
+        }
+    }
+
+    /// Multi-CTA top-k and Tensor-Core indexer vs the old kernels and an f64 host reference.
+    #[test]
+    fn test_dsa_topk_indexer_split_parity() {
+        let _guard = crate::gen_defaults::test_support::lock_global_state();
+        crate::cuda::init_device(0).unwrap();
+        fn dev<T>(v: &[T]) -> DeviceBuf {
+            DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }).unwrap()
+        }
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / (1u64 << 24) as f32 };
+        let dec8 = |x: u8| -> f64 {
+            let (e, m) = (((x >> 3) & 15) as i32, (x & 7) as f64);
+            let v = if e == 0 { m / 8.0 * 2f64.powi(-6) } else { (1.0 + m / 8.0) * 2f64.powi(e - 7) };
+            if x & 0x80 != 0 { -v } else { v }
+        };
+        let lut: Vec<f64> = (0..=255u8).map(dec8).collect();
+        let (ctx, k) = (40000usize, 2048usize);
+        let kc: Vec<u8> = (0..ctx * 128).map(|_| { let r = (rnd() * 256.0) as u8; (r & 0x80) | (0x20 + (r & 0x7f) % 0x38) }).collect();
+        let ks: Vec<f32> = (0..ctx).map(|_| 0.01 + 0.02 * rnd()).collect();
+        let (kd, ksd) = (dev(&kc), dev(&ks));
+        let part = DeviceBuf::alloc(32 * 32 * 2048).unwrap();
+        // (B, step_t, start, flags): below K, crossing K, unaligned lengths, a slot without top-k, step_t 16.
+        for &(b, step_t, start, off_slot) in &[(1usize, 1usize, 2600usize, false), (1, 3, 2047, false), (2, 3, 5001, true), (1, 8, 39990, false), (1, 16, 33003, false)] {
+            let (rows, stride) = (b * step_t, ctx);
+            let q: Vec<half::bf16> = (0..rows * 512).map(|_| half::bf16::from_f32(rnd() * 2.0 - 1.0)).collect();
+            let w: Vec<half::bf16> = (0..rows * 4).map(|_| half::bf16::from_f32(rnd() - 0.3)).collect();
+            let flags: Vec<i32> = (0..b).map(|i| if off_slot && i == 1 { 0 } else { 1 }).collect();
+            let (qd, wd, fd) = (dev(&q), dev(&w), dev(&flags));
+            let (kp, sp, ss) = (dev(&vec![kd.as_ptr() as u64; b]), dev(&vec![ksd.as_ptr() as u64; b]), dev(&vec![start as i32; b]));
+            let run = |split: &str| -> (Vec<f32>, Vec<i32>) {
+                std::env::set_var("NEMO_DSA_SPLIT", split);
+                let sc = dev(&vec![0f32; rows * stride]);
+                let ids = dev(&vec![-7i32; rows * k]);
+                unsafe {
+                    launch_nemo_dsa_indexer_scores_batched_fp8(
+                        qd.as_ptr(), wd.as_ptr(), kp.as_ptr() as *const *const u8, sp.as_ptr() as *const *const f32,
+                        ss.as_i32_ptr(), fd.as_i32_ptr(), sc.as_mut_f32_ptr(), b as i32, step_t as i32, 4, 128, stride as i32, 0.0442,
+                    );
+                    launch_nemo_dsa_topk_select_batched(
+                        sc.as_f32_ptr(), ss.as_i32_ptr(), fd.as_i32_ptr(), ids.as_mut_i32_ptr(),
+                        b as i32, step_t as i32, stride as i32, k as i32, part.as_mut_ptr(), part.len_bytes(),
+                    );
+                }
+                let (mut hs, mut hi) = (vec![0f32; rows * stride], vec![0i32; rows * k]);
+                sc.copy_to_host_slice(&mut hs).unwrap();
+                ids.copy_to_host_slice(&mut hi).unwrap();
+                std::env::remove_var("NEMO_DSA_SPLIT");
+                (hs, hi)
+            };
+            let (old_s, old_i) = run("0");
+            let (new_s, new_i) = run("1");
+            assert_eq!(new_i, run("1").1, "top-k must be deterministic");
+            let (mut e_old, mut e_new, mut rn, mut overlap, mut n_sel) = (0f64, 0f64, 0f64, 0usize, 0usize);
+            for r in 0..rows {
+                let n = start + r % step_t + 1;
+                if flags[r / step_t] == 0 {
+                    assert!(new_i[r * k..][..k].iter().all(|&x| x == -7) && new_s[r * stride..][..n].iter().all(|&x| x == 0.0));
+                    continue;
+                }
+                for j in (0..n).step_by(7).chain([n - 1]) {
+                    let v: f64 = (0..4).map(|h| {
+                        let dot: f64 = (0..128).map(|i| q[(r * 4 + h) * 128 + i].to_f64() * lut[kc[j * 128 + i] as usize]).sum();
+                        w[r * 4 + h].to_f64() * 0.0442f32 as f64 * (dot.max(0.0) * ks[j] as f64)
+                    }).sum();
+                    e_old += (old_s[r * stride + j] as f64 - v).powi(2);
+                    e_new += (new_s[r * stride + j] as f64 - v).powi(2);
+                    rn += v * v;
+                }
+                let s = &new_s[r * stride..][..n];
+                let sel = &new_i[r * k..][..k];
+                if n <= k {
+                    assert!((0..k).all(|i| sel[i] == if i < n { i as i32 } else { -1 }));
+                    continue;
+                }
+                let set: std::collections::HashSet<i32> = sel.iter().cloned().collect();
+                assert!(set.len() == k && sel.iter().all(|&x| x >= 0 && (x as usize) < n), "ids must be distinct and in range");
+                // Only the split bin may be cut: no dropped key beats a kept key by more than one bin.
+                let (lo, hi) = s.iter().fold((f32::MAX, f32::MIN), |a, &x| (a.0.min(x), a.1.max(x)));
+                let kept = sel.iter().map(|&x| s[x as usize]).fold(f32::MAX, f32::min);
+                let dropped = (0..n).filter(|&x| !set.contains(&(x as i32))).map(|x| s[x]).fold(f32::MIN, f32::max);
+                assert!(dropped - kept <= (hi - lo) / 255.0 * 1.001, "row {} kept {} dropped {}", r, kept, dropped);
+                overlap += old_i[r * k..][..k].iter().filter(|x| set.contains(x)).count();
+                n_sel += k;
+            }
+            let (e_old, e_new) = ((e_old / rn).sqrt(), (e_new / rn).sqrt());
+            println!("DSA_TOPK B={} step_t={} start={} score rel_err old={:.2e} tc={:.2e} | same ids {}/{}", b, step_t, start, e_old, e_new, overlap, n_sel);
+            assert!(e_new < 1e-6 && e_new < e_old * 4.0 + 1e-7);
         }
     }
 
