@@ -46,7 +46,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | :--- | :--- | :--- | :--- | :--- |
 | **Start time** | **~10–15 s** | **~67–78 s** | **~87 s** | **~24–31 s** |
 | **Decode (`B=1`)** | **158.8** code · **105.4** prose · **266.1–277.9** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **94.3** code · **84.5–102.4** prose · **133.9–135.3** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
-| **Multi-agent** | **236.7–285.1** C4 · **311.0–348.7** C8 tok/s *(staggered C4 `21.4–21.6 s`, `0.57 s` gap)* | **131.3** C4 · **163.5** C8 tok/s | **188.8** C4 · **268.4** C8 tok/s *(staggered C4 `22.8 s`, 10 slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
+| **Multi-agent** | **236.7–285.1** C4 · **311.0–348.7** C8 tok/s *(staggered C4 `17.1–17.4 s`, `1.1 s` gap)* | **131.3** C4 · **163.5** C8 tok/s | **188.8** C4 · **268.4** C8 tok/s *(staggered C4 `22.8 s`, 10 slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
 | **Prefill (cold)** | **8,455–8,627 tok/s** *(16K–131K; **7,671** @ 262K; 0.02 s replay)* | **4,155 tok/s** *(262K; 0.08 s cached replay)* | **6,335–6,424 tok/s** *(8K; **6,343** @ 32K; **4,939** @ 262K; 0.002 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
 | **Context / Slots** | **1M** *(8 tiered slots: 2×1M + 6×270K FP8 KV)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~63 GiB** *(FP8 PLE + Vision + 2×1M/6×270K FP8 KV)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~71 GiB** base *(~109 GiB w/ 4×1M + 6×256K + Pixtral)* | **~37 GiB** base *(~53 GiB w/ 8×131K)* |

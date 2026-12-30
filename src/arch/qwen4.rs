@@ -3449,7 +3449,8 @@ impl Qwen4Model {
                     let fuse_gdn_conv = gdn_chunked_ok && std::env::var("TORTOISE_GDN_FUSE_CONV").as_deref() != Ok("0");
                     let can_noscale_qkv = fuse_gdn_conv
                         && !segs.is_empty()
-                        && segs.iter().all(|s| s.d_len.is_null() && s.len >= 64)
+                        && segs.iter().all(|s| s.d_len.is_null())
+                        && segs.iter().any(|s| s.len >= 64)
                         && t >= 64;
                     let can_noscale_z = can_noscale_qkv
                         && gdn_head_dim == 128
@@ -3535,6 +3536,17 @@ impl Qwen4Model {
                                     conv_dst_buf.as_mut_ptr(), s.d_row, s.d_len, gdn_qkv_dim as i32,
                                 );
                             } else {
+                                if !qkv_noscale_col.is_null() {
+                                    for r in 0..s.len {
+                                        launch_scale_rows_bf16(
+                                            bf16_row(qkv_dst_buf, s.row + r, gdn_qkv_dim),
+                                            qkv_noscale_col,
+                                            ws.fp8_act_sc.as_f32_ptr().add(s.row + r),
+                                            1,
+                                            gdn_qkv_dim as i32,
+                                        );
+                                    }
+                                }
                                 launch_causal_conv1d_silu_bf16(
                                     bf16_row(qkv_dst_buf, s.row, gdn_qkv_dim), gdn.conv1d_w.as_ptr(), conv_state.as_mut_ptr(),
                                     bf16_row(conv_dst_buf, s.row, gdn_qkv_dim), s.len as i32, gdn_qkv_dim as i32,

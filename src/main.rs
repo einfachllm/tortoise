@@ -92,7 +92,7 @@ pub struct ServeArgs {
     pub max_stored_responses: usize,
     /// Max prefill tokens per step while other agents are decoding.
     /// Smaller = smoother decode, larger = faster prefill.
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, default_value_t = 8192)]
     pub prefill_chunk_busy: usize,
     /// Share of GPU time given to prefill while other agents are decoding (0.05..=1.0).
     #[arg(long, default_value_t = 1.0)]
