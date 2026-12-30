@@ -1998,14 +1998,18 @@ impl Qwen4Model {
                     }
                     return Ok(());
                 }
-                // L2-resident chunked HC pre-mix + fused inject/group-RMSNorm/NVFP4-quantize + fused mix_streams/block_inject!
+                // L2-resident chunked HC pre-mix + fused inject/group-RMSNorm/NVFP4-quantize + fused NVFP4 TC mix_up (zero hc_mix_pre DRAM!)
+                static HC_NVFP4_TC_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_hc_nvfp4_tc = hc_lowrank == 256 && *HC_NVFP4_TC_ENV.get_or_init(|| {
+                    std::env::var("TORTOISE_HC_NVFP4_TC").as_deref() != Ok("0")
+                });
                 static HC_L2_CHUNK_ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                 let hc_l2_chunk = *HC_L2_CHUNK_ENV.get_or_init(|| {
                     std::env::var("TORTOISE_HC_L2_CHUNK")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|&v| v >= 128)
-                        .unwrap_or(512)
+                        .unwrap_or(if use_hc_nvfp4_tc { 256 } else { 512 })
                 });
                 let act_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
                 let inj_w_ptr = hc.block_inject.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
@@ -2020,6 +2024,46 @@ impl Qwen4Model {
                         let bout_ptr = (ws.block_out.as_ptr() as *const u8).add(off * h * 2) as *const c_void;
                         let bin_ptr = ws.block_in.as_mut_u8_ptr().add(off * h * 2) as *mut c_void;
                         let inj_ptr = ws.hc_inj_pre.as_mut_u8_ptr().add(off * hc_count * 2) as *mut c_void;
+                        if use_hc_nvfp4_tc {
+                            if pending_inject {
+                                launch_hc_inject_group_rmsnorm_1pw_to_nvfp4_swz_h2048(
+                                    hyp_ptr, bout_ptr, inj_ptr as *const c_void, hc.hc_norm.as_ptr(),
+                                    inj_w_ptr, inj_ptr, ws.hyper_norm.as_mut_ptr(),
+                                    act_fp4, down_sc, cur_i, RMS_EPS,
+                                );
+                            } else {
+                                launch_group_rmsnorm_1pw_to_nvfp4_swz_h2048(
+                                    hyp_ptr as *const c_void, hc.hc_norm.as_ptr(),
+                                    inj_w_ptr, inj_ptr, ws.hyper_norm.as_mut_ptr(),
+                                    act_fp4, down_sc, cur_i, RMS_EPS,
+                                );
+                            }
+                            let err_d = cublaslt_gemm_nvfp4_nt(
+                                cur_i, hc_lowrank as i32, hc_dim as i32,
+                                act_fp4, down_sc,
+                                md.data.as_u8_ptr(), md.scale_fp8_swz.as_u8_ptr(),
+                                ws.hc_mid.as_mut_ptr(),
+                            );
+                            let act_fp4_bytes = ((cur * (hc_lowrank / 2)) + 255) & !255;
+                            let act_sc = act_fp4.add(act_fp4_bytes);
+                            if err_d == 0 {
+                                launch_scale_rows_hc_silu_to_nvfp4_linear_k256(
+                                    ws.hc_mid.as_ptr(), md.row_scale.as_f32_ptr(),
+                                    act_fp4, act_sc, cur_i, 0.25,
+                                );
+                            } else {
+                                self.cublas.linear_nvfp4_nt(cur_i, md, ws.hyper_norm.as_ptr(), ws.hc_mid.as_mut_ptr(), false, &ws.dequant_scratch)?;
+                                launch_hc_scale_silu_bf16(ws.hc_mid.as_mut_ptr(), (cur * hc_lowrank) as i32, 0.25);
+                                launch_quantize_bf16_to_nvfp4_linear(ws.hc_mid.as_ptr(), act_fp4, act_sc, cur_i, hc_lowrank as i32);
+                            }
+                            launch_hc_mix_up_streams_tc_nvfp4(
+                                act_fp4, act_sc,
+                                mu.data.as_u8_ptr(), mu.scale_fp8.as_u8_ptr(), mu.row_scale.as_f32_ptr(),
+                                ws.hyper_norm.as_ptr(), bin_ptr, cur_i, h as i32, hc_lowrank as i32,
+                            );
+                            off += cur;
+                            continue;
+                        }
                         if pending_inject {
                             launch_hc_inject_and_group_rmsnorm_1pw_and_quantize_nvfp4_bf16(
                                 hyp_ptr, bout_ptr, inj_ptr as *const c_void,
@@ -2133,7 +2177,7 @@ impl Qwen4Model {
                             .ok()
                             .and_then(|v| v.parse::<usize>().ok())
                             .filter(|&v| v >= 64)
-                            .unwrap_or(384)
+                            .unwrap_or(256)
                     });
                     let base = ws.dequant_scratch.as_mut_u8_ptr();
                     let act_fp8 = base;
@@ -2608,36 +2652,68 @@ impl Qwen4Model {
                 && num_experts == 256
                 && t >= 512
             {
-                let rc = unsafe {
-                    launch_moe_route_build(
-                        ws.topk_idx.as_i32_ptr(), (t * top_k) as i32, top_k as i32, num_experts as i32,
-                        ws.moe_route_scratch.as_mut_i32_ptr(), ws.moe_tok_idx.as_mut_i32_ptr(), ws.moe_inv_row.as_mut_i32_ptr(),
-                    )
-                };
-                if rc != 0 {
-                    bail!("launch_moe_route_build failed: {}", rc);
-                }
+                static USE_DIRECT_REDUCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_direct = *USE_DIRECT_REDUCE.get_or_init(|| {
+                    std::env::var("TORTOISE_MOE_DIRECT_REDUCE").as_deref() == Ok("1")
+                });
                 let pre_fp4 = ws.dequant_scratch.as_mut_u8_ptr();
                 let pre_sc = unsafe { pre_fp4.add(((t * (h / 2)) + 255) & !255) };
-                unsafe {
-                    launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4, pre_sc, ti, h as i32);
-                    launch_qwen4_moe_prefill_nvf4(
-                        pre_fp4, pre_sc,
-                        ws.moe_tok_idx.as_i32_ptr(), ws.moe_route_scratch.as_i32_ptr(),
-                        w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(),
-                        s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
-                        w_down.as_u8_ptr(), s_down.as_u8_ptr(),
-                        ws.moe_prefill_inter_fp4.as_mut_u8_ptr(), ws.moe_prefill_inter_sc.as_mut_u8_ptr(),
-                        ws.moe_prefill_act_fp4.as_mut_u8_ptr() as *mut i32,
-                        ws.moe_ed_all.as_mut_ptr(),
-                        ti, num_experts as i32, top_k as i32,
-                    );
-                    launch_moe_gather_reduce_bf16(
-                        ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
-                        ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
-                        s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
-                        ti, h as i32, top_k as i32,
-                    );
+                if use_direct {
+                    let rc = unsafe {
+                        launch_moe_route_build_with_w(
+                            ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                            (t * top_k) as i32, top_k as i32, num_experts as i32,
+                            ws.moe_route_scratch.as_mut_i32_ptr(), ws.moe_tok_idx.as_mut_i32_ptr(),
+                            ws.moe_inv_row.as_mut_f32_ptr(),
+                        )
+                    };
+                    if rc != 0 {
+                        bail!("launch_moe_route_build_with_w failed: {}", rc);
+                    }
+                    unsafe {
+                        launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4, pre_sc, ti, h as i32);
+                        launch_qwen4_moe_prefill_nvf4_direct(
+                            pre_fp4, pre_sc,
+                            ws.moe_tok_idx.as_i32_ptr(), ws.moe_inv_row.as_f32_ptr(), ws.moe_route_scratch.as_i32_ptr(),
+                            w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(),
+                            s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
+                            w_down.as_u8_ptr(), s_down.as_u8_ptr(), s2_down.as_f32_ptr(),
+                            ws.moe_prefill_inter_fp4.as_mut_u8_ptr(), ws.moe_prefill_inter_sc.as_mut_u8_ptr(),
+                            ws.moe_prefill_act_fp4.as_mut_u8_ptr() as *mut i32,
+                            ws.block_out.as_mut_ptr(),
+                            ti, num_experts as i32, top_k as i32,
+                        );
+                    }
+                } else {
+                    let rc = unsafe {
+                        launch_moe_route_build(
+                            ws.topk_idx.as_i32_ptr(), (t * top_k) as i32, top_k as i32, num_experts as i32,
+                            ws.moe_route_scratch.as_mut_i32_ptr(), ws.moe_tok_idx.as_mut_i32_ptr(), ws.moe_inv_row.as_mut_i32_ptr(),
+                        )
+                    };
+                    if rc != 0 {
+                        bail!("launch_moe_route_build failed: {}", rc);
+                    }
+                    unsafe {
+                        launch_quantize_bf16_to_nvfp4_linear(ws.block_in.as_ptr(), pre_fp4, pre_sc, ti, h as i32);
+                        launch_qwen4_moe_prefill_nvf4(
+                            pre_fp4, pre_sc,
+                            ws.moe_tok_idx.as_i32_ptr(), ws.moe_route_scratch.as_i32_ptr(),
+                            w_gate_up.as_u8_ptr(), s_gate_up.as_u8_ptr(),
+                            s2_gate.as_f32_ptr(), s2_up.as_f32_ptr(),
+                            w_down.as_u8_ptr(), s_down.as_u8_ptr(),
+                            ws.moe_prefill_inter_fp4.as_mut_u8_ptr(), ws.moe_prefill_inter_sc.as_mut_u8_ptr(),
+                            ws.moe_prefill_act_fp4.as_mut_u8_ptr() as *mut i32,
+                            ws.moe_ed_all.as_mut_ptr(),
+                            ti, num_experts as i32, top_k as i32,
+                        );
+                        launch_moe_gather_reduce_bf16(
+                            ws.moe_ed_all.as_ptr(), ws.moe_inv_row.as_i32_ptr(),
+                            ws.topk_idx.as_i32_ptr(), ws.topk_w.as_f32_ptr(),
+                            s2_down.as_f32_ptr(), ws.block_out.as_mut_ptr(),
+                            ti, h as i32, top_k as i32,
+                        );
+                    }
                 }
                 return Ok(());
             }
@@ -4343,11 +4419,14 @@ impl Qwen4Model {
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
         static USE_BATCH_VERIFY_GRAPH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let use_graph = !self.uses_ssd_experts() && *USE_BATCH_VERIFY_GRAPH.get_or_init(|| {
-            std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
-        });
+        let use_graph = !self.uses_ssd_experts()
+            && caches.iter().all(|c| c.rope_delta == 0)
+            && *USE_BATCH_VERIFY_GRAPH.get_or_init(|| {
+                std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
+            });
 
-        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 8 };
+        let is_canonical = slot_indices.iter().enumerate().all(|(i, &s)| s == i);
+        let capture_min = if is_canonical && (b == 8 || b == 4 || b == 2) { 2 } else { 20 };
         if is_varlen {
             let cap_blk = 8usize.min(64 / b).max(max_blk);
             let pos_bytes = unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, b * 4) };
@@ -4706,7 +4785,8 @@ impl Qwen4Model {
         let use_graph = *USE_BATCH_ROLLBACK_GRAPH.get_or_init(|| {
             std::env::var("TORTOISE_BATCH_VERIFY_GRAPH").as_deref() != Ok("0")
         });
-        let capture_min = if b == 8 || b == 4 || b == 2 { 2 } else { 8 };
+        let is_canonical = slot_indices.iter().enumerate().all(|(i, &s)| s == i);
+        let capture_min = if is_canonical && (b == 8 || b == 4 || b == 2) { 2 } else { 20 };
 
         if is_varlen {
             let cap_blk = 8usize.min(64 / b).max(max_blk);
@@ -4882,7 +4962,7 @@ impl Qwen4Model {
         let tok_bytes = unsafe { std::slice::from_raw_parts(draft_block.as_ptr() as *const u8, k_blk * 4) };
         ws.token_ids.copy_from_host_async(tok_bytes)?;
 
-        let allow_graph = std::env::var_os("TORTOISE_NO_VERIFY_GRAPH").is_none();
+        let allow_graph = std::env::var_os("TORTOISE_NO_VERIFY_GRAPH").is_none() && cache.rope_delta == 0;
         if let Some(slot_idx) = graph_slot.filter(|&s| allow_graph && !self.uses_ssd_experts() && s < ws.verify_graphs.len() && k_blk <= MAX_VERIFY_K) {
             let pos_i32 = start_pos as i32;
             ws.d_pos.copy_from_host_async(&pos_i32.to_le_bytes())?;
@@ -5273,7 +5353,7 @@ impl Qwen4Model {
         static USE_STOCH_GRAPH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var("TORTOISE_STOCH_VERIFY_GRAPH").as_deref() != Ok("0")
         });
-        let use_graph = *USE_STOCH_GRAPH && !self.uses_ssd_experts();
+        let use_graph = *USE_STOCH_GRAPH && !self.uses_ssd_experts() && cache.rope_delta == 0;
         let mut graph_ran = false;
         let stoch_key = k_blk * 2 + (record_taps as usize);
         if use_graph {
@@ -5682,7 +5762,7 @@ impl Qwen4Model {
         ws.batch_ptrs_dev.copy_from_host_async(ptr_bytes)?;
 
         // 3. Persistent CUDA Graph per batch size B (bypassed in SSD-tiered MoE mode since host-driven cache misses cannot be captured)
-        if self.uses_ssd_experts() {
+        if self.uses_ssd_experts() || caches.iter().any(|c| c.rope_delta != 0) {
             self.execute_batch_decode_ops(ws, b)?;
         } else {
             if ws.batch_decode_graphs[b].is_none() {

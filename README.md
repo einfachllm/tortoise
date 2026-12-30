@@ -29,12 +29,12 @@
 
 ## News
 
+- **`v0.1.41`** — Faster `Qwen4-35B-A3B` cold prefill (**+14%** to `8,372 tok/s` @ 16K) and multi-agent serving (`253.3` C4 · `332.2` peak C8 tok/s, staggered C4 `21.0 s` with `0.61 s` max gap) via native Blackwell FP8 E4M3 Tensor-Core QSA attention, single-wave register-state GDN recurrence, persistent work-stealing NVFP4 MoE (100% atomic-free deterministic decode), and 4-tokens/CTA L2-chunked Hyper-Connections.
 - **`v0.1.40`** — Faster `Qwen4-35B-A3B` decode (**+10%–57%** to `158.3` code · `103.8` prose · `277.9` JSON tok/s), multi-agent (**+14%–26%** to `185.4` C2 · `236.0` C4 · `339.3` C8 tok/s, staggered C4 `21.2 s`), and quality (`11/12` RigMark via lossless FP8 PLE default) with Tensor-Core NVFP4 Hyper-Connections, batched QSA sparse attention, Dual NVFP4/MXFP8 DFlash2, and CUDA-graphed verify rollback/ingest.
 - **`v0.1.39`** — Added native `Qwen4-35B-A3B` Vision (`image_url` + 3D M-RoPE), boosted `Qwen4-35B-A3B` `dual` prefill **+21%–25%** (`7,390 tok/s` cold), decode **+6%–12%** (`144.1` code · `93.7` prose · `225.2` JSON tok/s), and multi-agent **+14%–23%** (`220.7` C4 · `288.3` C8 tok/s, **73.0** SMB); faster `NemoChonk-Nano-95B` (`86.0` SMB, `12/12` Quality, `22.9 s` staggered C4, `262.3` C8 tok/s) with optional DFlash2, expert pruning, and sparse-W1 flags.
 - **`v0.1.38`** — Faster `NemoChonk-Nano-95B` prefill (**+25%–34%** to `6,424` @ 8K / `6,392` @ 32K / `4,937 tok/s` @ 262K) and decode (**+3.6%**, `92.6` code · `102.4` prose · `135.3` JSON tok/s) with Pixtral vision restored; faster `Qwen4-35B-A3B` prefill (persistent `kind::mxf4nvf4` grouped MoE, `0.9262` NLL) and GPU-graphed exact-target stochastic verify.
 - **`v0.1.37`** — Fixed concurrent `NemoChonk-Nano-95B` decode when a batch mixes CPU suffix drafts with an early-stopped MTP draft.
 - **`v0.1.36`** — Faster `NemoChonk-Nano-95B`: confidence-gated MTP depth and a context rare-token draft shortlist lift same-prompt structured/JSON decode **+27%** (`135.4 tok/s`), code **+7%**, and prose **+6%**, with 8K prefill **+2.7%** to `5,433 tok/s` (lossless `0.9974` NLL, `24/24` needles).
-- **`v0.1.35`** — Faster `Qwen4-35B-A3B` decode (**+3%–7%** to `132.4` code · `86.0` prose · `209.0` JSON tok/s) and multi-agent (**+9%–16%** to `147.7` C2 · `179.4` C4 · `252.2` C8 tok/s) via zero-logits `Q2Bf16` target & shared DFlash2 draft LM-heads, mixed Suffix/DFlash2 batching, and Dual HC / NVFP4 fixes (lossless `0.9297` NLL, `15/15` gates).
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
@@ -46,8 +46,8 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | :--- | :--- | :--- | :--- | :--- |
 | **Start time** | **~10–15 s** | **~67–78 s** | **~87 s** | **~24–31 s** |
 | **Decode (`B=1`)** | **158.3** code · **103.8** prose · **277.9** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **94.3** code · **84.5–102.4** prose · **133.9–135.3** JSON tok/s | **98.5** code · **24.4** prose · **181.1** JSON tok/s |
-| **Multi-agent** | **236.0** C4 · **339.3** C8 tok/s *(staggered C4 `21.2 s`)* | **109.1** C4 · **143.2** C8 tok/s | **188.2** C4 · **262.3** C8 tok/s *(staggered C4 `22.9 s`, 10 slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
-| **Prefill (cold)** | **7,390+ tok/s** *(65K; **7,386** @ 32K; **6,890** @ 262K; 0.02 s replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **6,353–6,424 tok/s** *(8K; **6,338** @ 32K; **4,900** @ 262K; 0.002 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
+| **Multi-agent** | **253.3** C4 · **316.5–332.2** C8 tok/s *(staggered C4 `21.0 s`)* | **109.1** C4 · **143.2** C8 tok/s | **188.2** C4 · **262.3** C8 tok/s *(staggered C4 `22.9 s`, 10 slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
+| **Prefill (cold)** | **8,372 tok/s** *(16K; 0.02 s replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **6,353–6,424 tok/s** *(8K; **6,338** @ 32K; **4,900** @ 262K; 0.002 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
 | **Context / Slots** | **270K** *(up to 1M w/ `--kv-dtype q4`)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~48 GiB** *(FP8 PLE + Vision; ~39 GiB w/ `--ple-dtype nf4`)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~71 GiB** base *(~109 GiB w/ 4×1M + 6×256K + Pixtral)* | **~37 GiB** base *(~53 GiB w/ 8×131K)* |
 | **Quality** | `11/12` RigMark · `0.928` NLL · `24/24` Needles · Vision | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **84.6** SMB (#4 TP=1, P5) · `12/12` RigMark · `1.0027` NLL · `24/24` Needles · Vision | `10/12` RigMark · `18/18` Needles *(16K–64K)* |

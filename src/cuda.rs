@@ -625,6 +625,11 @@ extern "C" {
         topk_idx: *const i32, n_entries: i32, top_k: i32, num_experts: i32,
         scratch: *mut i32, tok_idx: *mut i32, inv_row: *mut i32,
     ) -> i32;
+    pub fn launch_moe_route_build_with_w(
+        topk_idx: *const i32, topk_w: *const f32,
+        n_entries: i32, top_k: i32, num_experts: i32,
+        scratch: *mut i32, tok_idx: *mut i32, sorted_w: *mut f32,
+    ) -> i32;
     pub fn launch_moe_gather_nvfp4_swizzle_batched(
         src_fp4: *const u8, src_scale: *const u8, tok_indices: *const i32,
         expert_meta: *const i32, dst_fp4_all: *mut u8, dst_scale_swz_all: *mut u8,
@@ -665,6 +670,16 @@ extern "C" {
         w_down_all: *const u8, s_down_all: *const u8,
         inter_fp4: *mut u8, inter_sc: *mut u8,
         tile_scratch: *mut i32, moe_ed_all: *mut c_void,
+        t: i32, e: i32, top_k: i32,
+    );
+    pub fn launch_qwen4_moe_prefill_nvf4_direct(
+        x_fp4: *const u8, x_sc: *const u8,
+        sorted_tok: *const i32, sorted_w: *const f32, route_scratch: *const i32,
+        w_gu_all: *const u8, s_gu_all: *const u8,
+        s2_gate: *const f32, s2_up: *const f32,
+        w_down_all: *const u8, s_down_all: *const u8, s2_down: *const f32,
+        inter_fp4: *mut u8, inter_sc: *mut u8,
+        tile_scratch: *mut i32, block_out: *mut c_void,
         t: i32, e: i32, top_k: i32,
     );
     pub fn launch_rmsnorm_gated_sigmoid_to_nvfp4_swizzled(
@@ -728,6 +743,25 @@ extern "C" {
     pub fn launch_hc_mix_up_streams_tc_fp8(
         mid_fp8: *const u8, mid_scale: *const f32,
         mu_fp8: *const u8, mu_scale: *const f32,
+        hyper_norm: *const c_void, block_in: *mut c_void, t: i32, h: i32, k_mid: i32,
+    );
+    pub fn launch_hc_inject_group_rmsnorm_1pw_to_nvfp4_swz_h2048(
+        hyper: *mut c_void, block_out: *const c_void, inj_pre: *const c_void, norm_w: *const c_void,
+        inj_w: *const c_void, inj_out: *mut c_void, out_bf16: *mut c_void,
+        dst_fp4: *mut u8, dst_scale_swz: *mut u8, t: i32, eps: f32,
+    );
+    pub fn launch_group_rmsnorm_1pw_to_nvfp4_swz_h2048(
+        hyper: *const c_void, norm_w: *const c_void,
+        inj_w: *const c_void, inj_out: *mut c_void, out_bf16: *mut c_void,
+        dst_fp4: *mut u8, dst_scale_swz: *mut u8, t: i32, eps: f32,
+    );
+    pub fn launch_scale_rows_hc_silu_to_nvfp4_linear_k256(
+        src: *const c_void, col_scale: *const f32,
+        dst_fp4: *mut u8, dst_scale_lin: *mut u8, t: i32, inv_hc: f32,
+    );
+    pub fn launch_hc_mix_up_streams_tc_nvfp4(
+        mid_fp4: *const u8, mid_sc: *const u8,
+        mu_fp4: *const u8, mu_sc: *const u8, mu_row_sc: *const f32,
         hyper_norm: *const c_void, block_in: *mut c_void, t: i32, h: i32, k_mid: i32,
     );
     pub fn launch_moe_nvfp4_grouped_small_t_mma(
