@@ -534,11 +534,20 @@ pub fn spawn_scheduler(
         None
     };
     let is_flash_next = model.config().num_experts >= 512;
-    let short_slot_ctx = 32768usize.min(max_context);
-    let full_slots = if is_flash_next && !crate::arch::qwen4::kv_q4_enabled() && max_context > short_slot_ctx && max_slots > 4 {
-        4
+    let (full_slots, short_slot_ctx) = if is_flash_next
+        && !crate::arch::qwen4::kv_q4_enabled()
+        && max_context > 32768
+        && max_slots > 4
+    {
+        (4, 32768usize.min(max_context))
+    } else if !is_flash_next
+        && !crate::arch::qwen4::kv_q4_enabled()
+        && max_context > 270_336
+        && max_slots > 2
+    {
+        (2, 270_336usize.min(max_context))
     } else {
-        max_slots
+        (max_slots, max_context)
     };
     let mut slots = Vec::with_capacity(max_slots);
     for slot_i in 0..max_slots {
@@ -1088,12 +1097,18 @@ pub fn spawn_scheduler(
                         let r = if p.has_vision {
                             let img_offset = p.job.delta_tokens[..off]
                                 .iter()
-                                .filter(|&&t| t == crate::tokenizer::IMAGE_PAD_ID)
+                                .filter(|&&t| t == crate::tokenizer::IMAGE_PAD_ID || t == crate::tokenizer::VIDEO_PAD_ID)
                                 .count();
                             let positions: Vec<i32> = p.job.delta_tokens[off..end]
                                 .iter()
                                 .enumerate()
-                                .filter_map(|(idx, &t)| if t == crate::tokenizer::IMAGE_PAD_ID { Some(idx as i32) } else { None })
+                                .filter_map(|(idx, &t)| {
+                                    if t == crate::tokenizer::IMAGE_PAD_ID || t == crate::tokenizer::VIDEO_PAD_ID {
+                                        Some(idx as i32)
+                                    } else {
+                                        None
+                                    }
+                                })
                                 .collect();
                             let vis_arg = p.vision_emb.as_ref().map(|buf| (buf, positions.as_slice(), img_offset));
                             let mrope_slice = p.job.mrope_pos.as_ref().map(|mp| &mp[off..end]);

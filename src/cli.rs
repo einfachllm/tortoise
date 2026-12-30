@@ -694,7 +694,7 @@ pub fn builtin_profile(model_id: &str) -> ModelProfile {
         // Nemotron Decision is a classifier: no chat generation settings.
         "decision" => ModelProfile::default(),
         _ => ModelProfile {
-            max_context: Some(270_336),
+            max_context: Some(1_048_576),
             max_slots: Some(8),
             prefix_cache: Some(true),
             mtp_depth: Some(1),
@@ -3344,7 +3344,7 @@ mod tests {
         assert!(s_def.draft_dir.is_some());
         assert_eq!(s_def.mtp, Some(0));
         assert!(s_def.suffix);
-        assert_eq!(s_def.max_context, 270_336);
+        assert_eq!(s_def.max_context, 1_048_576);
         assert_eq!(s_def.max_slots, 8);
         assert_eq!(s_def.prefix_cache, Some(true));
         assert_eq!(s_def.top_k, None);

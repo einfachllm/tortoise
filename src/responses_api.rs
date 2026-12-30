@@ -617,6 +617,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/telemetry", get(get_telemetry))
         .route("/telemetry", get(get_telemetry))
         .route("/health", get(health))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 

@@ -673,8 +673,8 @@ pub(crate) fn pick_best_free_slot(
     prompt_len: usize,
     max_new: usize,
 ) -> Option<usize> {
-    let min_need = prompt_len.saturating_add(2);
-    let ideal_need = prompt_len.saturating_add(max_new.min(4096)).saturating_add(2);
+    let min_need = prompt_len.saturating_add(1);
+    let ideal_need = prompt_len.saturating_add(max_new.min(4096)).saturating_add(1);
     // 1. Smallest free slot fitting prompt + ideal output reserve
     if let Some((idx, _)) = slot_capacities
         .iter()
@@ -987,7 +987,7 @@ fn run_scheduler_loop(
                 }
                 continue;
             }
-            if total + 2 >= global_max_ctx {
+            if total >= global_max_ctx {
                 if let Some(job) = queue.remove(q_idx) {
                     let _ = job.tx.send(NemoEvent::Error(format!(
                         "Prompt length {} exceeds max_ctx {}",
@@ -3639,6 +3639,7 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
         .route("/v1/chat/completions", post(handle_chat))
         .route("/v1/completions", post(handle_completions))
         .route("/tokenize", post(handle_tokenize))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 

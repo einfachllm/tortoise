@@ -48,6 +48,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
+    pub preserve_thinking: Option<bool>,
+    #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
     #[serde(default)]
     pub ignore_eos: Option<bool>,
@@ -66,8 +68,22 @@ fn resolve_effort(req: &ChatCompletionRequest) -> &'static str {
         if kwargs.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
             return "off";
         }
+        if req.reasoning_effort.is_none() {
+            if let Some(kw_eff) = kwargs.get("reasoning_effort").and_then(|v| v.as_str()) {
+                return map_effort(Some(kw_eff));
+            }
+        }
     }
     map_effort(req.reasoning_effort.as_deref())
+}
+
+fn resolve_preserve_thinking(req: &ChatCompletionRequest) -> bool {
+    if let Some(ref kwargs) = req.chat_template_kwargs {
+        if let Some(p) = kwargs.get("preserve_thinking").and_then(|v| v.as_bool()) {
+            return p;
+        }
+    }
+    req.preserve_thinking.unwrap_or(true)
 }
 
 fn resolve_cache_prompt(req: &ChatCompletionRequest, headers: &HeaderMap) -> bool {
@@ -91,7 +107,9 @@ fn build_mrope_positions(
     let mut img_idx: usize = 0;
     let mut i = 0usize;
     while i < ids.len() {
-        if ids[i] == crate::tokenizer::IMAGE_PAD_ID && img_idx < images.len() {
+        if (ids[i] == crate::tokenizer::IMAGE_PAD_ID || ids[i] == crate::tokenizer::VIDEO_PAD_ID)
+            && img_idx < images.len()
+        {
             let img = &images[img_idx];
             let mh = img.merged_h() as i32;
             let mw = img.merged_w() as i32;
@@ -153,6 +171,48 @@ fn encode_multimodal_user_content(
                     ids.resize(ids.len() + n_toks, crate::tokenizer::IMAGE_PAD_ID);
                     ids.push(crate::tokenizer::VISION_END_ID);
                     images.push(img);
+                } else if ptype == "video_url" || ptype == "video" || part.get("video_url").is_some() {
+                    let Some(ref vcfg) = state.vision_config else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": {"message": "This model does not have a vision encoder loaded", "type": "invalid_request_error"}}),
+                        ));
+                    };
+                    let frames = if let Some(arr) = part.get("video").and_then(|v| v.as_array()) {
+                        let urls: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("url").and_then(|u| u.as_str()))
+                                    .map(|s| s.to_string())
+                            })
+                            .collect();
+                        crate::arch::qwen4_vision::preprocess_qwen4_video_frames(&urls, vcfg)
+                    } else {
+                        let url = part
+                            .get("video_url")
+                            .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(|u| u.as_str())))
+                            .or_else(|| part.get("video").and_then(|v| v.as_str()))
+                            .or_else(|| part.get("url").and_then(|u| u.as_str()))
+                            .ok_or_else(|| (
+                                StatusCode::BAD_REQUEST,
+                                json!({"error": {"message": "Missing video_url.url in multimodal message", "type": "invalid_request_error"}}),
+                            ))?;
+                        crate::arch::qwen4_vision::preprocess_qwen4_video_url(url, vcfg)
+                    }
+                    .map_err(|e| (
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": {"message": format!("Failed to process video: {}", e), "type": "invalid_request_error"}}),
+                    ))?;
+                    for (ts_sec, frame_img) in frames {
+                        let ts_tag = format!("<{:.1} seconds>", ts_sec);
+                        ids.extend(tok.encode_segment(&ts_tag, false));
+                        let n_toks = frame_img.num_merged_tokens();
+                        ids.push(crate::tokenizer::VISION_START_ID);
+                        ids.resize(ids.len() + n_toks, crate::tokenizer::VIDEO_PAD_ID);
+                        ids.push(crate::tokenizer::VISION_END_ID);
+                        images.push(frame_img);
+                    }
                 } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                     ids.extend(tok.encode_segment(t, false));
                 }
@@ -190,8 +250,13 @@ fn prepare_chat_tokens(
 
     let mut system_prefix_len = ids.len();
     let mut seen_non_system = false;
+    let preserve_thinking = resolve_preserve_thinking(req);
+    let last_user_idx = req
+        .messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"));
 
-    for msg in &req.messages {
+    for (msg_idx, msg) in req.messages.iter().enumerate() {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         let text = msg.get("content").map(extract_text_content).unwrap_or_default();
         match role {
@@ -205,12 +270,17 @@ fn prepare_chat_tokens(
             }
             "assistant" => {
                 seen_non_system = true;
-                let reasoning = msg
-                    .get("reasoning_content")
-                    .or_else(|| msg.get("reasoning"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
+                let keep_reasoning = preserve_thinking
+                    || last_user_idx.map(|u| msg_idx > u).unwrap_or(false);
+                let reasoning = if keep_reasoning {
+                    msg.get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                } else {
+                    ""
+                };
                 ids.extend(tok.encode_segment("<|im_start|>assistant\n<think>", true));
                 if !reasoning.is_empty() {
                     ids.extend(tok.encode_segment(reasoning, false));

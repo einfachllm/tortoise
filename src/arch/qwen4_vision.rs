@@ -35,51 +35,55 @@ impl Qwen4ImageInput {
     }
 }
 
-/// Decode and preprocess an OpenAI `image_url` (`data:image/...;base64,...` or `file://...`)
-/// matching Hugging Face `Qwen4` / `Qwen3-VL` `preprocessor_config.json`:
-/// - pixel area clamped to `[65_536, max_pixels]`, dimensions aligned to `patch_size * merge_size = 32`
-/// - mean = `[0.5, 0.5, 0.5]`, std = `[0.5, 0.5, 0.5]`
-/// - temporal duplication (`temporal_patch_size = 2`)
-/// - 2x2-block patch ordering `[merged_h, merged_w, 2, 2]`
-pub fn preprocess_qwen4_image_url(url: &str, vcfg: &VisionConfig) -> Result<Qwen4ImageInput> {
+fn decode_media_url(url: &str) -> Result<(String, Vec<u8>)> {
     use base64::Engine as _;
-    let raw_bytes = if let Some(rest) = url.strip_prefix("data:") {
+    if let Some(rest) = url.strip_prefix("data:") {
         let comma = rest
             .find(',')
-            .ok_or_else(|| anyhow::anyhow!("Invalid data: image URL (missing comma)"))?;
+            .ok_or_else(|| anyhow::anyhow!("Invalid data: URL (missing comma)"))?;
         let meta = &rest[..comma];
         let payload = &rest[comma + 1..];
         if !meta.contains(";base64") {
-            bail!("Only base64-encoded data: image URLs are supported");
+            bail!("Only base64-encoded data: URLs are supported");
         }
+        let mime = meta.split(';').next().unwrap_or("").to_ascii_lowercase();
         let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-        base64::engine::general_purpose::STANDARD
+        let bytes = base64::engine::general_purpose::STANDARD
             .decode(&cleaned)
-            .map_err(|e| anyhow::anyhow!("Invalid base64 image data: {}", e))?
+            .map_err(|e| anyhow::anyhow!("Invalid base64 media data: {}", e))?;
+        Ok((mime, bytes))
     } else if let Some(path) = url.strip_prefix("file://") {
-        std::fs::read(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path, e))?
+        let bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("Failed to read {}: {}", path, e))?;
+        let mime = if path.to_ascii_lowercase().ends_with(".gif") {
+            "image/gif".to_string()
+        } else if path.to_ascii_lowercase().ends_with(".mp4") {
+            "video/mp4".to_string()
+        } else if path.to_ascii_lowercase().ends_with(".webm") {
+            "video/webm".to_string()
+        } else {
+            String::new()
+        };
+        Ok((mime, bytes))
     } else {
-        bail!("Unsupported image_url scheme (expected data:image/...;base64,... or file://...)");
-    };
+        bail!("Unsupported media URL scheme (expected data:...;base64,... or file://...)");
+    }
+}
 
-    let img = image::load_from_memory(&raw_bytes)
-        .map_err(|e| anyhow::anyhow!("Failed to decode image: {}", e))?
-        .to_rgb8();
+fn pack_rgb_frame(
+    img: &image::RgbImage,
+    vcfg: &VisionConfig,
+    min_pixels: usize,
+    max_pixels: usize,
+) -> Result<Qwen4ImageInput> {
     let orig_w = img.width() as usize;
     let orig_h = img.height() as usize;
     if orig_w == 0 || orig_h == 0 {
-        bail!("Image has zero dimensions");
+        bail!("Image/frame has zero dimensions");
     }
 
     let ps = vcfg.patch_size;
     let ms = vcfg.spatial_merge_size;
     let factor = ps * ms; // 32
-    let min_pixels: usize = 65_536;
-    let max_pixels: usize = std::env::var("TORTOISE_VISION_MAX_PIXELS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1_003_520)
-        .clamp(min_pixels, 16_777_216);
 
     let mut h_bar = ((orig_h as f64 / factor as f64).round() as usize).max(1) * factor;
     let mut w_bar = ((orig_w as f64 / factor as f64).round() as usize).max(1) * factor;
@@ -93,10 +97,12 @@ pub fn preprocess_qwen4_image_url(url: &str, vcfg: &VisionConfig) -> Result<Qwen
         w_bar = (((orig_w as f64 * beta / factor as f64).ceil() as usize).max(1)) * factor;
     }
 
-    let resized = if w_bar != orig_w || h_bar != orig_h {
-        image::imageops::resize(&img, w_bar as u32, h_bar as u32, image::imageops::FilterType::CatmullRom)
+    let resized_owned;
+    let raw = if w_bar != orig_w || h_bar != orig_h {
+        resized_owned = image::imageops::resize(img, w_bar as u32, h_bar as u32, image::imageops::FilterType::CatmullRom);
+        resized_owned.as_raw()
     } else {
-        img
+        img.as_raw()
     };
 
     let h_p = h_bar / ps;
@@ -107,7 +113,6 @@ pub fn preprocess_qwen4_image_url(url: &str, vcfg: &VisionConfig) -> Result<Qwen
     let t_ps = vcfg.temporal_patch_size;
     let patch_dim = vcfg.in_channels * t_ps * ps * ps;
 
-    let raw = resized.as_raw();
     let mut patches_bf16 = Vec::with_capacity(n_patches * patch_dim);
     let mut coords_hw = Vec::with_capacity(n_patches * 2);
 
@@ -144,6 +149,159 @@ pub fn preprocess_qwen4_image_url(url: &str, vcfg: &VisionConfig) -> Result<Qwen
         h_p,
         w_p,
     })
+}
+
+/// Decode and preprocess an OpenAI `image_url` (`data:image/...;base64,...` or `file://...`)
+/// matching Hugging Face `Qwen4` / `Qwen3-VL` `preprocessor_config.json`:
+/// - pixel area clamped to `[65_536, max_pixels]`, dimensions aligned to `patch_size * merge_size = 32`
+/// - mean = `[0.5, 0.5, 0.5]`, std = `[0.5, 0.5, 0.5]`
+/// - temporal duplication (`temporal_patch_size = 2`)
+/// - 2x2-block patch ordering `[merged_h, merged_w, 2, 2]`
+pub fn preprocess_qwen4_image_url(url: &str, vcfg: &VisionConfig) -> Result<Qwen4ImageInput> {
+    let (_mime, raw_bytes) = decode_media_url(url)?;
+    let img = image::load_from_memory(&raw_bytes)
+        .map_err(|e| anyhow::anyhow!("Failed to decode image: {}", e))?
+        .to_rgb8();
+    let min_pixels: usize = 65_536;
+    let max_pixels: usize = std::env::var("TORTOISE_VISION_MAX_PIXELS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1_003_520)
+        .clamp(min_pixels, 16_777_216);
+    pack_rgb_frame(&img, vcfg, min_pixels, max_pixels)
+}
+
+/// Decode and preprocess an OpenAI `video_url` (`data:image/gif;base64,...`, `data:video/mp4;base64,...`,
+/// or `file://...`) into timestamped Qwen4 vision frames `(timestamp_seconds, Qwen4ImageInput)`.
+/// Animated GIFs are decoded natively in pure Rust; MP4/WebM/MOV/AVI fall back to `ffmpeg` if installed.
+pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<(f64, Qwen4ImageInput)>> {
+    use image::AnimationDecoder as _;
+    let (mime, raw_bytes) = decode_media_url(url)?;
+    let max_frames: usize = std::env::var("TORTOISE_VIDEO_MAX_FRAMES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(32)
+        .clamp(1, 128);
+    let min_pixels: usize = 16_384;
+    let max_pixels: usize = std::env::var("TORTOISE_VIDEO_MAX_PIXELS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(262_144)
+        .clamp(min_pixels, 1_003_520);
+
+    let is_gif = mime == "image/gif" || raw_bytes.starts_with(b"GIF87a") || raw_bytes.starts_with(b"GIF89a");
+    let mut raw_frames: Vec<(f64, image::RgbImage)> = Vec::new();
+
+    if is_gif {
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&raw_bytes))
+            .map_err(|e| anyhow::anyhow!("Failed to decode GIF video: {}", e))?;
+        let frames = decoder
+            .into_frames()
+            .collect_frames()
+            .map_err(|e| anyhow::anyhow!("Failed to collect GIF frames: {}", e))?;
+        let mut t_sec = 0.0f64;
+        for frame in frames {
+            let (num, den) = frame.delay().numer_denom_ms();
+            let dt = if den > 0 { (num as f64) / (den as f64) / 1000.0 } else { 0.1 };
+            let rgba = frame.into_buffer();
+            let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+            raw_frames.push((t_sec, rgb));
+            t_sec += if dt > 0.0 { dt } else { 0.1 };
+        }
+    } else if mime.starts_with("video/") || raw_bytes.len() > 12 && (&raw_bytes[4..8] == b"ftyp" || raw_bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])) {
+        let tmp_dir = std::env::temp_dir().join(format!("tortoise-vid-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir)?;
+        let in_path = tmp_dir.join("input.bin");
+        std::fs::write(&in_path, &raw_bytes)?;
+        let out_pattern = tmp_dir.join("frame_%04d.png");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                in_path.to_str().unwrap_or(""),
+                "-vf",
+                "fps=1",
+                "-frames:v",
+                &max_frames.to_string(),
+                out_pattern.to_str().unwrap_or(""),
+            ])
+            .status();
+        let mut frame_paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(st) = status {
+            if st.success() {
+                if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.extension().and_then(|s| s.to_str()) == Some("png") {
+                            frame_paths.push(p);
+                        }
+                    }
+                }
+                frame_paths.sort();
+            }
+        }
+        for (idx, p) in frame_paths.iter().enumerate() {
+            if let Ok(img) = image::open(p) {
+                raw_frames.push((idx as f64, img.to_rgb8()));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if raw_frames.is_empty() {
+            bail!("Failed to decode video container (install ffmpeg for MP4/WebM or pass animated GIF / frame array)");
+        }
+    } else {
+        let img = image::load_from_memory(&raw_bytes)
+            .map_err(|e| anyhow::anyhow!("Failed to decode video/image bytes: {}", e))?
+            .to_rgb8();
+        raw_frames.push((0.0, img));
+    }
+
+    if raw_frames.is_empty() {
+        bail!("Video contains zero frames");
+    }
+
+    // Evenly subsample if more than max_frames
+    let selected: Vec<(f64, &image::RgbImage)> = if raw_frames.len() <= max_frames {
+        raw_frames.iter().map(|(t, img)| (*t, img)).collect()
+    } else {
+        let n = raw_frames.len();
+        (0..max_frames)
+            .map(|i| {
+                let idx = (i * (n - 1)) / (max_frames - 1).max(1);
+                (raw_frames[idx].0, &raw_frames[idx].1)
+            })
+            .collect()
+    };
+
+    let mut out = Vec::with_capacity(selected.len());
+    for (ts, img) in selected {
+        out.push((ts, pack_rgb_frame(img, vcfg, min_pixels, max_pixels)?));
+    }
+    Ok(out)
+}
+
+/// Preprocess an explicit array of frame image URLs (`{"type": "video", "video": [...]}`).
+pub fn preprocess_qwen4_video_frames(urls: &[String], vcfg: &VisionConfig) -> Result<Vec<(f64, Qwen4ImageInput)>> {
+    if urls.is_empty() {
+        bail!("Video frame list is empty");
+    }
+    let min_pixels: usize = 16_384;
+    let max_pixels: usize = std::env::var("TORTOISE_VIDEO_MAX_PIXELS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(262_144)
+        .clamp(min_pixels, 1_003_520);
+    let mut out = Vec::with_capacity(urls.len());
+    for (idx, url) in urls.iter().enumerate() {
+        let (_mime, raw_bytes) = decode_media_url(url)?;
+        let img = image::load_from_memory(&raw_bytes)
+            .map_err(|e| anyhow::anyhow!("Failed to decode video frame {}: {}", idx, e))?
+            .to_rgb8();
+        out.push((idx as f64, pack_rgb_frame(&img, vcfg, min_pixels, max_pixels)?));
+    }
+    Ok(out)
 }
 
 pub struct Qwen4VisionBlock {

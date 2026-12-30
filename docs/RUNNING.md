@@ -59,7 +59,7 @@ NemoChonk saves the whole conversation after each turn, so the next turn only re
 
 | Model | Default `MAX_CONTEXT` | Model native max | Notes |
 | :--- | ---: | ---: | :--- |
-| `Qwen4-35B-A3B-NVFP4` | **270,336** (~264K) | 1,048,576 (1M) | Default caps at ~264K; pass `--kv-dtype q4` for `~5.5 GiB`/slot at 1M context |
+| `Qwen4-35B-A3B-NVFP4` | **1,048,576** (1M) | 1,048,576 (1M) | Tiered `2×1M + 6×270K` FP8 KV by default (`--kv-dtype fp8`); pass `--kv-dtype q4` for uniform `8×1M` (~5.5 GiB/slot) |
 | `Qwen3.8-Flash-Next-NVFP4` | **270,336** (264K) | 262,144 (256K) | Tiered `4×270K + 4×32K` by default (`--kv-dtype fp8`), or full `8×270K` with `--kv-dtype q4` |
 | `NemoChonk-Nano-95B-A7B-Preview` | **1,048,576** (1M) | 1,048,576 (1M) | 10 tiered slots by default (`4×1M + 6×256K`, up to 12 via `--max-slots 12`); FP8 DSA KV (`--kv-dtype fp8` default, `bf16` opt-in) |
 
@@ -76,7 +76,7 @@ Larger context = larger KV cache = more memory. On Flash-Next, raising context m
 
 | Model | Disk | GPU/unified RAM at load | Headroom on 128 GB Spark |
 | :--- | ---: | ---: | ---: |
-| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~48 GiB** *(default lossless FP8 PLE + FP8 KV; ~39 GiB w/ `--ple-dtype nf4`)* | ~70+ GiB free |
+| `Qwen4-35B-A3B-NVFP4` (default) | ~47 GB | **~63 GiB** *(default lossless FP8 PLE + Vision + tiered `2×1M + 6×270K` FP8 KV; ~54 GiB w/ `--ple-dtype nf4`)* | ~50+ GiB free |
 | `Qwen3.8-Flash-Next-NVFP4` | ~136 GB | **~108–110 GiB** *(tiered `4×270K + 4×32K` FP8 KV)* | ~11–13 GiB free *(or ~18–23 GiB with `--kv-dtype q4`)* |
 | `NemoChonk-Nano-95B-A7B-Preview` | ~64 GB | **~107 GiB** *(10 tiered slots: `4×1M + 6×256K` FP8 KV)* | ~21 GiB free *(~17 GiB at 12 slots)* |
 

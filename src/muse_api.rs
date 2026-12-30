@@ -3233,6 +3233,7 @@ pub fn build_router(state: Arc<MuseAppState>) -> Router {
         .route("/v1/chat/completions", post(handle_chat))
         .route("/v1/completions", post(handle_completions))
         .route("/v1/responses", post(handle_responses))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 

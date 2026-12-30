@@ -215,6 +215,7 @@ pub fn build_decision_router(state: Arc<DecisionAppState>) -> Router {
         .route("/decisions", post(handle_decision))
         .route("/v1/models", get(handle_models))
         .route("/health", get(handle_health))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 

@@ -14,6 +14,7 @@ pub const IM_END_ID: i32 = 248046;
 pub const VISION_START_ID: i32 = 248053;
 pub const VISION_END_ID: i32 = 248054;
 pub const IMAGE_PAD_ID: i32 = 248056;
+pub const VIDEO_PAD_ID: i32 = 248057;
 pub const TOOL_CALL_OPEN_ID: i32 = 248058;
 pub const TOOL_CALL_CLOSE_ID: i32 = 248059;
 pub const THINK_OPEN_ID: i32 = 248068;
