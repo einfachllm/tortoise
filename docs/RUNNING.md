@@ -138,6 +138,8 @@ You normally never need these; every model ships with tuned defaults. On NemoCho
 | `NEMO_MAX_PREFILL_T` | `16384` | NemoChonk prefill chunk size in tokens (clamped to `4096`–`16384`); 16K chunks give ~+6% 32K and ~+5% 64K cold prefill with unchanged 8K throughput |
 | `NEMO_NO_VISION` | unset | `1` skips loading NemoChonk's 30-layer Pixtral vision encoder (~1.65 GiB VRAM); by default multimodal `image_url` (`data:image/...;base64,...` and `file://`) inputs are enabled on `/v1/chat/completions` |
 | `NEMO_MOE_MXF4` | `1` | Native Blackwell `kind::mxf4` W4A4 routed MoE prefill for `T > 1024` (`0` falls back to `mxf8f4`) |
+| `NEMO_GDP_PIPE` | `1` | Two-stream GDP prefill pipeline with the 16 KiB-SMEM prep kernel on `NemoChonk-Nano-95B` (bitwise identical output; `0` restores the serial 192-token path) |
+| `NEMO_MOE_PIPE` | `1` | Overlaps `W2` of one expert group with `W1` of the next in NemoChonk `kind::mxf4` prefill MoE (`T > 1024`, bitwise identical output; `0` = serial) |
 | `TORTOISE_QWEN4_MOE_NVF4` | `1` | Native Blackwell `kind::mxf4nvf4` persistent grouped MoE prefill on `Qwen4-35B-A3B` (`T >= 512`; `0` falls back to cuBLASLt) |
 | `TORTOISE_MOE_SMALL_T_NVF4_MIN` | `16` | Minimum token count (`2`–`64`) to use transposed `m16n8k64` NVFP4 small-T grouped MoE on `Qwen4-35B-A3B` (`C4/C8` decode & short prefill) |
 | `TORTOISE_HC_FP8_CHUNK` | `256` | L2-resident token chunk size for fused FP8 Tensor-Core Hyper-Connections (`t >= 16`) on `Qwen4-35B-A3B` (`dual`/`fp8`) |

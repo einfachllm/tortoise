@@ -3236,59 +3236,121 @@ impl NemoChonkModel {
                         && ws.dequant_scratch.len_bytes() >= 96 * 1024 * 1024
                         && std::env::var("NEMO_GDP_WY").as_deref() != Ok("0");
 
-                    // Split into two passes across slots: `rs_base` (`act_sc` from `linear_weight_nt_maybe_noscale`)
-                    // lives inside `ws.dequant_scratch`, so ALL slots must finish reading `rs_b` in
-                    // `launch_nemo_split_qkvz_conv1d_prefill_scaled` BEFORE `launch_nemo_gdp_prefill_wy`
-                    // overwrites `ws.dequant_scratch`!
-                    for b in 0..n_slots {
-                        let off = offsets[b];
-                        let tb = token_slices[b].len();
-                        let tbi = tb as i32;
-                        unsafe {
-                            let qkvz_b = ws.gdp_qkvz.as_u8_ptr().add(off * qkvz_dim * 2) as *const std::ffi::c_void;
-                            let rs_b = if rs_base.is_null() { std::ptr::null() } else { rs_base.add(off * (rs_stride as usize)) };
-                            let q_b = ws.gdp_q.as_mut_u8_ptr().add(off * (q_dim as usize) * 2) as *mut std::ffi::c_void;
-                            let k_b = ws.gdp_k.as_mut_u8_ptr().add(off * (k_dim as usize) * 2) as *mut std::ffi::c_void;
-                            let v_b = ws.gdp_v.as_mut_u8_ptr().add(off * (v_dim as usize) * 2) as *mut std::ffi::c_void;
-                            let z_b = ws.gdp_z.as_mut_u8_ptr().add(off * (o_dim as usize) * 2) as *mut std::ffi::c_void;
-                            launch_nemo_split_qkvz_conv1d_prefill_scaled(
-                                qkvz_b, rs_b, cs_ptr, rs_stride,
-                                q_b, k_b, v_b, z_b,
-                                caches[b].gdp_conv_q[gdp_idx].as_mut_ptr(),
-                                caches[b].gdp_conv_k[gdp_idx].as_mut_ptr(),
-                                caches[b].gdp_conv_v[gdp_idx].as_mut_ptr(),
-                                g.q_conv1d.as_ptr(), g.k_conv1d.as_ptr(), g.v_conv1d.as_ptr(),
-                                tbi, q_dim, k_dim, v_dim, o_dim,
-                            );
-                        }
-                    }
-                    for b in 0..n_slots {
-                        let off = offsets[b];
-                        let tb = token_slices[b].len();
-                        let tbi = tb as i32;
-                        unsafe {
-                            let q_b = ws.gdp_q.as_u8_ptr().add(off * (q_dim as usize) * 2) as *const std::ffi::c_void;
-                            let k_b = ws.gdp_k.as_u8_ptr().add(off * (k_dim as usize) * 2) as *const std::ffi::c_void;
-                            let v_b = ws.gdp_v.as_u8_ptr().add(off * (v_dim as usize) * 2) as *const std::ffi::c_void;
-                            let g_b = ws.gdp_g_f32.as_f32_ptr().add(off * (h_gdp as usize));
-                            let beta_b = ws.gdp_beta_f32.as_f32_ptr().add(off * (h_gdp as usize) * (nh as usize));
-                            let o_b = ws.gdp_o.as_mut_u8_ptr().add(off * (o_dim as usize) * 2) as *mut std::ffi::c_void;
-                            if allow_wy && tb >= 32 {
-                                launch_nemo_gdp_prefill_wy(
-                                    q_b, k_b, v_b, g_b, beta_b,
-                                    caches[b].gdp_ssm[gdp_idx].as_mut_f32_ptr(), o_b,
-                                    ws.dequant_scratch.as_mut_ptr(), tbi, h_gdp,
+                    // Fused path (same kernels as `forward_chunk`): reads each slot's raw QKVZ rows directly,
+                    // so Q/K/V never round-trip through DRAM. The tail (tb % 16) stays on the unfused path.
+                    let can_fuse_wo_mxfp8 = Self::use_mxfp8_prefill()
+                        && match &g.wo {
+                            LinearWeight::Fp8(fw) | LinearWeight::Dual { fp8: fw, .. } => fw.mx_data.is_some() && fw.mx_scale.is_some(),
+                            _ => false,
+                        };
+                    let use_fused_conv_wy = allow_wy
+                        && h_gdp == 24
+                        && can_fuse_wo_mxfp8
+                        && token_slices.iter().all(|s| s.len() >= 32)
+                        && std::env::var("NEMO_GDP_FUSED_WY").as_deref() != Ok("0");
+                    if use_fused_conv_wy {
+                        // Row scales live in `ws.dequant_scratch`, which the WY scratch overwrites.
+                        let rs_safe = if rs_base.is_null() {
+                            std::ptr::null()
+                        } else {
+                            let rs_bytes = if rs_stride != 0 { (ti as usize) * 4 } else { 4 };
+                            ws.gdp_z.copy_from_raw_device(rs_base as *const std::ffi::c_void, rs_bytes)?;
+                            ws.gdp_z.as_f32_ptr()
+                        };
+                        for b in 0..n_slots {
+                            let off = offsets[b];
+                            let tb = token_slices[b].len();
+                            let t_main = tb & !15;
+                            let rem = tb - t_main;
+                            let c = &caches[b];
+                            let rs_at = |i: usize| if rs_safe.is_null() { rs_safe } else { unsafe { rs_safe.add(i * (rs_stride as usize)) } };
+                            unsafe {
+                                let qkvz_b = ws.gdp_qkvz.as_u8_ptr().add(off * qkvz_dim * 2);
+                                let g_b = ws.gdp_g_f32.as_f32_ptr().add(off * (h_gdp as usize));
+                                let beta_b = ws.gdp_beta_f32.as_f32_ptr().add(off * ((h_gdp * nh) as usize));
+                                let o_b = ws.gdp_o.as_mut_u8_ptr().add(off * (o_dim as usize) * 2);
+                                launch_nemo_gdp_prefill_wy_fused_conv(
+                                    qkvz_b as *const std::ffi::c_void, rs_at(off), cs_ptr, rs_stride,
+                                    c.gdp_conv_q[gdp_idx].as_mut_ptr(), c.gdp_conv_k[gdp_idx].as_mut_ptr(), c.gdp_conv_v[gdp_idx].as_mut_ptr(),
+                                    g.q_conv1d.as_ptr(), g.k_conv1d.as_ptr(), g.v_conv1d.as_ptr(),
+                                    g_b, beta_b, c.gdp_ssm[gdp_idx].as_mut_f32_ptr(), o_b as *mut std::ffi::c_void,
+                                    ws.dequant_scratch.as_mut_ptr(), std::ptr::null_mut(), t_main as i32, h_gdp,
                                 );
-                            } else {
-                                launch_nemo_gdp_recurrent(
-                                    q_b, k_b, v_b, g_b, beta_b,
-                                    caches[b].gdp_ssm[gdp_idx].as_mut_f32_ptr(), std::ptr::null_mut(), o_b,
-                                    tbi, h_gdp, nh, dk, dv,
+                                if rem > 0 {
+                                    launch_nemo_split_qkvz_conv1d_prefill_scaled(
+                                        qkvz_b.add(t_main * qkvz_dim * 2) as *const std::ffi::c_void, rs_at(off + t_main), cs_ptr, rs_stride,
+                                        ws.gdp_q.as_mut_ptr(), ws.gdp_k.as_mut_ptr(), ws.gdp_v.as_mut_ptr(), ws.dequant_scratch.as_mut_ptr(),
+                                        c.gdp_conv_q[gdp_idx].as_mut_ptr(), c.gdp_conv_k[gdp_idx].as_mut_ptr(), c.gdp_conv_v[gdp_idx].as_mut_ptr(),
+                                        g.q_conv1d.as_ptr(), g.k_conv1d.as_ptr(), g.v_conv1d.as_ptr(),
+                                        rem as i32, q_dim, k_dim, v_dim, o_dim,
+                                    );
+                                    launch_nemo_gdp_recurrent(
+                                        ws.gdp_q.as_ptr(), ws.gdp_k.as_ptr(), ws.gdp_v.as_ptr(),
+                                        g_b.add(t_main * (h_gdp as usize)), beta_b.add(t_main * ((h_gdp * nh) as usize)),
+                                        c.gdp_ssm[gdp_idx].as_mut_f32_ptr(), std::ptr::null_mut(),
+                                        o_b.add(t_main * (o_dim as usize) * 2) as *mut std::ffi::c_void,
+                                        rem as i32, h_gdp, nh, dk, dv,
+                                    );
+                                }
+                            }
+                        }
+                        let z_strided = Some((rs_safe, cs_ptr, rs_stride, q_dim + k_dim + v_dim + o_dim, q_dim + k_dim + v_dim));
+                        self.fused_gdp_wo_strided(cublas, g, ws, ti, h_gdp, dv, per_head_onorm, eps, z_strided)?;
+                    } else {
+                        // Split into two passes across slots: `rs_base` (`act_sc` from `linear_weight_nt_maybe_noscale`)
+                        // lives inside `ws.dequant_scratch`, so ALL slots must finish reading `rs_b` in
+                        // `launch_nemo_split_qkvz_conv1d_prefill_scaled` BEFORE `launch_nemo_gdp_prefill_wy`
+                        // overwrites `ws.dequant_scratch`!
+                        for b in 0..n_slots {
+                            let off = offsets[b];
+                            let tb = token_slices[b].len();
+                            let tbi = tb as i32;
+                            unsafe {
+                                let qkvz_b = ws.gdp_qkvz.as_u8_ptr().add(off * qkvz_dim * 2) as *const std::ffi::c_void;
+                                let rs_b = if rs_base.is_null() { std::ptr::null() } else { rs_base.add(off * (rs_stride as usize)) };
+                                let q_b = ws.gdp_q.as_mut_u8_ptr().add(off * (q_dim as usize) * 2) as *mut std::ffi::c_void;
+                                let k_b = ws.gdp_k.as_mut_u8_ptr().add(off * (k_dim as usize) * 2) as *mut std::ffi::c_void;
+                                let v_b = ws.gdp_v.as_mut_u8_ptr().add(off * (v_dim as usize) * 2) as *mut std::ffi::c_void;
+                                let z_b = ws.gdp_z.as_mut_u8_ptr().add(off * (o_dim as usize) * 2) as *mut std::ffi::c_void;
+                                launch_nemo_split_qkvz_conv1d_prefill_scaled(
+                                    qkvz_b, rs_b, cs_ptr, rs_stride,
+                                    q_b, k_b, v_b, z_b,
+                                    caches[b].gdp_conv_q[gdp_idx].as_mut_ptr(),
+                                    caches[b].gdp_conv_k[gdp_idx].as_mut_ptr(),
+                                    caches[b].gdp_conv_v[gdp_idx].as_mut_ptr(),
+                                    g.q_conv1d.as_ptr(), g.k_conv1d.as_ptr(), g.v_conv1d.as_ptr(),
+                                    tbi, q_dim, k_dim, v_dim, o_dim,
                                 );
                             }
                         }
+                        for b in 0..n_slots {
+                            let off = offsets[b];
+                            let tb = token_slices[b].len();
+                            let tbi = tb as i32;
+                            unsafe {
+                                let q_b = ws.gdp_q.as_u8_ptr().add(off * (q_dim as usize) * 2) as *const std::ffi::c_void;
+                                let k_b = ws.gdp_k.as_u8_ptr().add(off * (k_dim as usize) * 2) as *const std::ffi::c_void;
+                                let v_b = ws.gdp_v.as_u8_ptr().add(off * (v_dim as usize) * 2) as *const std::ffi::c_void;
+                                let g_b = ws.gdp_g_f32.as_f32_ptr().add(off * (h_gdp as usize));
+                                let beta_b = ws.gdp_beta_f32.as_f32_ptr().add(off * (h_gdp as usize) * (nh as usize));
+                                let o_b = ws.gdp_o.as_mut_u8_ptr().add(off * (o_dim as usize) * 2) as *mut std::ffi::c_void;
+                                if allow_wy && tb >= 32 {
+                                    launch_nemo_gdp_prefill_wy(
+                                        q_b, k_b, v_b, g_b, beta_b,
+                                        caches[b].gdp_ssm[gdp_idx].as_mut_f32_ptr(), o_b,
+                                        ws.dequant_scratch.as_mut_ptr(), tbi, h_gdp,
+                                    );
+                                } else {
+                                    launch_nemo_gdp_recurrent(
+                                        q_b, k_b, v_b, g_b, beta_b,
+                                        caches[b].gdp_ssm[gdp_idx].as_mut_f32_ptr(), std::ptr::null_mut(), o_b,
+                                        tbi, h_gdp, nh, dk, dv,
+                                    );
+                                }
+                            }
+                        }
+                        self.fused_gdp_wo(cublas, g, ws, ti, h_gdp, dv, per_head_onorm, eps)?;
                     }
-                    self.fused_gdp_wo(cublas, g, ws, ti, h_gdp, dv, per_head_onorm, eps)?;
                     gdp_idx += 1;
                 }
 
@@ -6741,6 +6803,86 @@ mod tests {
             let diffs = r1.iter().zip(r2.iter()).filter(|(a, b)| a != b).count();
             eprintln!("D1_MOE_W1_GROUPED bitwise_diffs={diffs}/{}", r1.len());
             assert_eq!(diffs, 0, "D1 mismatch: {diffs} diffs");
+        }
+    }
+
+    #[test]
+    fn test_gdp_pipeline_bitwise_parity() {
+        use half::bf16;
+        let _guard = crate::gen_defaults::test_support::lock_global_state();
+        let (t, h) = (2048usize, 24usize);
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let mut bf = |n: usize, s: f32| -> DeviceBuf {
+            let v: Vec<bf16> = (0..n).map(|_| bf16::from_f32(next_f32() * s)).collect();
+            DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n * 2) }).unwrap()
+        };
+        let qkvz = bf(t * 18432, 0.5);
+        let (wq, wk, wv) = (bf(3072 * 4, 0.5), bf(9216 * 4, 0.5), bf(4608 * 4, 0.5));
+        let (cq0, ck0, cv0) = (bf(3072 * 3, 0.5), bf(9216 * 3, 0.5), bf(4608 * 3, 0.5));
+        let f32s = |v: Vec<f32>| DeviceBuf::from_bytes(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+        let g = f32s((0..t * h).map(|i| -0.001 - 0.01 * ((i * 37 % 101) as f32 / 101.0)).collect());
+        let beta = f32s((0..t * h * 3).map(|i| 0.1 + 0.3 * ((i * 53 % 97) as f32 / 97.0)).collect());
+        let row_scale = f32s((0..t).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect());
+        let col_scale = f32s((0..18432).map(|i| 0.5 + (i % 5) as f32 * 0.1).collect());
+        let scratch = DeviceBuf::alloc(96 * 1024 * 1024).unwrap();
+
+        // Pipelined 16 KiB-SMEM path vs the serial NEMO_GDP_PIPE=0 path: full and partial last
+        // sub-batches (2048, 208, 192, 96) and a single un-pipelined sub-batch (80, 32).
+        for &tt in &[t, 208, 192, 96, 80, 32] {
+            let run = |pipe: &str| -> (Vec<u16>, Vec<u32>, Vec<u16>, f64) {
+                std::env::set_var("NEMO_GDP_PIPE", pipe);
+                let out = DeviceBuf::alloc(tt * h * 64 * 2).unwrap();
+                let state = DeviceBuf::alloc(h * 128 * 64 * 4).unwrap();
+                let (cq, ck, cv) = (
+                    DeviceBuf::alloc(cq0.len_bytes()).unwrap(),
+                    DeviceBuf::alloc(ck0.len_bytes()).unwrap(),
+                    DeviceBuf::alloc(cv0.len_bytes()).unwrap(),
+                );
+                let reps = std::env::var("NEMO_TEST_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3usize);
+                let mut times = Vec::with_capacity(reps);
+                for _ in 0..reps {
+                    state.zero().unwrap();
+                    cq.copy_from_raw_device(cq0.as_ptr(), cq0.len_bytes()).unwrap();
+                    ck.copy_from_raw_device(ck0.as_ptr(), ck0.len_bytes()).unwrap();
+                    cv.copy_from_raw_device(cv0.as_ptr(), cv0.len_bytes()).unwrap();
+                    crate::cuda::sync().unwrap();
+                    let t0 = std::time::Instant::now();
+                    unsafe {
+                        launch_nemo_gdp_prefill_wy_fused_conv(
+                            qkvz.as_ptr(), row_scale.as_f32_ptr(), col_scale.as_f32_ptr(), 1,
+                            cq.as_mut_ptr(), ck.as_mut_ptr(), cv.as_mut_ptr(),
+                            wq.as_ptr(), wk.as_ptr(), wv.as_ptr(),
+                            g.as_f32_ptr(), beta.as_f32_ptr(),
+                            state.as_mut_f32_ptr(), out.as_mut_ptr(),
+                            scratch.as_mut_ptr(), std::ptr::null_mut(), tt as i32, h as i32,
+                        );
+                    }
+                    crate::cuda::sync().unwrap();
+                    times.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                std::env::remove_var("NEMO_GDP_PIPE");
+                let mut ho = vec![0u16; tt * h * 64];
+                let mut hs = vec![0u32; h * 128 * 64];
+                let mut hc = vec![0u16; 9216 * 3];
+                out.copy_to_host_slice(&mut ho).unwrap();
+                state.copy_to_host_slice(&mut hs).unwrap();
+                ck.copy_to_host_slice(&mut hc).unwrap();
+                times.sort_by(|x, y| x.total_cmp(y));
+                (ho, hs, hc, times[reps / 2])
+            };
+            let a = run("0");
+            let b = run("1");
+            let nonzero = a.0.iter().filter(|&&x| x & 0x7fff != 0).count();
+            let finite = a.0.iter().all(|&x| bf16::from_bits(x).is_finite());
+            eprintln!("GDP_PIPE T={tt} serial={:.3}ms pipe={:.3}ms nonzero={nonzero}/{} finite={finite}", a.3, b.3, a.0.len());
+            assert!(finite && nonzero * 2 > a.0.len());
+            assert!(a.0 == b.0, "GDP pipeline output differs at T={tt}");
+            assert!(a.1 == b.1, "GDP pipeline state differs at T={tt}");
+            assert!(a.2 == b.2, "GDP pipeline conv state differs at T={tt}");
         }
     }
 

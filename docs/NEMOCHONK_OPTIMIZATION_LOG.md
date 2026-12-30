@@ -298,3 +298,50 @@ Decode unchanged within noise (`B=1 MTP-2` `18.98 ms/step`, `B=4` `26.52 ms`, `B
 5. **cuBLASLt mixed MXFP8×MXFP4:** `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0` rejects mixed E4M3×E2M1 (`CUBLAS_STATUS_NOT_SUPPORTED`); FP4 block-scale is only supported with NVFP4 `VEC16_UE4M3`. Custom `mxf8f6f4` remains required.
 
 **Conclusion:** Lossless prefill is compute-bound in the 512 ms `mxf8f6f4` MoE phase (legacy `mma.sync` at ~65–70 TFLOP/s) and bandwidth-bound in wide residual/GDP staging; reaching ~20% needs either a tcgen05/UMMA MoE path (higher tensor throughput) or a fused split-QKVZ→GDP-prep/sub-batch pipeline to remove intermediate DRAM traffic.
+
+---
+
+## 8. Two-Stream Prefill Pipeline (on top of `v0.1.42` / `af92cd1`)
+
+**Goal:** Remove idle time from the GDP prefill recurrence without changing any arithmetic. Section 7's profile is outdated: by `v0.1.42` the MoE runs on `kind::mxf4` and split-QKVZ is already fused into GDP prep. Fresh Nsight profile at `T=8192` (`1192 ms` GPU-busy): MoE `W1+W2` `297 ms`, GDP `prep+scan+intra` `214 ms`, QKVZ GEMM `171 ms` (~195 TFLOP/s), wide residual `138 ms` (near the DRAM floor).
+
+### Findings
+
+1. **GDP prep ran in two waves.** Per-CTA timestamps showed only 3 resident CTAs per SM, regardless of `launch_bounds` or register count: 3 x 31.9 KiB fills the 100 KiB SMEM carveout, while each launch has 6 CTAs per SM.
+2. **192-token sub-batches spilled L2.** With L2-warm inputs an 8-chunk prep took `37 us` instead of `71 us`; ~13 MiB of intermediates plus ~8 MiB of QKVZ input do not stay resident.
+
+### Implemented
+
+1. **`nemo_gdp_wy_prep_fused_compact_kernel` (16.6 KiB SMEM, 6 CTAs/SM):** `K` is staged in two 64-column halves, inversion temporaries use the unused blocks above the diagonal, `T` is repacked to BF16 in place, the diagonal inverse is computed per column in registers (no `__syncwarp` chain), and raw rows are double-buffered with `cp.async`. FMA order is spelled out to match the old kernel bit for bit.
+2. **GDP pipeline (`NEMO_GDP_PIPE`):** `prep[i+1]` overlaps `scan[i] + intra[i]` on a second, higher-priority stream with a 2-slot scratch ring and 80-token sub-batches (~11 MiB in flight).
+3. **MoE pipeline (`NEMO_MOE_PIPE`):** `W2` of group `g` overlaps `W1` of group `g+1`.
+4. **Batched prefill (`forward_chunks_batched`) uses the fused QKVZ -> GDP path** when every slot has `>= 32` tokens (`NEMO_GDP_FUSED_WY=0` restores the old one).
+
+### Measured
+
+Old and new paths interleaved in one process (warm, median):
+
+| Benchmark | Old path | New path | Throughput |
+| :--- | ---: | ---: | ---: |
+| GDP microbenchmark `T=2048` | `1.74 ms` | **`1.29 ms`** | **+35%** |
+| Prefill `T=4096` | `632.7 ms` | **`599.2 ms`** | **+5.6%** |
+| Prefill `T=8192` | `1222.3 ms` | **`1147.3 ms`** (`7,140 tok/s`) | **+6.5%** |
+| Prefill `T=16384` | `2426.9 ms` | **`2280.2 ms`** (`7,185 tok/s`) | **+6.4%** |
+| Batched prefill `4 x 500` | `401.6 ms` | **`366.3 ms`** | **+9.6%** |
+| Batched prefill `4 x ~2000` | `1244.9 ms` | **`1085.2 ms`** | **+14.7%** |
+| Batched prefill `8 x 512` | `682.4 ms` | **`610.3 ms`** | **+11.8%** |
+
+`T <= 128` is unchanged. SparkModelBench (including fidelity NLL) has not been re-run for this change.
+
+### Verification
+
+- `test_gdp_pipeline_bitwise_parity`: output, SSM state and `K` conv state bitwise equal to the serial path for `T = 2048, 208, 192, 96, 80, 32`; `memcheck` 0 errors, `racecheck` 0 hazards.
+- Full-model last-token logits bitwise equal to the old path at `T = 512, 1024, 2048, 2049`. From `T ~ 3000` the old path already differs from itself between runs, so bitwise comparison is not meaningful there.
+- `CHECK_PREFILL_4096_ARGMAX=2599`, `CHECK_GREEDY_MTP2_MATCH=true`, `CHECK_BATCHED_PREFILL_PARITY=true` (`min_cos=0.999531`), `cargo test` 86/86.
+
+### Rejected
+
+1. **Pipelining with the 32 KiB prep kernel:** no gain at 192 tokens (`1.71 -> 1.74-1.99 ms`); prep CTAs left no room for the scan, and stream priority or 3-4 ring slots did not help.
+2. **More occupancy via `launch_bounds(128, 6)` or `PreferredSharedMemoryCarveout` on the old kernel:** no change; SMEM was the limit.
+3. **`prefetch.global.L2` of all QKVZ rows at kernel start:** no change or slightly slower.
+4. **`NEMO_MOE_GSTEP=1` with the MoE pipeline:** equal or slower than the default grouping.
