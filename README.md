@@ -50,7 +50,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **Prefill (cold)** | **8,133–8,372 tok/s** *(16K–65K; **7,671** @ 262K; 0.02 s replay)* | **~3,365 tok/s** *(0.08 s cached replay)* | **6,335–6,424 tok/s** *(8K; **6,343** @ 32K; **4,939** @ 262K; 0.002 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
 | **Context / Slots** | **1M** *(8 tiered slots: 2×1M + 6×270K FP8 KV)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
 | **GPU RAM** | **~63 GiB** *(FP8 PLE + Vision + 2×1M/6×270K FP8 KV)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~71 GiB** base *(~109 GiB w/ 4×1M + 6×256K + Pixtral)* | **~37 GiB** base *(~53 GiB w/ 8×131K)* |
-| **Quality** | **75.8** SI 2.3 / **68.1** SI 2.4 (P6) · `11/12` RigMark · `0.927` NLL · `24/24` Needles · Vision & Video | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **84.5** SI 2.3 / **79.6** SI 2.4 (P6) · `12/12` RigMark · `1.0015` NLL · `24/24` Needles · Vision | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
+| **Quality** | **75.8** SI 2.3 / **74.5** SI 2.4 (P6, 7/7 Full) · `11/12` RigMark · `0.927` NLL · `24/24` Needles · Vision & Video | **71.3** SMB (#3/10) · `18.9/20` Fidelity | **84.5** SI 2.3 / **79.6** SI 2.4 (P6, 6/6 Full) · `12/12` RigMark · `1.0015` NLL · `24/24` Needles · Vision | `10/12` RigMark · `18/18` Needles *(16K–64K)* |
 
 > **Decision Model (`tortoise decision` — `NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`):** ~**7.1 GiB** GPU RAM, **~13 s** start time, **51–79 ms** solo latency, **46.3 req/s** under 100-way burst (**0.9508 ROC-AUC**), `/v1/systemone` & `/v1/decisions` up to **128K** tokens; runs side-by-side with `Qwen4-35B-A3B` on one 128 GB Spark.
 
