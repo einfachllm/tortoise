@@ -68,6 +68,8 @@ python3 run.py --base-url http://127.0.0.1:8089 --model "$MODEL" \
 | After any change to kernels, precision or KV cache | add `fidelity needles` |
 | **Before opening a performance PR** | **all seven, on both builds** |
 
+`fidelity` scores prompt tokens, so it only covers the prefill path. For NemoChonk decode kernels, also run `NEMO_DECODE_NLL=<text file> tortoise serve --model-dir <dir> --selftest-prefill` (8,000+ tokens of text): it compares teacher-forced NLL of the default and the old decode kernels.
+
 ## 4. Read the result
 
 Each run writes a full report to `CARD.md` in its output folder. For a decode comparison:

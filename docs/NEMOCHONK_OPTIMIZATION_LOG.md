@@ -331,7 +331,7 @@ Old and new paths interleaved in one process (warm, median):
 | Batched prefill `4 x ~2000` | `1244.9 ms` | **`1085.2 ms`** | **+14.7%** |
 | Batched prefill `8 x 512` | `682.4 ms` | **`610.3 ms`** | **+11.8%** |
 
-`T <= 128` is unchanged. SparkModelBench (including fidelity NLL) has not been re-run for this change.
+`T <= 128` is unchanged. Fidelity and needles: see section 10.
 
 ### Verification
 
@@ -386,7 +386,7 @@ Live local server, greedy, 400 tokens per request, before -> after section 9:
 | 260-record prompt, prose / code (mean) | `78.3 tok/s` | **`106.2 tok/s`** | **+36%** |
 | 4 concurrent 260-record prompts (sum of streams) | `174 tok/s` | **`202 tok/s`** | **+16%** |
 
-Generated text differs slightly from the old build (rounding, below), so MTP acceptance shifts and per-prompt gains vary; with the fork alone the text is identical and all three short prompts gain `+9-10%`. These are local builds, not SparkModelBench results; fidelity NLL has not been re-run.
+Generated text differs slightly from the old build (rounding, below), so MTP acceptance shifts and per-prompt gains vary; with the fork alone the text is identical and all three short prompts gain `+9-10%`. These are local builds, not SparkModelBench results; for fidelity see section 10.
 
 ### Verification
 
@@ -423,4 +423,6 @@ Live local server (greedy, 400 tokens, section 8 build -> this build): 260-recor
 
 - `test_dsa_topk_indexer_split_parity`: score error vs f64 `~6e-8` for both kernels; ids distinct, in range, valid under the bin rule, and `>= 99.9%` identical to the old kernel.
 - Repeated greedy long-prompt requests to one server now return identical text (the old build returned different text each time). Across restarts, hidden states past 2048 tokens can still differ; the prefill top-k path was not changed.
-- `cargo test` 88/88, `memcheck` 0 errors, `racecheck` 0 hazards, `sm_120a` compiles (not run), suite `CHECK_*` values unchanged. Fidelity NLL has not been re-run.
+- `cargo test` 88/88, `memcheck` 0 errors, `racecheck` 0 hazards, `sm_120a` compiles (not run), suite `CHECK_*` values unchanged.
+- **Prompt NLL (prefill path) and needles**, internal SparkModelBench Protocol 5 A/B, `v0.1.42` -> this build: short mix `1.45457` -> `1.45457`, 32K `0.65704` -> `0.65566`, `0` non-finite, needles `24/24` -> `24/24`.
+- **Decode-path NLL** (`NEMO_DECODE_NLL=<text file>`; the `fidelity` lane never runs decode kernels). 2,000 teacher-forced tokens, 4 per step, old -> new decode kernels: `0.56186` -> `0.56268` from 256 tokens of context and `0.26768` -> `0.26967` from 22K. The changes (`+0.0008`, `+0.0020`) are far below the `0.015` limit; the old kernels alone move by `-0.0005` / `+0.0012` between two runs.

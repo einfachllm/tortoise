@@ -3644,7 +3644,71 @@ pub fn build_nemo_router(state: Arc<NemoAppState>) -> Router {
 }
 
 /// Quick smoke-test: loads NemoChonk, runs greedy 32-token generation, checks finite logits.
+/// Teacher-forced NLL through the decode path (`forward_batched_slots`, 4 tokens per step), which the
+/// prompt-logprob endpoint never exercises. `text` is scored at a short and a long context, with the
+/// reference decode kernels (run twice, as the noise floor) and with the default ones.
+fn run_decode_nll(inner: &mut NemoServerInner, tok: &TekkenTokenizer, text: &str) -> Result<()> {
+    use crate::arch::nemochonk::NemoSessionCache;
+    const STEP: usize = 4;
+    let mut ids = vec![TEKKEN_BOS_ID];
+    ids.extend(tok.encode_ordinary(text));
+    let n_eval = 2000usize;
+    if ids.len() < 4 * n_eval { anyhow::bail!("NEMO_DECODE_NLL: need at least {} tokens, got {}", 4 * n_eval, ids.len()); }
+    let long_start = ids.len() - n_eval - 1;
+    let vocab = inner.model.weights.config.vocab_size as i32;
+    for start in [256usize, long_start] {
+        let mut c = NemoSessionCache::alloc(&inner.model.weights.config, start + n_eval + 64, inner.cache.kv_fp8)?;
+        for chunk in ids[..start].chunks(8192) {
+            inner.model.forward_chunk(&inner.cublas, &mut c, &inner.ws, chunk, false)?;
+        }
+        let snap = c.snapshot()?;
+        let mut reference: Vec<f32> = Vec::new();
+        for (name, on) in [("reference", "0"), ("reference repeat", "0"), ("default", "1")] {
+            std::env::set_var("NEMO_DSA_SPLIT", on);
+            std::env::set_var("NEMO_DECODE_FORK", on);
+            inner.ws.decode_graphs.borrow_mut().clear();
+            c.restore(&snap)?;
+            let mut lps: Vec<f32> = Vec::with_capacity(n_eval);
+            for i in (start..start + n_eval).step_by(STEP) {
+                inner.model.forward_batched_slots(&inner.cublas, &mut [&mut c], &inner.ws, STEP, &ids[i..i + STEP], false)?;
+                inner.cublas.linear_weight_full_nt(
+                    STEP as i32, &inner.model.weights.output, inner.ws.verify_hidden.as_ptr(),
+                    inner.ws.logits.as_mut_ptr(), true, &inner.ws.dequant_scratch,
+                )?;
+                inner.ws.d_token_ids.copy_from_host(unsafe {
+                    std::slice::from_raw_parts(ids[i + 1..].as_ptr() as *const u8, STEP * 4)
+                })?;
+                unsafe {
+                    crate::cuda::launch_logprob_targets_f32(
+                        inner.ws.logits.as_f32_ptr(), inner.ws.d_token_ids.as_i32_ptr(),
+                        inner.ws.argmax_out.as_mut_f32_ptr(), STEP as i32, vocab,
+                    );
+                }
+                let mut lp = [0f32; STEP];
+                inner.ws.argmax_out.copy_to_host_slice(&mut lp)?;
+                lps.extend_from_slice(&lp);
+            }
+            let mean = |v: &[f32]| v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64;
+            if reference.is_empty() { reference = lps.clone(); }
+            let diff: Vec<f32> = lps.iter().zip(&reference).map(|(a, b)| a - b).collect();
+            println!(
+                "DECODE_NLL ctx={:6}..{:6} {:17} nll={:.6} delta={:+.6} mean|dlogp|={:.6} max|dlogp|={:.4} non_finite={}",
+                start, start + n_eval, name, -mean(&lps), -mean(&diff),
+                diff.iter().map(|x| x.abs() as f64).sum::<f64>() / diff.len() as f64,
+                diff.iter().fold(0f32, |m, x| m.max(x.abs())), lps.iter().filter(|x| !x.is_finite()).count(),
+            );
+        }
+        std::env::remove_var("NEMO_DSA_SPLIT");
+        std::env::remove_var("NEMO_DECODE_FORK");
+        inner.ws.decode_graphs.borrow_mut().clear();
+    }
+    Ok(())
+}
+
 pub fn run_nemo_selftest(inner: &mut NemoServerInner, tok: &TekkenTokenizer, mtp_k: usize) -> Result<()> {
+    if let Ok(path) = std::env::var("NEMO_DECODE_NLL") {
+        return run_decode_nll(inner, tok, &std::fs::read_to_string(&path)?);
+    }
     if std::env::var("NEMO_PROFILE_DECODE").as_deref() == Ok("1") {
         use crate::arch::nemochonk::NemoSessionCache;
         // FNV-1a over the final hidden states: equal hashes across runs = bitwise equal decode.
