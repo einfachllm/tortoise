@@ -47,6 +47,10 @@ tortoise
 
 The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, range 0–2; top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. At `temperature > 0`, Qwen4, NemoChonk, and Muse verify greedy drafts with exact target-distribution sampling (`t ~ p_target`, accepting iff `t` equals the drafted token, otherwise emitting `t` as the bonus token), so speculative decoding does not skew sampled outputs; on Qwen4 this sampling and the state rollback run inside the speculative verify CUDA Graph. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
 
+### Muse with 1M context
+
+Muse needs 13 GiB of K/V memory per 1M-token slot. With `--max-context` above 270,336, two slots get the full window and all others 270,336 tokens, so `--max-context 1048576 --max-slots 8` uses about 46 GiB for K/V. Requests go to the smallest suitable slot; a prompt that needs a large slot waits for one. A cold prompt that fills the whole 1M window takes about 50 minutes (256K: about 4 minutes); later turns reuse it. `MUSE_SECONDARY_CTX` changes the smaller size (`0` = all slots equal).
+
 ### Muse images and video
 
 `/v1/chat/completions` and `/v1/responses` accept images (`image_url`) and videos as `data:` or `file://` URLs. A video is one `video_url` (an animated GIF, or any container if `ffmpeg` is installed), or `{"type": "video", "video": [...]}` with a list of frame images at 2 frames per second. An image uses up to 4,096 tokens; a video uses up to 256 tokens per pair of frames and at most 600 frames (`TORTOISE_VIDEO_MAX_FRAMES` lowers that).

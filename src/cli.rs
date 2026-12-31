@@ -2681,7 +2681,7 @@ pub fn resolve_guided_or_run(run_args: Option<RunArgs>) -> Result<Option<ServeAr
             "muse" => &[
                 ("131K (default)", "131,072 tokens · up to 16 slots", None),
                 ("262K (long)", "262,144 tokens", Some(262_144)),
-                ("1M (max)", "1,048,576 tokens", Some(1_048_576)),
+                ("1M (max)", "1,048,576 tokens · 2 slots, further slots 270K", Some(1_048_576)),
             ],
             "nemochonk" => &[
                 ("1M (default)", "1,048,576 tokens · 10 tiered slots", None),

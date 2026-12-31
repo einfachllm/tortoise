@@ -698,17 +698,48 @@ impl MuseSlot {
     }
 }
 
-/// Choose the best idle slot for `prompt`: longest reusable prefix first, then empty slots,
-/// then least-recently-used. Returns `(slot_index, reusable_prefix_tokens)`.
+/// Slots with the full context window when `--max-context` is above [`SECONDARY_SLOT_CTX`].
+const PRIMARY_SLOTS: usize = 2;
+/// Context of all further slots then: 8 full 1M slots would need 104 GiB of K/V.
+const SECONDARY_SLOT_CTX: usize = 270_336;
+/// Output room a slot must offer beyond the prompt, unless the request asks for less.
+const OUTPUT_RESERVE: usize = 4096;
+
+/// Context window of slot `id` (`MUSE_SECONDARY_CTX` overrides the smaller size; `0` = all equal).
+fn slot_ctx(id: usize, max_ctx: usize, secondary: usize) -> usize {
+    if id < PRIMARY_SLOTS || secondary == 0 { max_ctx } else { max_ctx.min(secondary) }
+}
+
+/// `2x1048576 + 6x270336` for the log.
+fn slot_layout(ctx: impl Iterator<Item = usize>) -> String {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for c in ctx {
+        match groups.last_mut() {
+            Some(g) if g.1 == c => g.0 += 1,
+            _ => groups.push((1, c)),
+        }
+    }
+    groups.iter().map(|(n, c)| format!("{}x{}", n, c)).collect::<Vec<_>>().join(" + ")
+}
+
+/// Choose the best idle slot for `prompt`: longest reusable prefix first, then slots with room for
+/// all `max_new` tokens, empty slots, smaller slots, and least-recently-used ones. Slots without
+/// room for the prompt and a useful answer are left out, except the largest ones (`max_ctx`).
+/// Returns `(slot_index, reusable_prefix_tokens)`.
 fn select_idle_slot(
-    candidates: &[(usize, &[i32], bool, u64)], // (slot_idx, cached_tokens, can_rollback_fn_result_or_unused, last_used_tick)
+    candidates: &[(usize, &[i32], usize, u64)], // (slot_idx, cached_tokens, context window, last_used_tick)
+    max_ctx: usize,
+    max_new: usize,
     can_rollback: impl Fn(usize, usize) -> bool,
     prompt: &[i32],
     prefix_cache_enabled: bool,
 ) -> Option<(usize, usize)> {
     let n = prompt.len();
-    let mut best: Option<(usize, usize, bool, u64)> = None; // (slot_idx, reuse, is_empty, last_used_tick)
-    for &(idx, cached, _, tick) in candidates {
+    let mut best = None;
+    for &(idx, cached, ctx, tick) in candidates {
+        if ctx < max_ctx && n + max_new.min(OUTPUT_RESERVE) > ctx {
+            continue;
+        }
         let reuse = if prefix_cache_enabled && n > 1 && !cached.is_empty() {
             let mut lcp = cached.iter().zip(prompt.iter()).take_while(|(a, b)| a == b).count();
             if lcp >= n {
@@ -718,18 +749,13 @@ fn select_idle_slot(
         } else {
             0
         };
-        let is_empty = cached.is_empty();
-        let better = match best {
-            None => true,
-            Some((_, b_reuse, b_empty, b_tick)) => {
-                (reuse, is_empty, std::cmp::Reverse(tick)) > (b_reuse, b_empty, std::cmp::Reverse(b_tick))
-            }
-        };
-        if better {
-            best = Some((idx, reuse, is_empty, tick));
+        let smaller_older = std::cmp::Reverse((ctx, tick));
+        let rank = (reuse, n + max_new <= ctx, cached.is_empty(), smaller_older);
+        if best.as_ref().map_or(true, |(b, _)| rank > *b) {
+            best = Some((rank, idx));
         }
     }
-    best.map(|(idx, reuse, _, _)| (idx, reuse))
+    best.map(|((reuse, ..), idx)| (idx, reuse))
 }
 
 pub struct MuseEngine {
@@ -877,8 +903,9 @@ impl MuseEngine {
             model.tap_layers = d.cfg.taps.clone();
         }
         let mut slots = Vec::with_capacity(num_slots);
+        let secondary = std::env::var("MUSE_SECONDARY_CTX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SECONDARY_SLOT_CTX);
         for id in 0..num_slots {
-            let cache = model.alloc_cache(max_ctx)?;
+            let cache = model.alloc_cache(slot_ctx(id, max_ctx, secondary))?;
             let dc = match drafter {
                 Some(ref d) => Some(d.alloc_cache()?),
                 None => None,
@@ -900,9 +927,9 @@ impl MuseEngine {
             .unwrap_or(1024)
             .min(ws.max_t.saturating_sub(MUSE_MAX_BATCH));
         info!(
-            "MuseEngine initialized: {} continuous-batching slot(s), max_ctx={}, prefix_cache={}, DFlash2={}, mixed prefill chunk={}",
+            "MuseEngine initialized: {} continuous-batching slot(s), context {}, prefix_cache={}, DFlash2={}, mixed prefill chunk={}",
             num_slots,
-            max_ctx,
+            slot_layout(slots.iter().map(|s| s.cache.max_ctx)),
             if prefix_cache_enabled { "on" } else { "off" },
             if drafter.is_some() { format!("block {}", draft_block) } else { "off".into() },
             if mixed_chunk > 0 { mixed_chunk.to_string() } else { "off".into() }
@@ -1021,7 +1048,7 @@ impl MuseEngine {
                     id: s.id + 1,
                     busy: true,
                     seq_len: s.cache.seq_len,
-                    max_ctx: self.max_ctx,
+                    max_ctx: s.cache.max_ctx,
                     resp_id: Some(act.job.req_id.clone()),
                     output_tokens: act.produced,
                     max_output_tokens: act.job.max_new,
@@ -1031,7 +1058,7 @@ impl MuseEngine {
                     id: s.id + 1,
                     busy: false,
                     seq_len: s.cache.seq_len,
-                    max_ctx: self.max_ctx,
+                    max_ctx: s.cache.max_ctx,
                     resp_id: None,
                     output_tokens: 0,
                     max_output_tokens: 0,
@@ -1110,46 +1137,52 @@ impl MuseEngine {
     }
 
     fn admit_from_queue(&mut self, queue: &mut VecDeque<EngineJob>) {
-        while let Some(job) = queue.front() {
-            if job.tx.is_closed() {
-                queue.pop_front();
+        queue.retain(|job| {
+            let open = !job.tx.is_closed();
+            if !open {
                 info!("muse request dropped while queued: client already gone");
+            }
+            open
+        });
+        // In arrival order; a long prompt waiting for a large slot does not hold up shorter ones.
+        let mut qi = 0;
+        while let Some(job) = queue.get(qi) {
+            let n = job.prompt.len();
+            if n == 0 || n >= self.max_ctx {
+                let why = if n == 0 {
+                    "empty prompt".to_string()
+                } else {
+                    format!("prompt ({} tokens) exceeds the context window ({} tokens)", n, self.max_ctx)
+                };
+                let _ = job.tx.send(EngineEv::Err(why));
+                queue.remove(qi);
                 continue;
             }
-            let candidates: Vec<(usize, &[i32], bool, u64)> = self
+            let candidates: Vec<(usize, &[i32], usize, u64)> = self
                 .slots
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.active.is_none())
-                .map(|(i, s)| (i, s.cached.as_slice(), false, s.last_used_tick))
+                .map(|(i, s)| (i, s.cached.as_slice(), s.cache.max_ctx, s.last_used_tick))
                 .collect();
             if candidates.is_empty() {
                 break;
             }
             let chosen = select_idle_slot(
                 &candidates,
+                self.max_ctx,
+                job.max_new,
                 |idx, lcp| self.slots[idx].cache.can_roll_back_to(lcp),
                 &job.prompt,
                 self.prefix_cache_enabled,
             );
             let Some((si, reuse)) = chosen else {
-                break;
+                qi += 1;
+                continue;
             };
-            let job = queue.pop_front().unwrap();
+            let job = queue.remove(qi).unwrap();
             // Scoring needs every prompt token to run through the model.
             let reuse = if job.prompt_logprobs { 0 } else { reuse };
-            let n = job.prompt.len();
-            if n == 0 {
-                let _ = job.tx.send(EngineEv::Err("empty prompt".into()));
-                continue;
-            }
-            if n + 1 >= self.max_ctx {
-                let _ = job.tx.send(EngineEv::Err(format!(
-                    "prompt ({} tokens) exceeds the context window ({} tokens)",
-                    n, self.max_ctx
-                )));
-                continue;
-            }
             self.tick += 1;
             let slot = &mut self.slots[si];
             slot.last_used_tick = self.tick;
@@ -1389,7 +1422,7 @@ impl MuseEngine {
             (anchor, act.produced, act.job.max_new, act.job.temperature, act.job.top_p, act.job.top_k, act.ema_accept)
         };
         let anchor_pos = self.slots[si].cache.seq_len;
-        let room = self.max_ctx.saturating_sub(anchor_pos);
+        let room = self.slots[si].cache.max_ctx.saturating_sub(anchor_pos);
         if room < 2 {
             self.finish_slot(si, "length");
             return Ok(());
@@ -1771,6 +1804,7 @@ impl MuseEngine {
             };
             self.slots[si].cached.push(anchors[bi]);
             let cur_seq_len = self.slots[si].cache.seq_len;
+            let slot_ctx = self.slots[si].cache.max_ctx;
             let act = self.slots[si].active.as_mut().unwrap();
             act.steps += 1;
             act.acc_total += 1;
@@ -1782,7 +1816,7 @@ impl MuseEngine {
                 to_finish.push((si, "cancelled"));
             } else if !act.job.ignore_eos && eos.contains(&next) {
                 to_finish.push((si, "stop"));
-            } else if act.produced >= act.job.max_new || cur_seq_len + 1 >= self.max_ctx {
+            } else if act.produced >= act.job.max_new || cur_seq_len + 1 >= slot_ctx {
                 to_finish.push((si, "length"));
             } else {
                 act.phase = SlotPhase::Decoding { anchor: next };
@@ -2060,6 +2094,7 @@ impl MuseEngine {
             let mut finish: Option<&'static str> = None;
             {
                 let cur_seq_len = self.slots[si].cache.seq_len;
+                let slot_ctx = self.slots[si].cache.max_ctx;
                 let act = self.slots[si].active.as_mut().unwrap();
                 act.steps += 1;
                 act.acc_total += n_accept;
@@ -2083,7 +2118,7 @@ impl MuseEngine {
                         break;
                     }
                 }
-                if finish.is_none() && (act.produced >= act.job.max_new || cur_seq_len + 1 >= self.max_ctx) {
+                if finish.is_none() && (act.produced >= act.job.max_new || cur_seq_len + 1 >= slot_ctx) {
                     finish = Some("length");
                 }
                 if finish.is_none() {
@@ -2130,7 +2165,7 @@ impl MuseEngine {
         {
             return 1;
         }
-        let min_room = ids.iter().map(|&si| self.max_ctx.saturating_sub(self.slots[si].cache.seq_len)).min().unwrap_or(0);
+        let min_room = ids.iter().map(|&si| self.slots[si].cache.max_ctx.saturating_sub(self.slots[si].cache.seq_len)).min().unwrap_or(0);
         let min_rem = ids
             .iter()
             .map(|&si| {
@@ -2305,7 +2340,7 @@ impl MuseEngine {
             if !pf_ids.is_empty() && ((self.mixed_chunk > 0 && !dec_ids.is_empty()) || (pf_ids.len() >= 2 && dec_ids.is_empty())) {
                 let mut mixed_dec = Vec::with_capacity(dec_ids.len().min(MUSE_MAX_BATCH));
                 for &si in &dec_ids {
-                    if self.slots[si].cache.seq_len >= self.max_ctx {
+                    if self.slots[si].cache.seq_len >= self.slots[si].cache.max_ctx {
                         self.finish_slot(si, "length");
                     } else if mixed_dec.len() < MUSE_MAX_BATCH {
                         mixed_dec.push(si);
@@ -2750,14 +2785,14 @@ async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatRe
         Ok(p) => p,
         Err(e) => return bad_request(e.to_string()),
     };
-    if prompt.len() + 1 >= st.max_ctx {
+    if prompt.len() >= st.max_ctx {
         return bad_request(format!("prompt is {} tokens; the context window is {} tokens", prompt.len(), st.max_ctx));
     }
     let s = match sampling(req.temperature, req.top_p, req.top_k, st.default_top_k) {
         Ok(s) => s,
         Err(e) => return bad_request(e),
     };
-    let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or(st.default_max_tokens).max(1).min(st.max_ctx - prompt.len() - 1);
+    let max_new = req.max_completion_tokens.or(req.max_tokens).unwrap_or(st.default_max_tokens).max(1).min(st.max_ctx - prompt.len());
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_secs();
@@ -2960,7 +2995,7 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
         },
         _ => return bad_request("prompt must be a string or an array of token ids"),
     };
-    if prompt.is_empty() || prompt.len() + 1 >= st.max_ctx {
+    if prompt.is_empty() || prompt.len() >= st.max_ctx {
         return bad_request("prompt is empty or exceeds the context window");
     }
     if prompt.iter().any(|&t| t < 0 || t as usize >= st.tokenizer.vocab_len()) {
@@ -2970,7 +3005,7 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
         Ok(s) => s,
         Err(e) => return bad_request(e),
     };
-    let max_new = req.max_tokens.unwrap_or(st.default_max_tokens).max(1).min(st.max_ctx - prompt.len() - 1);
+    let max_new = req.max_tokens.unwrap_or(st.default_max_tokens).max(1).min(st.max_ctx - prompt.len());
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let id = format!("cmpl-{}", uuid::Uuid::new_v4());
     let created = now_secs();
@@ -3276,14 +3311,14 @@ async fn handle_responses(State(st): State<Arc<MuseAppState>>, Json(req): Json<M
         Ok(p) => p,
         Err(e) => return bad_request(e.to_string()),
     };
-    if prompt.len() + 1 >= st.max_ctx {
+    if prompt.len() >= st.max_ctx {
         return bad_request(format!("prompt is {} tokens; the context window is {} tokens", prompt.len(), st.max_ctx));
     }
     let s = match sampling(req.temperature, req.top_p, req.top_k, st.default_top_k) {
         Ok(s) => s,
         Err(e) => return bad_request(e),
     };
-    let max_new = req.max_output_tokens.unwrap_or(st.default_max_tokens).max(1).min(st.max_ctx - prompt.len() - 1);
+    let max_new = req.max_output_tokens.unwrap_or(st.default_max_tokens).max(1).min(st.max_ctx - prompt.len());
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let resp_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     let created = now_secs();
@@ -3645,25 +3680,46 @@ mod tests {
         let s1 = vec![1, 2, 3, 4, 5, 6, 7];
         let s2: Vec<i32> = vec![];
         let cands = vec![
-            (0usize, s0.as_slice(), false, 10u64),
-            (1usize, s1.as_slice(), false, 20u64),
-            (2usize, s2.as_slice(), false, 5u64),
+            (0usize, s0.as_slice(), 100, 10u64),
+            (1usize, s1.as_slice(), 100, 20u64),
+            (2usize, s2.as_slice(), 100, 5u64),
         ];
         // Best prefix match wins (slot 1 matches 6 tokens vs slot 0 matching 5).
         let prompt = vec![1, 2, 3, 4, 5, 6, 99];
-        assert_eq!(select_idle_slot(&cands, |_, _| true, &prompt, true), Some((1, 6)));
+        assert_eq!(select_idle_slot(&cands, 100, 10, |_, _| true, &prompt, true), Some((1, 6)));
         // If rollback is disallowed on slot 1, fall back to slot 0.
-        assert_eq!(select_idle_slot(&cands, |idx, _| idx != 1, &prompt, true), Some((0, 5)));
+        assert_eq!(select_idle_slot(&cands, 100, 10, |idx, _| idx != 1, &prompt, true), Some((0, 5)));
         // If no prefix matches (or prefix cache disabled), empty slot wins over non-empty.
         let disjoint = vec![9, 8, 7];
-        assert_eq!(select_idle_slot(&cands, |_, _| true, &disjoint, true), Some((2, 0)));
-        assert_eq!(select_idle_slot(&cands, |_, _| true, &prompt, false), Some((2, 0)));
+        assert_eq!(select_idle_slot(&cands, 100, 10, |_, _| true, &disjoint, true), Some((2, 0)));
+        assert_eq!(select_idle_slot(&cands, 100, 10, |_, _| true, &prompt, false), Some((2, 0)));
         // When all slots are non-empty and disjoint, LRU (lowest tick) wins.
         let full_cands = vec![
-            (0usize, s0.as_slice(), false, 30u64),
-            (1usize, s1.as_slice(), false, 12u64),
+            (0usize, s0.as_slice(), 100, 30u64),
+            (1usize, s1.as_slice(), 100, 12u64),
         ];
-        assert_eq!(select_idle_slot(&full_cands, |_, _| true, &disjoint, true), Some((1, 0)));
+        assert_eq!(select_idle_slot(&full_cands, 100, 10, |_, _| true, &disjoint, true), Some((1, 0)));
+    }
+
+    #[test]
+    fn tiered_slots_keep_large_windows_for_long_prompts() {
+        assert_eq!(slot_layout((0..8).map(|i| slot_ctx(i, 1 << 20, SECONDARY_SLOT_CTX))), "2x1048576 + 6x270336");
+        assert_eq!(slot_layout((0..8).map(|i| slot_ctx(i, 131_072, SECONDARY_SLOT_CTX))), "8x131072");
+        assert_eq!(slot_layout((0..3).map(|i| slot_ctx(i, 1 << 20, 0))), "3x1048576");
+        let used = vec![7i32; 50];
+        let pick = |c: &[(usize, &[i32], usize, u64)], n: usize, max_new: usize| {
+            select_idle_slot(c, 100_000, max_new, |_, _| true, &vec![1; n], true).map(|s| s.0)
+        };
+        let big_small: [(usize, &[i32], usize, u64); 3] = [(0, &[], 100_000, 0), (1, &[], 20_000, 0), (2, &used, 20_000, 9)];
+        assert_eq!(pick(&big_small, 1000, 500), Some(1)); // the small empty slot
+        assert_eq!(pick(&big_small, 18_000, 500), Some(1));
+        assert_eq!(pick(&big_small, 18_000, 4096), Some(0)); // no room for the answer in 20K
+        assert_eq!(pick(&big_small, 1000, 50_000), Some(0)); // asks for more than a small slot holds
+        assert_eq!(pick(&big_small[1..], 1000, 50_000), Some(1)); // but takes one if nothing else is idle
+        assert_eq!(pick(&big_small[1..], 30_000, 10), None); // waits for a large slot
+        assert_eq!(pick(&big_small, 99_999, 4096), Some(0));
+        // an unused large slot is better than dropping another conversation
+        assert_eq!(pick(&[big_small[0], big_small[2]], 1000, 500), Some(0));
     }
 
     #[test]
