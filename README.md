@@ -29,12 +29,12 @@
 
 ## News
 
+- **`v0.1.46`** — `Muse-Glimmer-1.5-30B` serves its full **1M context** next to seven other requests (`--max-context 1048576`: 2×1M + 6×270K slots).
 - **`v0.1.45`** — `Muse-Glimmer-1.5-30B` now understands **images and video**, answers faster (prose **+18%**, code **+16%**, JSON **+23%**), and supports `ignore_eos`, prompt log-probabilities, and `/tokenize`.
 - **`v0.1.44`** — Faster `NemoChonk-Nano-95B` multi-agent serving: four staggered long prompts finish in `18.6 s` (was `22.8 s` in `v0.1.42`), and new requests start sooner while others are streaming.
 - **`v0.1.43`** — Faster `Qwen4-35B-A3B` multi-agent serving (staggered C4 `24.4 s → 17.4 s`, GPU-resident FP8 PLE, mixed prefill+decode) and `Qwen3.8-Flash-Next` prefill (**+14.3%** @ 262K) with native **Vision**, **Video**, and **`preserve_thinking`**; faster `NemoChonk-Nano-95B` prefill and long-context decode.
 - **`v0.1.42`** — Full native **1M context** (`1,048,576` tokens) on both `NemoChonk-Nano-95B` (64 MiB HTTP body limit + exact 1M admission) and `Qwen4-35B-A3B` (tiered `2×1M + 6×270K` lossless FP8 KV default), plus native `Qwen4-35B-A3B` **Video** (`video_url` / `video` with GIF + `ffmpeg` frame extraction and timestamps) and **`preserve_thinking`** reasoning control.
 - **`v0.1.41`** — Faster `Qwen4-35B-A3B` cold prefill (**+14%** to `8,372 tok/s` @ 16K) and multi-agent serving (`253.3` C4 · `332.2` peak C8 tok/s, staggered C4 `21.0 s` with `0.61 s` max gap) via native Blackwell FP8 E4M3 Tensor-Core QSA attention, single-wave register-state GDN recurrence, persistent work-stealing NVFP4 MoE (100% atomic-free deterministic decode), and 4-tokens/CTA L2-chunked Hyper-Connections.
-- **`v0.1.40`** — Faster `Qwen4-35B-A3B` decode (**+10%–57%** to `158.3` code · `103.8` prose · `277.9` JSON tok/s), multi-agent (**+14%–26%** to `185.4` C2 · `236.0` C4 · `339.3` C8 tok/s, staggered C4 `21.2 s`), and quality (`11/12` RigMark via lossless FP8 PLE default) with Tensor-Core NVFP4 Hyper-Connections, batched QSA sparse attention, Dual NVFP4/MXFP8 DFlash2, and CUDA-graphed verify rollback/ingest.
 
 <sub>Older releases: [GitHub Releases](https://github.com/einfachllm/tortoise/releases) · Full benchmark history: [`benchmarks/PERFORMANCE_LOG.md`](benchmarks/PERFORMANCE_LOG.md).</sub>
 
@@ -48,7 +48,7 @@ All numbers below are measured on **1× NVIDIA DGX Spark (128 GB, `sm_121`)** us
 | **Decode (`B=1`)** | **158.8** code · **105.4** prose · **266.1–277.9** JSON tok/s | **79.0** code · **45.6** prose · **106.0** JSON tok/s | **114.4** code · **96.7** prose · **149.0** JSON tok/s | **101.6** code · **33.6** prose · **214.7** JSON tok/s |
 | **Multi-agent** | **236.7–285.1** C4 · **311.0–348.7** C8 tok/s *(staggered C4 `17.1–17.4 s`, `1.1 s` gap)* | **131.3** C4 · **163.5** C8 tok/s | **210.3** C4 · **278.9** C8 tok/s *(staggered C4 `18.6 s`, `1.3 s` gap, 10 slots)* | **131.1** C4 · **199.5** C8 · **318.6** C16 tok/s |
 | **Prefill (cold)** | **8,455–8,627 tok/s** *(16K–131K; **7,671** @ 262K; 0.02 s replay)* | **4,155 tok/s** *(262K; 0.08 s cached replay)* | **6,798 tok/s** *(8K; **6,770** @ 32K; **5,203** @ 262K; 0.002 s replay)* | **4,020 tok/s** *(4K; **3,628 tok/s** @ 16K)* |
-| **Context / Slots** | **1M** *(8 tiered slots: 2×1M + 6×270K FP8 KV)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots / 1M)* |
+| **Context / Slots** | **1M** *(8 tiered slots: 2×1M + 6×270K FP8 KV)* | **270K** *(8 tiered slots)* | **1M** *(10 tiered slots: 4×1M + 6×256K; up to 12 slots)* | **131K × 8 slots** *(up to 16 slots; with `--max-context 1048576` 2×1M + 6×270K)* |
 | **GPU RAM** | **~63 GiB** *(FP8 PLE + Vision + 2×1M/6×270K FP8 KV)* | **~110 GiB** *(~87 GiB w/ NF4 PLE)* | **~71 GiB** base *(~109 GiB w/ 4×1M + 6×256K + Pixtral)* | **~37 GiB** base *(~53 GiB w/ 8×131K)* |
 | **Quality** | **75.8** SI 2.3 / **74.5** SI 2.4 (P6, 7/7 Full) · `11/12` RigMark · `0.927` NLL · `24/24` Needles · Vision & Video | **71.3** SMB (#3/10) · `18.9/20` Fidelity · Vision & Video | **88.9** SI 2.3 / **81.6** SI 2.4 (P6, 6/6 Full) · `12/12` RigMark · `1.0027` NLL · `24/24` Needles · Vision | `11/12` RigMark · `0.941` NLL · `24/24` Needles · Vision & Video |
 
