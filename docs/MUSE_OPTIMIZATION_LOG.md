@@ -182,6 +182,23 @@ We benchmarked two alternative CTA configurations for `muse_nvfp4_mma_gemm_kerne
         - **`C8`**: `187.0 → 199.5 tok/s` (**+6.7%**, `29.9 tok/s`/session)
         - **`C16`**: `303.8 → 318.6 tok/s` (**+4.9%**, `22.5 tok/s`/session, max latency `12.85s`)
 
+14. **`D5b` — Multi-Depth Tree Verification for `B=1`, plus `ignore_eos`, Prompt Scoring and `/tokenize`**
+    - **Files:** `cuda/muse.cu`, `src/arch/muse.rs`, `src/muse_dflash.rs`, `src/muse_api.rs`, `src/muse_selftest.rs`
+    - **Measured first:** on the SparkModelBench decode prompts, 85% of prose rounds fail within the first three drafted tokens (41% / 28.5% / 15%), and the right token is often among the drafter's runner-ups there. Hit rates give `+0.29` tok/step for 8 alternatives at depth 1 (the old layout), `+0.38` for 8 spread over depths 1–3, `+0.48` for 16 spread over depths 1–4.
+    - **Change:** alternative `j` replaces chain position `MUSE_TREE_ALT_DEPTH[j]` instead of always position 1. Below `ema_accept 3.5` the pass is 8 chain rows + 16 alternatives, otherwise 16 + 8; both stay at `T = 24`. The drafter still drafts the full block of 16.
+    - **Result (SparkModelBench decode lane, 10 outputs per kind and version, all outputs counted):** prose **`28.5 → 30.7 tok/s` (+7.7%)**, `2.52 → 2.72` tok/step, no overlap between versions (`27.2–29.6` vs `29.9–31.4`). Code `87.4 → 91.4` is within run-to-run spread, JSON unchanged (`174.0 → 173.9`).
+    - **Checks:** `MUSE_TREE_TEST=1` covers both layouts at `p0 = 100` and `2500`: chain bit-identical, `argmax` 8/8 and 16/16. One row reached cosine `0.999897`, below the old fixed `0.9999` limit; the same row moves to `0.999937` in a plain forward when only the row count changes. The limit is now `0.9995` (as for chain rows) plus a control per row: each alternative must be closer to its own branch than to one with a missing parent token, and total error must stay under 5% of that control (measured: at most 0.6%).
+    - **API:** `ignore_eos` on `/v1/chat/completions` and `/v1/completions`; `echo=true` + `logprobs` on `/v1/completions` returns full-vocabulary prompt log-probabilities (SparkModelBench fidelity lane: NLL `0.9413`, 51,209 tokens); `/tokenize`; streamed `/v1/completions` honours `stream_options.include_usage`. Text prompts on `/v1/completions` now start with `<|begin_of_text|>` like the model's tokenizer (`add_special_tokens: false` turns it off).
+
+15. **`D5c` — Best-First Draft Trees, Drafts Longer than 16 Tokens, Images and Video**
+    - **Files:** `src/muse_dflash.rs` (`build_tree`, `best_tree`), `src/arch/muse.rs` (`forward_tree`), `src/arch/muse_vision.rs`, `src/muse_api.rs`, `cuda/muse.cu`, `src/muse_selftest.rs`
+    - **Tree (replaces the fixed layouts of `D5` / `D5b`):** the drafter's top-16 candidates and selector scores are expanded best-first by path probability (softmax temperature `1.8`, fitted on 5,234 recorded rounds); the pass takes 16 or 24 rows, whichever promises more tokens per second. Rows carry a depth and a 32-bit mask of the rows they see, so any tree shape works. Decode lane, 10 outputs per kind: prose `30.9 → 33.5`, code `89.2 → 97.2` tok/s.
+    - **Longer drafts:** the drafter stays useful past its 16-token training block and extra rows cost almost nothing. A slot averaging at least 12 accepted tokens per step verifies one 24-token chain, otherwise the tree is built from a 20-token draft. JSON `178.1 → 214.7` (`14.92 → 18.95` tok/step), code `97.2 → 101.6`, prose `33.6`. 28 and 32 tokens were slower.
+    - **Suffix drafts** bypass the drafter only from 32 matching tokens (was 8): shorter matches were accepted less often than the drafter's own tokens (code +3%).
+    - **Rejected:** extending full chains from repeated text (JSON ±0), a second chained drafter block (+1.5 tok/step for +11 ms), a smaller drafter vocabulary (98K: code −20%; 32K: −45%).
+    - **Checks:** `MUSE_TREE_TEST=1`: chain-shaped trees match the ordinary pass bit for bit inside the window; past it the key blocks start at another offset and sums round differently (cosine `≥ 0.99978`; bit-identical again in a probe build with equal offsets). Random trees of 16 and 24 rows: `argmax` equal in every row.
+    - **Vision:** ViT (50 layers) in FP8 / NVFP4 with an f32 residual stream; mean cosine of the features against the f32 reference `0.986` / `0.992` (the reference code in bf16: `0.983`). Image positions carry content hashes as token ids, so prefix reuse compares image contents. Two consecutive video frames share one temporal patch: objects that move between them can look doubled.
+
 ---
 
 ## Remaining Opportunities (Next Steps)

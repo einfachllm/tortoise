@@ -7,7 +7,7 @@
 //! - Sampling: exact speculative rejection sampling against the target's temperature / top-k / top-p
 //!   distribution (deterministic DFlash2 drafts), greedy when `temperature == 0`.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -27,7 +27,8 @@ use std::time::Instant;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info};
 
-use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace, PrefillSeg, MUSE_GPU_TOPK_MAX, MUSE_MAX_BATCH, MUSE_MAX_SLOTS};
+use crate::arch::muse_vision::{self, MuseImage};
+use crate::arch::muse::{MuseCache, MuseModel, MuseWorkspace, PrefillSeg, MUSE_GPU_TOPK_MAX, MUSE_MAX_BATCH, MUSE_MAX_SLOTS, MUSE_MAX_TREE_T};
 use crate::cuda::CublasHandle;
 use crate::muse_dflash::{DraftCache, DraftWs, MuseDrafter};
 use crate::muse_tokenizer::*;
@@ -605,6 +606,8 @@ pub fn parse_atem(body: &str, recipient: &str, tools: &[Value]) -> (String, Stri
 
 pub enum EngineEv {
     Tok(i32),
+    /// Log-probability of each prompt token given the tokens before it (`None` for the first).
+    PromptLogprobs(Vec<Option<f32>>),
     Done { prompt_tokens: usize, completion_tokens: usize, cached_tokens: usize, finish: &'static str, prefill_ms: f64, decode_tps: f64, accept_avg: f64 },
     Err(String),
 }
@@ -617,6 +620,12 @@ pub struct EngineJob {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    /// Keep generating past end-of-text tokens until `max_new`.
+    pub ignore_eos: bool,
+    /// Score the prompt instead of generating: sends `EngineEv::PromptLogprobs`.
+    pub prompt_logprobs: bool,
+    /// Images (or video frame pairs) and the prompt position of their first token.
+    pub images: Vec<(usize, MuseImage)>,
     pub tx: UnboundedSender<EngineEv>,
 }
 
@@ -645,6 +654,8 @@ struct PrefillChunk {
     n: usize,
     is_last: bool,
     ids: Vec<i32>,
+    /// Image embeddings inside this chunk: `(row, device address, rows)`.
+    overlay: Vec<(usize, usize, usize)>,
 }
 
 struct ActiveJob {
@@ -659,6 +670,10 @@ struct ActiveJob {
     acc_total: usize,
     ema_accept: f32,
     sam: SuffixAutomaton,
+    /// Collected scores of a `prompt_logprobs` job.
+    logprobs: Vec<Option<f32>>,
+    /// Encoded `job.images`, filled when prefill reaches them and freed once it has passed.
+    encoded: Vec<Option<crate::cuda::DeviceBuf>>,
 }
 
 struct MuseSlot {
@@ -739,6 +754,13 @@ pub struct MuseEngine {
     /// Reusable candidate-index scratch for [`row_dist`] (one vocab-sized allocation per engine).
     sample_idx: Vec<u32>,
 }
+
+/// Average accepted tokens per step from which a slot verifies one long chain instead of a tree.
+const PREDICTABLE_ACCEPT: f32 = 12.0;
+/// Draft lengths (anchor included) for that chain, and for the candidates a tree is built from.
+/// Fastest of 16 / 20 / 24 / 28 / 32 on the benchmark's code, JSON and prose prompts.
+const LONG_DRAFT: usize = 24;
+const TREE_DRAFT: usize = 20;
 
 /// Nucleus (`top_p`) candidates are first looked for in a sorted head of this many tokens; the
 /// whole candidate set is sorted only if the head holds less than `top_p` of the mass.
@@ -1053,8 +1075,8 @@ impl MuseEngine {
         );
         if finish != "cancelled" {
             info!(
-                "muse[slot {}]: prompt={} (reused {}) gen={} prefill={:.0}ms decode={:.1} tok/s accept={:.2}/{} finish={}",
-                si + 1, n, act.reuse, act.produced, act.prefill_ms, decode_tps, accept_avg, self.draft_block, finish
+                "muse[slot {}]: prompt={} (reused {}) gen={} prefill={:.0}ms decode={:.1} tok/s accept={:.2} tok/step finish={}",
+                si + 1, n, act.reuse, act.produced, act.prefill_ms, decode_tps, accept_avg, finish
             );
             let _ = act.job.tx.send(EngineEv::Done {
                 prompt_tokens: n,
@@ -1114,6 +1136,8 @@ impl MuseEngine {
                 break;
             };
             let job = queue.pop_front().unwrap();
+            // Scoring needs every prompt token to run through the model.
+            let reuse = if job.prompt_logprobs { 0 } else { reuse };
             let n = job.prompt.len();
             if n == 0 {
                 let _ = job.tx.send(EngineEv::Err("empty prompt".into()));
@@ -1142,7 +1166,9 @@ impl MuseEngine {
                 }
             }
             let mut sam = SuffixAutomaton::new(65_536);
-            sam.extend_slice(&job.prompt);
+            // Image positions hold content hashes (negative); the drafter must only see real tokens.
+            sam.extend_slice(&job.prompt.iter().map(|&t| if t < 0 { MUSE_PATCH } else { t }).collect::<Vec<_>>());
+            let encoded = job.images.iter().map(|_| None).collect();
             slot.active = Some(ActiveJob {
                 job,
                 reuse,
@@ -1155,16 +1181,22 @@ impl MuseEngine {
                 acc_total: 0,
                 ema_accept: 4.0,
                 sam,
+                logprobs: vec![None],
+                encoded,
             });
         }
     }
 
     /// Run one prefill chunk (`<= ws.max_t` tokens) on slot `si`.
     fn step_prefill_slot(&mut self, si: usize) -> Result<()> {
+        if self.slots[si].active.as_ref().is_some_and(|a| a.job.prompt_logprobs) {
+            return self.step_score_slot(si);
+        }
         let Some(chunk) = self.prefill_take_chunk(si, self.ws.max_t)? else {
             return Ok(());
         };
         let t_chunk = Instant::now();
+        *self.ws.overlay.borrow_mut() = chunk.overlay.clone();
         self.model.forward(
             &self.cublas,
             &mut self.slots[si].cache,
@@ -1174,6 +1206,34 @@ impl MuseEngine {
         )?;
         self.ws_taps_owner = Some(si);
         self.prefill_finish_chunk(si, &chunk, t_chunk)
+    }
+
+    /// Score one prompt chunk of a `prompt_logprobs` job; sends all scores after the last chunk.
+    fn step_score_slot(&mut self, si: usize) -> Result<()> {
+        let Some(chunk) = self.prefill_take_chunk(si, self.ws.max_t)? else {
+            return Ok(());
+        };
+        let t_chunk = Instant::now();
+        self.model.forward(&self.cublas, &mut self.slots[si].cache, &self.ws, &chunk.ids, 0)?;
+        self.ws_taps_owner = None;
+        let targets = {
+            let act = self.slots[si].active.as_ref().unwrap();
+            act.job.prompt[chunk.off + 1..(chunk.end + 1).min(chunk.n)].to_vec()
+        };
+        let lps = self.model.target_logprobs(&self.ws, &targets)?;
+        self.telemetry.record_prefill_tokens(chunk.end - chunk.off, t_chunk.elapsed().as_secs_f64() * 1e3);
+        let act = self.slots[si].active.as_mut().unwrap();
+        act.logprobs.extend(lps.into_iter().map(Some));
+        act.phase = SlotPhase::Prefilling { off: chunk.end, not_ingested: None };
+        if chunk.is_last {
+            act.prefill_ms = act.t_start.elapsed().as_secs_f64() * 1e3;
+            let scores = std::mem::take(&mut act.logprobs);
+            let _ = act.job.tx.send(EngineEv::PromptLogprobs(scores));
+            self.finish_slot(si, "length");
+            // The drafter never saw this prompt, so do not offer the slot for prefix reuse.
+            self.slots[si].reset_all();
+        }
+        Ok(())
     }
 
     /// Next prompt chunk (`<= max_chunk` tokens) of prefilling slot `si`, or `None` if the
@@ -1213,8 +1273,24 @@ impl MuseEngine {
         }
 
         let end = (off + max_chunk.max(1)).min(n);
-        let ids = self.slots[si].active.as_ref().unwrap().job.prompt[off..end].to_vec();
-        Ok(Some(PrefillChunk { off, end, n, is_last: end == n, ids }))
+        let act = self.slots[si].active.as_mut().unwrap();
+        let ids = act.job.prompt[off..end].iter().map(|&t| t.max(0)).collect();
+        let mut overlay = Vec::new();
+        for (i, (start, img)) in act.job.images.iter().enumerate() {
+            let stop = start + img.tokens();
+            if stop <= off {
+                act.encoded[i] = None;
+            } else if *start < end {
+                if act.encoded[i].is_none() {
+                    let Some(ref vision) = self.model.vision else { bail!("this model has no vision encoder") };
+                    act.encoded[i] = Some(vision.encode(&self.cublas, img, None)?);
+                }
+                let (a, b) = ((*start).max(off), stop.min(end));
+                let base = act.encoded[i].as_ref().unwrap().as_ptr() as usize;
+                overlay.push((a - off, base + (a - start) * self.model.cfg.hidden * 2, b - a));
+            }
+        }
+        Ok(Some(PrefillChunk { off, end, n, is_last: end == n, ids, overlay }))
     }
 
     /// Bookkeeping after `chunk` went through the model: drafter ingest of its taps (`ws.taps`
@@ -1235,9 +1311,9 @@ impl MuseEngine {
         t_chunk: Instant,
     ) -> Result<()> {
         let PrefillChunk { off, end, n, is_last, .. } = *chunk;
-        let (temp, top_p, top_k, max_new) = {
+        let (temp, top_p, top_k, max_new, ignore_eos) = {
             let act = self.slots[si].active.as_ref().unwrap();
-            (act.job.temperature, act.job.top_p, act.job.top_k, act.job.max_new)
+            (act.job.temperature, act.job.top_p, act.job.top_k, act.job.max_new, act.job.ignore_eos)
         };
         let mut next_not_ingested = None;
         if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
@@ -1288,7 +1364,7 @@ impl MuseEngine {
             self.finish_slot(si, "cancelled");
             return Ok(());
         }
-        if eos.contains(&anchor) {
+        if !ignore_eos && eos.contains(&anchor) {
             self.finish_slot(si, "stop");
             return Ok(());
         }
@@ -1318,7 +1394,13 @@ impl MuseEngine {
             self.finish_slot(si, "length");
             return Ok(());
         }
-        let blk = self.draft_block.min(room).min(max_new - produced + 1);
+        // One slot can draft past the drafter's 16-token training block at almost no extra cost.
+        let predictable = ema_accept >= PREDICTABLE_ACCEPT;
+        let block = match (&self.drafter, self.draft_block) {
+            (Some(_), 16) => if predictable { LONG_DRAFT } else { TREE_DRAFT },
+            (_, b) => b,
+        };
+        let blk = block.min(room).min(max_new - produced + 1);
         let use_draft = !self.slots[si].dc_stale && blk >= 2;
         static USE_SUFFIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let use_suffix = *USE_SUFFIX.get_or_init(|| std::env::var("MUSE_NO_SUFFIX").as_deref() != Ok("1"));
@@ -1331,9 +1413,9 @@ impl MuseEngine {
         });
         let sam_draft = if use_suffix && blk >= 2 {
             let has_drafter = self.drafter.is_some() && use_draft;
-            // When DFlash2 is active, only bypass it for high-confidence verbatim suffix matches (>= 8 tokens);
+            // When DFlash2 is active, only bypass it for high-confidence verbatim suffix matches (>= 32 tokens; shorter ones are accepted less than its own drafts);
             // when no drafter is active, fall back to a lower threshold (>= 4 tokens) for free speculation.
-            let min_m = if has_drafter { 8usize } else { 4usize };
+            let min_m = if has_drafter { 32usize } else { 4usize };
             let min_prop = min_m.min(blk - 1);
             self.slots[si].active.as_ref().and_then(|act| {
                 act.sam.draft(min_m, blk - 1).and_then(|(_mlen, toks)| {
@@ -1350,91 +1432,70 @@ impl MuseEngine {
         } else {
             None
         };
-        const TREE_ALTS: usize = 8;
         let use_tree = sam_draft.is_none()
             && use_draft
             && self.drafter.is_some()
             && self.slots[si].dc.is_some()
             && self.dws.is_some()
             && blk >= 8
-            && blk + TREE_ALTS <= 32
-            && room >= blk + TREE_ALTS
-            && (max_new - produced) >= 2
-            && (tree_mode == 1 || (tree_mode == 2 && ema_accept < 5.5));
+            && room >= MUSE_MAX_TREE_T
+            && (tree_mode == 1 || (tree_mode == 2 && !predictable));
 
         if use_tree {
-            let total_t = blk + TREE_ALTS;
-            {
+            let tree = {
                 let d = self.drafter.as_ref().unwrap();
                 let dc = self.slots[si].dc.as_ref().unwrap();
                 let dws = self.dws.as_mut().unwrap();
-                d.draft_to_device_tree(&self.cublas, &self.model, dws, dc, anchor, anchor_pos, blk, TREE_ALTS, &self.ws.ids)?;
-            }
-            self.model.forward_graphed_device_ids_tree(&self.cublas, &mut self.slots[si].cache, &mut self.ws, total_t, total_t, blk)?;
+                d.draft_to_device(&self.cublas, &self.model, dws, &[(dc, anchor, anchor_pos)], blk, None)?;
+                d.build_tree(dws, anchor, blk)?
+            };
+            self.model.forward_tree(&self.cublas, &mut self.slots[si].cache, &mut self.ws, &tree.ids, &tree.depth, &tree.seen)?;
             self.ws_taps_owner = Some(si);
 
-            let (k, next, tree_hit_row, verified_opt) = if temp <= 1e-5 {
-                let verified = self.model.argmax_rows(&self.ws, total_t)?;
-                let mut tree_ids = vec![0i32; total_t];
-                self.ws.ids.copy_to_host_slice(&mut tree_ids)?;
-                let mut k = 0;
-                while k + 1 < blk && verified[k] == tree_ids[k + 1] {
-                    k += 1;
-                }
-                let next = verified[k];
-                let hit = if k == 0 {
-                    (0..TREE_ALTS).find(|&j| tree_ids[blk + j] == next).map(|j| blk + j)
-                } else {
-                    None
-                };
-                (k, next, hit, Some((verified, tree_ids)))
+            // Follow the target's own choices down the tree.
+            let rows = tree.ids.len();
+            let argmax = if temp <= 1e-5 { Some(self.model.argmax_rows(&self.ws, rows)?) } else { None };
+            let gpu_topk = if argmax.is_none() && (1..=MUSE_GPU_TOPK_MAX).contains(&top_k) {
+                Some(self.model.topk_rows(&self.ws, rows, top_k)?)
             } else {
-                let mut tree_ids = vec![0i32; total_t];
-                self.ws.ids.copy_to_host_slice(&mut tree_ids)?;
-                let (k, next) = self.accept(&tree_ids[..blk], blk, temp, top_p, top_k)?;
-                let hit = if k == 0 {
-                    (0..TREE_ALTS).find(|&j| tree_ids[blk + j] == next).map(|j| blk + j)
-                } else {
-                    None
-                };
-                (k, next, hit, Some((Vec::new(), tree_ids)))
+                None
             };
-
-            let (verified, tree_ids) = verified_opt.unwrap();
-            let (n_accept, emit, next_anchor) = if let Some(r) = tree_hit_row {
-                let tok2 = if temp <= 1e-5 {
-                    verified[r]
-                } else if (1..=MUSE_GPU_TOPK_MAX).contains(&top_k) {
-                    let (tk_ids, tk_vals, tk_cnt) = self.model.topk_rows(&self.ws, r + 1, top_k)?;
-                    let m = (tk_cnt[r] as usize).min(top_k);
+            let mut path = vec![0usize];
+            let mut emit: Vec<i32> = Vec::new();
+            loop {
+                let r = path[path.len() - 1];
+                let tok = if let Some(ref a) = argmax {
+                    a[r]
+                } else if let Some((ref ids, ref vals, ref cnt)) = gpu_topk {
+                    let m = (cnt[r] as usize).min(top_k);
                     let base = r * top_k;
-                    let Some((ids, p)) = topk_dist(&tk_ids[base..base + m], &tk_vals[base..base + m], temp, top_p) else {
+                    let Some((ids, p)) = topk_dist(&ids[base..base + m], &vals[base..base + m], temp, top_p) else {
                         bail!("logits row {} has no finite value (numerical blow-up)", r);
                     };
-                    let mut rng = rand::thread_rng();
-                    sample_from(&ids, &p, &mut rng)
+                    sample_from(&ids, &p, &mut rand::thread_rng())
                 } else {
                     self.sample_row(r, None, temp, top_p, top_k)?
                 };
-                // Commit winning branch K/V from slot (anchor_pos + r) -> (anchor_pos + 1) across all layers
-                self.model.copy_kv_slot_all_layers(&mut self.slots[si].cache, anchor_pos + r, anchor_pos + 1)?;
-                let tap_row_bytes = self.model.tap_layers.len() * self.model.cfg.hidden * 2;
-                if tap_row_bytes > 0 {
-                    let src_tap = unsafe { (self.ws.taps.as_ptr() as *const u8).add(r * tap_row_bytes) as *const std::ffi::c_void };
-                    self.ws.taps.copy_from_raw_device_offset(tap_row_bytes, src_tap, tap_row_bytes)?;
+                emit.push(tok);
+                match tree.child(r, tok) {
+                    Some(c) => path.push(c),
+                    None => break,
                 }
-                self.slots[si].cache.seq_len = anchor_pos + 2;
-                self.slots[si].cached.push(anchor);
-                self.slots[si].cached.push(next);
-                (2usize, vec![next, tok2], tok2)
-            } else {
-                let n_acc = k + 1;
-                self.slots[si].cache.seq_len = anchor_pos + n_acc;
-                self.slots[si].cached.extend_from_slice(&tree_ids[..n_acc]);
-                let mut em: Vec<i32> = tree_ids[1..n_acc].to_vec();
-                em.push(next);
-                (n_acc, em, next)
-            };
+            }
+            let n_accept = path.len();
+            let next_anchor = emit[n_accept - 1];
+            // Move the accepted rows' K/V and drafter features behind each other. Sources never lie
+            // before their target (parents come first), so ascending order is safe.
+            let tap_row = self.model.tap_layers.len() * self.model.cfg.hidden * 2;
+            for (d, &r) in path.iter().enumerate().filter(|&(d, &r)| d != r) {
+                self.model.copy_kv_slot_all_layers(&mut self.slots[si].cache, anchor_pos + r, anchor_pos + d)?;
+                if tap_row > 0 {
+                    let src = unsafe { (self.ws.taps.as_ptr() as *const u8).add(r * tap_row) as *const std::ffi::c_void };
+                    self.ws.taps.copy_from_raw_device_offset(d * tap_row, src, tap_row)?;
+                }
+            }
+            self.slots[si].cache.seq_len = anchor_pos + n_accept;
+            self.slots[si].cached.extend(path.iter().map(|&r| tree.ids[r]));
 
             if !self.slots[si].dc_stale {
                 if let (Some(d), Some(dc), Some(dws)) = (&self.drafter, &mut self.slots[si].dc, &self.dws) {
@@ -1463,7 +1524,7 @@ impl MuseEngine {
                         finish = Some("cancelled");
                         break;
                     }
-                    if eos.contains(&tkn) {
+                    if !act.job.ignore_eos && eos.contains(&tkn) {
                         finish = Some("stop");
                         break;
                     }
@@ -1544,7 +1605,7 @@ impl MuseEngine {
                             finish = Some("cancelled");
                             break;
                         }
-                        if eos.contains(&tkn) {
+                        if !act.job.ignore_eos && eos.contains(&tkn) {
                             finish = Some("stop");
                             break;
                         }
@@ -1611,7 +1672,7 @@ impl MuseEngine {
                     finish = Some("cancelled");
                     break;
                 }
-                if eos.contains(&tkn) {
+                if !act.job.ignore_eos && eos.contains(&tkn) {
                     finish = Some("stop");
                     break;
                 }
@@ -1719,7 +1780,7 @@ impl MuseEngine {
             if act.job.tx.send(EngineEv::Tok(next)).is_err() {
                 info!("muse[slot {}]: request cancelled by client after {} tokens", si + 1, act.produced);
                 to_finish.push((si, "cancelled"));
-            } else if eos.contains(&next) {
+            } else if !act.job.ignore_eos && eos.contains(&next) {
                 to_finish.push((si, "stop"));
             } else if act.produced >= act.job.max_new || cur_seq_len + 1 >= self.max_ctx {
                 to_finish.push((si, "length"));
@@ -2017,7 +2078,7 @@ impl MuseEngine {
                         finish = Some("cancelled");
                         break;
                     }
-                    if eos.contains(&tkn) {
+                    if !act.job.ignore_eos && eos.contains(&tkn) {
                         finish = Some("stop");
                         break;
                     }
@@ -2123,7 +2184,9 @@ impl MuseEngine {
         let mut pf_ptrs: Vec<(*mut MuseCache, usize, bool)> = Vec::with_capacity(taken.len());
         let mut t_p = 0usize;
         let mut n_pf_logits = 0usize;
+        let mut overlay = Vec::new();
         for (idx, &(psi, ref ch)) in taken.iter().enumerate() {
+            overlay.extend(ch.overlay.iter().map(|&(row, src, n)| (t_p + row, src, n)));
             pf_ptrs.push((&mut self.slots[psi].cache as *mut MuseCache, idx, ch.is_last));
             t_p += ch.ids.len();
             if ch.is_last {
@@ -2144,6 +2207,7 @@ impl MuseEngine {
             .collect();
         let mut cache_refs: Vec<&mut MuseCache> = cache_ptrs.into_iter().map(|p| unsafe { &mut *p }).collect();
         let v_ids: &[i32] = prep.as_ref().map(|p| p.packed_ids.as_slice()).unwrap_or(&[]);
+        *self.ws.overlay.borrow_mut() = overlay;
         self.model.forward_packed_mixed(&self.cublas, &mut pf_segs, &mut cache_refs, &mut self.ws, v_ids, b, blk)?;
         drop(pf_segs);
         drop(cache_refs);
@@ -2222,8 +2286,9 @@ impl MuseEngine {
                 .slots
                 .iter()
                 .enumerate()
-                .filter_map(|(i, s)| match s.active.as_ref().map(|a| &a.phase) {
-                    Some(SlotPhase::Prefilling { .. }) => Some(i),
+                .filter_map(|(i, s)| match s.active.as_ref() {
+                    // prompt-scoring jobs run on their own below
+                    Some(a) if !a.job.prompt_logprobs && matches!(a.phase, SlotPhase::Prefilling { .. }) => Some(i),
                     _ => None,
                 })
                 .collect();
@@ -2425,6 +2490,7 @@ pub struct MuseAppState {
     pub tokenizer: Arc<MuseTokenizer>,
     pub model_name: String,
     pub max_ctx: usize,
+    pub has_vision: bool,
     pub default_effort: String,
     pub default_max_tokens: usize,
     /// Top-k when a request omits it (0 = off).
@@ -2452,6 +2518,8 @@ pub struct ChatReq {
     reasoning: Option<Value>,
     response_format: Option<Value>,
     stream_options: Option<Value>,
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 #[derive(Deserialize)]
@@ -2464,6 +2532,24 @@ pub struct CompletionReq {
     top_k: Option<i64>,
     #[serde(default)]
     stream: bool,
+    stream_options: Option<Value>,
+    #[serde(default)]
+    ignore_eos: bool,
+    /// With `logprobs`: return the prompt with its log-probabilities instead of generating.
+    #[serde(default)]
+    echo: bool,
+    logprobs: Option<u32>,
+    /// Start a text prompt with the begin-of-text token, as the model's tokenizer does.
+    #[serde(default = "default_true")]
+    add_special_tokens: bool,
+}
+
+#[derive(Deserialize)]
+struct TokenizeReq {
+    #[serde(alias = "content")]
+    prompt: String,
+    #[serde(default)]
+    add_special_tokens: bool,
 }
 
 /// Model-card top-k (`generation_config.json`); temperature / top-p follow the server-wide defaults
@@ -2521,9 +2607,12 @@ fn submit(
     prompt: Vec<i32>,
     max_new: usize,
     s: (f32, f32, usize),
+    ignore_eos: bool,
+    prompt_logprobs: bool,
+    images: Vec<(usize, MuseImage)>,
 ) -> Result<tokio::sync::mpsc::UnboundedReceiver<EngineEv>, Response> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let job = EngineJob { req_id, api, prompt, max_new, temperature: s.0, top_p: s.1, top_k: s.2, tx };
+    let job = EngineJob { req_id, api, prompt, max_new, temperature: s.0, top_p: s.1, top_k: s.2, ignore_eos, prompt_logprobs, images, tx };
     match st.job_tx.try_send(job) {
         Ok(()) => Ok(rx),
         Err(std::sync::mpsc::TrySendError::Full(_)) => Err((
@@ -2535,6 +2624,106 @@ fn submit(
             Err((StatusCode::SERVICE_UNAVAILABLE, "engine stopped").into_response())
         }
     }
+}
+
+/// An image or video attached to a message, in prompt order.
+#[derive(Clone)]
+enum MediaPart {
+    Image(String),
+    /// Frame or container URLs, and whether it is a single container / GIF.
+    Video(Vec<String>, bool),
+}
+
+/// URL of a content part: `{"image_url": {"url": ..}}`, `{"image_url": ".."}` or `{"image": ".."}`.
+fn part_url(p: &Value, keys: &[&str]) -> Value {
+    keys.iter().map(|k| &p[*k]).find(|v| !v.is_null()).map(|v| if v.is_object() { v["url"].clone() } else { v.clone() }).unwrap_or(Value::Null)
+}
+
+/// Media parts in the order `render_content` emits their placeholders.
+fn media_parts(messages: &[Value]) -> Vec<MediaPart> {
+    let mut out = Vec::new();
+    for p in messages.iter().filter_map(|m| m["content"].as_array()).flatten() {
+        match p["type"].as_str().unwrap_or("") {
+            "image" | "input_image" | "image_url" => {
+                out.push(MediaPart::Image(part_url(p, &["image_url", "image", "url"]).as_str().unwrap_or("").to_string()));
+            }
+            "video" | "input_video" | "video_url" => out.push(match part_url(p, &["video_url", "video", "url"]) {
+                Value::Array(a) => MediaPart::Video(a.iter().map(|u| u.as_str().unwrap_or("").to_string()).collect(), false),
+                u => MediaPart::Video(vec![u.as_str().unwrap_or("").to_string()], true),
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Placeholder ids for an image's tokens: negative content hashes, so that prefix reuse compares
+/// image contents. The engine feeds the image embeddings at these positions.
+fn image_token_ids(img: &MuseImage) -> impl Iterator<Item = i32> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (img.t, img.h, img.w, &img.patches).hash(&mut h);
+    let seed = h.finish();
+    (0..img.tokens() as u64).map(move |i| {
+        let x = (seed ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        -1 - (x >> 33) as i32
+    })
+}
+
+/// Tokenize a rendered chat and expand its image / video placeholders.
+async fn encode_prompt(st: &Arc<MuseAppState>, text: &str, media: Vec<MediaPart>) -> Result<(Vec<i32>, Vec<(usize, MuseImage)>)> {
+    let ids = st.tokenizer.encode_with_special(text);
+    if media.is_empty() {
+        return Ok((ids, Vec::new()));
+    }
+    if !st.has_vision {
+        bail!("this server runs without the vision encoder; images and videos are not supported");
+    }
+    let tok = st.tokenizer.clone();
+    let max_ctx = st.max_ctx;
+    // Decoding and resizing is CPU work; keep it off the async threads.
+    tokio::task::spawn_blocking(move || expand_media(&tok, &ids, &media, max_ctx)).await?
+}
+
+fn expand_media(tok: &MuseTokenizer, ids: &[i32], media: &[MediaPart], max_ctx: usize) -> Result<(Vec<i32>, Vec<(usize, MuseImage)>)> {
+    let special = |s: &str| tok.special_id(s).with_context(|| format!("tokenizer has no {} token", s));
+    let (patch, video) = (special("<|patch|>")?, special("<|video|>")?);
+    if ids.iter().filter(|&&t| t == patch || t == video).count() != media.len() {
+        bail!("images and videos are only supported in message content");
+    }
+    let mut parts = media.iter();
+    let mut out = Vec::with_capacity(ids.len());
+    let mut images = Vec::new();
+    for &t in ids {
+        if t != patch && t != video {
+            out.push(t);
+            continue;
+        }
+        match parts.next().unwrap() {
+            MediaPart::Image(url) => {
+                let img = muse_vision::preprocess_image_url(url)?;
+                out.push(special("<|image_start|>")?);
+                images.push((out.len(), img));
+                out.extend(image_token_ids(&images.last().unwrap().1));
+                out.push(special("<|image_end|>")?);
+            }
+            MediaPart::Video(urls, single) => {
+                let groups = muse_vision::preprocess_video(urls, *single)?;
+                let n = groups.len();
+                out.push(special("<|vid_start|>")?);
+                for (i, (secs, img)) in groups.into_iter().enumerate() {
+                    out.extend(tok.encode_ordinary(&format!("Time: {:.1}s", secs)));
+                    images.push((out.len(), img));
+                    out.extend(image_token_ids(&images.last().unwrap().1));
+                    out.push(special(if i + 1 < n { "<|vid_frame_separator|>" } else { "<|vid_end|>" })?);
+                }
+            }
+        }
+        if out.len() >= max_ctx {
+            bail!("images and videos exceed the context window of {} tokens", max_ctx);
+        }
+    }
+    Ok((out, images))
 }
 
 async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatReq>) -> Response {
@@ -2557,7 +2746,10 @@ async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatRe
         Ok(t) => t,
         Err(e) => return bad_request(e.to_string()),
     };
-    let prompt = st.tokenizer.encode_with_special(&text);
+    let (prompt, images) = match encode_prompt(&st, &text, media_parts(&req.messages)).await {
+        Ok(p) => p,
+        Err(e) => return bad_request(e.to_string()),
+    };
     if prompt.len() + 1 >= st.max_ctx {
         return bad_request(format!("prompt is {} tokens; the context window is {} tokens", prompt.len(), st.max_ctx));
     }
@@ -2569,7 +2761,7 @@ async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatRe
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_secs();
-    let mut rx = match submit(&st, id.clone(), "chat", prompt, max_new, s) {
+    let mut rx = match submit(&st, id.clone(), "chat", prompt, max_new, s, req.ignore_eos, false, images) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -2589,6 +2781,7 @@ async fn handle_chat(State(st): State<Arc<MuseAppState>>, Json(req): Json<ChatRe
                     done = Some(ev);
                     break;
                 }
+                EngineEv::PromptLogprobs(_) => {} // only sent to `score_prompt`
                 EngineEv::Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
             }
         }
@@ -2705,6 +2898,7 @@ fn async_stream_chat(
                     }
                     break;
                 }
+                EngineEv::PromptLogprobs(_) => {} // only sent to `score_prompt`
                 EngineEv::Err(e) => {
                     let _ = otx.send(Ok(Event::default().data(json!({"error": {"message": e}}).to_string())));
                     break;
@@ -2716,9 +2910,50 @@ fn async_stream_chat(
     tokio_stream::wrappers::UnboundedReceiverStream::new(orx)
 }
 
+/// Token ids of a plain text, as used by `/v1/completions` prompts given as arrays.
+async fn handle_tokenize(State(st): State<Arc<MuseAppState>>, Json(req): Json<TokenizeReq>) -> Response {
+    let mut tokens = Vec::new();
+    if req.add_special_tokens {
+        tokens.push(crate::muse_tokenizer::MUSE_BOS);
+    }
+    tokens.extend(st.tokenizer.encode_ordinary(&req.prompt));
+    Json(json!({"count": tokens.len(), "tokens": tokens})).into_response()
+}
+
+/// `echo=true` + `logprobs`: the prompt's own log-probabilities, nothing is generated.
+async fn score_prompt(st: &MuseAppState, id: String, created: u64, model: String, prompt: Vec<i32>, s: (f32, f32, usize)) -> Response {
+    let mut rx = match submit(st, id.clone(), "cmpl", prompt.clone(), 1, s, false, true, Vec::new()) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let mut scores = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            EngineEv::PromptLogprobs(v) => scores = Some(v),
+            EngineEv::Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
+            EngineEv::Tok(_) | EngineEv::Done { .. } => {}
+        }
+    }
+    let Some(scores) = scores else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": "prompt scoring aborted"}}))).into_response();
+    };
+    let tokens: Vec<String> = prompt.iter().map(|&t| st.tokenizer.decode(&[t])).collect();
+    Json(json!({"id": id, "object": "text_completion", "created": created, "model": model,
+        "choices": [{"index": 0, "text": st.tokenizer.decode(&prompt), "finish_reason": "length",
+                     "logprobs": {"tokens": tokens, "token_logprobs": scores}}],
+        "usage": {"prompt_tokens": prompt.len(), "completion_tokens": 0, "total_tokens": prompt.len()}}))
+    .into_response()
+}
+
 async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json<CompletionReq>) -> Response {
     let prompt = match &req.prompt {
-        Value::String(s) => st.tokenizer.encode_with_special(s),
+        Value::String(s) => {
+            let mut ids = st.tokenizer.encode_with_special(s);
+            if req.add_special_tokens && ids.first() != Some(&MUSE_BOS) {
+                ids.insert(0, MUSE_BOS);
+            }
+            ids
+        }
         Value::Array(a) => match a.iter().map(|x| x.as_i64().and_then(|v| i32::try_from(v).ok())).collect::<Option<Vec<i32>>>() {
             Some(ids) => ids,
             None => return bad_request("prompt must be a string or an array of in-range token ids"),
@@ -2739,12 +2974,19 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let id = format!("cmpl-{}", uuid::Uuid::new_v4());
     let created = now_secs();
-    let mut rx = match submit(&st, id.clone(), "cmpl", prompt, max_new, s) {
+    if req.logprobs.is_some() || req.echo {
+        if !(req.echo && req.logprobs.is_some()) || req.stream {
+            return bad_request("prompt scoring needs echo=true together with logprobs, without stream");
+        }
+        return score_prompt(&st, id, created, model_id, prompt, s).await;
+    }
+    let mut rx = match submit(&st, id.clone(), "cmpl", prompt, max_new, s, req.ignore_eos, false, Vec::new()) {
         Ok(r) => r,
         Err(r) => return r,
     };
     let tok = st.tokenizer.clone();
     if req.stream {
+        let include_usage = req.stream_options.as_ref().and_then(|o| o.get("include_usage")).and_then(|v| v.as_bool()).unwrap_or(false);
         let (otx, orx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, std::convert::Infallible>>();
         let text_chunk = {
             let (id, model_id) = (id.clone(), model_id.clone());
@@ -2778,14 +3020,22 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
                             return;
                         }
                     }
-                    EngineEv::Done { finish, .. } => {
+                    EngineEv::Done { prompt_tokens, completion_tokens, cached_tokens, finish, .. } => {
                         let rest = utf8_flush(&mut buf); // max_tokens may stop mid-codepoint
                         if !rest.is_empty() {
                             let _ = otx.send(Ok(text_chunk(&rest, None)));
                         }
                         let _ = otx.send(Ok(text_chunk("", Some(finish))));
+                        if include_usage {
+                            let usage = json!({"id": id, "object": "text_completion", "created": created, "model": model_id, "choices": [],
+                                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                                          "total_tokens": prompt_tokens + completion_tokens,
+                                          "prompt_tokens_details": {"cached_tokens": cached_tokens}}});
+                            let _ = otx.send(Ok(Event::default().data(usage.to_string())));
+                        }
                         break;
                     }
+                    EngineEv::PromptLogprobs(_) => {} // only sent to `score_prompt`
                     EngineEv::Err(e) => {
                         let _ = otx.send(Ok(Event::default().data(json!({"error": {"message": e}}).to_string())));
                         break;
@@ -2810,6 +3060,7 @@ async fn handle_completions(State(st): State<Arc<MuseAppState>>, Json(req): Json
                     "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "total_tokens": prompt_tokens + completion_tokens}}))
                 .into_response();
             }
+            EngineEv::PromptLogprobs(_) => {} // only sent to `score_prompt`
             EngineEv::Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response(),
         }
     }
@@ -3021,7 +3272,10 @@ async fn handle_responses(State(st): State<Arc<MuseAppState>>, Json(req): Json<M
         Ok(t) => t,
         Err(e) => return bad_request(e.to_string()),
     };
-    let prompt = st.tokenizer.encode_with_special(&text);
+    let (prompt, images) = match encode_prompt(&st, &text, media_parts(&messages)).await {
+        Ok(p) => p,
+        Err(e) => return bad_request(e.to_string()),
+    };
     if prompt.len() + 1 >= st.max_ctx {
         return bad_request(format!("prompt is {} tokens; the context window is {} tokens", prompt.len(), st.max_ctx));
     }
@@ -3033,7 +3287,7 @@ async fn handle_responses(State(st): State<Arc<MuseAppState>>, Json(req): Json<M
     let model_id = req.model.clone().unwrap_or_else(|| st.model_name.clone());
     let resp_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     let created = now_secs();
-    let mut rx = match submit(&st, resp_id.clone(), "resp", prompt, max_new, s) {
+    let mut rx = match submit(&st, resp_id.clone(), "resp", prompt, max_new, s, false, false, images) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -3054,6 +3308,7 @@ async fn handle_responses(State(st): State<Arc<MuseAppState>>, Json(req): Json<M
                     done = Some(ev);
                     break;
                 }
+                EngineEv::PromptLogprobs(_) => {} // only sent to `score_prompt`
                 EngineEv::Err(e) => {
                     return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response();
                 }
@@ -3215,6 +3470,7 @@ async fn handle_responses(State(st): State<Arc<MuseAppState>>, Json(req): Json<M
                     let _ = send_ev("response.completed", json!({"response": obj}));
                     break;
                 }
+                EngineEv::PromptLogprobs(_) => {} // only sent to `score_prompt`
                 EngineEv::Err(e) => {
                     let _ = send_ev("response.failed", json!({"error": {"message": e}}));
                     break;
@@ -3232,6 +3488,7 @@ pub fn build_router(state: Arc<MuseAppState>) -> Router {
         .route("/health", get(handle_health))
         .route("/v1/chat/completions", post(handle_chat))
         .route("/v1/completions", post(handle_completions))
+        .route("/tokenize", post(handle_tokenize))
         .route("/v1/responses", post(handle_responses))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)

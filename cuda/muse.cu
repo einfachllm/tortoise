@@ -358,7 +358,7 @@ __global__ void muse_qk_prep_kernel(
     int T, int nq, int nkv, int p0, const int* __restrict__ d_p0, const float* __restrict__ inv_freq /* [64] or null => NoPE */,
     float q_scale, float eps,
     const float* __restrict__ qkvg_row_scale, const float* __restrict__ qkvg_col_scale,
-    int tree_chain_len
+    const int* __restrict__ tree  // optional token tree: [T] depths, then [T] bit masks of visible rows (T <= 32)
 ) {
     if (d_p0) p0 = *d_p0;
     int units = nq + 2 * nkv;
@@ -402,7 +402,7 @@ __global__ void muse_qk_prep_kernel(
         v[k] = x;
     }
     if (inv_freq) {
-        int pos = (tree_chain_len > 0 && t >= tree_chain_len) ? (p0 + 1) : (p0 + t);
+        int pos = p0 + (tree ? tree[t] : t);
         // pairs (d, d+64): (v0, v2) with d=lane, (v1, v3) with d=lane+32
         #pragma unroll
         for (int k = 0; k < 2; ++k) {
@@ -850,7 +850,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32) muse_attn_kernel(
     __nv_bfloat16* __restrict__ out,           // [T, nq, 128] (n_split == 1)
     const __nv_bfloat16* __restrict__ gate, int gate_ld,  // gate[t * gate_ld + h*128 + d]
     const float* __restrict__ gate_row_scale, const float* __restrict__ gate_col_scale,
-    int tree_chain_len
+    const int* __restrict__ tree  // optional token tree: [T] depths, then [T] bit masks of visible rows (T <= 32)
 ) {
     constexpr int W_ROWS = ATT_WARPS * 16;
     constexpr int W_THREADS = ATT_WARPS * 32;
@@ -874,7 +874,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32) muse_attn_kernel(
     const int t_lo = r_first / group;
     const int t_hi = min(T - 1, (r_first + W_ROWS - 1) / group);
     const int qp_lo = p0 + t_lo, qp_hi = p0 + t_hi;
-    const int qp_lo_eff = (tree_chain_len > 0 && t_hi >= tree_chain_len) ? min(qp_lo, p0 + 1) : qp_lo;
+    const int qp_lo_eff = tree ? p0 : qp_lo;
     const int kmin = window > 0 ? max(0, qp_lo_eff - window + 1) : 0;
     const int kmax = qp_hi + 1;
     const int n_tiles = (kmax - kmin + ATT_KT - 1) / ATT_KT;
@@ -962,7 +962,7 @@ __global__ void __launch_bounds__(ATT_WARPS * 32) muse_attn_kernel(
         // mask + scale + online softmax (log2 domain)
         const bool full_tile = (kbase + ATT_KT - 1 <= qp_lo_eff)
             && (window <= 0 || qp_hi - kbase < window)
-            && (tree_chain_len == 0 || kbase + ATT_KT - 1 < p0);
+            && (!tree || kbase + ATT_KT - 1 < p0);
         float tmA = -INFINITY, tmB = -INFINITY;
         if (full_tile) {
             #pragma unroll
@@ -977,22 +977,16 @@ __global__ void __launch_bounds__(ATT_WARPS * 32) muse_attn_kernel(
                     tmB = fmaxf(tmB, vb);
                 }
             }
-        } else if (tree_chain_len > 0) {
-            const bool altA = tA >= tree_chain_len;
-            const bool altB = tB >= tree_chain_len;
-            const int win_qpA = altA ? (p0 + 1) : qpA;
-            const int win_qpB = altB ? (p0 + 1) : qpB;
+        } else if (tree) {
+            const int posA = p0 + tree[tA], posB = p0 + tree[tB];
+            const uint32_t seenA = (uint32_t)tree[T + tA], seenB = (uint32_t)tree[T + tB];
             #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
                 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     int kp = kbase + nt * 8 + 2 * cid + e;
-                    bool okA = validA && kp < kmax && (altA
-                        ? (kp < p0 ? (window <= 0 || win_qpA - kp < window) : (kp == p0 || kp == qpA))
-                        : (kp <= qpA && (window <= 0 || qpA - kp < window)));
-                    bool okB = validB && kp < kmax && (altB
-                        ? (kp < p0 ? (window <= 0 || win_qpB - kp < window) : (kp == p0 || kp == qpB))
-                        : (kp <= qpB && (window <= 0 || qpB - kp < window)));
+                    bool okA = validA && kp < kmax && (kp < p0 ? (window <= 0 || posA - kp < window) : ((seenA >> (kp - p0)) & 1));
+                    bool okB = validB && kp < kmax && (kp < p0 ? (window <= 0 || posB - kp < window) : ((seenB >> (kp - p0)) & 1));
                     float va = okA ? s[nt][e] * scale_log2 : -INFINITY;
                     float vb = okB ? s[nt][2 + e] * scale_log2 : -INFINITY;
                     s[nt][e] = va;
@@ -2289,43 +2283,15 @@ void launch_muse_norm_add_norm(void* resid, const void* y, const float* w1, floa
         y_row_scale, y_col_scale, y_scalar_scale);
 }
 
-// Pick up to `k_alts` top-16 candidate tokens at position 1 that differ from main draft `blk_ids[1]`
-// and append them at `dst_ids[blk .. blk + k_alts - 1]` (runs on GPU, zero sync!).
-__global__ void muse_df_fill_tree_alts_kernel(
-    const int32_t* __restrict__ blk_ids,
-    const int32_t* __restrict__ topk_ids, // [DF_TOPK] for position 1
-    int32_t* __restrict__ dst_ids,
-    int blk, int k_alts
-) {
-    if (threadIdx.x != 0) return;
-    int32_t d1 = blk_ids[1];
-    int written = 0;
-    for (int i = 0; i < 16 && written < k_alts; ++i) {
-        int32_t cand = topk_ids[i];
-        if (cand != d1) {
-            dst_ids[blk + written] = cand;
-            written++;
-        }
-    }
-    while (written < k_alts) {
-        dst_ids[blk + written] = d1;
-        written++;
-    }
-}
-
-void launch_muse_df_fill_tree_alts(const int32_t* blk_ids, const int32_t* topk_ids, int32_t* dst_ids, int blk, int k_alts) {
-    muse_df_fill_tree_alts_kernel<<<1, 32, 0, tortoise_get_stream()>>>(blk_ids, topk_ids, dst_ids, blk, k_alts);
-}
-
 void launch_muse_qk_prep_tree(const void* qkvg, int ld, void* q_out, void* k_new, void* v_new,
                               void* k_cache, void* v_cache, int cap,
                               int T, int nq, int nkv, int p0, const int* d_p0, const float* inv_freq, float q_scale, float eps,
-                              const float* qkvg_row_scale, const float* qkvg_col_scale, int tree_chain_len) {
+                              const float* qkvg_row_scale, const float* qkvg_col_scale, const int* tree) {
     int units = T * (nq + 2 * nkv);
     muse_qk_prep_kernel<<<(units + 3) / 4, 128, 0, tortoise_get_stream()>>>(
         (const __nv_bfloat16*)qkvg, ld, (__nv_bfloat16*)q_out, (__nv_bfloat16*)k_new, (__nv_bfloat16*)v_new,
         (__nv_bfloat16*)k_cache, (__nv_bfloat16*)v_cache, cap,
-        T, nq, nkv, p0, d_p0, inv_freq, q_scale, eps, qkvg_row_scale, qkvg_col_scale, tree_chain_len);
+        T, nq, nkv, p0, d_p0, inv_freq, q_scale, eps, qkvg_row_scale, qkvg_col_scale, tree);
 }
 
 void launch_muse_qk_prep(const void* qkvg, int ld, void* q_out, void* k_new, void* v_new,
@@ -2333,7 +2299,7 @@ void launch_muse_qk_prep(const void* qkvg, int ld, void* q_out, void* k_new, voi
                          int T, int nq, int nkv, int p0, const int* d_p0, const float* inv_freq, float q_scale, float eps,
                          const float* qkvg_row_scale, const float* qkvg_col_scale) {
     launch_muse_qk_prep_tree(qkvg, ld, q_out, k_new, v_new, k_cache, v_cache, cap,
-                             T, nq, nkv, p0, d_p0, inv_freq, q_scale, eps, qkvg_row_scale, qkvg_col_scale, 0);
+                             T, nq, nkv, p0, d_p0, inv_freq, q_scale, eps, qkvg_row_scale, qkvg_col_scale, nullptr);
 }
 
 void launch_muse_kv_store_strided(const void* k_new, const void* v_new, int src_stride,
@@ -2362,17 +2328,17 @@ void launch_muse_attn_tree(const void* q, const void* k_cache, const void* v_cac
                            const void* k_new, const void* v_new, int T, int p0, const int* d_p0, int window, int nq, int nkv,
                            float scale, int n_split, float* part_o, float* part_ml,
                            void* out, const void* gate, int gate_ld,
-                           const float* gate_row_scale, const float* gate_col_scale, int tree_chain_len) {
+                           const float* gate_row_scale, const float* gate_col_scale, const int* tree) {
     int group = nq / nkv;
     float scale_log2 = scale * 1.4426950408889634f;
-    if (T > 64 && n_split == 1 && tree_chain_len == 0) {
+    if (T > 64 && n_split == 1 && !tree) {
         int row_tiles = (T * group + 127) / 128;
         dim3 grid(nkv, row_tiles, 1);
         muse_attn_kernel<8><<<grid, 256, 0, tortoise_get_stream()>>>(
             (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, cap,
             (const __nv_bfloat16*)k_new, (const __nv_bfloat16*)v_new, T, p0, d_p0, window, nq, nkv, scale_log2,
             1, part_o, part_ml, (__nv_bfloat16*)out, (const __nv_bfloat16*)gate, gate_ld,
-            gate_row_scale, gate_col_scale, 0);
+            gate_row_scale, gate_col_scale, nullptr);
         return;
     }
     int row_tiles = (T * group + ATT_ROWS - 1) / ATT_ROWS;
@@ -2381,7 +2347,7 @@ void launch_muse_attn_tree(const void* q, const void* k_cache, const void* v_cac
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, cap,
         (const __nv_bfloat16*)k_new, (const __nv_bfloat16*)v_new, T, p0, d_p0, window, nq, nkv, scale_log2,
         n_split, part_o, part_ml, (__nv_bfloat16*)out, (const __nv_bfloat16*)gate, gate_ld,
-        gate_row_scale, gate_col_scale, tree_chain_len);
+        gate_row_scale, gate_col_scale, tree);
     if (n_split > 1) {
         muse_attn_merge_kernel<<<T * nq, 128, 0, tortoise_get_stream()>>>(
             part_o, part_ml, n_split, T, nq, (__nv_bfloat16*)out, (const __nv_bfloat16*)gate, gate_ld,
@@ -2395,7 +2361,7 @@ void launch_muse_attn(const void* q, const void* k_cache, const void* v_cache, i
                       void* out, const void* gate, int gate_ld,
                       const float* gate_row_scale, const float* gate_col_scale) {
     launch_muse_attn_tree(q, k_cache, v_cache, cap, k_new, v_new, T, p0, d_p0, window, nq, nkv,
-                          scale, n_split, part_o, part_ml, out, gate, gate_ld, gate_row_scale, gate_col_scale, 0);
+                          scale, n_split, part_o, part_ml, out, gate, gate_ld, gate_row_scale, gate_col_scale, nullptr);
 }
 
 void launch_muse_silu_mul(const void* gu, void* out, int T, int I) {
@@ -3704,4 +3670,243 @@ extern "C" void launch_hc_mix_up_streams_mma_nvfp4(
             (const uint4*)wm, (const uint2*)sm, row_scale, (__nv_bfloat16*)out
         );
     }
+}
+
+// ============================================================================
+// Muse vision encoder (ViT-G/14: 16 heads x 96, bidirectional window / full attention)
+// ============================================================================
+
+// Quantized vision weights -> bf16. mxfp8: e4m3 with one e8m0 scale per 32 weights (stored as
+// "weight_scale_inv", value 2^(byte - 127)); otherwise NVFP4 with e4m3 scales per 16 weights.
+__global__ void muse_vit_dequant_kernel(
+    const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, float scale2, int mxfp8,
+    __nv_bfloat16* __restrict__ out, int64_t total
+) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t)gridDim.x * blockDim.x) {
+        if (mxfp8) {
+            out[i] = __float2bfloat16(muse_fp8_to_f32(w[i]) * exp2f((float)sc[i >> 5] - 127.0f));
+        } else {
+            float2 v = muse_fp4x2_to_float2(w[i >> 1]);
+            out[i] = __float2bfloat16(((i & 1) ? v.y : v.x) * muse_fp8_to_f32(sc[i >> 4]) * scale2);
+        }
+    }
+}
+
+// x[n] += sum of 4 position-table rows (bilinear taps computed on the host).
+__global__ void muse_vit_pos_embed_kernel(
+    __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ table,
+    const int* __restrict__ idx, const float* __restrict__ wt, int D
+) {
+    const int n = blockIdx.x;
+    __nv_bfloat16* row = x + (size_t)n * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float pe = 0.0f;
+        for (int k = 0; k < 4; ++k) pe += wt[4 * n + k] * __bfloat162float(table[(size_t)idx[4 * n + k] * D + d]);
+        row[d] = __float2bfloat16(__bfloat162float(row[d]) + pe);
+    }
+}
+
+// Residual stream in f32: its values reach 1e5, where bf16 rounding visibly changes the features.
+__global__ void muse_vit_layernorm_kernel(
+    const float* __restrict__ x, const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ b,
+    __nv_bfloat16* __restrict__ out, int D, float eps
+) {
+    __shared__ float s_red[9];
+    const float* xr = x + (size_t)blockIdx.x * D;
+    float sum = 0.0f, var = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) sum += xr[d];
+    const float mean = muse_block_sum_256(sum, s_red) / (float)D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) var += (xr[d] - mean) * (xr[d] - mean);
+    const float inv = rsqrtf(muse_block_sum_256(var, s_red) / (float)D + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        out[(size_t)blockIdx.x * D + d] = __float2bfloat16((xr[d] - mean) * inv * __bfloat162float(w[d]) + __bfloat162float(b[d]));
+}
+
+// x = (keep ? x : 0) + delta + bias
+__global__ void muse_vit_residual_kernel(
+    float* __restrict__ x, const __nv_bfloat16* __restrict__ delta, const __nv_bfloat16* __restrict__ bias, int D, int keep
+) {
+    const size_t row = (size_t)blockIdx.x * D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        x[row + d] = (keep ? x[row + d] : 0.0f) + __bfloat162float(delta[row + d]) + (bias ? __bfloat162float(bias[d]) : 0.0f);
+}
+
+// Merge 4 patches into one token: out[m, d * 4 + j] = x[idx[4 * m + j], d].
+__global__ void muse_vit_merge_kernel(
+    const __nv_bfloat16* __restrict__ x, const int* __restrict__ idx, __nv_bfloat16* __restrict__ out, int D
+) {
+    const int m = blockIdx.x;
+    for (int d = threadIdx.x; d < D; d += blockDim.x)
+        for (int j = 0; j < 4; ++j) out[((size_t)m * D + d) * 4 + j] = x[(size_t)idx[4 * m + j] * D + d];
+}
+
+// Tensor-core flash attention over packed segments. Each tile holds up to 64 query rows of one
+// segment and attends to all keys of that segment: tiles[y] = {first row, rows, key begin, key end}.
+// Grid: x = head, y = tile. Block: 128 threads (4 warps x 16 rows).
+#define VIT_HD 96
+__global__ void __launch_bounds__(128) muse_vit_attn_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
+    __nv_bfloat16* __restrict__ out, const int4* __restrict__ tiles, int nh, float scale_log2
+) {
+    __shared__ __align__(16) __nv_bfloat16 Ks[ATT_KT * ATT_PAD];
+    __shared__ __align__(16) __nv_bfloat16 Vs[ATT_KT * ATT_PAD];
+    const int h = blockIdx.x;
+    const int4 tl = tiles[blockIdx.y];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gid = lane >> 2, cid = lane & 3;
+    const size_t stride = (size_t)nh * VIT_HD;
+    const int rA = warp * 16 + gid, rB = rA + 8;
+    const bool validA = rA < tl.y, validB = rB < tl.y;
+    const size_t offA = (size_t)(tl.x + (validA ? rA : 0)) * stride + h * VIT_HD;
+    const size_t offB = (size_t)(tl.x + (validB ? rB : 0)) * stride + h * VIT_HD;
+
+    uint32_t qa[6][4];
+    {
+        const uint32_t* qA = reinterpret_cast<const uint32_t*>(q + offA);
+        const uint32_t* qB = reinterpret_cast<const uint32_t*>(q + offB);
+        #pragma unroll
+        for (int ks = 0; ks < 6; ++ks) {
+            qa[ks][0] = validA ? qA[ks * 8 + cid] : 0u;
+            qa[ks][1] = validB ? qB[ks * 8 + cid] : 0u;
+            qa[ks][2] = validA ? qA[ks * 8 + 4 + cid] : 0u;
+            qa[ks][3] = validB ? qB[ks * 8 + 4 + cid] : 0u;
+        }
+    }
+    float o[12][4];
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) { o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f; }
+    float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
+
+    for (int kbase = tl.z; kbase < tl.w; kbase += ATT_KT) {
+        __syncthreads();
+        // 64 keys x 12 uint4 = 768 loads over 128 threads
+        #pragma unroll
+        for (int it = 0; it < 6; ++it) {
+            const int idx = threadIdx.x + it * 128;
+            const int r = idx / 12, c = idx % 12;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kbase + r < tl.w) {
+                const size_t off = (size_t)(kbase + r) * stride + h * VIT_HD;
+                kv = reinterpret_cast<const uint4*>(k + off)[c];
+                vv = reinterpret_cast<const uint4*>(v + off)[c];
+            }
+            *reinterpret_cast<uint4*>(&Ks[r * ATT_PAD + c * 8]) = kv;
+            *reinterpret_cast<uint4*>(&Vs[r * ATT_PAD + c * 8]) = vv;
+        }
+        __syncthreads();
+
+        float s[8][4];
+        const int km_row = ((lane & 16) ? 8 : 0) + (lane & 7);
+        const int km_col = (lane & 8);
+        #pragma unroll
+        for (int np = 0; np < 4; ++np) {
+            const int nt0 = np * 2, nt1 = nt0 + 1;
+            s[nt0][0] = s[nt0][1] = s[nt0][2] = s[nt0][3] = 0.0f;
+            s[nt1][0] = s[nt1][1] = s[nt1][2] = s[nt1][3] = 0.0f;
+            const __nv_bfloat16* row = &Ks[(np * 16 + km_row) * ATT_PAD + km_col];
+            #pragma unroll
+            for (int ks = 0; ks < 6; ++ks) {
+                uint32_t b0, b1, b2, b3;
+                uint32_t addr = (uint32_t)__cvta_generic_to_shared(row + ks * 16);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                muse_mma_bf16(s[nt0], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+                muse_mma_bf16(s[nt1], qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b2, b3);
+            }
+        }
+        float nmA = -INFINITY, nmB = -INFINITY;
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            #pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const bool ok = kbase + nt * 8 + 2 * cid + e < tl.w;
+                s[nt][e] = ok ? s[nt][e] * scale_log2 : -INFINITY;
+                s[nt][2 + e] = ok ? s[nt][2 + e] * scale_log2 : -INFINITY;
+                nmA = fmaxf(nmA, s[nt][e]);
+                nmB = fmaxf(nmB, s[nt][2 + e]);
+            }
+        }
+        nmA = fmaxf(nmA, __shfl_xor_sync(0xffffffff, nmA, 1));
+        nmA = fmaxf(nmA, __shfl_xor_sync(0xffffffff, nmA, 2));
+        nmB = fmaxf(nmB, __shfl_xor_sync(0xffffffff, nmB, 1));
+        nmB = fmaxf(nmB, __shfl_xor_sync(0xffffffff, nmB, 2));
+        nmA = fmaxf(nmA, mA);
+        nmB = fmaxf(nmB, mB);
+        const float alA = exp2f(mA - nmA), alB = exp2f(mB - nmB);
+        float sumA = 0.0f, sumB = 0.0f;
+        uint32_t pa[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const float a0 = exp2f(s[nt][0] - nmA), a1 = exp2f(s[nt][1] - nmA);
+            const float b0 = exp2f(s[nt][2] - nmB), b1 = exp2f(s[nt][3] - nmB);
+            sumA += a0 + a1;
+            sumB += b0 + b1;
+            pa[nt >> 1][(nt & 1) * 2] = muse_pack_bf16(a0, a1);
+            pa[nt >> 1][(nt & 1) * 2 + 1] = muse_pack_bf16(b0, b1);
+        }
+        lA = lA * alA + sumA;
+        lB = lB * alB + sumB;
+        mA = nmA;
+        mB = nmB;
+        #pragma unroll
+        for (int dt = 0; dt < 12; ++dt) {
+            o[dt][0] *= alA; o[dt][1] *= alA;
+            o[dt][2] *= alB; o[dt][3] *= alB;
+        }
+        const int vm_row = lane & 15;
+        const int vm_col = (lane & 16) ? 8 : 0;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const __nv_bfloat16* vb = &Vs[(ks * 16 + vm_row) * ATT_PAD + vm_col];
+            #pragma unroll
+            for (int dp = 0; dp < 6; ++dp) {
+                uint32_t b0, b1, b2, b3;
+                uint32_t addr = (uint32_t)__cvta_generic_to_shared(vb + dp * 16);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                muse_mma_bf16(o[dp * 2], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b0, b1);
+                muse_mma_bf16(o[dp * 2 + 1], pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], b2, b3);
+            }
+        }
+    }
+    lA += __shfl_xor_sync(0xffffffff, lA, 1);
+    lA += __shfl_xor_sync(0xffffffff, lA, 2);
+    lB += __shfl_xor_sync(0xffffffff, lB, 1);
+    lB += __shfl_xor_sync(0xffffffff, lB, 2);
+    const float invA = 1.0f / lA, invB = 1.0f / lB;
+    #pragma unroll
+    for (int dt = 0; dt < 12; ++dt) {
+        const int d = dt * 8 + 2 * cid;
+        if (validA) *reinterpret_cast<__nv_bfloat162*>(out + offA + d) = __floats2bfloat162_rn(o[dt][0] * invA, o[dt][1] * invA);
+        if (validB) *reinterpret_cast<__nv_bfloat162*>(out + offB + d) = __floats2bfloat162_rn(o[dt][2] * invB, o[dt][3] * invB);
+    }
+}
+
+extern "C" {
+void launch_muse_vit_dequant(const uint8_t* w, const uint8_t* sc, float scale2, int mxfp8, void* out, int64_t total) {
+    int blocks = (int)min((total + 255) / 256, (int64_t)65536);
+    muse_vit_dequant_kernel<<<blocks, 256, 0, tortoise_get_stream()>>>(w, sc, scale2, mxfp8, (__nv_bfloat16*)out, total);
+}
+void launch_muse_vit_pos_embed(void* x, const void* table, const int* idx, const float* wt, int N, int D) {
+    muse_vit_pos_embed_kernel<<<N, 256, 0, tortoise_get_stream()>>>((__nv_bfloat16*)x, (const __nv_bfloat16*)table, idx, wt, D);
+}
+void launch_muse_vit_layernorm(const float* x, const void* w, const void* b, void* out, int N, int D, float eps) {
+    muse_vit_layernorm_kernel<<<N, 256, 0, tortoise_get_stream()>>>(x, (const __nv_bfloat16*)w, (const __nv_bfloat16*)b, (__nv_bfloat16*)out, D, eps);
+}
+void launch_muse_vit_residual(float* x, const void* delta, const void* bias, int N, int D, int keep) {
+    muse_vit_residual_kernel<<<N, 256, 0, tortoise_get_stream()>>>(x, (const __nv_bfloat16*)delta, (const __nv_bfloat16*)bias, D, keep);
+}
+void launch_muse_vit_merge(const void* x, const int* idx, void* out, int M, int D) {
+    muse_vit_merge_kernel<<<M, 256, 0, tortoise_get_stream()>>>((const __nv_bfloat16*)x, idx, (__nv_bfloat16*)out, D);
+}
+void launch_muse_vit_attn(const void* q, const void* k, const void* v, void* out, const int* tiles, int n_tiles, int nh) {
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float)VIT_HD);
+    // one launch dimension is limited to 65535 blocks
+    for (int y = 0; y < n_tiles; y += 32768) {
+        dim3 grid(nh, min(n_tiles - y, 32768));
+        muse_vit_attn_kernel<<<grid, 128, 0, tortoise_get_stream()>>>(
+            (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v, (__nv_bfloat16*)out,
+            reinterpret_cast<const int4*>(tiles) + y, nh, scale_log2);
+    }
+}
 }

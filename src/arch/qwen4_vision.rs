@@ -35,7 +35,7 @@ impl Qwen4ImageInput {
     }
 }
 
-fn decode_media_url(url: &str) -> Result<(String, Vec<u8>)> {
+pub(crate) fn decode_media_url(url: &str) -> Result<(String, Vec<u8>)> {
     use base64::Engine as _;
     if let Some(rest) = url.strip_prefix("data:") {
         let comma = rest
@@ -171,29 +171,15 @@ pub fn preprocess_qwen4_image_url(url: &str, vcfg: &VisionConfig) -> Result<Qwen
     pack_rgb_frame(&img, vcfg, min_pixels, max_pixels)
 }
 
-/// Decode and preprocess an OpenAI `video_url` (`data:image/gif;base64,...`, `data:video/mp4;base64,...`,
-/// or `file://...`) into timestamped Qwen4 vision frames `(timestamp_seconds, Qwen4ImageInput)`.
-/// Animated GIFs are decoded natively in pure Rust; MP4/WebM/MOV/AVI fall back to `ffmpeg` if installed.
-pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<(f64, Qwen4ImageInput)>> {
+/// Decode a video container or animated GIF into `(seconds, frame)`. Containers are sampled at `fps`
+/// through `ffmpeg`; a GIF returns all its frames.
+pub(crate) fn decode_video_frames(mime: &str, raw_bytes: &[u8], max_frames: usize, fps: usize) -> Result<Vec<(f64, image::RgbImage)>> {
     use image::AnimationDecoder as _;
-    let (mime, raw_bytes) = decode_media_url(url)?;
-    let max_frames: usize = std::env::var("TORTOISE_VIDEO_MAX_FRAMES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(32)
-        .clamp(1, 128);
-    let min_pixels: usize = 16_384;
-    let max_pixels: usize = std::env::var("TORTOISE_VIDEO_MAX_PIXELS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(262_144)
-        .clamp(min_pixels, 1_003_520);
-
     let is_gif = mime == "image/gif" || raw_bytes.starts_with(b"GIF87a") || raw_bytes.starts_with(b"GIF89a");
     let mut raw_frames: Vec<(f64, image::RgbImage)> = Vec::new();
 
     if is_gif {
-        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&raw_bytes))
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(raw_bytes))
             .map_err(|e| anyhow::anyhow!("Failed to decode GIF video: {}", e))?;
         let frames = decoder
             .into_frames()
@@ -212,7 +198,7 @@ pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<
         let tmp_dir = std::env::temp_dir().join(format!("tortoise-vid-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir)?;
         let in_path = tmp_dir.join("input.bin");
-        std::fs::write(&in_path, &raw_bytes)?;
+        std::fs::write(&in_path, raw_bytes)?;
         let out_pattern = tmp_dir.join("frame_%04d.png");
         let status = std::process::Command::new("ffmpeg")
             .args([
@@ -222,7 +208,7 @@ pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<
                 "-i",
                 in_path.to_str().unwrap_or(""),
                 "-vf",
-                "fps=1",
+                &format!("fps={}", fps),
                 "-frames:v",
                 &max_frames.to_string(),
                 out_pattern.to_str().unwrap_or(""),
@@ -244,7 +230,7 @@ pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<
         }
         for (idx, p) in frame_paths.iter().enumerate() {
             if let Ok(img) = image::open(p) {
-                raw_frames.push((idx as f64, img.to_rgb8()));
+                raw_frames.push((idx as f64 / fps as f64, img.to_rgb8()));
             }
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -252,7 +238,7 @@ pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<
             bail!("Failed to decode video container (install ffmpeg for MP4/WebM or pass animated GIF / frame array)");
         }
     } else {
-        let img = image::load_from_memory(&raw_bytes)
+        let img = image::load_from_memory(raw_bytes)
             .map_err(|e| anyhow::anyhow!("Failed to decode video/image bytes: {}", e))?
             .to_rgb8();
         raw_frames.push((0.0, img));
@@ -261,6 +247,27 @@ pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<
     if raw_frames.is_empty() {
         bail!("Video contains zero frames");
     }
+    Ok(raw_frames)
+}
+
+/// Decode and preprocess an OpenAI `video_url` (`data:image/gif;base64,...`, `data:video/mp4;base64,...`,
+/// or `file://...`) into timestamped Qwen4 vision frames `(timestamp_seconds, Qwen4ImageInput)`.
+/// Animated GIFs are decoded natively in pure Rust; MP4/WebM/MOV/AVI fall back to `ffmpeg` if installed.
+pub fn preprocess_qwen4_video_url(url: &str, vcfg: &VisionConfig) -> Result<Vec<(f64, Qwen4ImageInput)>> {
+    let (mime, raw_bytes) = decode_media_url(url)?;
+    let max_frames: usize = std::env::var("TORTOISE_VIDEO_MAX_FRAMES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(32)
+        .clamp(1, 128);
+    let min_pixels: usize = 16_384;
+    let max_pixels: usize = std::env::var("TORTOISE_VIDEO_MAX_PIXELS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(262_144)
+        .clamp(min_pixels, 1_003_520);
+
+    let raw_frames = decode_video_frames(&mime, &raw_bytes, max_frames, 1)?;
 
     // Evenly subsample if more than max_frames
     let selected: Vec<(f64, &image::RgbImage)> = if raw_frames.len() <= max_frames {

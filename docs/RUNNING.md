@@ -47,6 +47,10 @@ tortoise
 
 The guided `tortoise` setup has a **Generation** step showing the recommended speculative decoding mode, output limit (4096 tokens), and temperature (0.7, range 0–2; top-p 0.95). Press **Enter** to keep them. All three are server defaults: a request's own `max_tokens`, `temperature`, and `top_p` always win. All models, including `NemoChonk-Nano-95B`, support sampling. At `temperature > 0`, Qwen4, NemoChonk, and Muse verify greedy drafts with exact target-distribution sampling (`t ~ p_target`, accepting iff `t` equals the drafted token, otherwise emitting `t` as the bonus token), so speculative decoding does not skew sampled outputs; on Qwen4 this sampling and the state rollback run inside the speculative verify CUDA Graph. On NemoChonk, MTP drafting pauses while any active request uses `temperature > 0.8` (draft acceptance collapses), and instant exact-prompt replay from the prefix cache is used only for `temperature = 0`.
 
+### Muse images and video
+
+`/v1/chat/completions` and `/v1/responses` accept images (`image_url`) and videos as `data:` or `file://` URLs. A video is one `video_url` (an animated GIF, or any container if `ffmpeg` is installed), or `{"type": "video", "video": [...]}` with a list of frame images at 2 frames per second. An image uses up to 4,096 tokens; a video uses up to 256 tokens per pair of frames and at most 600 frames (`TORTOISE_VIDEO_MAX_FRAMES` lowers that).
+
 ### Muse prefix reuse
 
 Muse keeps each idle slot's conversation and reuses it when a new prompt starts the same way. The slot can be rolled back by up to 4,160 tokens, so regenerating an answer, or sending the history back without the reasoning text, still reuses everything before the last reply. This costs about 0.23 GiB per slot. A new prompt that diverges earlier than that is prefilled from the start.
@@ -145,7 +149,7 @@ You normally never need these; every model ships with tuned defaults. On NemoCho
 | `TORTOISE_QWEN4_MOE_NVF4` | `1` | Native Blackwell `kind::mxf4nvf4` persistent grouped MoE prefill on `Qwen4-35B-A3B` (`T >= 512`; `0` falls back to cuBLASLt) |
 | `TORTOISE_MOE_SMALL_T_NVF4_MIN` | `16` | Minimum token count (`2`–`64`) to use transposed `m16n8k64` NVFP4 small-T grouped MoE on `Qwen4-35B-A3B` (`C4/C8` decode & short prefill) |
 | `TORTOISE_HC_FP8_CHUNK` | `256` | L2-resident token chunk size for fused FP8 Tensor-Core Hyper-Connections (`t >= 16`) on `Qwen4-35B-A3B` (`dual`/`fp8`) |
-| `TORTOISE_NO_VISION` | unset | `1` skips loading the native 27-layer `Qwen4-35B-A3B` vision encoder (`qwen4_moe_vision` + 3D M-RoPE); enabled by default for OpenAI `image_url` inputs |
+| `TORTOISE_NO_VISION` | unset | `1` skips loading the native 27-layer `Qwen4-35B-A3B` vision encoder (`qwen4_moe_vision` + 3D M-RoPE); enabled by default for OpenAI `image_url` inputs. Also turns off Muse's image and video input |
 | `NEMO_USE_DFLASH` | unset | `1` (or `--draft-dir`) uses an external DFlash2 drafter on `NemoChonk-Nano-95B` instead of the default built-in MTP-2/3 drafter |
 | `NEMO_MIN_TOPK` / `NEMO_TOPK_RATIO` / `NEMO_TOPK_MASS` | `10` / `0.0` / `1.0` | Opt-in adaptive expert pruning on `NemoChonk-Nano-95B` (default `10` = 100% lossless; e.g. `NEMO_MIN_TOPK=6` trades small fidelity for speed) |
 | `NEMO_SPARSE_W1` / `NEMO_W1_THR` | unset / `-1.85` | Opt-in 1-bit sign `W1` zero-neuron screener on `NemoChonk-Nano-95B` (`T <= 8`, ~5.4 GiB extra VRAM) |

@@ -24,6 +24,8 @@ pub const MUSE_BOS: i32 = 200000;
 pub const MUSE_EOT: i32 = 200001; // <|end_of_text|>
 pub const MUSE_EOM: i32 = 200007; // <|eom|>
 pub const MUSE_EOT_TURN: i32 = 200008; // <|eot|>
+/// Image placeholder; never a valid output token.
+pub const MUSE_PATCH: i32 = 200092;
 pub const MUSE_START: i32 = 200022; // <|start|>
 pub const MUSE_MESSAGE: i32 = 200023; // <|message|>
 

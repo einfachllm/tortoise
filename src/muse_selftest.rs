@@ -551,18 +551,15 @@ pub fn mixed_test(model: &mut MuseModel, chunk: usize, b: usize, blk: usize) -> 
     Ok(())
 }
 
-/// Isolated numerical verification of D5 depth-1 tree speculative verification (`MUSE_TREE_TEST=1`):
-/// checks main chain rows `0..blk`, all `k_alts` depth-1 alternative branches `blk..blk+k_alts`,
-/// and post-tree-hit `copy_kv_slot_all_layers` + follow-up token logits against sequential `forward`
-/// at both `p0 = 100` (inside SWA-2048) and `p0 = 2500` (crossing the SWA-2048 ring window).
+/// Numerical check of token-tree verification (`MUSE_TREE_TEST=1`): a pure chain must match the
+/// ordinary verify pass (bit for bit inside the window), every row of random trees must match a plain forward of its own
+/// path, and the cache must be usable after committing a path. At `p0 = 100` (inside SWA-2048) and
+/// `p0 = 2500` (past the window).
 pub fn tree_test(model: &mut MuseModel) -> Result<()> {
     let cublas = CublasHandle::new()?;
     let mut ws = model.alloc_workspace(2048, model.tap_layers.len())?;
     let vocab = model.cfg.vocab;
     let ctx = 8192;
-    let blk = 16usize;
-    let k_alts = 8usize;
-    let total_t = blk + k_alts;
     let mut seed = 0x9E3779B97F4A7C15u64;
     let mut rnd = |n: usize| -> Vec<i32> {
         (0..n)
@@ -598,9 +595,9 @@ pub fn tree_test(model: &mut MuseModel) -> Result<()> {
         (ia == ib, max_d, dot / (na.sqrt() * nb.sqrt() + 1e-12))
     };
 
-    for &p0 in &[100usize, 2500usize] {
+    for (p0, total_t) in [(100usize, 16usize), (2500, 16), (100, 24), (2500, 24)] {
         let hist = rnd(p0);
-        let tree_ids = rnd(total_t);
+        let ids = rnd(total_t);
         let next_tok = rnd(1)[0];
         let mut c_tree = model.alloc_cache(ctx)?;
         let mut c_ref = model.alloc_cache(ctx)?;
@@ -610,72 +607,75 @@ pub fn tree_test(model: &mut MuseModel) -> Result<()> {
             model.forward(&cublas, &mut c_ref, &ws, &hist[off..end], 0)?;
         }
 
-        // Run tree verify pass (graphed unless MUSE_NO_GRAPH=1)
-        let id_bytes = unsafe { std::slice::from_raw_parts(tree_ids.as_ptr() as *const u8, total_t * 4) };
-        ws.ids.copy_from_host_async(id_bytes)?;
-        model.forward_graphed_device_ids_tree(&cublas, &mut c_tree, &mut ws, total_t, total_t, blk)?;
+        // 1. A chain-shaped tree against the ordinary verify pass
+        let depth: Vec<i32> = (0..total_t as i32).collect();
+        let seen: Vec<u32> = (0..total_t).map(|r| u32::MAX >> (31 - r)).collect();
+        model.forward_tree(&cublas, &mut c_tree, &mut ws, &ids, &depth, &seen)?;
+        let a = rows(&ws, total_t)?;
+        model.forward_graphed(&cublas, &mut c_ref, &mut ws, &ids, total_t)?;
+        let b = rows(&ws, total_t)?;
+        let chain_same = a == b;
+        let chain_cos = (0..total_t).map(|r| row_metrics(&a[r * vocab..(r + 1) * vocab], &b[r * vocab..(r + 1) * vocab]).2).fold(1.0f64, f64::min);
+        // Past the window the tree's key blocks start at another offset, so sums round differently.
+        let chain_ok = if p0 + total_t <= model.cfg.window { chain_same } else { chain_cos >= 0.9995 };
+
+        // 2. A random tree against a plain forward of each row's path
+        let mut parent = vec![0usize; total_t];
+        let (mut depth, mut seen) = (vec![0i32; total_t], vec![1u32; total_t]);
+        for r in 1..total_t {
+            // half of the rows extend the previous one, the rest branch off anywhere
+            parent[r] = if r % 2 == 1 { r - 1 } else { rnd(1)[0] as usize % r };
+            depth[r] = depth[parent[r]] + 1;
+            seen[r] = seen[parent[r]] | 1 << r;
+        }
+        c_tree.seq_len = p0;
+        model.forward_tree(&cublas, &mut c_tree, &mut ws, &ids, &depth, &seen)?;
         let tree_logits = rows(&ws, total_t)?;
-
-        // 1. Compare main chain 0..blk against same-T (T=24, tree_chain_len=0) -> must be bit-for-bit identical!
-        c_ref.seq_len = p0;
-        ws.ids.copy_from_host_async(id_bytes)?;
-        model.forward_graphed_device_ids_tree(&cublas, &mut c_ref, &mut ws, total_t, total_t, 0)?;
-        let ref_same_t = rows(&ws, blk)?;
-        let mut same_t_max_d = 0.0f32;
-        for r in 0..blk {
-            let (_, md, _) = row_metrics(&tree_logits[r * vocab..(r + 1) * vocab], &ref_same_t[r * vocab..(r + 1) * vocab]);
-            same_t_max_d = same_t_max_d.max(md);
-        }
-
-        // 1b. Compare main chain 0..blk against normal forward_graphed(blk) (different n_split)
-        c_ref.seq_len = p0;
-        model.forward_graphed(&cublas, &mut c_ref, &mut ws, &tree_ids[..blk], blk)?;
-        let ref_chain = rows(&ws, blk)?;
-        let (mut chain_agree, mut chain_max_d, mut chain_min_cos) = (0usize, 0.0f32, 1.0f64);
-        for r in 0..blk {
-            let (ok, md, cos) = row_metrics(&tree_logits[r * vocab..(r + 1) * vocab], &ref_chain[r * vocab..(r + 1) * vocab]);
-            if ok { chain_agree += 1; }
-            chain_max_d = chain_max_d.max(md);
-            chain_min_cos = chain_min_cos.min(cos);
-        }
-
-        // 2. Compare all 8 depth-1 alt branches against sequential forward([anchor, alt_j])
-        let (mut alt_agree, mut alt_max_d, mut alt_min_cos) = (0usize, 0.0f32, 1.0f64);
-        for j in 0..k_alts {
+        let (mut agree, mut min_cos) = (0usize, 1.0f64);
+        let (mut closer, mut err_right, mut err_wrong) = (0usize, 0.0f64, 0.0f64);
+        for r in 0..total_t {
+            let mut path: Vec<i32> = (0..=r).filter(|&i| seen[r] >> i & 1 == 1).map(|i| ids[i]).collect();
+            let row = &tree_logits[r * vocab..(r + 1) * vocab];
             c_ref.seq_len = p0;
-            model.forward(&cublas, &mut c_ref, &ws, &[tree_ids[0], tree_ids[blk + j]], 2)?;
-            let ref_alt = rows(&ws, 2)?;
-            let (ok, md, cos) = row_metrics(
-                &tree_logits[(blk + j) * vocab..(blk + j + 1) * vocab],
-                &ref_alt[vocab..2 * vocab],
-            );
-            if ok { alt_agree += 1; }
-            alt_max_d = alt_max_d.max(md);
-            alt_min_cos = alt_min_cos.min(cos);
+            model.forward(&cublas, &mut c_ref, &ws, &path, 1)?;
+            let (ok, _, cos) = row_metrics(row, &rows(&ws, 1)?);
+            agree += ok as usize;
+            min_cos = min_cos.min(cos);
+            if r == 0 {
+                continue;
+            }
+            // Negative control: the same path with its parent token missing. How much that moves a
+            // row varies a lot, so errors are judged against it instead of a fixed tolerance alone.
+            path.remove(path.len() - 2);
+            c_ref.seq_len = p0;
+            model.forward(&cublas, &mut c_ref, &ws, &path, 1)?;
+            let (_, _, cos_wrong) = row_metrics(row, &rows(&ws, 1)?);
+            closer += (cos_wrong < cos) as usize;
+            err_right += 1.0 - cos;
+            err_wrong += 1.0 - cos_wrong;
         }
 
-        // 3. Post-tree-hit K/V copy (branch j = 3) + follow-up token logits
-        let win_j = 3usize;
-        model.copy_kv_slot_all_layers(&mut c_tree, p0 + blk + win_j, p0 + 1)?;
-        c_tree.seq_len = p0 + 2;
+        // 3. Commit the last row's path and continue from it
+        let path: Vec<usize> = (0..total_t).filter(|&i| seen[total_t - 1] >> i & 1 == 1).collect();
+        for (d, &r) in path.iter().enumerate().filter(|&(d, &r)| d != r) {
+            model.copy_kv_slot_all_layers(&mut c_tree, p0 + r, p0 + d)?;
+        }
+        c_tree.seq_len = p0 + path.len();
         model.forward(&cublas, &mut c_tree, &ws, &[next_tok], 1)?;
         let tree_next = rows(&ws, 1)?;
-
+        let mut seq: Vec<i32> = path.iter().map(|&r| ids[r]).collect();
+        seq.push(next_tok);
         c_ref.seq_len = p0;
-        model.forward(&cublas, &mut c_ref, &ws, &[tree_ids[0], tree_ids[blk + win_j], next_tok], 1)?;
-        let ref_next = rows(&ws, 1)?;
-        let (next_ok, next_md, next_cos) = row_metrics(&tree_next, &ref_next);
+        model.forward(&cublas, &mut c_ref, &ws, &seq, 1)?;
+        let (next_ok, _, next_cos) = row_metrics(&tree_next, &rows(&ws, 1)?);
 
         println!(
-            "tree_test p0={:4} (no_graph={}): chain_sameT max_d={:.6} | chain_T16 argmax={}/{} max_d={:.4} min_cos={:.6} | alts argmax={}/{} max_d={:.4} min_cos={:.6} | post-hit-kv argmax={} max_d={:.4} cos={:.6}",
-            p0,
-            std::env::var_os("MUSE_NO_GRAPH").is_some(),
-            same_t_max_d,
-            chain_agree, blk, chain_max_d, chain_min_cos,
-            alt_agree, k_alts, alt_max_d, alt_min_cos,
-            next_ok, next_md, next_cos
+            "tree_test p0={:4} T={}: chain identical={} cos={:.6} | tree argmax={}/{} min_cos={:.6} closer_than_wrong={}/{} err_ratio={:.4} | after commit ({} moved) argmax={} cos={:.6}",
+            p0, total_t, chain_same, chain_cos, agree, total_t, min_cos, closer, total_t - 1, err_right / err_wrong,
+            path.iter().enumerate().filter(|&(d, &r)| d != r).count(), next_ok, next_cos
         );
-        if same_t_max_d > 0.0 || chain_min_cos < 0.9995 || alt_min_cos < 0.9999 || next_cos < 0.9999 {
+        // Row-count and key-order rounding alone moves plain chain rows to ~0.9998 as well.
+        if !chain_ok || min_cos < 0.9995 || closer + 1 < total_t || err_right > 0.05 * err_wrong || next_cos < 0.9995 {
             bail!("tree_test failed numerical equivalence at p0={}", p0);
         }
     }

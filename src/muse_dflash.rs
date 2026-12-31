@@ -6,6 +6,7 @@
 //! `[anchor, MASK x 15]` in one pass, ranks the target lm_head's hot-vocab top-16 per position with
 //! the low-rank CandidateSelector, and greedily walks the selector on the GPU.
 
+use half::bf16;
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
 use std::path::Path;
@@ -30,15 +31,14 @@ extern "C" {
         b: i32, blk: i32, nq: i32, nkv: i32, q_row_stride: i32, blk_kv_stride: i32,
         d_ctx: *const i32, window: i32, cap: i32,
     );
-    fn launch_muse_df_fill_tree_alts(
-        blk_ids: *const i32, topk_ids: *const i32, dst_ids: *mut i32, blk: i32, k_alts: i32,
-    );
 }
 
 pub const DF_SELECTOR_RANK: usize = 256;
 pub const DF_TOPK: usize = 16;
 /// Rows (`slots * block`) one drafter pass can hold.
 pub const DF_MAX_ROWS: usize = 64;
+/// Longest single-slot draft. The drafter was trained on 16-token blocks but stays useful beyond.
+pub const DF_MAX_BLOCK: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct MuseDraftConfig {
@@ -120,6 +120,9 @@ pub struct MuseDrafter {
     succ_cb: DeviceBuf,
     inv_freq: DeviceBuf,
     pub hot_vocab: usize,
+    /// Host copies of the selector codebooks (bf16), for `build_tree`.
+    host_pred: Vec<u16>,
+    host_succ: Vec<u16>,
 }
 
 pub struct DraftCache {
@@ -190,6 +193,80 @@ fn load_conv_proj(st: &ShardedSafeTensors, name: &str, n: usize, k: usize, use_n
     Ok(ConvProj::Nvfp4(MuseLinear::new(w, true)?))
 }
 
+/// Tokens to verify in one pass: row 0 is the anchor, every other row continues its parent.
+pub struct DraftTree {
+    pub ids: Vec<i32>,
+    pub depth: Vec<i32>,
+    /// Per row, the rows it sees: its ancestors and itself.
+    pub seen: Vec<u32>,
+}
+
+impl DraftTree {
+    /// Row holding `token` as a continuation of `row`.
+    pub fn child(&self, row: usize, token: i32) -> Option<usize> {
+        (row + 1..self.ids.len()).find(|&r| self.ids[r] == token && self.seen[r] ^ (1 << r) == self.seen[row])
+    }
+}
+
+/// Softens the selector's scores so that path probabilities match measured acceptance.
+const TREE_TEMPERATURE: f32 = 1.8;
+/// Tree sizes and the measured duration of a whole decode round with each, in ms.
+const TREE_SIZES: [(usize, f32); 2] = [(16, 85.1), (24, 89.1)];
+
+/// Best-first search over `candidates(position, previous token) -> (token, log-probability)`.
+fn best_tree(anchor: i32, positions: usize, candidates: impl Fn(usize, i32) -> [(i32, f32); DF_TOPK]) -> DraftTree {
+    struct Node {
+        id: i32,
+        parent: usize,
+        depth: usize,
+        lp: f32,
+    }
+    let max_t = TREE_SIZES[TREE_SIZES.len() - 1].0;
+    let mut nodes = vec![Node { id: anchor, parent: 0, depth: 0, lp: 0.0 }];
+    let mut open: Vec<Node> = Vec::new();
+    // expected accepted tokens (including the one the target adds) with the first `t` nodes
+    let mut expected = vec![1.0f32];
+    let mut last = 0;
+    loop {
+        let (id, depth, lp) = (nodes[last].id, nodes[last].depth, nodes[last].lp);
+        if depth < positions {
+            open.extend(candidates(depth, id).map(|(id, p)| Node { id, parent: last, depth: depth + 1, lp: lp + p }));
+        }
+        if nodes.len() == max_t {
+            break;
+        }
+        let Some(best) = (0..open.len()).max_by(|&a, &b| open[a].lp.total_cmp(&open[b].lp)) else { break };
+        let node = open.swap_remove(best);
+        expected.push(expected[expected.len() - 1] + node.lp.exp());
+        nodes.push(node);
+        last = nodes.len() - 1;
+    }
+    let size = TREE_SIZES
+        .iter()
+        .filter(|s| s.0 <= nodes.len())
+        .max_by(|a, b| (expected[a.0 - 1] / a.1).total_cmp(&(expected[b.0 - 1] / b.1)))
+        .map(|s| s.0)
+        .unwrap_or(nodes.len());
+    nodes.truncate(size);
+    // The likeliest path goes first: accepting it then needs no K/V moves.
+    let mut order = vec![0usize];
+    while let Some(next) = (1..nodes.len()).find(|&i| nodes[i].parent == order[order.len() - 1]) {
+        order.push(next); // children were added in order of probability
+    }
+    let rest: Vec<usize> = (1..nodes.len()).filter(|i| !order.contains(i)).collect();
+    order.extend(rest);
+    let mut row = vec![0usize; nodes.len()];
+    let mut tree = DraftTree { ids: Vec::new(), depth: Vec::new(), seen: Vec::new() };
+    for (r, &i) in order.iter().enumerate() {
+        row[i] = r;
+        let up = if i == 0 { 0 } else { tree.seen[row[nodes[i].parent]] };
+        tree.ids.push(nodes[i].id);
+        tree.depth.push(nodes[i].depth as i32);
+        tree.seen.push(up | 1 << r);
+    }
+    tree
+}
+
 impl MuseDrafter {
     pub fn load(dir: &Path, target: &MuseModel) -> Result<Self> {
         let cfg = MuseDraftConfig::from_dir(dir)?;
@@ -229,7 +306,12 @@ impl MuseDrafter {
         let hot_vocab = std::env::var("MUSE_DF_HOT_VOCAB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let hot_vocab = (hot_vocab.clamp(4096, target.cfg.vocab) / 32) * 32;
         let inv: Vec<f32> = (0..64).map(|i| 1.0f32 / cfg.theta.powf((2 * i) as f32 / 128.0)).collect();
+        let host = |name: &str| -> Result<Vec<u16>> {
+            Ok(st.get_bytes(name)?.0.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        };
         let me = Self {
+            host_pred: host("candidate_selector.predecessor_codebook")?,
+            host_succ: host("candidate_selector.successor_codebook")?,
             fc,
             hidden_norm: bf16_buf(&st, "hidden_norm.weight")?,
             norm: bf16_buf(&st, "norm.weight")?,
@@ -596,7 +678,7 @@ impl MuseDrafter {
             unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
         }
         let b = slots.len();
-        if b == 0 || blk < 2 || blk > self.cfg.block || b * blk > DF_MAX_ROWS {
+        if b == 0 || blk < 2 || blk > DF_MAX_BLOCK || b * blk > DF_MAX_ROWS {
             bail!("draft: {} slot(s) x block {} not supported", b, blk);
         }
         let mut ids = vec![self.cfg.mask_id; b * blk];
@@ -634,33 +716,40 @@ impl MuseDrafter {
         Ok(())
     }
 
-    /// Launch a single-slot drafter pass asynchronously and populate `dst_ids[0..blk + k_alts]`
-    /// with `[anchor, d1 .. d_{blk-1}, alt_0 .. alt_{k_alts-1}]` on the GPU (zero sync!).
-    pub fn draft_to_device_tree(
-        &self,
-        cublas: &CublasHandle,
-        target: &MuseModel,
-        ws: &mut DraftWs,
-        cache: &DraftCache,
-        anchor: i32,
-        anchor_pos: usize,
-        blk: usize,
-        k_alts: usize,
-        dst_ids: &DeviceBuf,
-    ) -> Result<()> {
-        self.draft_to_device(cublas, target, ws, &[(cache, anchor, anchor_pos)], blk, Some(dst_ids))?;
-        if k_alts > 0 {
-            unsafe {
-                launch_muse_df_fill_tree_alts(
-                    ws.blk_ids.as_i32_ptr(),
-                    ws.topk_ids.as_i32_ptr(),
-                    dst_ids.as_mut_i32_ptr(),
-                    blk as i32,
-                    k_alts as i32,
-                );
+    /// Build the token tree most likely to contain the target's continuation, from the candidates
+    /// of the last single-slot `blk`-row drafter pass. Expands nodes best-first by path probability
+    /// and picks the size with the most expected tokens per second.
+    pub fn build_tree(&self, ws: &DraftWs, anchor: i32, blk: usize) -> Result<DraftTree> {
+        const R: usize = DF_SELECTOR_RANK;
+        let n = blk - 1;
+        let mut cand = vec![0i32; n * DF_TOPK];
+        let mut val = vec![0f32; n * DF_TOPK];
+        let mut sel = vec![0u16; n * R];
+        ws.topk_ids.copy_to_host_slice(&mut cand)?;
+        ws.topk_vals.copy_to_host_slice(&mut val)?;
+        ws.sel_h.copy_to_host_slice(&mut sel)?;
+        // log-probabilities of position `d`'s candidates after token `prev` (the selector's scores)
+        let children = |d: usize, prev: i32| -> [f32; DF_TOPK] {
+            let pr = &self.host_pred[prev as usize * R..][..R];
+            let mut q = [0f32; R];
+            for (q, (&p, &h)) in q.iter_mut().zip(pr.iter().zip(&sel[d * R..][..R])) {
+                *q = bf16::from_bits(p).to_f32() * bf16::from_bits(h).to_f32();
             }
-        }
-        Ok(())
+            let mut s = [0f32; DF_TOPK];
+            for (c, s) in s.iter_mut().enumerate() {
+                let id = cand[d * DF_TOPK + c] as usize;
+                let su = &self.host_succ[id * R..][..R];
+                let dot: f32 = q.iter().zip(su).map(|(a, &b)| a * bf16::from_bits(b).to_f32()).sum();
+                *s = (val[d * DF_TOPK + c] + dot) / TREE_TEMPERATURE;
+            }
+            let m = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let z = s.iter().map(|x| (x - m).exp()).sum::<f32>().ln();
+            s.map(|x| x - m - z)
+        };
+        Ok(best_tree(anchor, n, |d, prev| {
+            let lp = children(d, prev);
+            std::array::from_fn(|c| (cand[d * DF_TOPK + c], lp[c]))
+        }))
     }
 
     /// Read back `n` drafted token IDs from `ws.blk_ids` (call after target verify has launched/synced).
@@ -676,5 +765,35 @@ impl MuseDrafter {
     pub fn draft(&self, cublas: &CublasHandle, target: &MuseModel, ws: &mut DraftWs, slots: &[(&DraftCache, i32, usize)], blk: usize) -> Result<Vec<i32>> {
         self.draft_to_device(cublas, target, ws, slots, blk, None)?;
         Self::read_drafted_ids(ws, slots.len() * blk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Token `10 * d + c` for candidate `c` at position `d`; candidate 0 has probability `p`.
+    fn tree(p: f32) -> DraftTree {
+        best_tree(7, 15, |d, _| std::array::from_fn(|c| ((100 * (d + 1) + c) as i32, if c == 0 { p.ln() } else { ((1.0 - p) / 15.0).ln() })))
+    }
+
+    #[test]
+    fn certain_drafts_become_a_chain_and_uncertain_ones_a_bushy_tree() {
+        let t = tree(0.999);
+        assert_eq!(t.ids.len(), 16);
+        assert_eq!(t.depth, (0..16).collect::<Vec<_>>());
+        assert_eq!(t.seen[15], 0xffff);
+        let t = tree(0.4);
+        assert_eq!(t.ids.len(), 24);
+        assert!(*t.depth.iter().max().unwrap() < 10);
+        for r in 1..t.ids.len() {
+            // every row sees exactly its ancestors and itself, all in earlier rows
+            assert_eq!(t.seen[r].count_ones() as i32, t.depth[r] + 1);
+            assert_eq!(31 - t.seen[r].leading_zeros(), r as u32);
+        }
+        let hit = t.child(0, 100).unwrap();
+        assert_eq!((hit, t.depth[hit]), (1, 1));
+        assert_eq!(t.child(0, 200), None);
+        assert_eq!(t.child(hit, 200), Some(2));
     }
 }

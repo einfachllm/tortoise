@@ -336,6 +336,9 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
     if crate::arch::muse::MuseConfig::is_muse_dir(&args.model_dir) {
         cuda::init_device(0)?;
         if args.selftest_prefill {
+            if let Some(golden) = std::env::var_os("MUSE_VISION_TEST") {
+                return crate::arch::muse_vision::vision_test(&args.model_dir, &PathBuf::from(golden));
+            }
             let mut model = crate::arch::muse::MuseModel::load(&args.model_dir)?;
             let golden = std::env::var("MUSE_GOLDEN").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("muse_golden.safetensors"));
             let out = std::env::var("MUSE_GOLDEN_OUT").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("muse_engine.safetensors"));
@@ -398,6 +401,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             num_slots,
             max_ctx,
         );
+        let has_vision = model.vision.is_some();
         let engine = crate::muse_api::MuseEngine::new(
             model,
             drafter,
@@ -422,6 +426,7 @@ async fn run_server(args: ServeArgs, show_ready_card: bool) -> Result<()> {
             tokenizer,
             model_name: model_name.clone(),
             max_ctx,
+            has_vision,
             default_effort,
             default_max_tokens: args.default_max_tokens,
             default_top_k: args.top_k

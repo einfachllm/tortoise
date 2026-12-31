@@ -48,7 +48,7 @@ extern "C" {
         qkvg: *const c_void, ld: i32, q_out: *mut c_void, k_new: *mut c_void, v_new: *mut c_void,
         k_cache: *mut c_void, v_cache: *mut c_void, cap: i32,
         t: i32, nq: i32, nkv: i32, p0: i32, d_p0: *const i32, inv_freq: *const f32, q_scale: f32, eps: f32,
-        qkvg_row_scale: *const f32, qkvg_col_scale: *const f32, tree_chain_len: i32,
+        qkvg_row_scale: *const f32, qkvg_col_scale: *const f32, tree: *const i32,
     );
     pub fn launch_muse_kv_store(
         k_new: *const c_void, v_new: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void,
@@ -68,7 +68,7 @@ extern "C" {
         k_new: *const c_void, v_new: *const c_void, t: i32, p0: i32, d_p0: *const i32, window: i32, nq: i32, nkv: i32,
         scale: f32, n_split: i32, part_o: *mut f32, part_ml: *mut f32,
         out: *mut c_void, gate: *const c_void, gate_ld: i32,
-        gate_row_scale: *const f32, gate_col_scale: *const f32, tree_chain_len: i32,
+        gate_row_scale: *const f32, gate_col_scale: *const f32, tree: *const i32,
     );
     pub fn launch_muse_silu_mul(gu: *const c_void, out: *mut c_void, t: i32, i: i32);
     fn launch_muse_silu_mul_nvfp4(
@@ -183,6 +183,8 @@ impl MuseLinear {
     }
 }
 
+/// Most rows of a token tree (visibility masks are 32 bits).
+pub const MUSE_MAX_TREE_T: usize = 32;
 /// Largest pass that may write K/V into the ring before its attention reads it.
 pub const MUSE_FUSED_KV_MAX_T: usize = 64;
 /// Extra ring slots beyond the sliding window: how far a slot can be rolled back for prefix reuse.
@@ -224,6 +226,16 @@ pub struct MuseConfig {
     pub max_pos: usize,
     pub bos: i32,
     pub eos: Vec<i32>,
+}
+
+impl MuseWorkspace {
+    /// Copy the pending image embeddings over the token embeddings in `x`.
+    fn apply_overlay(&self, hidden: usize) -> Result<()> {
+        for (row, src, n) in self.overlay.borrow_mut().drain(..) {
+            self.x.copy_from_raw_device_offset(row * hidden * 2, src as *const c_void, n * hidden * 2)?;
+        }
+        Ok(())
+    }
 }
 
 impl MuseConfig {
@@ -315,6 +327,7 @@ pub struct MuseModel {
     pub inv_freq: DeviceBuf,
     /// Layer indices whose output hidden state is captured as DFlash2 target taps.
     pub tap_layers: Vec<usize>,
+    pub vision: Option<super::muse_vision::MuseVision>,
 }
 
 pub struct MuseCache {
@@ -347,6 +360,10 @@ impl MuseCache {
 pub struct MuseWorkspace {
     pub max_t: usize,
     pub ids: DeviceBuf,
+    /// Depths and visibility masks of the token tree in `ids`.
+    tree: DeviceBuf,
+    /// Image embeddings replacing token embeddings in the next prompt pass: `(row, source, rows)`.
+    pub overlay: std::cell::RefCell<Vec<(usize, usize, usize)>>,
     pub x: DeviceBuf,
     pub h: DeviceBuf,
     pub qkvg: DeviceBuf,
@@ -378,7 +395,7 @@ pub struct MuseWorkspace {
     pub bv_slot_pos: DeviceBuf,
     pub bv_slot_k_ptrs: DeviceBuf,
     pub bv_slot_v_ptrs: DeviceBuf,
-    pub graphs: std::collections::HashMap<(usize, usize, usize, usize, usize), crate::cuda::CudaGraphExec>,
+    pub graphs: std::collections::HashMap<(usize, usize, usize, usize, bool), crate::cuda::CudaGraphExec>,
     pub graphs_batched: std::collections::HashMap<usize, crate::cuda::CudaGraphExec>,
     pub graphs_batched_verify: std::collections::HashMap<(usize, usize, usize), crate::cuda::CudaGraphExec>,
 }
@@ -475,6 +492,8 @@ impl MuseModel {
         if cfg.rope_theta.iter().any(|&t| t > 0.0 && t != theta) {
             bail!("Muse: multiple distinct non-zero rope thetas are not supported");
         }
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+        let vision = super::muse_vision::MuseVision::try_load(&st, &raw, cfg.hidden, cfg.rms_eps)?;
         crate::cuda::sync()?;
         info!(
             "Loaded Muse Glimmer text model: {} layers ({} local SWA-{} + {} global NoPE), H={}, FFN={}, vocab={} in {:.1}s",
@@ -487,7 +506,7 @@ impl MuseModel {
             cfg.vocab,
             t0.elapsed().as_secs_f32()
         );
-        Ok(Self { cfg, layers, embed, lm_head, w_final, inv_freq, tap_layers: Vec::new() })
+        Ok(Self { cfg, layers, embed, lm_head, w_final, inv_freq, tap_layers: Vec::new(), vision })
     }
 
     pub fn alloc_cache(&self, max_ctx: usize) -> Result<MuseCache> {
@@ -515,6 +534,8 @@ impl MuseModel {
         Ok(MuseWorkspace {
             max_t,
             ids: DeviceBuf::alloc(max_t * 4)?,
+            overlay: Default::default(),
+            tree: DeviceBuf::alloc(2 * MUSE_MAX_TREE_T * 4)?,
             x: DeviceBuf::alloc(max_t * c.hidden * b)?,
             h: DeviceBuf::alloc(max_t * c.hidden * b)?,
             qkvg: DeviceBuf::alloc(max_t * c.qkvg_dim() * b)?,
@@ -788,21 +809,34 @@ impl MuseModel {
         t: usize,
         logit_rows: usize,
     ) -> Result<()> {
-        self.forward_graphed_device_ids_tree(cublas, cache, ws, t, logit_rows, 0)
+        self.forward_graphed_device_ids_tree(cublas, cache, ws, t, logit_rows, false)
     }
 
-    /// Like [`forward_graphed_device_ids`], with optional depth-1 speculative tree branches
-    /// (`tree_chain_len > 0`: rows `0..tree_chain_len` form the causal main chain at `p0..`,
-    /// rows `tree_chain_len..t` are depth-1 alternatives at position `p0 + 1` attending only to
-    /// prefix `0..=p0` and themselves).
-    pub fn forward_graphed_device_ids_tree(
+    /// Verify a speculative token tree: row `t` holds `ids[t]` at position `p0 + depth[t]` and sees
+    /// the cache plus the rows set in `seen[t]` (its ancestors and itself; parents come first).
+    /// Row `t`'s K/V go to cache position `p0 + t`; commit the accepted path with
+    /// [`copy_kv_slot_all_layers`](Self::copy_kv_slot_all_layers).
+    pub fn forward_tree(&self, cublas: &CublasHandle, cache: &mut MuseCache, ws: &mut MuseWorkspace, ids: &[i32], depth: &[i32], seen: &[u32]) -> Result<()> {
+        let t = ids.len();
+        if t == 0 || t > MUSE_MAX_TREE_T || depth.len() != t || seen.len() != t {
+            bail!("Muse forward_tree: T={} out of range (1..={})", t, MUSE_MAX_TREE_T);
+        }
+        let mut tree = depth.to_vec();
+        tree.extend(seen.iter().map(|&m| m as i32));
+        let bytes = |v: &[i32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        ws.ids.copy_from_host_async(bytes(ids))?;
+        ws.tree.copy_from_host_async(bytes(&tree))?;
+        self.forward_graphed_device_ids_tree(cublas, cache, ws, t, t, true)
+    }
+
+    fn forward_graphed_device_ids_tree(
         &self,
         cublas: &CublasHandle,
         cache: &mut MuseCache,
         ws: &mut MuseWorkspace,
         t: usize,
         logit_rows: usize,
-        tree_chain_len: usize,
+        tree: bool,
     ) -> Result<()> {
         if t == 0 || t > 64 {
             bail!("Muse forward_graphed_device_ids_tree: T={} out of range (1..=64)", t);
@@ -812,17 +846,17 @@ impl MuseModel {
             bail!("Muse forward: context overflow ({} + {} > {})", p0, t, cache.max_ctx);
         }
         if std::env::var_os("MUSE_NO_GRAPH").is_some() {
-            self.forward_device_p_tree(cublas, cache, ws, t, p0, std::ptr::null(), logit_rows, tree_chain_len)?;
+            self.forward_device_p_tree(cublas, cache, ws, t, p0, std::ptr::null(), logit_rows, tree)?;
             cache.seq_len = p0 + t;
             cache.hwm = cache.hwm.max(p0 + t);
             return Ok(());
         }
         ws.d_p0.copy_from_host_async(&(p0 as i32).to_le_bytes())?;
-        let key = (t, logit_rows, cache.k[0].as_ptr() as usize, self.tap_layers.len(), tree_chain_len);
+        let key = (t, logit_rows, cache.k[0].as_ptr() as usize, self.tap_layers.len(), tree);
         if !ws.graphs.contains_key(&key) {
             crate::cuda::sync()?;
             crate::cuda::CudaGraphExec::begin_capture()?;
-            let res = self.forward_device_p_tree(cublas, cache, ws, t, p0, ws.d_p0.as_i32_ptr(), logit_rows, tree_chain_len);
+            let res = self.forward_device_p_tree(cublas, cache, ws, t, p0, ws.d_p0.as_i32_ptr(), logit_rows, tree);
             let g = crate::cuda::CudaGraphExec::end_capture()?;
             res?;
             ws.graphs.insert(key, g);
@@ -834,7 +868,7 @@ impl MuseModel {
     }
 
     /// Copy one K/V row from `src_pos % cap[l]` to `dst_pos % cap[l]` across all layers (used on
-    /// depth-1 tree speculative hit to commit the winning branch's K/V into `p0 + 1`).
+    /// tree speculative hit to commit the winning branch's K/V into its chain position).
     pub fn copy_kv_slot_all_layers(&self, cache: &mut MuseCache, src_pos: usize, dst_pos: usize) -> Result<()> {
         let row_bytes = self.cfg.kv_dim() * 2;
         for l in 0..self.cfg.n_layers {
@@ -1234,6 +1268,7 @@ impl MuseModel {
                 ws.ids.as_i32_ptr(), self.embed.data.as_u8_ptr(), self.embed.scale_fp8.as_u8_ptr(),
                 self.embed.row_scale.as_f32_ptr(), std::ptr::null_mut(), ws.x.as_mut_ptr(), ti, hi, c.rms_eps,
             );
+            ws.apply_overlay(c.hidden)?;
             launch_muse_rmsnorm(ws.x.as_ptr(), self.layers[0].w_in.as_f32_ptr(), ws.h.as_mut_ptr(), ti, hi, c.rms_eps);
         }
         let gate_col_elems = c.q_dim() + 2 * c.kv_dim();
@@ -1286,7 +1321,7 @@ impl MuseModel {
                         if fuse_pf_kv { seg.cache.v[l].as_mut_ptr() } else { std::ptr::null_mut() },
                         seg.cache.cap[l] as i32,
                         len as i32, c.nq as i32, c.nkv as i32, p0 as i32, std::ptr::null(), inv_freq, c.qk_scale, c.rms_eps,
-                        s_rs, qkvg_cs, 0,
+                        s_rs, qkvg_cs, std::ptr::null(),
                     );
                     launch_muse_attn_tree(
                         s_q as *const c_void, seg.cache.k[l].as_ptr(), seg.cache.v[l].as_ptr(), seg.cache.cap[l] as i32,
@@ -1294,7 +1329,7 @@ impl MuseModel {
                         window as i32, c.nq as i32, c.nkv as i32, scale, pf_split as i32,
                         ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
                         s_attn as *mut c_void, s_qkvg.add(gate_col) as *const c_void, c.qkvg_dim() as i32,
-                        s_rs, gate_cs, 0,
+                        s_rs, gate_cs, std::ptr::null(),
                     );
                     if !fuse_pf_kv {
                         launch_muse_kv_store(
@@ -1544,7 +1579,7 @@ impl MuseModel {
         d_p0: *const i32,
         logit_rows: usize,
     ) -> Result<()> {
-        self.forward_device_p_tree(cublas, cache, ws, t, p0, d_p0, logit_rows, 0)
+        self.forward_device_p_tree(cublas, cache, ws, t, p0, d_p0, logit_rows, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1557,7 +1592,7 @@ impl MuseModel {
         p0: usize,
         d_p0: *const i32,
         logit_rows: usize,
-        tree_chain_len: usize,
+        tree: bool,
     ) -> Result<()> {
         let c = &self.cfg;
         let ti = t as i32;
@@ -1568,6 +1603,7 @@ impl MuseModel {
                 ws.ids.as_i32_ptr(), self.embed.data.as_u8_ptr(), self.embed.scale_fp8.as_u8_ptr(),
                 self.embed.row_scale.as_f32_ptr(), std::ptr::null_mut(), ws.x.as_mut_ptr(), ti, hi, c.rms_eps,
             );
+            ws.apply_overlay(c.hidden)?;
             launch_muse_rmsnorm(ws.x.as_ptr(), self.layers[0].w_in.as_f32_ptr(), ws.h.as_mut_ptr(), ti, hi, c.rms_eps);
         }
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
@@ -1619,14 +1655,14 @@ impl MuseModel {
                     cache.cap[l] as i32,
                     ti, c.nq as i32, c.nkv as i32, p0 as i32, d_p0,
                     if c.rope_theta[l] > 0.0 { self.inv_freq.as_f32_ptr() } else { std::ptr::null() },
-                    c.qk_scale, c.rms_eps, qkvg_rs, qkvg_cs, tree_chain_len as i32,
+                    c.qk_scale, c.rms_eps, qkvg_rs, qkvg_cs, if tree { ws.tree.as_i32_ptr() } else { std::ptr::null() },
                 );
                 let gate = (ws.qkvg.as_ptr() as *const u8).add(gate_col_elems * 2) as *const c_void;
                 launch_muse_attn_tree(
                     ws.q.as_ptr(), cache.k[l].as_ptr(), cache.v[l].as_ptr(), cache.cap[l] as i32,
                     ws.k_new.as_ptr(), ws.v_new.as_ptr(), ti, p0 as i32, d_p0, window as i32, c.nq as i32, c.nkv as i32,
                     scale, n_split as i32, ws.part_o.as_mut_f32_ptr(), ws.part_ml.as_mut_f32_ptr(),
-                    ws.attn.as_mut_ptr(), gate, c.qkvg_dim() as i32, qkvg_rs, gate_cs, tree_chain_len as i32,
+                    ws.attn.as_mut_ptr(), gate, c.qkvg_dim() as i32, qkvg_rs, gate_cs, if tree { ws.tree.as_i32_ptr() } else { std::ptr::null() },
                 );
                 if !fuse_kv {
                     launch_muse_kv_store(
@@ -1719,6 +1755,26 @@ impl MuseModel {
             off += chunk;
         }
         Ok(())
+    }
+
+    /// Exact full-vocab log-probabilities of `targets[i]` after row `i` of the last forward pass
+    /// (`ws.h` still holds the final-normed hidden states of all its rows).
+    pub fn target_logprobs(&self, ws: &MuseWorkspace, targets: &[i32]) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; targets.len()];
+        for (ci, tg) in targets.chunks(64).enumerate() {
+            let h = unsafe { (ws.h.as_ptr() as *const u8).add(ci * 64 * self.cfg.hidden * 2) as *const c_void };
+            self.compute_logits_from_ptr(h, ws, tg.len())?;
+            let bytes = unsafe { std::slice::from_raw_parts(tg.as_ptr() as *const u8, tg.len() * 4) };
+            ws.topk_ids.copy_from_host_async(bytes)?;
+            unsafe {
+                crate::cuda::launch_logprob_targets_f32(
+                    ws.logits.as_f32_ptr(), ws.topk_ids.as_i32_ptr(), ws.topk_vals.as_mut_f32_ptr(),
+                    tg.len() as i32, self.cfg.vocab as i32,
+                );
+            }
+            ws.topk_vals.copy_to_host_slice(&mut out[ci * 64..ci * 64 + tg.len()])?;
+        }
+        Ok(out)
     }
 
     /// Greedy argmax over the first `rows` logit rows.
